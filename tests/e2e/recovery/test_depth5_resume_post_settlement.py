@@ -103,6 +103,7 @@ from elspeth.plugins.transforms.llm.model_catalog import read_openrouter_catalog
 from tests.e2e.recovery.harness import spawn_database_process_with_pause
 from tests.fixtures.dag_scenario_corpus.plugins import install_corpus_plugin_manager
 from tests.fixtures.landscape import leader_coordination_token
+from tests.helpers.group_loss_facts import group_loss_facts
 from tests.integration.pipeline.test_depth5_group_unwrap import DEPTH, _nested_settings, _substitute_paths
 
 _PROCESS_TIMEOUT_SECONDS = 60.0
@@ -118,6 +119,7 @@ class _LegOutcome:
     escalated: frozenset[tuple[str, str]]
     non_terminal_token_count: int
     blocked_row_count: int
+    losses: tuple[Any, ...]  # every loss, with its reason and whether a leader applied it
 
 
 def _assemble(settings: ElspethSettings, *, purpose: SinkEffectExecutionPurpose) -> tuple[ExecutionGraph, PipelineConfig]:
@@ -225,6 +227,7 @@ def _leg_outcome(db_path: Path) -> _LegOutcome:
             blocked = conn.execute(
                 select(token_work_items_table.c.work_item_id).where(token_work_items_table.c.status == TokenWorkStatus.BLOCKED.value)
             ).fetchall()
+            loss_facts = group_loss_facts(conn)
     finally:
         engine.dispose()
     return _LegOutcome(
@@ -233,6 +236,7 @@ def _leg_outcome(db_path: Path) -> _LegOutcome:
         escalated=frozenset((row["closer_name"], row["member_key"]) for row in losses if row["reason"] == "group_failed"),
         non_terminal_token_count=len(minted - completed),
         blocked_row_count=len(blocked),
+        losses=loss_facts,
     )
 
 
@@ -322,6 +326,7 @@ def _assert_resumed_matches_baseline(db_path: Path, baseline: _LegOutcome) -> No
     resumed = _leg_outcome(db_path)
     assert resumed.quarantined == baseline.quarantined
     assert resumed.escalated == baseline.escalated
+    assert resumed.losses == baseline.losses
     assert resumed.non_terminal_token_count == 0
     assert resumed.blocked_row_count == 0  # every roster closed
     assert resumed.run_status == baseline.run_status

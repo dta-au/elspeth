@@ -51,3 +51,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/concurrent_scheduler/runs/audit.db
+
+payload_store:
+  base_path: examples/concurrent_scheduler/runs/payloads

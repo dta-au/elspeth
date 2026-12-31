@@ -104,9 +104,10 @@ def counter_reconciliation_pairs(uninterrupted: RunResult, resumed: RunResult) -
         ("rows_expanded", uninterrupted.rows_expanded, resumed.rows_expanded),
         ("rows_buffered", uninterrupted.rows_buffered, resumed.rows_buffered),
         ("rows_diverted", uninterrupted.rows_diverted, resumed.rows_diverted),
+        ("rows_sent_to_fallback", uninterrupted.rows_sent_to_fallback, resumed.rows_sent_to_fallback),
     )
     covered = {name for name, _, _ in pairs}
-    expected = {field.name for field in dataclass_fields(RunResult)} - {"run_id", "status", "routed_destinations"}
+    expected = {field.name for field in dataclass_fields(RunResult)} - {"run_id", "status", "routed_destinations", "sources_cut_short"}
     assert covered == expected, f"counter table drifted from RunResult: missing={expected - covered}, extra={covered - expected}"
     return pairs
 
@@ -301,6 +302,7 @@ class TestDagForkBranchValidation:
             name="bad_fork_gate",
             input="gate_in",
             condition="True",  # Always fork
+            on_error="discard",
             routes={"true": "fork", "false": "default"},  # Route to fork action
             fork_to=["unknown_branch"],  # No coalesce or sink with this name
         )
@@ -326,6 +328,7 @@ class TestDagForkBranchValidation:
             name="fork_to_sink_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "sink_a"},
             fork_to=["sink_a", "sink_b"],
         )
@@ -365,6 +368,7 @@ class TestDagForkBranchValidation:
             name="fork_to_coalesce_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "default"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -411,6 +415,7 @@ class TestDagForkBranchValidation:
             name="dup_fork_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "default"},
             fork_to=["branch_a", "branch_a"],  # Duplicate!
         )
@@ -437,6 +442,7 @@ class TestDagForkBranchValidation:
             name="partial_fork",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "default"},
             fork_to=["branch_a"],  # Only one branch
         )
@@ -491,6 +497,7 @@ class TestForkJoinRuntimeBalance:
                 name="fork_gate",
                 input="gate_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "sink_a"},
                 fork_to=["sink_a", "sink_b"],
             )
@@ -613,6 +620,7 @@ class TestForkJoinEdgeCases:
                 name="fork_gate",
                 input="gate_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "sink_a"},
                 fork_to=["sink_a", "sink_b"],
             )
@@ -824,7 +832,7 @@ class TestForkRecoveryInvariant:
             config={},
             schema_config=_OBSERVED_SCHEMA,
         )
-        row, _ = factory.data_flow.create_row_with_token(
+        row, opener = factory.data_flow.create_row_with_token(
             coordination_token=coordination_token,
             source_node_id=source.node_id,
             row_index=0,
@@ -866,7 +874,7 @@ class TestForkRecoveryInvariant:
         )
         # META-38: the crafted fork group needs the group_records row a real
         # fork mints — coalesce_tokens reads the written release fact for it.
-        ensure_fork_group_record(factory, run_id=run.run_id, group_id="fork-join-balance-grp", opener_token_id=token_a.token_id)
+        ensure_fork_group_record(factory, run_id=run.run_id, group_id="fork-join-balance-grp", opener_token_id=opener.token_id)
 
         # Merged payload includes a datetime to verify type fidelity.
         # canonical_json would stringify datetime; checkpoint_dumps preserves it.
@@ -1073,6 +1081,7 @@ class TestForkRecoveryInvariant:
             name="fork_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )
@@ -1083,6 +1092,7 @@ class TestForkRecoveryInvariant:
                     name="branch_gate",
                     input="path_a",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "gated_a", "false": "gated_a"},
                 )
             )
@@ -1381,6 +1391,7 @@ class TestForkRecoveryInvariant:
                     f"F2 reconciliation failure on routed_destinations: "
                     f"uninterrupted={dict(run_a.routed_destinations)}, resumed={dict(run_b_resume.routed_destinations)}"
                 )
+                assert run_b_resume.sources_cut_short == run_a.sources_cut_short
 
     def test_rows_buffered_live_equals_derive_after_unification(self) -> None:
         """rows_buffered parity on the count==N mid-stream trigger (elspeth-e1dd5e1303 FIXED).
@@ -1677,7 +1688,8 @@ class TestForkRecoveryInvariant:
             row_id=row.row_id,
             lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fork-join-balance-domain-grp", member_key="y"),),
         )
-        ensure_fork_group_record(factory, run_id=run.run_id, group_id="fork-join-balance-domain-grp", opener_token_id=token_x.token_id)
+        fork_opener = factory.data_flow.create_token(row.row_id, coordination_token=coordination_token)
+        ensure_fork_group_record(factory, run_id=run.run_id, group_id="fork-join-balance-domain-grp", opener_token_id=fork_opener.token_id)
         merged = factory.data_flow.coalesce_tokens(
             coordination_token=coordination_token,
             parent_refs=[

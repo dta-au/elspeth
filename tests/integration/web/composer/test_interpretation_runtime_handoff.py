@@ -58,6 +58,7 @@ from sqlalchemy import insert, select
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts import NodeType
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
 from elspeth.contracts.hashing import stable_hash
@@ -228,12 +229,6 @@ async def test_runtime_handoff_cross_db_hash_anchored() -> None:
                 "prompt_template": raw_template,
                 "model": "stub-model",
             },
-            "condition": None,
-            "routes": None,
-            "fork_to": None,
-            "branches": None,
-            "policy": None,
-            "merge": None,
         }
     ]
     state = await _save_composition_state_with_compose_authority(
@@ -247,19 +242,21 @@ async def test_runtime_handoff_cross_db_hash_anchored() -> None:
         provenance="tool_call",
     )
 
-    pending = await service.create_pending_interpretation_event(
-        session_id=sid,
-        composition_state_id=state.id,
-        affected_node_id="llm_rate",
-        tool_call_id="tcall_handoff_1",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="modern and clear",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    pending = (
+        await service.create_pending_interpretation_event(
+            session_id=sid,
+            composition_state_id=state.id,
+            affected_node_id="llm_rate",
+            tool_call_id="tcall_handoff_1",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="modern and clear",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     resolved, latest_state = await service.resolve_interpretation_event(
         session_id=sid,
         event_id=pending.id,
@@ -341,7 +338,7 @@ async def test_runtime_handoff_cross_db_hash_anchored() -> None:
         token_id=token.token_id,
         node_id=llm_node.node_id,
         member_token=member,
-        attempt=work_item.attempt,
+        attempt=NodeAttempt.begins_claim(work_item.attempt),
         step_index=1,
         input_data={"input": "demo"},
     )
@@ -469,7 +466,7 @@ async def test_openrouter_hash_handoff_records_logical_llm_call_not_http_transpo
         token_id=token.token_id,
         node_id=llm_node.node_id,
         member_token=member,
-        attempt=work_item.attempt,
+        attempt=NodeAttempt.begins_claim(work_item.attempt),
         step_index=1,
         input_data={"input": "demo"},
     )
@@ -577,7 +574,7 @@ async def test_runtime_handoff_none_hash_records_null() -> None:
         token_id=token.token_id,
         node_id=llm_node.node_id,
         member_token=member,
-        attempt=work_item.attempt,
+        attempt=NodeAttempt.begins_claim(work_item.attempt),
         step_index=1,
         input_data={"input": "demo"},
     )
@@ -638,12 +635,6 @@ async def test_session_db_records_match_runtime_landscape_join() -> None:
             "on_success": "out",
             "on_error": "quarantine",
             "options": {"prompt_template": raw_template, "model": "stub"},
-            "condition": None,
-            "routes": None,
-            "fork_to": None,
-            "branches": None,
-            "policy": None,
-            "merge": None,
         }
     ]
     state = await _save_composition_state_with_compose_authority(
@@ -656,19 +647,21 @@ async def test_session_db_records_match_runtime_landscape_join() -> None:
         ),
         provenance="tool_call",
     )
-    pending = await service.create_pending_interpretation_event(
-        session_id=sid,
-        composition_state_id=state.id,
-        affected_node_id="llm_eval",
-        tool_call_id="tcall_reverse_1",
-        user_term="elegant",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="clean and minimal",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="b" * 64,
-    )
+    pending = (
+        await service.create_pending_interpretation_event(
+            session_id=sid,
+            composition_state_id=state.id,
+            affected_node_id="llm_eval",
+            tool_call_id="tcall_reverse_1",
+            user_term="elegant",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="clean and minimal",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="b" * 64,
+        )
+    ).event
     resolved, _ = await service.resolve_interpretation_event(
         session_id=sid,
         event_id=pending.id,

@@ -156,7 +156,7 @@ async def test_changed_graph_newly_flagged_gets_the_extra_round(make_service, cl
     assert first.action == "continue"
     assert first.advisor_passes_delta == 1
     assert provider.await_count == 1
-    assert "Recheck the requested routing contract." in messages[-1]["content"]
+    assert "Recheck the requested routing contract." in messages[-1].content
     assert first.advisor_review_state.admitted_fallback.reply == _FIRST
     gate_arguments = dict(gate_spy.call_args.kwargs)
     gate_arguments.update(

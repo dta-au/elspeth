@@ -14,7 +14,7 @@ This is the shortest supported new-stack path:
 | --- | --- |
 | Create a new, complete disposable stack | This runbook |
 | Replace the image or configuration of an existing ECS service | [Existing-service redeploy](aws-ecs-existing-service-redeploy.md) |
-| Run the release qualification program with local-auth and OIDC scenarios | [Full disposable acceptance](aws-ecs-deployment.md) |
+| Run the fresh-store local-auth qualification program | [Full disposable acceptance](aws-ecs-deployment.md) |
 | Change an existing service to operator-approved Bedrock models | [Bedrock model configuration](aws-ecs-bedrock-opus-sonnet.md) |
 
 Do not use the full acceptance runbook for an ordinary cold install. It is a
@@ -31,7 +31,7 @@ The installation sequence is:
 4. build, publish by digest, and scan the application and monitoring images;
 5. confirm two live Bedrock inference profiles and their exact model ARNs;
 6. apply `scenario-a/`, which creates the stack with the service disabled;
-7. run the schema-owner doctor and then the runtime-credential doctor;
+7. provision the EFS directories, then run the schema-owner doctor and the runtime-credential doctor;
 8. enable one ECS task and verify the app, sidecar, monitoring, and Bedrock
    status; and
 9. destroy Scenario A before bootstrap when the installation is no longer
@@ -70,6 +70,10 @@ for teardown. Set a near-term cleanup deadline before applying, and destroy the
 stack when the exercise is complete.
 
 ## Prerequisites
+
+The stock task definition omits the two [Composer prompt guards](../reference/composer-prompt-guard.md).
+The final status check stops at `composer_available: false` until both are
+configured. Resolve this before provisioning the stack.
 
 Install these tools on the operator workstation:
 
@@ -758,8 +762,11 @@ PostgreSQL driver, generated TLS URL, Secrets Manager injection, task role,
 network path, and least-privilege database roles together.
 
 Both doctor reports must also show `rds_trust_root`, `session_tls`,
-`landscape_tls`, `session_schema`, and `landscape_schema` green before the
-service is enabled. Those checks bind the baked, root-owned RDS trust root and
+`landscape_tls`, `landscape_commit_route`, `session_schema`, and
+`landscape_schema` green before the service is enabled. `landscape_commit_route`
+applies the [commit requirements](database-maintenance.md#commit-requirements)
+that every run applies: Aurora PostgreSQL needs `synchronous_commit=on` and a
+connection to the writer. The other checks bind the baked, root-owned RDS trust root and
 the TLS posture of the connection that inspected each schema; the package
 README's
 [immutable RDS trust-root admission](../../deploy/aws-ecs/terraform/README.md#immutable-rds-trust-root-admission)
@@ -836,7 +843,7 @@ aws xray get-groups \
   --output text
 ```
 
-The `web` and `cloudwatch-agent` containers must be `RUNNING` and `HEALTHY`;
+The `elspeth-web` and `cloudwatch-agent` containers must be `RUNNING` and `HEALTHY`;
 the log-group, dashboard, and X-Ray queries must return this stack's resources.
 
 Trust the temporary ALB certificate only for this installation:
@@ -860,9 +867,8 @@ curl --fail --silent --show-error --cacert "$CA_FILE" \
     '
 ```
 
-Readiness confirms the Composer boot probes (the planner model's two
-tool-bearing requests and the advisor request) completed through the ECS task
-role. For release evidence, also make one authenticated Composer request and
+Readiness sends no model requests. For release evidence, make
+one authenticated Composer request through the ECS task role and
 follow the Bedrock/guardrail lane in the
 [full acceptance runbook](aws-ecs-deployment.md).
 
@@ -872,7 +878,7 @@ follow the Bedrock/guardrail lane in the
 
 Do not enable the service. The generated runtime secret contains separate
 `session_url` and `landscape_url` values using explicit
-`postgresql+psycopg://` URLs, `sslmode=verify-full`, and the downloaded RDS CA
+`postgresql+psycopg://` URLs, `sslmode=verify-full`, and the image's RDS CA
 bundle. Do not rewrite the driver prefix or remove either TLS parameter.
 
 Use this diagnostic order:

@@ -141,9 +141,10 @@ def test_iter_python_files_skips_unreadable_directories(
             raise PermissionError("synthetic traversal fault")
         return original_scandir(path)
 
-    monkeypatch.setattr(os, "scandir", deny_unreadable_directory)
-
-    assert list(iter_python_files(tmp_path)) == [source]
+    # End the patch here: pytest scans tmp_path again when it removes it.
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "scandir", deny_unreadable_directory)
+        assert list(iter_python_files(tmp_path)) == [source]
 
 
 @pytest.mark.parametrize(

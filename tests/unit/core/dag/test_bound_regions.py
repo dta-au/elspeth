@@ -61,6 +61,9 @@ class _BoundRegionMockSink:
         # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
         return frozenset(self.declared_required_fields)
 
+    def write_target(self) -> None:
+        return None
+
     input_schema = None
     config: ClassVar[dict[str, Any]] = {}
     _on_write_failure = "discard"
@@ -185,6 +188,8 @@ class _BoundRegionCollectorPlugin:
     on_success: str | None = None
     creates_tokens = False
     is_batch_aware = True
+    flush_emits_one_row_per_buffered_row = False
+    flush_may_emit_multiple_rows = False
     declared_output_fields: ClassVar[frozenset[str]] = frozenset()
     declared_input_fields: ClassVar[frozenset[str]] = frozenset()
     declared_string_input_fields: ClassVar[frozenset[str]] = frozenset()
@@ -294,6 +299,7 @@ def _build_fork_coalesce_with_branch_transforms() -> ExecutionGraph:
                 name="gate",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["path_a", "path_b"],
             )
@@ -348,6 +354,7 @@ def _build_nested_fork_in_fork(*, max_bound_region_depth: int) -> ExecutionGraph
                 name="outer_gate",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["left", "right"],
             ),
@@ -355,6 +362,7 @@ def _build_nested_fork_in_fork(*, max_bound_region_depth: int) -> ExecutionGraph
                 name="inner_gate",
                 input="left",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["la", "lb"],
             ),
@@ -434,8 +442,8 @@ def _build_settings_driven_partial_overlap() -> None:
         sinks={"out": _BoundRegionMockSink("out")},  # type: ignore[dict-item]
         aggregations={},
         gates=[
-            GateSettings(name="g2", input="source_out", condition="'all'", routes={"all": "fork"}, fork_to=["m", "n"]),
-            GateSettings(name="g1", input="m", condition="'all'", routes={"all": "fork"}, fork_to=["a", "b"]),
+            GateSettings(name="g2", input="source_out", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=["m", "n"]),
+            GateSettings(name="g1", input="m", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=["a", "b"]),
         ],
         coalesce_settings=[
             CoalesceSettings(name="c2", branches={"m": "a_out", "n": "n_out"}, policy="require_all", merge="union"),
@@ -522,6 +530,7 @@ def _build_fork_coalesce_with_in_region_sink() -> ExecutionGraph:
                 name="fork_gate",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["path_a", "path_b"],
             ),
@@ -529,6 +538,7 @@ def _build_fork_coalesce_with_in_region_sink() -> ExecutionGraph:
                 name="screen",
                 input="path_a",
                 condition="True",
+                on_error="discard",
                 routes={"true": "path_a_out", "false": "leak"},
             ),
         ],
@@ -587,6 +597,7 @@ def _build_fork_coalesce_with_branch_on_error_sink() -> ExecutionGraph:
                 name="fork_gate",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["path_a", "path_b"],
             )
@@ -698,6 +709,7 @@ def _build_mixed_closure_sink_plus_bound_sibling() -> ExecutionGraph:
                 name="fork_gate",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["leak", "path_b", "path_c"],
             )
@@ -761,6 +773,7 @@ def _build_natural_sink_via_intermediate_gate() -> ExecutionGraph:
                 name="fork_rows",
                 input="fork_input",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "side_conn"},
                 fork_to=["queued_path", "other_path"],
             ),
@@ -768,6 +781,7 @@ def _build_natural_sink_via_intermediate_gate() -> ExecutionGraph:
                 name="side_screen",
                 input="side_conn",
                 condition="True",
+                on_error="discard",
                 routes={"true": "inbound", "false": "leak"},
             ),
         ],
@@ -819,6 +833,7 @@ def _build_label_hole_bypass() -> ExecutionGraph:
                 name="fork_gate",
                 input="fork_input",
                 condition="'fork_route'",
+                on_error="discard",
                 routes={"fork_route": "fork", "other_route": "output", "special": "path_a"},
                 fork_to=["path_a", "path_b"],
             ),
@@ -826,6 +841,7 @@ def _build_label_hole_bypass() -> ExecutionGraph:
                 name="screen",
                 input="path_a",
                 condition="True",
+                on_error="discard",
                 routes={"true": "path_a_out", "false": "leak"},
             ),
         ],
@@ -882,7 +898,9 @@ def _build_same_gate_route_override_clean_chain(*, override: bool) -> ExecutionG
         sinks={"out": _BoundRegionMockSink("out")},  # type: ignore[dict-item]
         aggregations={},
         gates=[
-            GateSettings(name="fork_gate", input="source_out", condition="'go'", routes=routes, fork_to=["path_a", "path_b"]),
+            GateSettings(
+                name="fork_gate", input="source_out", condition="'go'", on_error="discard", routes=routes, fork_to=["path_a", "path_b"]
+            ),
         ],
         coalesce_settings=[
             CoalesceSettings(
@@ -952,6 +970,7 @@ def _build_queue_backdoor() -> ExecutionGraph:
                 name="fork_rows",
                 input="fork_input",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "side_leg_in"},
                 fork_to=["queued_path", "other_path"],
             ),
@@ -1023,6 +1042,7 @@ def _build_exclusion_attack(*, evil_route: bool) -> ExecutionGraph:
                 name="fork_rows",
                 input="fork_input",
                 condition="'go'",
+                on_error="discard",
                 routes=routes,
                 fork_to=["inbound", "other_path"],
             ),
@@ -1090,6 +1110,7 @@ def _build_onehop_queue_backdoor() -> ExecutionGraph:
                 name="fork_rows",
                 input="fork_input",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "inbound"},
                 fork_to=["queued_path", "other_path"],
             ),
@@ -1179,8 +1200,17 @@ def _build_nested_opener_queue_backdoor(*, leak: bool) -> ExecutionGraph:
         sinks={"out": _BoundRegionMockSink("out")},  # type: ignore[dict-item]
         aggregations={},
         gates=[
-            GateSettings(name="outer_gate", input="source_out", condition="'all'", routes={"all": "fork"}, fork_to=["left", "right"]),
-            GateSettings(name="inner_gate", input="left", condition="'go'", routes=inner_routes, fork_to=["la_path", "lb_path"]),
+            GateSettings(
+                name="outer_gate",
+                input="source_out",
+                condition="'all'",
+                on_error="discard",
+                routes={"all": "fork"},
+                fork_to=["left", "right"],
+            ),
+            GateSettings(
+                name="inner_gate", input="left", condition="'go'", on_error="discard", routes=inner_routes, fork_to=["la_path", "lb_path"]
+            ),
         ],
         queues={"la_queue": QueueSettings()},
         coalesce_settings=[
@@ -1401,7 +1431,7 @@ def _build_gate_in_collector_scope(*, escape: str) -> ExecutionGraph:
         transforms=transforms,
         sinks={"out": _BoundRegionMockSink("out")},  # type: ignore[dict-item]
         aggregations={},
-        gates=[GateSettings(name="page_router", input="pages", condition="'keep'", routes=routes)],
+        gates=[GateSettings(name="page_router", input="pages", condition="'keep'", on_error="discard", routes=routes)],
         queues=queues,
         collectors={
             "page_stitcher": (
@@ -1804,6 +1834,7 @@ def _build_fork_coalesce_with_undeclared_expand_in_branch() -> ExecutionGraph:
                 name="gate",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["path_a", "path_b"],
             )
@@ -1871,6 +1902,7 @@ def _build_fork_coalesce_with_scoped_expand_in_branch() -> ExecutionGraph:
                 name="gate",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["path_a", "path_b"],
             )
@@ -2155,9 +2187,21 @@ class TestRule5OpenersBoundInRegion:
             aggregations={},
             gates=[
                 GateSettings(
-                    name="outer_gate", input="source_out", condition="'all'", routes={"all": "fork"}, fork_to=["outer_a", "outer_b"]
+                    name="outer_gate",
+                    input="source_out",
+                    condition="'all'",
+                    on_error="discard",
+                    routes={"all": "fork"},
+                    fork_to=["outer_a", "outer_b"],
                 ),
-                GateSettings(name="inner_gate", input="outer_a", condition="'all'", routes={"all": "fork"}, fork_to=["inner_a", "inner_b"]),
+                GateSettings(
+                    name="inner_gate",
+                    input="outer_a",
+                    condition="'all'",
+                    on_error="discard",
+                    routes={"all": "fork"},
+                    fork_to=["inner_a", "inner_b"],
+                ),
             ],
             coalesce_settings=[
                 CoalesceSettings(
@@ -2234,6 +2278,7 @@ class TestRule5OpenersBoundInRegion:
                         name="gate",
                         input="source_out",
                         condition="'all'",
+                        on_error="discard",
                         routes={"all": "fork"},
                         fork_to=["path_a", "path_b"],
                     )
@@ -2304,6 +2349,7 @@ class TestRule5OpenersBoundInRegion:
                         name="gate",
                         input="source_out",
                         condition="'all'",
+                        on_error="discard",
                         routes={"all": "fork"},
                         fork_to=["path_a", "path_b"],
                     )
@@ -2377,6 +2423,7 @@ def _build_fork_coalesce_with_branch_aggregation(*, output_mode: str) -> Executi
                 name="gate",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["path_a", "path_b"],
             )
@@ -2468,6 +2515,7 @@ def _build_aggregation_after_coalesce_release() -> ExecutionGraph:
                 name="gate",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["path_a", "path_b"],
             )
@@ -2545,6 +2593,7 @@ def _build_aggregation_alongside_nested_scope_in_a_branch() -> ExecutionGraph:
                 name="gate",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["path_a", "path_b"],
             )
@@ -2686,7 +2735,7 @@ def _build_unbound_fork_inside_scope(fork_to: list[str]) -> ExecutionGraph:
         transforms=transforms,
         sinks={"out": _BoundRegionMockSink("out")},  # type: ignore[dict-item]
         aggregations={},
-        gates=[GateSettings(name="fanout", input="pages", condition="'all'", routes={"all": "fork"}, fork_to=fork_to)],
+        gates=[GateSettings(name="fanout", input="pages", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=fork_to)],
         queues={"merged": QueueSettings()},
         collectors={"stitcher": (collector, CollectorSettings(name="stitcher", plugin="stitch_pages", input="merged", on_success="out"))},  # type: ignore[dict-item]
         scope_settings=[ScopeSettings(name="doc_pages", opener="expand", closer="stitcher", policy="require_all")],
@@ -2723,7 +2772,9 @@ def _build_bound_fork_inside_scope() -> ExecutionGraph:
         ],
         sinks={"out": _BoundRegionMockSink("out")},  # type: ignore[dict-item]
         aggregations={},
-        gates=[GateSettings(name="fanout", input="pages", condition="'all'", routes={"all": "fork"}, fork_to=["pa", "pb"])],
+        gates=[
+            GateSettings(name="fanout", input="pages", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=["pa", "pb"])
+        ],
         coalesce_settings=[CoalesceSettings(name="merge", branches={"pa": "pa_out", "pb": "pb_out"}, policy="require_all", merge="union")],
         # The collector consumes the coalesce BY NAME (the oracle's
         # section_merge -> page_stitcher shape).
@@ -2786,7 +2837,9 @@ def _build_row_union_bound_fork_inside_scope() -> ExecutionGraph:
         ],
         sinks={"out": _BoundRegionMockSink("out")},  # type: ignore[dict-item]
         aggregations={},
-        gates=[GateSettings(name="fanout", input="pages", condition="'all'", routes={"all": "fork"}, fork_to=["pa", "pb"])],
+        gates=[
+            GateSettings(name="fanout", input="pages", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=["pa", "pb"])
+        ],
         row_union_settings=[RowUnionSettings(name="union_merge", branches={"pa": "pa_out", "pb": "pb_out"}, on_success="merged")],
         collectors={"stitcher": (collector, CollectorSettings(name="stitcher", plugin="stitch_pages", input="merged", on_success="out"))},  # type: ignore[dict-item]
         scope_settings=[ScopeSettings(name="doc_pages", opener="expand", closer="stitcher", policy="require_all")],
@@ -2852,8 +2905,17 @@ def _build_nested_fork_pair(*, outer_closer: str, inner_closer: str) -> Executio
         sinks={"out": _BoundRegionMockSink("out")},  # type: ignore[dict-item]
         aggregations={},
         gates=[
-            GateSettings(name="outer_gate", input="source_out", condition="'all'", routes={"all": "fork"}, fork_to=["left", "right"]),
-            GateSettings(name="inner_gate", input="left", condition="'all'", routes={"all": "fork"}, fork_to=["la", "lb"]),
+            GateSettings(
+                name="outer_gate",
+                input="source_out",
+                condition="'all'",
+                on_error="discard",
+                routes={"all": "fork"},
+                fork_to=["left", "right"],
+            ),
+            GateSettings(
+                name="inner_gate", input="left", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=["la", "lb"]
+            ),
         ],
         coalesce_settings=coalesce_settings or None,
         row_union_settings=row_union_settings or None,

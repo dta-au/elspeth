@@ -7,6 +7,7 @@ import pytest
 
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.processor import DAGTraversalContext
 from elspeth.engine.spans import SpanFactory
 from elspeth.testing import make_field, make_source_row
@@ -78,9 +79,12 @@ class TestRowProcessorPipelineRow:
             source_node_id=NodeID("source_001"),
             source_on_success="default",
             source_plugin=None,
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=_empty_traversal(),
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "run_001"),
+            check_coordination_latch=None,
+            stop_cause=None,
         )
 
         assert processor._source_plugin is None
@@ -101,9 +105,12 @@ class TestRowProcessorPipelineRow:
             source_node_id=NodeID("source_001"),
             source_on_success="default",
             source_plugin=None,
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=_empty_traversal(),
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "run_001"),
+            check_coordination_latch=None,
+            stop_cause=None,
         )
 
         source_row = make_source_row({"amount": 100}, contract=contract)
@@ -139,9 +146,12 @@ class TestRowProcessorPipelineRow:
             run_id="run_001",
             source_node_id=NodeID("source_001"),
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=_empty_traversal(),
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "run_001"),
+            check_coordination_latch=None,
+            stop_cause=None,
         )
 
         source_row = make_source_row({"amount": 100}, contract=contract)

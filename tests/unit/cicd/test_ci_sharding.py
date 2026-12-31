@@ -37,6 +37,7 @@ from scripts.ci_test_shards import (
     shard_index,
     validate_long_run_shards,
 )
+from tests.unit.cicd.test_workflow_runner_isolation import _interpolate
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # The single CI interpreter lane. It is also the coverage lane, so every
@@ -48,7 +49,15 @@ LANE = "3.14"
 @pytest.fixture(autouse=True)
 def _local_producer_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     # Parent CI/xdist identity must not leak into these synthetic producers.
-    for name in ("GITHUB_ACTIONS", "GITHUB_SHA", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT", "GITHUB_JOB"):
+    for name in (
+        "CI_CHECKOUT_SHA",
+        "GITHUB_ACTIONS",
+        "GITHUB_EVENT_NAME",
+        "GITHUB_SHA",
+        "GITHUB_RUN_ID",
+        "GITHUB_RUN_ATTEMPT",
+        "GITHUB_JOB",
+    ):
         monkeypatch.delenv(name, raising=False)
 
 
@@ -69,6 +78,24 @@ def _init_checkout(checkout: Path) -> str:
     return commit
 
 
+@pytest.mark.parametrize("pr_head", ["checkout", "different", None], ids=["head", "wrong-head", "missing-head"])
+def test_evidence_identity_requires_the_pr_head(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pr_head: str | None) -> None:
+    commit = _init_checkout(tmp_path)
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_EVENT_NAME", "pull_request")
+    monkeypatch.setenv("GITHUB_SHA", "0" * 40 if pr_head == "checkout" else commit)
+    monkeypatch.setenv("GITHUB_RUN_ID", "1234")
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", "2")
+    if pr_head is not None:
+        monkeypatch.setenv("CI_CHECKOUT_SHA", commit if pr_head == "checkout" else "0" * 40)
+
+    if pr_head == "checkout":
+        assert evidence_identity(tmp_path) == {"tested_commit": commit, "github_run_id": "1234", "github_run_attempt": "2"}
+    else:
+        with pytest.raises(ValueError, match="expected CI_CHECKOUT_SHA"):
+            evidence_identity(tmp_path)
+
+
 def test_shards_are_stable_disjoint_and_complete() -> None:
     nodeids = [f"tests/example.py::test_example[{index}]" for index in range(1000)]
     groups = [{nodeid for nodeid in nodeids if shard_index(nodeid, 4) == index} for index in range(4)]
@@ -77,6 +104,86 @@ def test_shards_are_stable_disjoint_and_complete() -> None:
     assert sum(map(len, groups)) == len(nodeids)
     assert shard_index("tests/example.py::test_example[0]", 4) == 3
     assert [shard_index(nodeid, 4) for nodeid in reversed(nodeids)] == list(reversed([shard_index(nodeid, 4) for nodeid in nodeids]))
+
+
+def test_postgres_shards_schedule_whole_files_and_preserve_all_native_ids() -> None:
+    profile = load_duration_profile(REPO_ROOT)
+    heavy = "tests/testcontainer/web/test_run_settlement_postgres.py::test_one"
+    nodes = ["a.py::test_a", "b.py::test_b[1]", heavy, "c.py::test_c", "b.py::test_b[2]"]
+    groups = [select_long_run_nodeids(nodes, nodes, "testcontainer", None, 4, i, profile) for i in range(4)]
+    assert groups == [[heavy], [nodes[1], nodes[4]], [nodes[0]], [nodes[3]]]
+    assert sorted(node for group in groups for node in group) == sorted(nodes)
+    reverse = nodes[::-1]
+    assert [select_long_run_nodeids(reverse, reverse, "testcontainer", None, 4, i, profile) for i in range(4)] == [
+        group[::-1] for group in groups
+    ]
+    with pytest.raises(ValueError):
+        select_long_run_nodeids(nodes, nodes[:-1], "testcontainer", None, 4, 0, profile)
+    with pytest.raises(ValueError):
+        select_long_run_nodeids(nodes * 2, nodes * 2, "testcontainer", None, 4, 0, profile)
+
+
+def _postgres_attempt(artifacts: Path, monkeypatch: pytest.MonkeyPatch, index: int, attempt: int, status: int) -> Path:
+    nodes = [f"tests/{name}.py::test_case[{n}]" for name in "abcd" for n in range(2)]
+    monkeypatch.setenv("GITHUB_RUN_ATTEMPT", str(attempt))
+    monkeypatch.setenv("GITHUB_JOB", "testcontainer-shard")
+    manifest = build_long_run_manifest(REPO_ROOT, nodes, nodes, "testcontainer", None, 4, index)
+    folder = artifacts / f"testcontainer-shard-{index}-attempt-{attempt}"
+    folder.mkdir()
+    _publish_manifest(folder / "shard-manifest.json", finalize_long_run_manifest(manifest, status, None))
+    monkeypatch.setenv("GITHUB_JOB", "testcontainer")
+    return folder
+
+
+@pytest.fixture
+def postgres_shards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    commit = evidence_identity(REPO_ROOT)["tested_commit"]
+    assert commit is not None
+    monkeypatch.setenv("GITHUB_ACTIONS", "true")
+    monkeypatch.setenv("GITHUB_SHA", commit)
+    monkeypatch.setenv("GITHUB_RUN_ID", "1234")
+    for index in (0, 1, 3):
+        _postgres_attempt(tmp_path, monkeypatch, index, 1, 0)
+    return tmp_path
+
+
+def test_postgres_rerun_only_failed_shard_two(postgres_shards: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def validate() -> dict[str, str]:
+        return validate_long_run_shards(postgres_shards, 4, REPO_ROOT, LANE, testcontainer=True)
+
+    with pytest.raises(ValueError, match="Missing producer"):
+        validate()
+    _postgres_attempt(postgres_shards, monkeypatch, 2, 1, 1)
+    with pytest.raises(ValueError, match="Newest artifact"):
+        validate()
+    _postgres_attempt(postgres_shards, monkeypatch, 2, 2, 0)
+    assert validate() == {
+        f"testcontainer-shard-{i}": f"testcontainer-shard-{i}-attempt-{attempt}" for i, attempt in enumerate((1, 1, 2, 1))
+    }
+    _postgres_attempt(postgres_shards, monkeypatch, 2, 3, 1)
+    with pytest.raises(ValueError, match="Newest artifact"):
+        validate()
+
+
+@pytest.mark.parametrize("damage", ["duplicate", "omitted", "split", "collection_digest", "tested_commit", "github_run_id"])
+def test_postgres_refuses_invalid_evidence(postgres_shards: Path, monkeypatch: pytest.MonkeyPatch, damage: str) -> None:
+    report = _postgres_attempt(postgres_shards, monkeypatch, 2, 1, 0) / "shard-manifest.json"
+    validate_long_run_shards(postgres_shards, 4, REPO_ROOT, LANE, testcontainer=True)
+    manifest = json.loads(report.read_text())
+    other_report = postgres_shards / "testcontainer-shard-1-attempt-1" / report.name
+    other = json.loads(other_report.read_text())
+    if damage == "duplicate":
+        manifest["selected_nodeids"].append(other["selected_nodeids"][0])
+    elif damage == "omitted":
+        manifest["selected_nodeids"].pop()
+    elif damage == "split":
+        manifest["selected_nodeids"].append(other["selected_nodeids"].pop())
+        _publish_manifest(other_report, other)
+    else:
+        manifest[damage] = "9999"
+    _publish_manifest(report, manifest)
+    with pytest.raises(ValueError):
+        validate_long_run_shards(postgres_shards, 4, REPO_ROOT, LANE, testcontainer=True)
 
 
 def test_long_run_catalog_names_the_three_existing_cases() -> None:
@@ -600,6 +707,7 @@ def test_plugin_verifies_native_actions_commit_and_removes_stale_report(tmp_path
     commit = evidence_identity(REPO_ROOT)["tested_commit"]
     environment.update(
         GITHUB_ACTIONS="true",
+        GITHUB_EVENT_NAME="push",
         GITHUB_SHA="0" * 40 if wrong_sha else commit,
         GITHUB_RUN_ID="1234",
         GITHUB_RUN_ATTEMPT="2",
@@ -1898,18 +2006,14 @@ def test_all_mode_manifest_refuses_boolean_and_float_integer_substitutes(tmp_pat
 def test_workflow_requires_all_shards_and_combined_unchanged_floors() -> None:
     jobs = _activation_workflow_jobs()
     matrix = jobs["test"]["strategy"]["matrix"]
-    assert matrix["shard"] == list(range(8))
+    assert matrix["shard"] == list(range(16))
     assert jobs["test"]["strategy"]["max-parallel"] == 4
-    assert jobs["test"]["env"]["PYTEST_WORKERS"] == "4"
-    assert "matrix.shard" in jobs["test"]["env"]["CI_CHECKOUT_PATH"]
+    assert jobs["test"]["env"]["PYTEST_WORKERS"] == "2"
     aggregate = jobs["coverage"]
-    assert aggregate["needs"] == ["test", "landscape-proof", "timing-sensitive"]
+    assert aggregate["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
     # Runs after failed shards but not after a cancelled run: with always() the
     # job started once a cancelled run's shards finished and held a runner.
-    assert (
-        aggregate["if"]
-        == "${{ !cancelled() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}"
-    )
+    assert aggregate["if"] == "${{ !cancelled() && (" + jobs["test"]["if"] + ") }}"
     commands = "\n".join(step.get("run", "") for step in aggregate["steps"])
     assert "needs.test.result" in commands
     assert "needs.landscape-proof.result" in commands
@@ -1933,31 +2037,33 @@ def _activation_step(job: dict[str, Any], name: str) -> dict[str, Any]:
 
 def _assert_activation_contract(jobs: dict[str, Any]) -> None:
     caller = jobs["landscape-proof"]
-    assert set(caller) == {"name", "if", "uses"}
+    assert set(caller) == {"name", "if", "needs", "uses"}
     assert caller["uses"] == "./.github/workflows/landscape-long-run.yml"
-    assert caller["if"] == "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
+    assert caller["needs"] == ["release-gate"]
+    assert caller["if"] == jobs["test"]["if"]
     for name in ("Run tests with coverage",):
         run = _activation_step(jobs["test"], name)["run"]
         tokens = shlex.split(run.replace("\\\n", " "), comments=True)
         args = tokens[tokens.index("pytest") + 1 :]
         assert args[:3] == ["tests/", "-p", "scripts.ci_test_shards"]
         assert args.count("--ci-partition=ordinary") == 1
-        assert "--ci-shard-count=8" in args and "--ci-shard-index=${{ matrix.shard }}" in run
+        assert args[args.index("-n") + 1] == "$PYTEST_WORKERS"
+        assert "--ci-shard-count=16" in args and "--ci-shard-index=${{ matrix.shard }}" in run
         assert "--ci-shard-report=shard-manifest.json" in args
         assert not any(arg == "-m" or arg.startswith("--markexpr") or arg in {"-o", "--override-ini"} for arg in args)
     upload = _activation_step(jobs["test"], "Upload shard coverage and selection evidence")
     assert upload["if"] == "always()"  # Every shard publishes complete selection evidence, even on failure.
     assert upload["with"]["name"] == "ordinary-shard-${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}"
     assert set(upload["with"]["path"].splitlines()) == {
-        "${{ env.CI_CHECKOUT_PATH }}/coverage-data",
-        "${{ env.CI_CHECKOUT_PATH }}/shard-manifest.json",
+        "coverage-data",
+        "shard-manifest.json",
     }
     assert upload["with"]["if-no-files-found"] == "error"
     junit = _activation_step(jobs["test"], "Upload JUnit report")
     assert junit["if"] == "always()"
     assert junit["with"]["name"] == "pytest-junit-${{ matrix.python-version }}-${{ matrix.shard }}-attempt-${{ github.run_attempt }}"
     aggregate = jobs["coverage"]
-    assert aggregate["needs"] == ["test", "landscape-proof", "timing-sensitive"]
+    assert aggregate["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
     gate = _activation_step(aggregate, "Require every test shard and exhaustive proof to pass")
     assert aggregate["steps"][0] is gate
     for producer in ("test", "landscape-proof", "timing-sensitive"):
@@ -1978,11 +2084,11 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
     ):
         download = _activation_step(aggregate, f"Download Python {LANE} {partition} evidence")
         assert download["uses"] == "actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c"
-        assert download["with"] == {"pattern": pattern, "path": "${{ env.CI_CHECKOUT_PATH }}/proof-evidence/" + LANE}
+        assert download["with"] == {"pattern": pattern, "path": "proof-evidence/" + LANE}
     downloads = [step["name"] for step in aggregate["steps"] if str(step.get("uses", "")).startswith("actions/download-artifact@")]
     assert len(downloads) == 2, f"unexpected evidence downloads: {downloads}"
     validation = _activation_step(aggregate, f"Validate Python {LANE} selection and combine coverage")
-    assert validation["working-directory"] == "${{ env.CI_CHECKOUT_PATH }}"
+    assert "working-directory" not in validation
     assert shlex.split(validation["run"]) == [
         "uv",
         "run",
@@ -1991,7 +2097,7 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
         "--artifact-dir",
         f"proof-evidence/{LANE}",
         "--shard-count",
-        "8",
+        "16",
         "--partitioned",
         "--python-version",
         LANE,
@@ -2001,7 +2107,7 @@ def _assert_activation_contract(jobs: dict[str, Any]) -> None:
     assert validations == [validation["name"]], f"unexpected evidence validations: {validations}"
     success = jobs["ci-success"]
     assert {"landscape-proof", "timing-sensitive", "coverage"} <= set(success["needs"])
-    assert success["if"] == "always()"
+    assert " ".join(success["if"].split()).startswith("${{ always() && ")
     assert 'if [[ "${{ needs.landscape-proof.result }}" != "success" ]]; then' in _activation_step(success, "Check all jobs passed")["run"]
     assert 'if [[ "${{ needs.timing-sensitive.result }}" != "success" ]]; then' in _activation_step(success, "Check all jobs passed")["run"]
     report = _activation_step(aggregate, "Upload combined coverage report")
@@ -2073,7 +2179,7 @@ def test_activation_contract_refuses_disconnected_proof_paths(mutation: str) -> 
         steps = jobs["coverage"]["steps"]
         retired = copy.deepcopy(_activation_step(jobs["coverage"], f"Download Python {LANE} proof evidence"))
         retired["name"] = "Download Python 3.13 proof evidence"
-        retired["with"] = {"pattern": "landscape-proof-*-3.13-attempt-*", "path": "${{ env.CI_CHECKOUT_PATH }}/proof-evidence/3.13"}
+        retired["with"] = {"pattern": "landscape-proof-*-3.13-attempt-*", "path": "proof-evidence/3.13"}
         steps.insert(steps.index(_activation_step(jobs["coverage"], f"Download Python {LANE} proof evidence")) + 1, retired)
     elif mutation == "retired_lane_validation":
         steps = jobs["coverage"]["steps"]
@@ -2122,12 +2228,10 @@ def test_native_proof_result_must_succeed_before_evidence_or_ci_success(
 ) -> None:
     job = _activation_workflow_jobs()[job_name]
     run = _activation_step(job, step_name)["run"]
-    run = run.replace("${{ needs." + required_producer + ".result }}", proof_result)
-    for producer in job["needs"]:
-        if producer != required_producer:
-            run = run.replace(f"${{{{ needs.{producer}.result }}}}", "success")
-    assert "${{" not in run
-    completed = subprocess.run(["bash", "-e", "-c", run], capture_output=True, text=True, check=False, timeout=5)
+    needs = {producer: {"result": proof_result if producer == required_producer else "success"} for producer in job["needs"]}
+    run = _interpolate(run, {"needs": needs})
+    env = {**os.environ, "RUN_FULL": "true", "INTEGRATION_SKIP_ALLOWED": "false"}
+    completed = subprocess.run(["bash", "-e", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=60)
     assert completed.returncode == (0 if proof_result == "success" else 1), completed.stdout + completed.stderr
 
 
@@ -2135,7 +2239,7 @@ def test_native_proof_result_must_succeed_before_evidence_or_ci_success(
 def test_yaml_partition_validation_consumes_real_tiny_evidence_and_refuses_missing_proof(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, omit_proof: bool
 ) -> None:
-    artifacts = _long_run_artifacts(tmp_path, monkeypatch, count=8)
+    artifacts = _long_run_artifacts(tmp_path, monkeypatch, count=16)
     root = tmp_path / "proof-evidence"
     root.mkdir()
     artifacts.rename(root / LANE)
@@ -2157,5 +2261,5 @@ def test_yaml_partition_validation_consumes_real_tiny_evidence_and_refuses_missi
     if omit_proof:
         assert "Missing producer evidence" in completed.stderr
     else:
-        assert len(json.loads(completed.stdout)["selected_artifacts"]) == 12
+        assert len(json.loads(completed.stdout)["selected_artifacts"]) == 20
     assert (tmp_path / ".coverage").exists() is (not omit_proof)

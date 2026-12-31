@@ -9,13 +9,14 @@ translate messages into :class:`SheddableSegment` and apply the decision.
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import Final, Literal
 
 from elspeth.contracts.composer_llm_audit import ContextBudgetAnchorStatus
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_TRUST_KEY, PromptGuardTrust, detach_prompt_guard_evidence
+from elspeth.contracts.composer_messages import ComposerMessage
+from elspeth.contracts.prompt_guard import PromptGuardTrust
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.composer.invariants import InvariantError
 
@@ -48,19 +49,18 @@ def escaped_bytes(text: str) -> int:
     return len(canonical_json(text).encode("utf-8")) - 2
 
 
-def protected_reference_bytes(messages: Sequence[Mapping[str, object]], *, excluded_positions: frozenset[int]) -> int:
+def protected_reference_bytes(messages: Sequence[ComposerMessage], *, excluded_positions: frozenset[int]) -> int:
     """Count only producer-labelled reference content in protected messages."""
-    evidence = detach_prompt_guard_evidence(messages)
     total = 0
     for index, message in enumerate(messages):
         if index in excluded_positions:
             continue
-        if message.get(PROMPT_GUARD_TRUST_KEY) is PromptGuardTrust.REFERENCE:
-            content = message["content"]
+        if message.trust is PromptGuardTrust.REFERENCE:
+            content = message.content
             if type(content) is not str:
                 raise ValueError("producer-labelled reference content must be text")
             total += escaped_bytes(content)
-        elif (parts := evidence.content_parts[index]) is not None:
+        elif (parts := message.content_parts) is not None:
             total += sum(escaped_bytes(part.text) for part in parts if part.trust is PromptGuardTrust.REFERENCE)
     return total
 

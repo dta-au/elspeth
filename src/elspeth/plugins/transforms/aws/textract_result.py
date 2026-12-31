@@ -242,12 +242,18 @@ def _page(block: Mapping[str, Any], path: str) -> int:
     return _bounded_int(block["Page"], f"{path}.Page")
 
 
-def _warning(value: Any, path: str, page_count: int) -> tuple[dict[str, Any], dict[str, Any]]:
+@dataclass(frozen=True, slots=True)
+class TextractWarning:
+    error_code: str
+    pages: tuple[int, ...]
+
+
+def _warning(value: Any, path: str, page_count: int) -> TextractWarning:
     source = _mapping(value, path)
     code = _required_str(source, "ErrorCode", path, max_length=128)
     raw_pages = _sequence(_required_member(source, "Pages", path), f"{path}.Pages")
-    pages = [_bounded_int(page, f"{path}.Pages[{index}]", maximum=page_count) for index, page in enumerate(raw_pages)]
-    return {"ErrorCode": code, "Pages": pages}, {"error_code": code, "pages": pages}
+    pages = tuple(_bounded_int(page, f"{path}.Pages[{index}]", maximum=page_count) for index, page in enumerate(raw_pages))
+    return TextractWarning(code, pages)
 
 
 def _validate_known_block_members(block: Mapping[str, Any], path: str, *, page_count: int) -> None:
@@ -598,6 +604,36 @@ def _project_layout(blocks: Sequence[Mapping[str, Any]], index: Mapping[str, Map
     )
 
 
+@dataclass(frozen=True, slots=True)
+class TextractPage:
+    """One admitted page. Cross-page relationships are checked only at completion."""
+
+    page_count: int
+    model_version: str
+    blocks: tuple[Mapping[str, Any], ...]
+    warnings: tuple[TextractWarning, ...]
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "blocks", "warnings")
+
+
+def parse_textract_page(result: Mapping[str, Any], *, index: int, max_blocks: int) -> TextractPage:
+    path = f"result_pages[{index}]"
+    metadata_path = f"{path}.DocumentMetadata"
+    metadata = _mapping(_required_member(result, "DocumentMetadata", path), metadata_path)
+    count = _bounded_int(_required_member(metadata, "Pages", metadata_path), f"{metadata_path}.Pages", maximum=_MAX_DOCUMENT_PAGES)
+    version = _required_str(result, "AnalyzeDocumentModelVersion", path, max_length=128)
+    raw_blocks = _sequence(_required_member(result, "Blocks", path), f"{path}.Blocks")
+    if len(raw_blocks) > max_blocks:
+        _malformed("Blocks", f"block count exceeds max_blocks={max_blocks}", category="too_many_blocks")
+    blocks = tuple(_mapping(b, f"{path}.Blocks[{i}]") for i, b in enumerate(raw_blocks))
+    for i, block in enumerate(blocks):
+        _validate_known_block_members(block, f"{path}.Blocks[{i}]", page_count=count)
+    raw_warnings = _sequence(result["Warnings"], f"{path}.Warnings") if "Warnings" in result else ()
+    warnings = tuple(_warning(w, f"{path}.Warnings[{i}]", count) for i, w in enumerate(raw_warnings))
+    return TextractPage(count, version, blocks, warnings)
+
+
 @trust_boundary(
     tier=3,
     source="AWS Textract GetDocumentAnalysis paginated SUCCEEDED responses (externally derived)",
@@ -620,54 +656,35 @@ def normalize_textract_result(
     if not result_pages:
         _malformed("result_pages", "must contain at least one response")
 
-    page_count: int | None = None
-    model_version: str | None = None
-    blocks: list[Mapping[str, Any]] = []
-    native_warnings: list[dict[str, Any]] = []
-    metadata_warnings: list[dict[str, Any]] = []
+    pages: list[TextractPage] = []
+    remaining = max_blocks
+    for i, raw in enumerate(result_pages):
+        path = f"result_pages[{i}]"
+        result = _mapping(raw, path)
+        if _required_str(result, "JobStatus", path) != "SUCCEEDED":
+            _malformed(f"{path}.JobStatus", "must be SUCCEEDED")
+        page = parse_textract_page(result, index=i, max_blocks=remaining)
+        remaining -= len(page.blocks)
+        pages.append(page)
+    return normalize_textract_pages(
+        pages, job_id=job_id, feature_types=feature_types, s3_version=s3_version, max_result_bytes=max_result_bytes
+    )
 
-    for result_index, raw_result in enumerate(result_pages):
-        result_path = f"result_pages[{result_index}]"
-        result = _mapping(raw_result, result_path)
-        status = _required_str(result, "JobStatus", result_path)
-        if status != "SUCCEEDED":
-            _malformed(f"{result_path}.JobStatus", "must be SUCCEEDED")
-        document_metadata_path = f"{result_path}.DocumentMetadata"
-        document_metadata = _mapping(_required_member(result, "DocumentMetadata", result_path), document_metadata_path)
-        candidate_page_count = _bounded_int(
-            _required_member(document_metadata, "Pages", document_metadata_path),
-            f"{result_path}.DocumentMetadata.Pages",
-            maximum=_MAX_DOCUMENT_PAGES,
-        )
-        candidate_model_version = _required_str(result, "AnalyzeDocumentModelVersion", result_path, max_length=128)
-        if page_count is None:
-            page_count = candidate_page_count
-            model_version = candidate_model_version
-        elif candidate_page_count != page_count:
-            _malformed(f"{result_path}.DocumentMetadata.Pages", "page count changed across result pages")
-        elif candidate_model_version != model_version:
-            _malformed(f"{result_path}.AnalyzeDocumentModelVersion", "model version changed across result pages")
 
-        raw_blocks = _sequence(_required_member(result, "Blocks", result_path), f"{result_path}.Blocks")
-        for block_offset, raw_block in enumerate(raw_blocks):
-            block = _mapping(raw_block, f"{result_path}.Blocks[{block_offset}]")
-            blocks.append(block)
-            if len(blocks) > max_blocks:
-                _malformed("Blocks", f"block count exceeds max_blocks={max_blocks}", category="too_many_blocks")
-
-        if "Warnings" in result:
-            raw_warnings = _sequence(result["Warnings"], f"{result_path}.Warnings")
-            for warning_index, raw_warning in enumerate(raw_warnings):
-                native_warning, metadata_warning = _warning(
-                    raw_warning,
-                    f"{result_path}.Warnings[{warning_index}]",
-                    candidate_page_count,
-                )
-                native_warnings.append(native_warning)
-                metadata_warnings.append(metadata_warning)
-
-    assert page_count is not None
-    assert model_version is not None
+def normalize_textract_pages(
+    pages: Sequence[TextractPage], *, job_id: str, feature_types: tuple[str, ...], s3_version: str | None, max_result_bytes: int
+) -> NormalizedTextractResult:
+    """Normalize the full graph once, from individually admitted pages."""
+    page_count = pages[0].page_count
+    model_version = pages[0].model_version
+    for index, page in enumerate(pages):
+        if page.page_count != page_count:
+            _malformed(f"result_pages[{index}].DocumentMetadata.Pages", "page count changed across result pages")
+        if page.model_version != model_version:
+            _malformed(f"result_pages[{index}].AnalyzeDocumentModelVersion", "model version changed across result pages")
+    blocks = [block for page in pages for block in page.blocks]
+    native_warnings = [{"ErrorCode": w.error_code, "Pages": list(w.pages)} for page in pages for w in page.warnings]
+    metadata_warnings = [{"error_code": w.error_code, "pages": list(w.pages)} for page in pages for w in page.warnings]
 
     return _normalize_block_graph(
         blocks,
@@ -747,6 +764,7 @@ def normalize_analyze_document_result(
             # closed: defaulted blocks collide on page 1 and the PAGE
             # numbering cross-check rejects the graph.
             block = {**block, "Page": 1}
+        _validate_known_block_members(block, f"Blocks[{len(blocks)}]", page_count=page_count)
         blocks.append(block)
         if len(blocks) > max_blocks:
             _malformed("Blocks", f"block count exceeds max_blocks={max_blocks}", category="too_many_blocks")
@@ -788,8 +806,7 @@ def _normalize_block_graph(
     block_index: dict[str, Mapping[str, Any]] = {}
     for index, block in enumerate(blocks):
         path = f"Blocks[{index}]"
-        _validate_known_block_members(block, path, page_count=page_count)
-        block_id = _required_str(block, "Id", path)
+        block_id = block["Id"]
         if block_id in block_index:
             _malformed(path, f"duplicate block id {block_id!r}")
         block_index[block_id] = block

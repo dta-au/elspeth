@@ -79,6 +79,7 @@ class TestConnectionNameValidation:
                 name="g0",
                 input="__internal__",
                 condition="True",
+                on_error="discard",
                 routes={"true": "next_a", "false": "next_b"},
             )
 
@@ -154,6 +155,7 @@ class TestConnectionNameValidation:
                 name="g0",
                 input="source_out",
                 condition="row['route']",
+                on_error="discard",
                 routes={"on_success": "output"},
             )
 
@@ -165,6 +167,7 @@ class TestConnectionNameValidation:
                 name="g0",
                 input="source_out",
                 condition="row['route']",
+                on_error="discard",
                 routes={"route_a": "on_success"},
             )
 

@@ -14,11 +14,12 @@ Ticket: elspeth-ab3ad30e87.
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Iterator
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 from litellm.exceptions import (
@@ -29,11 +30,12 @@ from litellm.exceptions import (
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.session_operation import SessionOperationKind
-from elspeth.web.composer.audit import BufferingRecorder
+from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope, llm_call_audit_summary
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
 from elspeth.web.composer.protocol import ComposerServiceError
 from elspeth.web.composer.provider_quota import ProviderCallCustody, ProviderInvocationFamily, ProviderInvocationOwner
 from elspeth.web.composer.service import ComposerServiceImpl
+from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
     RequiredWorkAuthority,
@@ -41,7 +43,8 @@ from elspeth.web.required_work import (
     RequiredWorkCoordinator,
     RequiredWorkRole,
 )
-from elspeth.web.sessions.protocol import SessionServiceProtocol
+from elspeth.web.sessions.protocol import RunDiagnosticsAuditAuthority, RunDiagnosticsAuditDraft, SessionServiceProtocol
+from elspeth.web.sessions.routes._helpers import _persist_run_diagnostics_llm_calls
 from tests.unit.web.sessions.test_token_usage_adapters import _quota_service
 
 
@@ -124,6 +127,101 @@ async def test_explain_run_diagnostics_records_each_outbound_call_once(
     assert call.declared_tool_names == ()
     assert "SECRET_DIAGNOSTICS_RUN_ID" not in repr(call)
     assert "provider secret must not persist" not in repr(call)
+
+
+@pytest.mark.asyncio
+async def test_explain_run_diagnostics_records_credential_refusal_as_malformed_response(
+    composer_service_without_sessions_service: ComposerServiceImpl,
+    admission_context: ProviderCallCustody,
+) -> None:
+    dummy_credential = "ghp_" + "a" * 36
+    response = SimpleNamespace(
+        model="test/diagnostics-model",
+        choices=[SimpleNamespace(message=SimpleNamespace(content=f"The run output was {dummy_credential}."))],
+    )
+    recorder = BufferingRecorder()
+
+    with (
+        patch("litellm.acompletion", autospec=True, return_value=response) as complete,
+        pytest.raises(CredentialMaterialRefused) as exc_info,
+    ):
+        await composer_service_without_sessions_service.explain_run_diagnostics(
+            {"run_id": "run-credential-refusal", "status": "failed", "rows": []},
+            recorder=recorder,
+            session_operation_context=admission_context.context,
+            provider_custody=admission_context,
+        )
+
+    complete.assert_awaited_once()
+    assert exc_info.value.surface == "composer_provider_response"
+    (call,) = recorder.llm_calls
+    assert call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE
+    assert call.error_message == "credential_material_rejected"
+    assert dummy_credential not in repr(call.to_dict())
+
+
+@pytest.mark.asyncio
+async def test_explain_run_diagnostics_credential_refusal_omits_material_from_audit_and_payload(
+    composer_service_without_sessions_service: ComposerServiceImpl,
+    admission_context: ProviderCallCustody,
+) -> None:
+    dummy_credential = "ghp_" + "a" * 36
+    canary = f"CANARY-{uuid4().hex}"
+    response = SimpleNamespace(
+        model=f"test/diagnostics-model-{canary}",
+        choices=[SimpleNamespace(message=SimpleNamespace(content=f"The run output was {dummy_credential}. {canary}"))],
+    )
+    raw_content = response.choices[0].message.content
+    assert canary in raw_content
+    assert dummy_credential in raw_content
+    recorder = BufferingRecorder()
+    authority = RunDiagnosticsAuditAuthority(
+        run_id=uuid4(),
+        session_id=UUID(admission_context.context.fence.session_id),
+        state_id=uuid4(),
+    )
+
+    with (
+        patch("litellm.acompletion", autospec=True, return_value=response) as complete,
+        pytest.raises(CredentialMaterialRefused) as exc_info,
+    ):
+        await composer_service_without_sessions_service.explain_run_diagnostics(
+            {"run_id": str(authority.run_id), "status": "failed", "rows": []},
+            recorder=recorder,
+            session_operation_context=admission_context.context,
+            provider_custody=admission_context,
+        )
+
+    complete.assert_awaited_once()
+    exc = exc_info.value
+    assert exc.surface == "composer_provider_response"
+    (call,) = recorder.llm_calls
+    assert call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE
+
+    captured_drafts: list[RunDiagnosticsAuditDraft] = []
+
+    class CapturingService:
+        async def add_run_diagnostics_audit_messages_atomic(
+            self, write_authority: RunDiagnosticsAuditAuthority, drafts: tuple[RunDiagnosticsAuditDraft, ...]
+        ) -> None:
+            assert write_authority is authority
+            captured_drafts.extend(drafts)
+
+    await _persist_run_diagnostics_llm_calls(CapturingService(), authority, recorder.llm_calls, plugin_crash_pending=True)
+    (draft,) = captured_drafts
+    surfaces = {
+        "draft.content": json.dumps(draft.content, default=str),
+        "draft.tool_calls": json.dumps(draft.tool_calls, default=str),
+        "settlement envelope": json.dumps(llm_call_audit_envelope(call), default=str),
+        "audit summary": llm_call_audit_summary(call),
+        "call repr": repr(call),
+        "exception str": str(exc),
+        "exception repr": repr(exc),
+        "422 payload": json.dumps(exc.to_payload(), default=str),
+    }
+    for field, value in surfaces.items():
+        assert canary not in value, field
+        assert dummy_credential not in value, field
 
 
 @pytest.mark.asyncio
@@ -218,6 +316,55 @@ async def test_explain_run_diagnostics_wraps_litellm_policy_exceptions(
     # Wrap message mirrors the existing ``LLM unavailable ({type})`` pattern.
     assert "LLM unavailable" in str(exc_info.value)
     assert type(litellm_exception).__name__ in str(exc_info.value)
+
+
+@pytest.mark.parametrize("outcome", ["header", "transport", "identity", "route"])
+@pytest.mark.asyncio
+async def test_run_diagnostics_provider_request_failure_has_one_disposition(
+    composer_service_without_sessions_service: ComposerServiceImpl, admission_context: ProviderCallCustody, outcome: str
+) -> None:
+    import httpx
+
+    from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
+    from elspeth.web.composer.provider_config import ProviderCredentialConflict, ProviderRouteMismatch
+
+    service = composer_service_without_sessions_service
+    sessions = service._sessions_service
+    assert sessions is not None
+    recorder = BufferingRecorder()
+    refusal = {
+        "identity": ProviderCredentialConflict("composer"),
+        "route": ProviderRouteMismatch("openai", "anthropic"),
+        "header": InvalidHTTPHeaderValue(),
+        "transport": None,
+    }[outcome]
+    expected = "ProviderTransportEncodingFailure" if refusal is None else type(refusal).__name__
+    with (
+        patch("elspeth.web.composer.provider_gateway.require_provider_environment", side_effect=refusal),
+        patch("litellm.acompletion", side_effect=httpx.LocalProtocolError("private marker")) as sdk,
+        patch.object(sessions, "finish_provider_attempt", wraps=sessions.finish_provider_attempt) as finish,
+        patch.object(sessions, "cancel_undispatched_provider_attempt", wraps=sessions.cancel_undispatched_provider_attempt) as cancel,
+        pytest.raises(ComposerServiceError) as caught,
+    ):
+        await service.explain_run_diagnostics(
+            {"run_id": "unit", "status": "failed", "rows": []},
+            recorder=recorder,
+            session_operation_context=admission_context.context,
+            provider_custody=admission_context,
+        )
+    assert str(caught.value) == f"LLM unavailable ({expected})"
+    assert sdk.call_count == int(outcome == "transport")
+    assert "private marker" not in repr(recorder.llm_calls)
+    if outcome in ("identity", "route"):
+        cancel.assert_awaited_once()
+        finish.assert_not_awaited()
+        assert not recorder.llm_calls
+    else:
+        cancel.assert_not_awaited()
+        finish.assert_awaited_once()
+        [call] = recorder.llm_calls
+        assert call.call_id == finish.await_args.kwargs["call"].call_id
+        assert call.error_class == expected and call.status is ComposerLLMCallStatus.API_ERROR
 
 
 @pytest.mark.parametrize("exc_cls", [RuntimeError, ValueError, asyncio.CancelledError])

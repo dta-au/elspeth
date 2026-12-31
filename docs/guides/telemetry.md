@@ -32,7 +32,7 @@ ELSPETH's telemetry system provides operational visibility into pipeline executi
 | "What was the average LLM latency today?" | No | Yes |
 | "Show complete lineage for this output" | Yes | No |
 | "Alert me when error rate exceeds 5%" | No | Yes |
-| "Reproduce the exact input to this LLM call" | Yes | No |
+| "Reproduce the exact input to this LLM call" | If the request body was stored and is available | No |
 
 ## Configuration
 
@@ -56,9 +56,9 @@ Granularity controls which events are emitted:
 
 | Level | Events Emitted | Typical Volume | Use Case |
 |-------|----------------|----------------|----------|
-| `lifecycle` | `RunStarted`, `RunFinished`, `PhaseChanged`, `ResourceCleanupFailed`, `EngineSpanCompleted` (`run` and `source` spans) | ~10-20 per run | Production (minimal overhead) |
+| `lifecycle` | `RunStarted`, `RunFinished`, `PhaseChanged`, `ResourceCleanupFailed`, `DataverseLoadStatistics`, `RAGRetrievalStatistics`, `EngineSpanCompleted` (`run` and `source` spans) | ~10-20 per run | Production (minimal overhead) |
 | `rows` | Above + `RowCreated`, `TransformCompleted`, `GateEvaluated`, `TokenCompleted`, `FieldResolutionApplied`, `EngineSpanCompleted` (`row`, `transform`, `gate`, `aggregation`, `sink` spans) | N x M (rows x transforms) | Production (standard) |
-| `full` | Above + `ExternalCallCompleted` with all details | High | Debugging, development |
+| `full` | Above + `ExternalCallCompleted` with available call details | High | Debugging, development |
 
 **Performance guidance:**
 - `lifecycle`: < 1% overhead
@@ -71,8 +71,10 @@ When exporters can't keep up with event volume:
 
 | Mode | Behavior | Trade-off |
 |------|----------|-----------|
-| `block` | Pause pipeline until exporters catch up | Complete telemetry, may slow pipeline |
+| `block` | Wait up to 30 seconds for queue space | May slow the pipeline and drop an event on timeout |
 | `drop` | Drop oldest events when buffer full | Fast pipeline, may lose events |
+
+The 30-second limit of `block` is the state of 0.8.21. It falls short of the complete telemetry that [`block` promises](../reference/configuration.md#backpressure-modes).
 
 ```yaml
 telemetry:
@@ -85,7 +87,7 @@ telemetry:
 
 ```yaml
 telemetry:
-  # If true, crash the run when all exporters fail repeatedly
+  # If true, report repeated total failure as an error on flush
   # If false, log CRITICAL and continue without telemetry
   fail_on_total_exporter_failure: true  # Default
   max_consecutive_failures: 10           # Default
@@ -99,8 +101,13 @@ Telemetry uses aggregate logging to avoid "Warning Fatigue" - it logs every 100 
 
 Writes events to stdout/stderr for testing and local debugging.
 
+When a CLI command uses `--format json` or `--json`, stdout carries only the
+command's JSON output. Console telemetry goes to stderr in that mode, even
+with `output: stdout`. This applies to both pretty and JSON telemetry.
+
 ```yaml
 telemetry:
+  enabled: true
   exporters:
     - name: console
       options:
@@ -110,13 +117,13 @@ telemetry:
 
 **Example output (pretty format):**
 ```
-[2026-01-30T10:15:30.123456] RunStarted: run-abc123 (config_hash=def456, source_plugin=csv)
+[2026-01-30T10:15:30.123456] RunStarted: run-abc123 (config_hash=def456, rate_limit_policy=RateLimitSummary(enabled=True, default_requests_per_minute=60, default_limiter_wait_seconds=None, service_count=0, services=(), truncated=False), source_plugin=csv)
 [2026-01-30T10:15:30.234567] RowCreated: run-abc123 (row_id=row-001, token_id=tok-001)
 ```
 
 **Example output (json format):**
 ```json
-{"event_type": "RunStarted", "timestamp": "2026-01-30T10:15:30.123456", "run_id": "run-abc123", "config_hash": "def456", "source_plugin": "csv"}
+{"event_type": "RunStarted", "timestamp": "2026-01-30T10:15:30.123456", "run_id": "run-abc123", "config_hash": "def456", "source_plugin": "csv", "rate_limit_policy": {"enabled": true, "default_requests_per_minute": 60, "default_limiter_wait_seconds": null, "service_count": 0, "services": [], "truncated": false}}
 ```
 
 ### OTLP Exporter
@@ -125,18 +132,26 @@ Exports to any OpenTelemetry Protocol compatible backend (Jaeger, Tempo, Honeyco
 
 ```yaml
 telemetry:
+  enabled: true
   exporters:
     - name: otlp
       options:
         endpoint: ${OTEL_ENDPOINT}  # e.g., "http://localhost:4317"
         headers:
-          Authorization: "Bearer ${OTEL_TOKEN}"
+          authorization: "Bearer ${OTEL_TOKEN}"
         batch_size: 100  # Events per batch (default: 100)
         service_name: elspeth
-        service_version: "0.8.0"  # optional
+        service_version: "0.8.21"  # optional
         deployment_environment: production  # optional
         cloud_provider: aws  # optional, explicit; the generic exporter is vendor-neutral
 ```
+
+Use unique gRPC text metadata names containing ASCII letters, digits, dots,
+underscores or hyphens. ELSPETH lowercases names and rejects duplicates after
+conversion. Names ending in `-bin` require binary metadata and are unsupported.
+Use printable ASCII strings for values, with spaces only inside the string.
+If `headers` is omitted, null or empty, the OpenTelemetry SDK checks
+`OTEL_EXPORTER_OTLP_TRACES_HEADERS` first, then `OTEL_EXPORTER_OTLP_HEADERS`.
 
 **Required dependency:**
 ```bash
@@ -215,6 +230,7 @@ Exports to Azure Application Insights for native Azure observability.
 
 ```yaml
 telemetry:
+  enabled: true
   exporters:
     - name: azure_monitor
       options:
@@ -248,6 +264,7 @@ Exports to Datadog via the native ddtrace library for full APM integration.
 
 ```yaml
 telemetry:
+  enabled: true
   exporters:
     - name: datadog
       options:
@@ -297,12 +314,13 @@ ELSPETH uses `${ENV_VAR}` substitution in pipeline config values:
 ```yaml
 # settings.yaml - non-sensitive config only, secrets via env vars
 telemetry:
+  enabled: true
   exporters:
     - name: otlp
       options:
         endpoint: http://localhost:4317
         headers:
-          Authorization: "Bearer ${OTEL_TOKEN}"
+          authorization: "Bearer ${OTEL_TOKEN}"
 ```
 
 ```bash
@@ -327,7 +345,7 @@ When an alert fires in your observability platform, follow this workflow to inve
    Datadog example:
    ```
    Alert: ELSPETH pipeline failed
-   Tags: elspeth.run_id:run-abc123, elspeth.event_type:RunFinished, status:failed
+   Tags: elspeth.run_id:run-abc123, elspeth.event_type:RunFinished, elspeth.status:failed
    ```
 
 2. **Get failure context with Landscape MCP**
@@ -353,7 +371,7 @@ When an alert fires in your observability platform, follow this workflow to inve
 
 4. **Review external call details**
 
-   For LLM failures, check the `calls` table for request/response payloads.
+   For LLM failures, check `request_ref` and `response_ref` in `calls` for references to stored payloads.
 
 ### Example: Datadog Alert to Root Cause
 
@@ -432,11 +450,27 @@ telemetry:
 The async export queue is a fixed internal buffer and has no settings surface;
 granularity and `backpressure_mode` are the only tunable levers.
 
+### An Exporter Failed With an Error of Its Own
+
+**Symptoms:**
+- Log message: "A telemetry exporter failed with an error of its own", with the type of the error
+- No more telemetry arrives from this process
+- Log message at the end of the process or of the web run: "Telemetry events were lost in this process", with the
+  number in `events_dropped`
+
+This is a fault in the exporter or in its library, not a failed connection.
+ELSPETH stops the export for this process, counts the events from then on as
+dropped, and the run goes on and ends as it would without telemetry. A command
+no longer fails for it, so watch for these messages if you rely on telemetry.
+Audit records are not affected. A web server starts the export again with its
+next run. `fail_on_total_exporter_failure` is about failed connections and keeps
+its meaning.
+
 ### All Exporters Failing
 
 **Symptoms:**
 - Log message: "ALL telemetry exporters failing - events dropped"
-- With `fail_on_total_exporter_failure: true` (default), the run fails after `max_consecutive_failures`
+- With `fail_on_total_exporter_failure: true` (default), the next flush raises an error after `max_consecutive_failures` consecutive total failures. This is the state of 0.8.21 and falls short of the promise that the run then fails
 - With `fail_on_total_exporter_failure: false`, telemetry disables itself after repeated total failures
 
 **Solutions:**
@@ -450,6 +484,7 @@ granularity and `backpressure_mode` are the only tunable levers.
 For detailed telemetry debugging, set log level to DEBUG:
 
 ```python
+import logging
 import structlog
 structlog.configure(wrapper_class=structlog.make_filtering_bound_logger(logging.DEBUG))
 ```
@@ -472,7 +507,9 @@ The TelemetryManager exposes health metrics:
 | `exporter_failures` | Per-exporter failure counts | Trend increasing |
 | `consecutive_total_failures` | Current streak of all-exporter failures | > 5 |
 
-These metrics are logged at pipeline shutdown and can be monitored via structured logging.
+They are values inside the process. The log names `events_dropped` when events are lost, as described under
+[An Exporter Failed With an Error of Its Own](#an-exporter-failed-with-an-error-of-its-own) and
+[All Exporters Failing](#all-exporters-failing).
 
 ## Performance Tuning
 
@@ -490,11 +527,16 @@ These metrics are logged at pipeline shutdown and can be monitored via structure
 
 | Event | When Emitted | Key Fields |
 |-------|--------------|------------|
-| `RunStarted` | Pipeline begins | `config_hash`, `source_plugin` |
+| `RunStarted` | Pipeline begins | `config_hash`, `source_plugin`, `rate_limit_policy` |
 | `RunFinished` | Pipeline finishes | `status`, `row_count`, `duration_ms` |
 | `PhaseChanged` | Phase transition | `phase`, `action` |
 | `ResourceCleanupFailed` | Plugin resource cleanup fails | `component`, `resource`, `error_type`, `suppressed` |
 | `EngineSpanCompleted` | Engine span closes - `run` and `source` spans at `lifecycle`, the remaining span names at `rows` | `name`, `started_at`, `span_id`, `parent_span_id`, `status` |
+
+`rate_limit_policy` summarizes the defaults and configured services.
+If `truncated` is true, inspect `runs.rate_limit_policy_json` in Landscape
+for the full policy. The OTLP exporter uses separate `rate_limit_*`
+attributes, including `rate_limit_truncated`.
 
 ### Row-Level Events
 
@@ -510,4 +552,10 @@ These metrics are logged at pipeline shutdown and can be monitored via structure
 
 | Event | When Emitted | Key Fields |
 |-------|--------------|------------|
-| `ExternalCallCompleted` | LLM/HTTP/SQL call finishes | `call_type`, `provider`, `status`, `latency_ms`, `token_usage` |
+| `ExternalCallCompleted` | LLM/HTTP/SQL call finishes | `call_type`, `provider`, `status`, `latency_ms`, `limiter_wait_ms`, `token_usage` |
+
+`latency_ms` measures provider time. `limiter_wait_ms` measures time spent
+waiting for capacity, including a wait that ends in refusal. Unmeasured
+values are null. Zero is a measured value. The Web operator histograms
+`external_call.latency` and `external_call.limiter_wait` report seconds
+and omit unmeasured values.

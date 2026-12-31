@@ -173,9 +173,8 @@ export const AUDIT_CHARACTERISTICS: AuditCharacteristicMeta[] = [
     flag: "retention",
     label: "retention-aware",
     tooltip:
-      "Plugin respects the configured retention policy — data emitted or " +
-      "stored by this plugin will be purged according to the pipeline's " +
-      "retention settings.",
+      "Plugin declares that it handles the configured retention settings. " +
+      "Payload cleanup is unavailable in this build.",
     tone: "positive",
   },
 

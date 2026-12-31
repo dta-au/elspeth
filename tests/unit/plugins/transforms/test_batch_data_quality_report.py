@@ -42,7 +42,7 @@ class TestBatchDataQualityReport:
         assistance = BatchDataQualityReport.get_agent_assistance(issue_code=None)
 
         assert assistance is not None
-        hints = "\n".join(assistance.composer_hints)
+        hints = "\n".join(hint.text for hint in assistance.composer_hints)
         assert "quality_report_*" not in hints
         for field_name in ("field", "missing_count", "valid_rate", "batch_size"):
             assert field_name in transform.declared_output_fields

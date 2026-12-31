@@ -15,7 +15,7 @@ from elspeth.web.coordination.run_cancellation_authority import RepositoryRunCan
 from elspeth.web.coordination.run_recovery_authority import RepositoryGlobalRunRecoveryAuthority
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.envelope import RunExecutionInput
-from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
+from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY, SecretWiringPolicy, SecretWiringRule
 from elspeth.web.sessions.models import (
     composition_states_table,
     identities_table,
@@ -28,7 +28,7 @@ from elspeth.web.sessions.models import (
     session_operation_fences_table,
     sessions_table,
 )
-from elspeth.web.sessions.protocol import RunAlreadyActiveError
+from elspeth.web.sessions.protocol import DamagedRunRecordError, RunAlreadyActiveError, UnnamedRunRowError
 
 NO_QUOTA_POLICY = ChargeableAdmissionPolicy(secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash)
 
@@ -81,6 +81,54 @@ def test_pre_restore_assessment_records_refusal_preserving_issued_history(engine
     with engine.connect() as conn:
         assert conn.execute(select(runs_table.c.saga_state)).scalar_one() == "admission_refusal_pending"
         assert conn.execute(select(func.count()).select_from(run_events_table)).scalar_one() == 1
+
+
+def _permit_in_state(engine, state):
+    """An admitted run whose permit production code brought to ``state``."""
+    authority, context, run, _ = _admission(engine)
+    if state in {"issued", "cancelled after issue"}:
+        authority.mutate(context, lambda tx: tx.runs.issue_start_permit(run_id=run.id, policy=NO_QUOTA_POLICY))
+    if state in {"cancelled before issue", "cancelled after issue"}:
+        RepositoryRunCancellationAuthority(engine).request(run.id, session_id=run.session_id, user_id="alice", auth_provider_type="local")
+    if state == "refused":
+        with engine.begin() as conn:
+            conn.execute(update(identities_table).where(identities_table.c.identity_id == "alice").values(access_state="disabled"))
+        authority.mutate(context, lambda tx: tx.runs.assess_start_admission(run_id=run.id, policy=NO_QUOTA_POLICY))
+    return authority, context, run
+
+
+@pytest.mark.parametrize("state", ["pending", "issued", "cancelled before issue", "cancelled after issue", "refused"])
+def test_recovery_reads_every_permit_state_that_production_leaves(engine, state):
+    authority, context, run = _permit_in_state(engine, state)
+    with engine.connect() as conn:
+        before = conn.execute(select(run_start_permits_table)).one()
+    authority.mutate(context, lambda tx: tx.runs.verify_start_permit_for_recovery(run_id=run.id))
+    with engine.connect() as conn:
+        assert conn.execute(select(run_start_permits_table)).one() == before
+
+
+@pytest.mark.parametrize(
+    ("state", "damage", "message"),
+    [
+        ("pending", "no row", "has no start permit"),
+        ("pending", "cancelled run", "was not settled by cancellation authority"),
+        ("issued", "subject hash", "subject hash mismatch"),
+        ("refused", "decision hash", "evidence hash mismatch"),
+    ],
+)
+def test_recovery_refuses_a_permit_that_production_never_leaves(engine, state, damage, message):
+    authority, context, run = _permit_in_state(engine, state)
+    with engine.begin() as conn:
+        if damage == "no row":
+            conn.execute(run_start_permits_table.delete())
+        elif damage == "cancelled run":
+            conn.execute(update(runs_table).values(cancel_requested_at=datetime.now(UTC)))
+        elif damage == "subject hash":
+            conn.execute(update(run_start_permits_table).values(permit_subject_hash="0" * 64))
+        else:
+            conn.execute(update(run_start_permits_table).values(admission_decision_hash="0" * 64))
+    with pytest.raises(AuditIntegrityError, match=message):
+        authority.mutate(context, lambda tx: tx.runs.verify_start_permit_for_recovery(run_id=run.id))
 
 
 def _admission(engine):
@@ -235,6 +283,66 @@ def test_expired_owner_cannot_issue_but_peer_can_cancel(engine):
         run.id, session_id=UUID(context.fence.session_id), user_id="alice", auth_provider_type="local"
     )
     assert cancelled.status == "cancelled"
+
+
+def test_a_run_row_that_cannot_be_read_does_not_hide_the_other_candidates(engine):
+    """Discovery names the damaged run in its place in the result; the other run stays an ordinary candidate."""
+    runs = []
+    for _ in range(2):
+        authority, context, run, _ = _admission(engine)
+        authority.release(context)
+        runs.append(run)
+    damaged, healthy = runs
+    with engine.begin() as conn:
+        conn.execute(update(runs_table).where(runs_table.c.id == str(damaged.id)).values(rows_failed=-1))
+
+    found = RepositoryGlobalRunRecoveryAuthority(engine).list_recoverable_run_records()
+
+    (error,) = [entry for entry in found if isinstance(entry, DamagedRunRecordError)]
+    assert (error.run_id, error.error_type) == (str(damaged.id), "AuditIntegrityError")
+    assert [entry.id for entry in found if entry is not error] == [healthy.id]
+
+
+@pytest.mark.parametrize("saga_state", ["terminal", "recovery_required"])
+def test_damaged_status_is_reported_even_when_recovery_would_skip_the_run(engine, saga_state):
+    authority, context, run, _ = _admission(engine)
+    authority.release(context)
+    with engine.begin() as conn:
+        conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
+        try:
+            conn.execute(update(runs_table).where(runs_table.c.id == str(run.id)).values(status="damaged", saga_state=saga_state))
+        finally:
+            conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+
+    recovery = RepositoryGlobalRunRecoveryAuthority(engine)
+    (damage,) = recovery.list_recoverable_run_records()
+    assert isinstance(damage, DamagedRunRecordError)
+    assert (damage.run_id, damage.error_type) == (str(run.id), "AuditIntegrityError")
+    with pytest.raises(DamagedRunRecordError):
+        recovery.read_recoverable_run_record(run.id)
+
+
+def test_a_run_whose_own_id_is_malformed_does_not_hide_the_other_candidates(engine):
+    """Such a row names no run that could be set aside, so its place says only that."""
+    runs = []
+    for _ in range(2):
+        authority, context, run, _ = _admission(engine)
+        authority.release(context)
+        runs.append(run)
+    run, healthy = runs
+    raw = engine.raw_connection()
+    try:
+        raw.driver_connection.execute("PRAGMA foreign_keys = OFF")
+        assert raw.driver_connection.execute("UPDATE runs SET id = 'not-a-run-id' WHERE id = ?", (str(run.id),)).rowcount == 1
+        raw.driver_connection.commit()
+        raw.driver_connection.execute("PRAGMA foreign_keys = ON")
+    finally:
+        raw.close()
+
+    found = RepositoryGlobalRunRecoveryAuthority(engine).list_recoverable_run_records()
+    (unnamed,) = [entry for entry in found if isinstance(entry, UnnamedRunRowError)]
+    assert "not-a-run-id" not in str(unnamed)
+    assert [entry.id for entry in found if entry is not unnamed] == [healthy.id]
 
 
 def test_fresh_owner_adopts_only_linked_pending_output_custody(engine):
@@ -424,10 +532,17 @@ def test_disabled_owner_does_not_block_existing_cancel_cleanup_binding(engine):
     assert authority.mutate(context, lambda tx: tx.runs.observe_start_permit_for_cleanup(run_id=run.id)) == issued
 
 
-def test_wiring_generation_change_refuses_recovery_with_original_evidence_intact(engine):
+def test_queued_run_refuses_launch_when_the_wiring_origin_changes(engine):
     authority, context, run, _ = _admission(engine)
-    issued = authority.mutate(context, lambda tx: tx.runs.issue_start_permit(run_id=run.id, policy=NO_QUOTA_POLICY))
-    changed = ChargeableAdmissionPolicy(secret_wiring_hash="f" * 64)
+    original = SecretWiringPolicy(
+        rules=(SecretWiringRule("BLOB_KEY", "source", "azure_blob", "sas_token", "https://teamstore.blob.core.windows.net"),)
+    )
+    current = SecretWiringPolicy(
+        rules=(SecretWiringRule("BLOB_KEY", "source", "azure_blob", "sas_token", "https://other.blob.core.windows.net"),)
+    )
+    issued_policy = ChargeableAdmissionPolicy(secret_wiring_hash=original.canonical_hash)
+    issued = authority.mutate(context, lambda tx: tx.runs.issue_start_permit(run_id=run.id, policy=issued_policy))
+    changed = ChargeableAdmissionPolicy(secret_wiring_hash=current.canonical_hash)
     refused = authority.mutate(context, lambda tx: tx.runs.issue_start_permit(run_id=run.id, policy=changed))
     assert refused.subject_hash == issued.subject_hash
     assert refused.admission_decision == issued.admission_decision

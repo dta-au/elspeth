@@ -18,14 +18,17 @@ import {
 } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import * as api from "@/api/client";
 import { useSessionStore } from "@/stores/sessionStore";
 import { useBlobStore } from "@/stores/blobStore";
 import {
   claimWorkspaceViewIntent,
+  dispatchArtifactViewIntent,
   dispatchAuthoringToggleIntent,
   isCurrentWorkspaceViewIntent,
 } from "@/lib/composer-events";
 import { AuthoringPaneToggle } from "./AuthoringPaneToggle";
+import { ArtifactWorkspace } from "./ArtifactWorkspace";
 import { ComposerWorkspace } from "./ComposerWorkspace";
 import { useWorkspacePaneController } from "./WorkspacePaneContext";
 import type { CollapsedAuthoringStatus } from "./useCollapsedAuthoringStatus";
@@ -136,7 +139,30 @@ describe("ComposerWorkspace", () => {
     useSessionStore.setState({
       activeSessionId: null,
       compositionState: null,
+      earlierReleaseConversation: null,
     });
+  });
+
+  it("opens the YAML export from the refusal banner intent before the graph hydrates", async () => {
+    const sessionId = "session-1";
+    useSessionStore.setState({
+      activeSessionId: sessionId,
+      earlierReleaseConversation: "This session was recorded by an earlier release.",
+    });
+    const fetchYaml = vi.spyOn(api, "fetchYaml").mockResolvedValue({ yaml: "sources: {}" });
+    try {
+      render(<ComposerWorkspace authoring={null} artifact={<ArtifactWorkspace />} actionBar={null} />);
+      emitWidth(1280);
+      expect(screen.queryByRole("button", { name: /download/i })).not.toBeInTheDocument();
+
+      // The App banner sends this intent for the refused session.
+      act(() => dispatchArtifactViewIntent({ tab: "yaml", focusMode: false, sessionId }));
+
+      expect(await screen.findByRole("button", { name: /download/i })).toBeEnabled();
+      expect(fetchYaml).toHaveBeenCalledWith(sessionId);
+    } finally {
+      fetchYaml.mockRestore();
+    }
   });
 
   it("reveals a collapsed authoring pane for files without focusing chat input", () => {

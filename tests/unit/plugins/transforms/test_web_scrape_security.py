@@ -62,6 +62,7 @@ class _RecordCallRecorder:
         response_data: Any | None = None,
         error: Any | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         request_ref: str | None = None,
         response_ref: str | None = None,
         approved_prompt_artifact_hash: str | None = None,
@@ -81,6 +82,7 @@ class _RecordCallRecorder:
             "response_data": response_data,
             "error": error,
             "latency_ms": latency_ms,
+            "limiter_wait_ms": limiter_wait_ms,
             "request_ref": request_ref,
             "response_ref": response_ref,
             "approved_prompt_artifact_hash": approved_prompt_artifact_hash,
@@ -101,6 +103,7 @@ class _RecordCallRecorder:
             response_hash="test-response-hash" if response_data is not None else None,
             response_ref=response_ref or ("test-response-ref-hash" if response_data is not None else None),
             latency_ms=latency_ms,
+            limiter_wait_ms=limiter_wait_ms,
             approved_prompt_artifact_hash=approved_prompt_artifact_hash,
         )
 
@@ -282,7 +285,7 @@ def test_web_scrape_replay_uses_archived_pin_without_dns(transform, mock_ctx, mo
         request=httpx.Request("GET", "https://93.184.216.34/image"),
     )
 
-    def _fetch(safe: SSRFSafeRequest, _ctx: object) -> tuple[httpx.Response, str, None]:
+    def _fetch(safe: SSRFSafeRequest, _ctx: object, *args: object, **kwargs: object) -> tuple[httpx.Response, str, None]:
         captured.append(safe)
         return response, url, None
 
@@ -679,7 +682,7 @@ class TestRedirectAllowedRangesBehavior:
                 "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
                 return_value=redirect_safe,
             ),
-            patch("httpx.Client") as httpx_client_factory,
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient") as httpx_client_factory,
         ):
             initial_response = httpx.Response(
                 301,
@@ -748,7 +751,7 @@ class TestRedirectAllowedRangesBehavior:
                 "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
                 return_value=redirect_safe,
             ),
-            patch("httpx.Client") as httpx_client_factory,
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient") as httpx_client_factory,
         ):
             initial_response = httpx.Response(
                 301,
@@ -809,7 +812,7 @@ class TestRedirectAllowedRangesBehavior:
                 "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
                 side_effect=SSRFBlockedError("Blocked IP range: 192.168.1.1", kind="blocked_range"),
             ),
-            patch("httpx.Client") as httpx_client_factory,
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient") as httpx_client_factory,
         ):
             initial_response = httpx.Response(
                 301,
@@ -846,7 +849,7 @@ class TestRedirectAllowedRangesBehavior:
                 "elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf",
                 side_effect=SSRFBlockedError("Always-blocked IP range: 169.254.169.254", kind="always_blocked_range"),
             ),
-            patch("httpx.Client") as httpx_client_factory,
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient") as httpx_client_factory,
         ):
             initial_response = httpx.Response(
                 301,

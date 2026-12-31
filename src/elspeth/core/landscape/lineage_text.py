@@ -94,7 +94,8 @@ class LineageTextFormatter:
             lines.append("--- External Calls ---")
             for call in result.calls:
                 latency_display = "N/A" if call.latency_ms is None else f"{call.latency_ms:.1f}ms"
-                lines.append(f"  {call.call_type.value}: {call.status.value} ({latency_display})")
+                wait_display = "N/A" if call.limiter_wait_ms is None else f"{call.limiter_wait_ms:.1f}ms"
+                lines.append(f"  {call.call_type.value}: {call.status.value} (provider {latency_display}, limiter wait {wait_display})")
             lines.append("")
 
         if result.validation_errors:

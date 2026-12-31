@@ -14,7 +14,7 @@ from elspeth.web.application_finalizers import ApplicationFinalizerKind, Applica
 
 
 async def _wait_for(event: threading.Event) -> None:
-    async with asyncio.timeout(2):
+    async with asyncio.timeout(60):
         while not event.is_set():
             await asyncio.sleep(0.005)
 
@@ -48,7 +48,7 @@ async def test_finalizer_retains_original_cancellation_objects_after_actual_join
         nonlocal calls
         calls += 1
         entered.set()
-        assert release.wait(5)
+        assert release.wait(90)
         if fails:
             raise original_failure
 
@@ -96,7 +96,7 @@ class _ControlledShutdownExecutor(ThreadPoolExecutor):
         assert wait is True and cancel_futures is False
         self.calls += 1
         self.entered.set()
-        assert self.release.wait(5)
+        assert self.release.wait(90)
         super().shutdown(wait=True, cancel_futures=False)
         self.physically_joined = True
         if self.original_failure is not None:

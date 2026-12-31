@@ -15,6 +15,7 @@ This avoids the anti-pattern of testing mocks instead of behavior."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
@@ -33,15 +34,17 @@ from elspeth.contracts import (
     TransformProtocol,
     TransformResult,
 )
-from elspeth.contracts.audit import TokenRef
-from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt, TokenRef
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, StopCause
 from elspeth.contracts.data import PluginSchema as _PermissiveSchema
 from elspeth.contracts.enums import (
     FrameKind,
     NodeStateStatus,
+    RoutingMode,
     TerminalOutcome,
     TerminalPath,
     TriggerType,
+    error_edge_label,
 )
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -54,6 +57,7 @@ from elspeth.contracts.identity import (
     path_expand_group_id,
     path_fork_group_id,
 )
+from elspeth.contracts.pending_decision import PendingDecisionKind
 from elspeth.contracts.results import FailureInfo
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
@@ -79,9 +83,7 @@ from elspeth.engine.processor import (
 from elspeth.engine.retry import RetryManager
 from elspeth.engine.spans import SpanFactory
 from elspeth.engine.work_items import WorkItem
-from elspeth.plugins.transforms.batch_replicate import BatchReplicateConfig
 from elspeth.testing import make_contract, make_pipeline_row, make_row, make_source_row, make_token_info
-from tests.fixtures.audit_hashing import fake_error_hash
 from tests.fixtures.factories import make_context
 from tests.fixtures.group_lineage import ensure_expand_group_record, ensure_fork_group_record
 from tests.fixtures.landscape import (
@@ -110,6 +112,23 @@ def _make_source_row(data: dict[str, Any] | None = None) -> SourceRow:
     """Create a valid SourceRow with contract."""
     contract = _make_contract()
     return make_source_row(data or {"value": 42}, contract=contract)
+
+
+def test_source_contract_checkpoint_reuses_serialization_and_preserves_field_order() -> None:
+    from elspeth.core.checkpoint.serialization import checkpoint_dumps
+
+    _, factory = _make_factory()
+    processor = _make_processor(factory)
+    forward = make_contract(fields={"alpha": int, "beta": str})
+    reverse = make_contract(fields={"beta": str, "alpha": int})
+    assert forward.version_hash() == reverse.version_hash()
+
+    first = processor._source_contract_json(forward)
+    assert first == checkpoint_dumps(forward.to_checkpoint_format())
+    assert processor._source_contract_json(forward) is first
+    second = processor._source_contract_json(reverse)
+    assert second == checkpoint_dumps(reverse.to_checkpoint_format())
+    assert first != second
 
 
 def test_aggregation_restore_plan_freezes_sequence_fields() -> None:
@@ -368,6 +387,9 @@ def _synthesize_group_bindings_from_legacy_maps(
     coalesce_members: dict[CoalesceName, list[str]] = {}
     for branch, coalesce_name in (branch_to_coalesce or {}).items():
         coalesce_members.setdefault(coalesce_name, []).append(str(branch))
+    for coalesce_name in coalesce_node_ids or {}:
+        if coalesce_name not in coalesce_members:
+            raise ValueError(f"Coalesce closer {coalesce_name!r} has no branches in branch_to_coalesce")
     for coalesce_name, members in coalesce_members.items():
         # .get with a synthetic fallback, not direct indexing: callers that
         # set branch_to_coalesce without coalesce_node_ids already exercise
@@ -391,6 +413,9 @@ def _synthesize_group_bindings_from_legacy_maps(
     row_union_members: dict[RowUnionName, list[str]] = {}
     for branch, row_union_name in (branch_to_row_union or {}).items():
         row_union_members.setdefault(row_union_name, []).append(str(branch))
+    for row_union_name in row_union_node_ids or {}:
+        if row_union_name not in row_union_members:
+            raise ValueError(f"Row-union closer {row_union_name!r} has no branches in branch_to_row_union")
     for row_union_name, members in row_union_members.items():
         # .get with a synthetic fallback (see the coalesce loop above): the
         # old _row_union_group_released already tolerated a missing
@@ -463,12 +488,15 @@ def _make_processor(
     barrier_restore: BarrierJournalRestoreContext | None = None,
     telemetry_manager: Any = None,
     sink_names: frozenset[str] | None = None,
+    sink_ids: dict[str, str] | None = None,
+    max_expand_group_width: int | None = None,
     scheduler: Any = _DEFAULT_SCHEDULER,
     scheduler_lease_owner: str | None = None,
     clock: Any = None,
     stamp_blocked_rows_adopted: bool = True,
     structural_node_ids: frozenset[NodeID] | None = None,
     mode: ProcessorMode = ProcessorMode.LEADER,
+    stop_cause: Callable[[], StopCause] | None = None,
 ) -> RowProcessor:
     """Create a RowProcessor with sensible defaults.
 
@@ -555,6 +583,8 @@ def _make_processor(
             config={},
             node_id=str(node_id),
             schema_config=_DYNAMIC_SCHEMA,
+            # A run records every node's place in the pipeline.
+            sequence=traversal_steps.get(node_id),
         )
 
     # Sources are structural in production (graph_wiring's type-based
@@ -621,9 +651,13 @@ def _make_processor(
         payload_store=factory.payload_store,
         telemetry_manager=telemetry_manager,
         sink_names=sink_names,
+        sink_ids=sink_ids,
+        max_expand_group_width=max_expand_group_width,
         scheduler=factory.scheduler if scheduler is _DEFAULT_SCHEDULER else scheduler,
         scheduler_lease_owner=scheduler_lease_owner,
         clock=clock,
+        check_coordination_latch=None,
+        stop_cause=stop_cause,
     )
 
 
@@ -1091,10 +1125,6 @@ class TestProcessRowMultiRowOutput:
         beyond this note.
         """
         _db, factory = _make_factory()
-        ctx = make_context(
-            landscape=factory.plugin_audit_writer(),
-            coordination_token=leader_coordination_token(factory, "test-run"),
-        )
 
         contract = _make_contract()
         output_rows = [
@@ -1129,11 +1159,11 @@ class TestProcessRowMultiRowOutput:
             row_data=make_row({"value": 10}, contract=contract),
             lineage_path=(LineageFrame(kind=FrameKind.FORK, group_id="fg-treatment_branch", member_key="treatment_branch"),),
         )
-        # expand_token() re-checks Tier-1 token ownership against the audit
-        # DB (data_flow/ownership.py) before minting children — a fabricated
-        # token needs the same durable row+token rows a real fork would have
-        # written, same helper the coalesce-side fixtures in this file use.
-        _persist_token_for_scheduler(factory, token, ingest_sequence=0)
+        ctx = make_context(
+            landscape=factory.plugin_audit_writer(),
+            coordination_token=leader_coordination_token(factory, "test-run"),
+            work_item=_claim_processor_token(factory, token, node_id=transform_node),
+        )
 
         def executor_side_effect(*, transform, token, ctx, attempt=0):
             return (multi_result, token, None)
@@ -1201,6 +1231,7 @@ class TestDrainContinuationEntry:
             factory,
             source_on_success="source_sink",
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            group_bindings=GroupBindingRegistry(bindings=()),
             coalesce_on_success_map={CoalesceName("merge"): "coalesce_sink"},
             node_step_map={NodeID("coalesce::merge"): 1},
             node_to_next={NodeID("coalesce::merge"): None},
@@ -1236,6 +1267,7 @@ class TestDrainContinuationEntry:
             factory,
             source_on_success="source_sink",
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            group_bindings=GroupBindingRegistry(bindings=()),
             coalesce_on_success_map={CoalesceName("merge"): "coalesce_sink"},
             node_step_map={NodeID("coalesce::merge"): 1, NodeID("transform-1"): 2},
             node_to_next={NodeID("coalesce::merge"): NodeID("transform-1"), NodeID("transform-1"): None},
@@ -1297,6 +1329,8 @@ class TestDrainWorkQueueIterationGuard:
         def infinite_loop_producer(token, ctx, current_node_id, **kwargs):
             nonlocal produced
             produced += 1
+            if produced > 30:
+                pytest.fail("The drain went on far beyond its limit")
             new_token = make_token_info(row_id=token.row_id, token_id=f"loop-token-{produced}", data={"value": 1})
             _persist_token_for_scheduler(factory, new_token)
             return (None, [WorkItem(token=new_token, current_node_id=NodeID("source-0"))])
@@ -1312,8 +1346,53 @@ class TestDrainWorkQueueIterationGuard:
             )
         assert produced == 3
 
-    def test_iteration_guard_allows_supported_batch_replicate_fanout(self) -> None:
-        """The outer queue guard must not reject the largest supported legal fan-out."""
+    @pytest.mark.parametrize("children", [1, 2], ids=["level", "growing"])
+    def test_iteration_guard_ends_a_loop_that_starts_after_legal_work(self, children: int) -> None:
+        """Progress at the first check does not excuse a later loop, nor does a growing backlog."""
+        limit, legal = 4, 7
+        _db, factory = _make_factory()
+        processor = _make_processor(factory, node_step_map={NodeID("source-0"): 0, NodeID("later"): 1})
+        ctx = make_context(
+            landscape=factory.plugin_audit_writer(),
+            coordination_token=leader_coordination_token(factory, "test-run"),
+        )
+        token = make_token_info(data={"value": 1})
+        _persist_token_for_scheduler(factory, token)
+        calls = 0
+        made = 0
+
+        def make_items(row_id: str, count: int) -> list[WorkItem]:
+            nonlocal made
+            items = []
+            for _ in range(count):
+                made += 1
+                child = make_token_info(row_id=row_id, token_id=f"made-{made}", data={"value": 1})
+                _persist_token_for_scheduler(factory, child)
+                items.append(WorkItem(token=child, current_node_id=NodeID("later")))
+            return items
+
+        def fan_out_then_loop(token, ctx, current_node_id, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls > 100:
+                pytest.fail("the guard did not end a loop that never advances")
+            if calls == 1:
+                return (None, make_items(token.row_id, legal))
+            if calls > legal:
+                return (None, make_items(token.row_id, children))
+            done = RowResult(token=token, final_data=token.row_data, outcome=TerminalOutcome.SUCCESS, path=TerminalPath.GATE_DISCARDED)
+            return (done, [])
+
+        with (
+            patch("elspeth.engine.scheduler_drain.MAX_WORK_QUEUE_ITERATIONS", limit),
+            patch.object(processor, "_process_single_token", side_effect=fan_out_then_loop),
+            pytest.raises(RuntimeError, match=r"Work queue exceeded 4 iterations"),
+        ):
+            processor._drain_work_queue(WorkItem(token=token, current_node_id=NodeID("source-0")), ctx=ctx)
+        assert calls > legal
+
+    def test_iteration_guard_allows_a_chain_within_its_interval(self) -> None:
+        """A short chain at one node ends before the guard asks for progress."""
         _db, factory = _make_factory()
         processor = _make_processor(factory)
         ctx = make_context(
@@ -1352,8 +1431,6 @@ class TestDrainWorkQueueIterationGuard:
     def test_max_iterations_constant_is_reasonable(self) -> None:
         """MAX_WORK_QUEUE_ITERATIONS should be at least 1000."""
         assert MAX_WORK_QUEUE_ITERATIONS >= 1000
-        max_supported_copies = BatchReplicateConfig.model_json_schema()["properties"]["max_copies"]["maximum"]
-        assert max_supported_copies < MAX_WORK_QUEUE_ITERATIONS
 
 
 class TestDurableSchedulerResumeDrain:
@@ -1430,15 +1507,12 @@ class TestDurableSchedulerResumeDrain:
             )
         assert statuses == ["pending_sink"]
 
-    def _seed_parked_on_error_pending_sink(self, *, error_hash: str | None) -> tuple[Any, Any, Any]:
-        """Seed a durable ON_ERROR_ROUTED PENDING_SINK row via production verbs.
-
-        Returns (db, factory, processor) where processor is a fresh leader
-        processor that has not yet drained. The crashed worker remains a
-        distinct registered member; strict recovery identity is the leader
-        identity carried by the coordination token.
-        """
+    def _seed_parked_on_error_pending_sink(
+        self, *, message: str, sink_name: str, mode: ProcessorMode
+    ) -> tuple[LandscapeDB, RecorderFactory, RowProcessor, list[RowResult]]:
+        """Run a real width refusal. Control only its prose before the scheduler parks it."""
         db, factory = _make_factory()
+        leader = leader_coordination_token(factory, "test-run")
         transform_node = NodeID("transform-1")
         factory.data_flow.register_node(
             plugin_name="resume-transform",
@@ -1447,9 +1521,21 @@ class TestDurableSchedulerResumeDrain:
             config={},
             node_id=str(transform_node),
             schema_config=_DYNAMIC_SCHEMA,
-            coordination_token=leader_coordination_token(factory, "test-run"),
+            coordination_token=leader,
         )
-        source_payload = make_row({"value": 42})
+        sink = factory.data_flow.register_node(
+            plugin_name="collect-sink",
+            node_type=NodeType.SINK,
+            plugin_version="1.0",
+            config={},
+            node_id="sink-1",
+            schema_config=_DYNAMIC_SCHEMA,
+            coordination_token=leader,
+        )
+        label = error_edge_label("resume-transform")
+        edge = factory.data_flow.register_edge(transform_node, sink.node_id, label, RoutingMode.DIVERT, coordination_token=leader)
+        contract = _make_contract()
+        source_payload = make_row({"value": 42}, contract=contract)
         row, token = factory.data_flow.create_row_with_token(
             source_node_id="source-0",
             row_index=0,
@@ -1457,7 +1543,7 @@ class TestDurableSchedulerResumeDrain:
             ingest_sequence=0,
             data=source_payload.to_dict(),
             token_id="token-parked",
-            coordination_token=leader_coordination_token(factory, "test-run"),
+            coordination_token=leader,
         )
         factory.scheduler.enqueue_ready(
             token_id=token.token_id,
@@ -1466,48 +1552,51 @@ class TestDurableSchedulerResumeDrain:
             step_index=1,
             ingest_sequence=0,
             row_payload_json=factory.scheduler.serialize_row_payload(source_payload),
-            member_token=leader_coordination_token(factory, "test-run").membership,
+            member_token=leader.membership,
         )
-        _register_test_worker(factory, "crashed-worker")
-        claimed = factory.scheduler.claim_ready(
-            lease_owner="crashed-worker",
-            lease_seconds=300,
-            member_token=member_token_for(factory._db.engine, run_id="test-run", worker_id="crashed-worker"),
+        transform = _make_mock_transform(
+            node_id=transform_node,
+            name="resume-transform",
+            on_success="default",
+            on_error=sink_name,
+            creates_tokens=True,
+            result=TransformResult.success_multi(
+                [make_row({"value": value}, contract=contract) for value in (1, 2)],
+                success_reason={"action": "expand"},
+            ),
         )
-        assert claimed is not None
-        persisted_error_hash = error_hash if error_hash is not None else fake_error_hash("valid-before-corruption")
-        factory.scheduler.mark_pending_sink(
-            work_item_id=claimed.work_item_id,
-            row_payload_json=factory.scheduler.serialize_row_payload(source_payload),
-            sink_name="error_sink",
-            outcome=TerminalOutcome.FAILURE.value,
-            path=TerminalPath.ON_ERROR_ROUTED.value,
-            error_hash=persisted_error_hash,
-            # EMPTY original message: the class where a recomputed replay
-            # hash diverges from the originally-audited one.
-            error_message="",
-            expected_lease_owner="crashed-worker",
-            member_token=member_token_for(factory._db.engine, run_id="test-run", worker_id="crashed-worker"),
-        )
-        if error_hash is None:
-            from sqlalchemy import update
+        transform._on_start_called = True
 
-            from elspeth.core.landscape.schema import token_work_items_table
+        def processor_for(role: ProcessorMode) -> RowProcessor:
+            return _make_processor(
+                factory,
+                node_step_map={NodeID("source-0"): 0, transform_node: 1},
+                node_to_next={NodeID("source-0"): transform_node, transform_node: None},
+                node_to_plugin={transform_node: transform},
+                max_expand_group_width=1,
+                edge_map={(transform_node, label): edge.edge_id},
+                sink_ids={sink_name: sink.node_id},
+                scheduler_lease_owner="crashed-worker" if role is ProcessorMode.FOLLOWER else _TEST_LEADER_WORKER_ID,
+                mode=role,
+            )
 
-            with db.engine.begin() as conn:
-                conn.execute(
-                    update(token_work_items_table)
-                    .where(token_work_items_table.c.work_item_id == claimed.work_item_id)
-                    .values(pending_error_hash=None)
-                )
-        processor = _make_processor(
-            factory,
-            node_step_map={NodeID("source-0"): 0, transform_node: 1},
-            node_to_next={NodeID("source-0"): transform_node, transform_node: None},
-            scheduler=factory.scheduler,
-            scheduler_lease_owner=_TEST_LEADER_WORKER_ID,
+        producer = processor_for(mode)
+        ctx = make_context(
+            landscape=factory.plugin_audit_writer(),
+            member_token=producer._require_member_token() if mode is ProcessorMode.FOLLOWER else None,
+            coordination_token=leader if mode is ProcessorMode.LEADER else None,
         )
-        return db, factory, processor
+        failure = FailureInfo(exception_type="TransformError", message=message)
+        with patch("elspeth.engine.token_traversal.FailureInfo", return_value=failure) as make_failure:
+            results = producer.drain_follower_ready_work(ctx) if mode is ProcessorMode.FOLLOWER else producer.drain_scheduled_work(ctx)
+        make_failure.assert_called_once()
+        assert make_failure.call_args.kwargs["exception_type"] == failure.exception_type
+        assert "expand_width_exceeded" in make_failure.call_args.kwargs["message"]
+        (result,) = results
+        assert result.pending_decision is not None
+        assert result.pending_decision.kind is PendingDecisionKind.EXPANSION_REFUSAL
+        recovery = processor_for(ProcessorMode.LEADER) if mode is ProcessorMode.FOLLOWER else producer
+        return db, factory, recovery, results
 
     def test_pending_sink_replay_preserves_persisted_error_hash(self) -> None:
         """ON_ERROR_ROUTED replay carries the PERSISTED pending_error_hash
@@ -1516,8 +1605,11 @@ class TestDurableSchedulerResumeDrain:
         from elspeth.engine.orchestrator.outcomes import accumulate_row_outcomes
         from elspeth.engine.orchestrator.types import ExecutionCounters
 
-        stored_hash = "deadbeefdeadbeef"
-        _db, _factory, processor = self._seed_parked_on_error_pending_sink(error_hash=stored_hash)
+        stored_hash = compute_error_hash("", exception_type="TransformError")
+        assert stored_hash != compute_error_hash("", exception_type="ResumedPendingSink")
+        _db, _factory, processor, parked = self._seed_parked_on_error_pending_sink(
+            message="", sink_name="error_sink", mode=ProcessorMode.FOLLOWER
+        )
         ctx = make_context(
             landscape=_factory.plugin_audit_writer(),
             coordination_token=leader_coordination_token(_factory, "test-run"),
@@ -1526,6 +1618,8 @@ class TestDurableSchedulerResumeDrain:
         results = processor.drain_scheduled_work(ctx)
 
         assert len(results) == 1
+        assert results[0].pending_decision == parked[0].pending_decision
+        assert results[0].error == FailureInfo(exception_type="ResumedPendingSink", message="")
         assert results[0].authoritative_error_hash == stored_hash
         # And the accumulator prefers it end-to-end: the audit PendingOutcome
         # carries the stored hash, not a recompute of 'ResumedPendingSink'/''.
@@ -1539,7 +1633,20 @@ class TestDurableSchedulerResumeDrain:
     def test_pending_sink_replay_fails_closed_on_missing_error_hash(self) -> None:
         """An ON_ERROR_ROUTED pending sink with no persisted error hash is
         audit corruption — replay must refuse rather than fabricate a hash."""
-        _db, _factory, processor = self._seed_parked_on_error_pending_sink(error_hash=None)
+        from sqlalchemy import update
+
+        from elspeth.core.landscape.schema import token_work_items_table
+
+        db, _factory, processor, parked = self._seed_parked_on_error_pending_sink(
+            message="", sink_name="error_sink", mode=ProcessorMode.FOLLOWER
+        )
+        with db.engine.begin() as conn:
+            changed = conn.execute(
+                update(token_work_items_table)
+                .where(token_work_items_table.c.token_id == parked[0].token.token_id)
+                .values(pending_error_hash=None)
+            )
+            assert changed.rowcount == 1
         ctx = make_context(
             landscape=_factory.plugin_audit_writer(),
             coordination_token=leader_coordination_token(_factory, "test-run"),
@@ -2341,7 +2448,7 @@ class TestDurableSchedulerResumeDrain:
         def executor_side_effect(*, transform, token, ctx, attempt=0):
             assert token.token_id == "token-expired"
             assert token.row_data.to_dict() == {"value": 43}
-            assert attempt == 1
+            assert attempt == NodeAttempt.begins_claim(1)
             return (success_result, token, None)
 
         with patch.object(processor._transform_executor, "execute_transform", side_effect=executor_side_effect):
@@ -2547,60 +2654,10 @@ class TestDurableSchedulerResumeDrain:
 
     def test_durable_scheduler_on_error_routed_result_marks_pending_sink(self) -> None:
         """ON_ERROR_ROUTED failures are sink-bound until error-sink durability."""
-        db, factory = _make_factory()
-        transform_node = NodeID("transform-1")
-        factory.data_flow.register_node(
-            plugin_name="resume-transform",
-            node_type=NodeType.TRANSFORM,
-            plugin_version="1.0",
-            config={},
-            node_id=str(transform_node),
-            schema_config=_DYNAMIC_SCHEMA,
-            coordination_token=leader_coordination_token(factory, "test-run"),
-        )
-        source_payload = make_row({"value": 45})
-        row, token = factory.data_flow.create_row_with_token(
-            source_node_id="source-0",
-            row_index=0,
-            source_row_index=0,
-            ingest_sequence=0,
-            data=source_payload.to_dict(),
-            token_id="token-on-error-routed",
-            coordination_token=leader_coordination_token(factory, "test-run"),
-        )
-        factory.scheduler.enqueue_ready(
-            token_id=token.token_id,
-            row_id=row.row_id,
-            node_id=str(transform_node),
-            step_index=1,
-            ingest_sequence=0,
-            row_payload_json=factory.scheduler.serialize_row_payload(source_payload),
-            member_token=leader_coordination_token(factory, "test-run").membership,
-        )
-        transform = _make_mock_transform(node_id=str(transform_node), on_success="default", on_error="errors")
-        processor = _make_processor(
-            factory,
-            node_step_map={NodeID("source-0"): 0, transform_node: 1},
-            node_to_next={NodeID("source-0"): transform_node, transform_node: None},
-            node_to_plugin={transform_node: transform},
-            scheduler=factory.scheduler,
-        )
         raw_secret = "https://blob.example/path?sig=ABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
-        routed_result = RowResult(
-            token=TokenInfo(row_id=row.row_id, token_id=token.token_id, row_data=source_payload),
-            final_data=source_payload,
-            outcome=TerminalOutcome.FAILURE,
-            path=TerminalPath.ON_ERROR_ROUTED,
-            sink_name="errors",
-            error=FailureInfo(exception_type="TransformError", message=f"provider failed: {raw_secret}"),
+        db, factory, _processor, results = self._seed_parked_on_error_pending_sink(
+            message=f"provider failed: {raw_secret}", sink_name="errors", mode=ProcessorMode.LEADER
         )
-        ctx = make_context(
-            landscape=factory.plugin_audit_writer(),
-            coordination_token=leader_coordination_token(factory, "test-run"),
-        )
-
-        with patch.object(processor, "_process_single_token", return_value=(routed_result, [])):
-            results = processor.drain_scheduled_work(ctx)
 
         assert len(results) == 1
         assert results[0].outcome == TerminalOutcome.FAILURE
@@ -2620,7 +2677,7 @@ class TestDurableSchedulerResumeDrain:
                     token_work_items_table.c.pending_path,
                     token_work_items_table.c.pending_error_message,
                     token_work_items_table.c.row_payload_json,
-                ).where(token_work_items_table.c.token_id == "token-on-error-routed")
+                ).where(token_work_items_table.c.token_id == results[0].token.token_id)
             ).one()
         assert row_state.status == "pending_sink"
         assert row_state.pending_sink_name == "errors"
@@ -2628,7 +2685,7 @@ class TestDurableSchedulerResumeDrain:
         assert row_state.pending_path == TerminalPath.ON_ERROR_ROUTED.value
         assert row_state.pending_error_message == "<redacted-secret>"
         assert raw_secret not in row_state.pending_error_message
-        assert factory.scheduler.deserialize_row_payload(row_state.row_payload_json).to_dict() == source_payload.to_dict()
+        assert factory.scheduler.deserialize_row_payload(row_state.row_payload_json).to_dict() == {"value": 42}
 
     def test_durable_scheduler_tuple_failure_for_claimed_token_marks_work_failed(self) -> None:
         """Tuple results must classify the claimed token, not fall through to terminal."""
@@ -2888,6 +2945,7 @@ class TestDurableSchedulerResumeDrain:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={coalesce_node: 1},
             node_to_next={NodeID("source-0"): coalesce_node, coalesce_node: None},
             coalesce_on_success_map={CoalesceName("merge"): "merged_sink"},
@@ -2948,14 +3006,14 @@ class TestDurableSchedulerResumeDrain:
         Returns the row_id of the forked source row.
         """
         source_payload = make_row({"value": 45})
-        row = factory.data_flow.create_row_with_token(
+        row, opener = factory.data_flow.create_row_with_token(
             source_node_id="source-0",
             row_index=0,
             source_row_index=0,
             ingest_sequence=0,
             data=source_payload.to_dict(),
             coordination_token=leader_coordination_token(factory, "test-run"),
-        )[0]
+        )
         factory.data_flow.register_node(
             plugin_name="coalesce:merge",
             node_type=NodeType.COALESCE,
@@ -2985,7 +3043,7 @@ class TestDurableSchedulerResumeDrain:
         )
         # A real fork mints its group record with its frames; the restore
         # reads that record for every frame it walks.
-        ensure_fork_group_record(factory, run_id="test-run", group_id="fork-1", opener_token_id="token-held-a")
+        ensure_fork_group_record(factory, run_id="test-run", group_id="fork-1", opener_token_id=opener.token_id)
         return str(row.row_id)
 
     def test_resume_restores_coalesce_pending_from_blocked_rows(self) -> None:
@@ -3010,6 +3068,7 @@ class TestDurableSchedulerResumeDrain:
         arrange_executor = self._make_real_coalesce_executor(factory, coalesce_node)
         processor_kwargs: dict[str, Any] = {
             "coalesce_node_ids": {CoalesceName("merge"): coalesce_node},
+            "branch_to_coalesce": {BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             "node_step_map": {NodeID("source-0"): 0, coalesce_node: 1},
             "node_to_next": {NodeID("source-0"): coalesce_node, coalesce_node: None},
             "coalesce_on_success_map": {CoalesceName("merge"): "merged_sink"},
@@ -3133,6 +3192,7 @@ class TestDurableSchedulerResumeDrain:
             factory,
             coalesce_executor=resumed_executor,
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("source-0"): 0, coalesce_node: 1},
             node_to_next={NodeID("source-0"): coalesce_node, coalesce_node: None},
             coalesce_on_success_map={CoalesceName("merge"): "merged_sink"},
@@ -3311,17 +3371,20 @@ class TestDurableSchedulerResumeDrain:
             ingest_sequence=1,
         )
 
-        # The follower-shaped durable row is not an orphan: it is accepted
-        # from the journal, triggers the count flush with the leader's own
-        # buffered row, and the current row then buffers normally.
+        # The leader reports the follower arrival when it adopts the row,
+        # then flushes the batch and accepts its own new arrival.
         assert [(r.outcome, r.path) for r in second_results] == [
+            (None, TerminalPath.BUFFERED),
             (TerminalOutcome.SUCCESS, TerminalPath.DEFAULT_FLOW),
             (None, TerminalPath.BUFFERED),
         ]
-        assert second_results[0].sink_name == "agg_sink"
-        assert second_results[0].scheduler_pending_sink is True
-        flushed_token_id = second_results[0].token.token_id
-        current_token_id = second_results[1].token.token_id
+        adopted, flushed, current = second_results
+        assert adopted.token.token_id == stray_token.token_id
+        assert flushed.sink_name == "agg_sink"
+        assert flushed.scheduler_pending_sink is True
+        flushed_token_id = flushed.token.token_id
+        current_token_id = current.token.token_id
+        assert current_token_id not in (stray_token.token_id, first_token_id)
 
         from sqlalchemy import select
 
@@ -3843,6 +3906,7 @@ class TestReadyEmissionEnqueueParity:
         processor = _make_processor(
             factory,
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            group_bindings=GroupBindingRegistry(bindings=()),
             node_step_map={NodeID("source-0"): 0, coalesce_node: 1, continue_node: 2},
             node_to_next={NodeID("source-0"): coalesce_node, coalesce_node: continue_node, continue_node: None},
             coalesce_on_success_map={CoalesceName("merge"): "merged_sink"},
@@ -3901,7 +3965,8 @@ class TestReadyEmissionEnqueueParity:
             _persist_token_for_scheduler(factory, token)
             # A real expansion mints its group record with its frames; the
             # collector barrier key reads that record for the member's frame.
-            ensure_expand_group_record(factory, run_id="test-run", group_id="expand-1", opener_token_id=token.token_id)
+            opener = factory.data_flow.create_token(token.row_id, coordination_token=leader_coordination_token(factory, "test-run"))
+            ensure_expand_group_record(factory, run_id="test-run", group_id="expand-1", opener_token_id=opener.token_id)
             item = WorkItem(
                 token=token,
                 current_node_id=continue_node,
@@ -3982,7 +4047,13 @@ class TestReadyEmissionEnqueueParity:
         # revisited rather than silently desync the reconciliation contract.
         # Epoch 35 flip: tri-column lineage retirement (31 -> 28).
         # WS4 Task 6: collector_name cursor column (28 -> 29).
-        assert len(values_from_emission) == 29
+        # A READY item has no pending sink decision (29 -> 32).
+        assert len(values_from_emission) == 32
+        for values in (values_from_emission, values_from_enqueue):
+            assert values["pending_decision_kind"] is None
+            assert values["pending_decision_ref"] is None
+            assert values["pending_decision_state_id"] is None
+        assert scheduled.pending_decision is None
 
         # Spot-check the per-flavor derived keys so a failure localizes.
         if flavor == "coalesce_cursor":
@@ -4093,7 +4164,7 @@ class TestPendingSinkAttemptOffsetSinkStepScoping:
                 node_id=str(producer_node),
                 step_index=1,
                 input_data={"value": 42},
-                attempt=attempt,
+                attempt=NodeAttempt(number=attempt, claim_first=0),
                 member_token=leader_coordination_token(factory, "test-run").membership,
             )
         # ...while the SINK step only opened attempt 0 (the crashed write).
@@ -4102,7 +4173,7 @@ class TestPendingSinkAttemptOffsetSinkStepScoping:
             node_id="sink-1",
             step_index=sink_step,
             input_data={"value": 42},
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             member_token=leader_coordination_token(factory, "test-run").membership,
         )
 

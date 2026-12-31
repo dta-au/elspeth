@@ -10,6 +10,7 @@ from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.blobs import BlobDeletionPlan, BlobRecord
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.blobs import service as blob_service_module
@@ -17,6 +18,7 @@ from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.sessions.models import blob_deletion_cleanups_table, blobs_table
 from elspeth.web.sessions.protocol import SessionOperationMutationTransaction
 from tests.helpers.session_fences import seed_live_compose_context
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.blobs import test_service as service_fixtures
 from tests.unit.web.blobs.test_output_recovery_corruption import _pending_output
 from tests.unit.web.blobs.test_service_fencing import _reserve_output_blob
@@ -159,6 +161,7 @@ async def test_failed_create_releases_own_reservation_before_same_operation_retr
     original_write = blob_service_module._atomic_write_blob
 
     def fail_writing(storage: Path, content: bytes, *, write_guard: Callable[[], None] | None = None) -> None:
+        entered()
         if write_guard is not None:
             write_guard()
         if write_completed:
@@ -167,10 +170,14 @@ async def test_failed_create_releases_own_reservation_before_same_operation_retr
 
     with monkeypatch.context() as faults:
         faults.setattr(blob_service_module, "_atomic_write_blob", fail_writing)
-        with pytest.raises(OSError, match="transient file persistence failure"):
-            await service.create_blob(session_id, "failed.csv", b"12345", "text/csv", session_operation_context=compose_context)
+        with require_stage_entry() as entered, pytest.raises(OSError, match="transient file persistence failure"):
+            await service.create_blob(
+                session_id, "failed.csv", b"12345", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+            )
 
-    recovered = await service.create_blob(session_id, "retry.csv", b"1", "text/csv", session_operation_context=compose_context)
+    recovered = await service.create_blob(
+        session_id, "retry.csv", b"1", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     assert Path(recovered.storage_path).read_bytes() == b"1"
     assert list(Path(recovered.storage_path).parent.iterdir()) == [Path(recovered.storage_path)]
     with db_engine.connect() as connection:
@@ -213,6 +220,7 @@ async def test_create_ready_commit_ack_loss_preserves_published_bytes(
             b"committed content\n",
             "text/csv",
             session_operation_context=compose_context,
+            origin=UserRequest(),
         )
     finally:
         event.remove(db_engine, "after_cursor_execute", arm_ready_commit)
@@ -257,14 +265,18 @@ async def test_create_reservation_ack_loss_keeps_same_operation_quota_usable(
     with monkeypatch.context() as faults:
         faults.setattr(db_engine.dialect, "do_commit", lose_reservation_ack)
         try:
-            first = await service.create_blob(session_id, "first.csv", b"1234", "text/csv", session_operation_context=compose_context)
+            first = await service.create_blob(
+                session_id, "first.csv", b"1234", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+            )
         except ConnectionError as exc:
             assert str(exc) == "pending commit acknowledgement lost"
         finally:
             event.remove(db_engine, "after_cursor_execute", arm_reservation_commit)
 
     assert injected
-    second = await service.create_blob(session_id, "second.csv", b"1", "text/csv", session_operation_context=compose_context)
+    second = await service.create_blob(
+        session_id, "second.csv", b"1", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     expected_ids = {str(second.id)}
     if first is not None:
         assert Path(first.storage_path).read_bytes() == b"1234"
@@ -287,7 +299,7 @@ async def test_delete_recovers_each_committed_phase_after_ack_loss(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     record = await blob_service.create_blob(
-        session_id, "delete.csv", b"exact deletion bytes", "text/csv", session_operation_context=compose_context
+        session_id, "delete.csv", b"exact deletion bytes", "text/csv", session_operation_context=compose_context, origin=UserRequest()
     )
     authority = blob_service._session_operation_authority
     original_mutate = authority.mutate
@@ -303,7 +315,7 @@ async def test_delete_recovers_each_committed_phase_after_ack_loss(
         return result
 
     monkeypatch.setattr(authority, "mutate", lose_phase_ack)
-    await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+    await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
     assert injected, "the selected phase must commit before the injected exception"
     assert list(Path(record.storage_path).parent.iterdir()) == []
@@ -323,7 +335,9 @@ async def test_delete_unobservable_committed_phase_preserves_retry_obligation(
 ) -> None:
     """Unavailable reconciliation must leave committed tombstones for a successor."""
     content = b"retain until purge can be proven"
-    record = await blob_service.create_blob(session_id, "retry.csv", content, "text/csv", session_operation_context=compose_context)
+    record = await blob_service.create_blob(
+        session_id, "retry.csv", content, "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     authority = blob_service._session_operation_authority
     original_mutate = authority.mutate
     original_cas = authority.compare_and_swap
@@ -348,7 +362,7 @@ async def test_delete_unobservable_committed_phase_preserves_retry_obligation(
     monkeypatch.setattr(authority, "mutate", lose_committed_ack)
     monkeypatch.setattr(authority, "compare_and_swap", refuse_observation)
     with pytest.raises(ConnectionError, match="delete committed but acknowledgement lost"):
-        await blob_service.delete_blob(record.id, session_operation_context=compose_context)
+        await blob_service.delete_blob(record.id, session_operation_context=compose_context, origin=UserRequest())
 
     assert committed and observation_refused
     storage = Path(record.storage_path)
@@ -361,7 +375,7 @@ async def test_delete_unobservable_committed_phase_preserves_retry_obligation(
 
     successor = seed_live_compose_context(db_engine, session_id)
     restarted = BlobServiceImpl(db_engine, tmp_path)
-    await restarted.delete_blob(record.id, session_operation_context=successor)
+    await restarted.delete_blob(record.id, session_operation_context=successor, origin=UserRequest())
 
     assert list(storage.parent.iterdir()) == []
     with db_engine.connect() as connection:

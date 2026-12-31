@@ -10,11 +10,19 @@ Tests the four mutually exclusive authentication methods:
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
+from urllib.parse import urlsplit
 
+import azure.identity
+import azure.storage.blob
 import pytest
+import requests
+from azure.core.credentials import AccessToken
+from azure.core.exceptions import HttpResponseError
+from azure.core.pipeline.transport import RequestsTransport
+from azure.core.pipeline.transport._requests_basic import RequestsTransportResponse
 from pydantic import ValidationError
 
-from elspeth.plugins.infrastructure.azure_auth import AzureAuthConfig
+from elspeth.plugins.infrastructure.azure_auth import AzureAuthConfig, azure_blob_managed_identity_requested
 
 
 class _CallRecorder:
@@ -45,6 +53,28 @@ class _BlobServiceClientConstructor:
 
     def assert_called_once_with(self, *args: Any, **kwargs: Any) -> None:
         assert self.calls == [(args, kwargs)]
+
+
+class _RedirectTransport(RequestsTransport):
+    def __init__(self) -> None:
+        super().__init__()
+        self.urls: list[str] = []
+
+    def send(self, request: Any, **_kwargs: Any) -> RequestsTransportResponse:
+        self.urls.append(request.url)
+        response = requests.Response()
+        response.status_code = 307
+        response.headers["Location"] = "https://other.example/blob"
+        response._content = b""
+        return RequestsTransportResponse(request, response)
+
+
+class _BearerCredential:
+    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+        pass
+
+    def get_token(self, *_scopes: str, **_kwargs: Any) -> AccessToken:
+        return AccessToken("test-access-token", 4102444800)
 
 
 class TestAzureAuthConfigValid:
@@ -90,6 +120,13 @@ class TestAzureAuthConfigValid:
             account_url="https://mystorageaccount.blob.core.windows.net",
         )
         assert config.auth_method == "service_principal"
+
+    @pytest.mark.parametrize(
+        ("value", "requested"),
+        [("yes", True), (1, True), (1.0, True), ("false", False), (None, False), ([], True)],
+    )
+    def test_managed_identity_request_uses_the_connector_bool_parser(self, value: object, requested: bool) -> None:
+        assert azure_blob_managed_identity_requested({"use_managed_identity": value}) is requested
 
 
 class TestAzureAuthConfigInvalid:
@@ -292,7 +329,7 @@ class TestAzureAuthConfigCreateClient:
 
             # SAS token should be appended with ? prefix
             expected_url = "https://mystorageaccount.blob.core.windows.net?sv=2022-11-02&ss=b"
-            blob_service_client.assert_called_once_with(expected_url)
+            blob_service_client.assert_called_once_with(expected_url, permit_redirects=False)
             assert created_client is client
 
     def test_sas_token_with_question_mark_creates_client(self) -> None:
@@ -310,7 +347,7 @@ class TestAzureAuthConfigCreateClient:
 
             # Should NOT have double ?
             expected_url = "https://mystorageaccount.blob.core.windows.net?sv=2022-11-02&ss=b"
-            blob_service_client.assert_called_once_with(expected_url)
+            blob_service_client.assert_called_once_with(expected_url, permit_redirects=False)
             assert created_client is client
 
     def test_sas_token_strips_trailing_slash_from_url(self) -> None:
@@ -327,7 +364,7 @@ class TestAzureAuthConfigCreateClient:
 
             # Should NOT have double slash before ?
             expected_url = "https://mystorageaccount.blob.core.windows.net?sv=2022-11-02"
-            blob_service_client.assert_called_once_with(expected_url)
+            blob_service_client.assert_called_once_with(expected_url, permit_redirects=False)
 
     def test_managed_identity_creates_client_with_credential(self) -> None:
         """Managed Identity auth creates client with DefaultAzureCredential."""
@@ -348,7 +385,7 @@ class TestAzureAuthConfigCreateClient:
             created_client = config.create_blob_service_client()
 
             default_azure_credential.assert_called_once()
-            blob_service_client.assert_called_once_with(config.account_url, credential=credential)
+            blob_service_client.assert_called_once_with(config.account_url, credential=credential, permit_redirects=False)
             assert created_client is client
 
     def test_service_principal_creates_client_with_credential(self) -> None:
@@ -376,8 +413,55 @@ class TestAzureAuthConfigCreateClient:
                 client_id="client-id",
                 client_secret="client-secret",
             )
-            blob_service_client.assert_called_once_with(config.account_url, credential=credential)
+            blob_service_client.assert_called_once_with(config.account_url, credential=credential, permit_redirects=False)
             assert created_client is client
+
+    @pytest.mark.parametrize("auth_mode", ["sas_token", "managed_identity", "service_principal"])
+    def test_clients_with_separate_addresses_do_not_follow_redirects(self, auth_mode: str, monkeypatch: pytest.MonkeyPatch) -> None:
+        fields: dict[str, object] = {
+            "auth_mode": auth_mode,
+            "account_url": "https://teamstore.blob.core.windows.net",
+        }
+        if auth_mode == "sas_token":
+            fields["sas_token"] = "sv=test&sig=test"
+        elif auth_mode == "managed_identity":
+            fields["use_managed_identity"] = True
+        else:
+            fields.update(tenant_id="tenant", client_id="client", client_secret="value")
+        config = AzureAuthConfig.model_validate(fields)
+        transport = _RedirectTransport()
+        real_client = azure.storage.blob.BlobServiceClient
+
+        def client(*args: Any, **kwargs: Any) -> Any:
+            assert kwargs["permit_redirects"] is False
+            return real_client(*args, **kwargs, transport=transport, retry_total=0)
+
+        monkeypatch.setattr(azure.storage.blob, "BlobServiceClient", client)
+        monkeypatch.setattr(azure.identity, "DefaultAzureCredential", _BearerCredential)
+        monkeypatch.setattr(azure.identity, "ClientSecretCredential", _BearerCredential)
+
+        with pytest.raises(HttpResponseError) as raised:
+            config.create_blob_service_client().get_blob_client("data", "rows.csv").get_blob_properties()
+
+        assert raised.value.status_code == 307
+        assert transport.urls
+        assert {urlsplit(url).hostname for url in transport.urls} == {"teamstore.blob.core.windows.net"}
+
+    def test_managed_identity_client_receives_the_authored_address(self) -> None:
+        address = "https://TEAMSTORE.BLOB.CORE.WINDOWS.NET:8443/"
+        config = AzureAuthConfig(use_managed_identity=True, account_url=address)
+        client = object()
+        constructor = _BlobServiceClientConstructor(return_value=client)
+        credential = object()
+        identity = _CallRecorder(return_value=credential)
+
+        with (
+            patch.dict("sys.modules", {"azure.storage.blob": SimpleNamespace(BlobServiceClient=constructor)}),
+            patch.dict("sys.modules", {"azure.identity": SimpleNamespace(DefaultAzureCredential=identity)}),
+        ):
+            assert config.create_blob_service_client() is client
+
+        constructor.assert_called_once_with(address, credential=credential, permit_redirects=False)
 
     def test_connection_string_with_partial_service_principal_raises(self) -> None:
         """Partial service principal fields are invalid even with connection string."""

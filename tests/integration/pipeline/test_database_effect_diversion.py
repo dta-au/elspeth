@@ -25,6 +25,7 @@ from elspeth.engine.spans import SpanFactory
 from elspeth.plugins.sinks.database_sink import DatabaseSink, database_effect_ledger_table
 from tests.fixtures.base_classes import create_observed_contract, inject_write_failure
 from tests.fixtures.landscape import leader_coordination_token, make_factory, register_test_node
+from tests.fixtures.sink_effects import required_fields_promised_to
 
 _SCHEMA = {"mode": "fixed", "fields": ["id: int", "name: str"]}
 _LEDGER = {
@@ -107,6 +108,7 @@ def test_constraint_diversion_discards_durably_without_audit_error(tmp_path: Pat
             factory=factory,
             worker_id="worker-a",
             coordination_token=leader_coordination_token(factory, run.run_id),
+            declared_input_proof=required_fields_promised_to(sink),
         ).write(
             sink,  # type: ignore[arg-type]
             tokens,
@@ -116,6 +118,7 @@ def test_constraint_diversion_discards_durably_without_audit_error(tmp_path: Pat
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW),
             effect_mode="append",
             join_group_id_by_token={t.token_id: None for t in tokens},
+            error_hash_by_token={t.token_id: None for t in tokens},
         )
 
         assert artifact is not None
@@ -185,6 +188,7 @@ def test_constraint_diversion_recovers_attribution_after_crash_before_finalize(t
                 worker_id="worker-a",
                 sink_effect_fault_hook=fail_once,
                 coordination_token=leader_coordination_token(factory, run.run_id),
+                declared_input_proof=required_fields_promised_to(first_sink),
             ).write(
                 first_sink,  # type: ignore[arg-type]
                 tokens,
@@ -194,6 +198,7 @@ def test_constraint_diversion_recovers_attribution_after_crash_before_finalize(t
                 pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW),
                 effect_mode="append",
                 join_group_id_by_token={t.token_id: None for t in tokens},
+                error_hash_by_token={t.token_id: None for t in tokens},
             )
 
         # Fresh process: a new sink instance has an empty live diversion log,
@@ -209,6 +214,7 @@ def test_constraint_diversion_recovers_attribution_after_crash_before_finalize(t
             factory=recovered_factory,
             worker_id="worker-a",
             coordination_token=leader_coordination_token(recovered_factory, run.run_id),
+            declared_input_proof=required_fields_promised_to(recovered_sink),
         ).write(
             recovered_sink,  # type: ignore[arg-type]
             tokens,
@@ -218,6 +224,7 @@ def test_constraint_diversion_recovers_attribution_after_crash_before_finalize(t
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW),
             effect_mode="append",
             join_group_id_by_token={t.token_id: None for t in tokens},
+            error_hash_by_token={t.token_id: None for t in tokens},
         )
 
         assert artifact is not None

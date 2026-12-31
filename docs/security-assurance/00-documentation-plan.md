@@ -1,8 +1,8 @@
 # 00 — Assurance-pack lifecycle and completion plan
 
-**Status:** maintained lifecycle guide · **Product source reviewed against:**
-`release/0.8.1` @ `487ac85a377f135e012bb206e3769cd65f6fadb8`
-(2026-10-01) · **Owner:** DTA Cloud Engineering
+**Status:** maintained lifecycle guide · **Product source compared with:**
+ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
+(2026-12-28) · **Owner:** DTA Cloud Engineering
 
 This document defines how to maintain the reusable ELSPETH security-assurance
 baseline and how an individual installation turns that baseline into a
@@ -199,7 +199,7 @@ the evidence is not a completed item.
 | Close deployment placeholders | Replace every deployment-form `DEPLOYMENT-TODO:` with an evidenced value or a justified *not applicable* decision. Instructional examples in this lifecycle guide may retain the marker syntax. | All controlled-copy documents |
 | Establish identity and access controls | Record the IdP and MFA policy, registration mode, session policy, role holders, approvers, administrators, joiner/mover/leaver process, access-review evidence, privileged operator access and any local-account use. | [06](06-identity-and-access.md) |
 | Establish secret and key controls | Record every secret store, owner, reader, rotation schedule, compromise procedure, break-glass path, CI secret and signing-key custody arrangement. Exercise the material rotation and recovery paths. | [07](07-secrets-and-key-management.md), [13](13-incident-response-and-continuity.md) |
-| Configure audit, monitoring and retention | Record log and telemetry destinations, access, alerts, thresholds, responders, time authority, payload-purge schedule, archive/export custody, legal holds and destruction evidence. | [08](08-logging-audit-and-monitoring.md), [12](12-privacy-impact-assessment.md) |
+| Configure audit, monitoring and retention | Record log and telemetry destinations, access, alerts, thresholds, responders, time authority, [payload storage capacity](../runbooks/database-maintenance.md#payload-retention), archive/export custody, legal holds and destruction evidence. | [08](08-logging-audit-and-monitoring.md), [12](12-privacy-impact-assessment.md) |
 | Complete the Statement of Applicability | Import the selected authoritative ISM release, retain and hash the source, assess every control, reconcile all counts, complete the Essential Eight result and obtain assessor sign-off. | [05](05-statement-of-applicability.md) |
 | Complete privacy and AI assessments | Assess the actual purposes, people, personal and sensitive information, models, providers, regions, subprocessors, disclosure, retention, human oversight, accessibility, explanation, contestability, legal basis and approval. | [11](11-ai-llm-risk-assessment.md), [12](12-privacy-impact-assessment.md) |
 | Populate and reconcile risk | Import every residual and deployment-conditional threat, deficient or inherited control, privacy or AI finding, test finding, vulnerability exception, incident and architecture gap. Give each item a treatment or authorised, time-bounded acceptance and prove zero unresolved omissions. | [04](04-threat-model.md), [15](15-risk-register.md) |
@@ -223,19 +223,19 @@ authorised, time-bounded acceptance:
    retain every historical signer key for the evidence-retention period and
    exercise `elspeth audit-export verify` against the delivered artifact
    [EV-316].
-2. **Retention automation.** Payload purge and the admin-only pending-identity
-   purge are explicit operator actions; neither is an automatic timer, and
-   audit metadata has no product-wide automatic expiry. Define, operate and
-   evidence the required purge, archive, legal-hold and deletion jobs. The
+2. **Retention automation.** Stored payload files cannot currently be
+   removed [EV-325] [EV-326]. An administrator must request pending-identity
+   purge. Audit metadata has no product-wide automatic expiry. Define,
+   operate and evidence the required archive, legal-hold and deletion jobs. The
    pending-identity operation applies configured retention in bounded batches
-   and records its exact result [EV-325] [EV-326] [EV-812].
+   and records its exact result [EV-812].
 3. **Backup and whole-deployment recovery.** The supplied runbook does not
    schedule backups, prove that they ran, provide atomic cross-store recovery,
    or cover every store, secret and external effect. Build the deployment's
    complete backup design and pass a restore exercise against the assessed
    architecture [EV-007] [EV-804].
 4. **Non-browser Web API identity.** Unattended machine-to-Web-API access is
-   outside the 0.8.1 assessed use case. The `service` identity discriminator
+   outside the 0.8.21 assessed use case. The `service` identity discriminator
    is reserved, and the reviewed Web API has no service credential or
    service-authenticated route. A future assessed use case that requires this
    access must implement and assess a separate credential and authorisation
@@ -265,11 +265,11 @@ capability is outside the submitted scope. Where the capability remains in
 scope, an assessor or accepting authority may make the item release-blocking.
 
 The two High IAM findings from the preceding baseline are resolved at the
-reviewed commit: the configured pending-identity retention now has an explicit
+baseline commit: the configured pending-identity retention now has an explicit
 admin-only purge operation [EV-812], and Web workload admission now requires a
 live unscoped `user` grant at request and durable chargeable boundaries
 [EV-104]. Unattended machine-to-Web-API access is resolved for this assessment
-by its explicit 0.8.1 scope exclusion; this disposition does not claim a
+by its explicit 0.8.21 scope exclusion; this disposition does not claim a
 service-identity feature.
 
 The source-level gateway finding is also resolved: the reference gateway has a

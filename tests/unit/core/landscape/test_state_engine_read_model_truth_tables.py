@@ -265,6 +265,18 @@ def test_scheduler_read_model_truth_table(query: Any, kwargs: dict[str, object],
     assert query(repository, **kwargs) == expected
 
 
+def test_eof_producer_owners_include_expired_claims_but_exclude_sink_redrives() -> None:
+    factory, repository, ids = _seed_scheduler_image()
+    with factory._db.engine.begin() as conn:
+        conn.execute(
+            update(token_work_items_table)
+            .where(token_work_items_table.c.work_item_id == ids["leased-sink-redrive"])
+            .values(lease_owner="sink-only")
+        )
+    assert repository.reads.peer_producer_owners(run_id=RUN_ID, caller_owner=LEADER) == ("worker:rm-truth-run:equality", PEER_A, PEER_B)
+    assert repository.reads.peer_producer_owners(run_id=OTHER_RUN_ID, caller_owner=LEADER) == ()
+
+
 @pytest.mark.parametrize(
     ("query", "expected"),
     (
@@ -286,18 +298,47 @@ def test_scheduler_barrier_list_truth_table(query: Any, expected: tuple[str, ...
 
 
 @pytest.mark.parametrize(
-    ("ready", "failed", "peer_owned", "expected"),
+    ("state", "expected"),
     (
-        pytest.param(0, 0, True, True, id="RM-05-peer-continuation-may-be-relinquished"),
-        pytest.param(1, 0, True, False, id="RM-05-ready-remains-local"),
-        pytest.param(0, 1, True, False, id="RM-05-failed-remains-loud"),
-        pytest.param(0, 0, False, False, id="RM-05-no-peer-authority"),
+        pytest.param("leased", True, id="RM-05-peer-continuation-may-be-relinquished"),
+        pytest.param("ready", False, id="RM-05-ready-remains-local"),
+        pytest.param("failed", True, id="RM-05-peer-failure-stays-in-the-journal"),
+        pytest.param("self", False, id="RM-05-no-peer-authority"),
+        pytest.param("self-failed", False, id="RM-05-own-failure-remains-loud"),
+        pytest.param("pending_sink", True, id="RM-05-peer-sink-handoff"),
     ),
 )
-def test_rm05_relinquishment_discriminator(ready: int, failed: int, peer_owned: bool, expected: bool) -> None:
-    # This is the exact production decision in SchedulerDrainCoordinator:
-    # all three repository facts must agree before in-memory work is released.
-    assert (ready == 0 and failed == 0 and peer_owned) is expected
+def test_rm05_relinquishment_discriminator(state: str, expected: bool) -> None:
+    db = make_landscape_db()
+    factory = make_factory(db)
+    _begin_run(factory, RUN_ID, LEADER)
+    run = factory.run_lifecycle.get_run(RUN_ID)
+    assert run is not None
+    peer = factory.run_coordination.admit_follower(run_id=RUN_ID, worker_id=PEER_A, config_hash=run.config_hash, window_seconds=80)
+    member = leader_coordination_token(factory, RUN_ID).membership if state.startswith("self") else peer
+    scheduler = factory.scheduler
+    item_id = _enqueue(factory, RUN_ID, "pending", 0)
+    if state != "ready":
+        claim = scheduler.claim_ready(member_token=member, lease_owner=member.worker_id, lease_seconds=300)
+        assert claim is not None and claim.work_item_id == item_id
+        if state.endswith("failed"):
+            scheduler.mark_failed(member_token=member, work_item_id=item_id, expected_lease_owner=member.worker_id)
+        elif state == "pending_sink":
+            scheduler.mark_pending_sink(
+                member_token=member,
+                work_item_id=item_id,
+                row_payload_json=PAYLOAD,
+                sink_name="sink-a",
+                outcome=TerminalOutcome.SUCCESS.value,
+                path=TerminalPath.DEFAULT_FLOW.value,
+                error_hash=None,
+                error_message=None,
+                expected_lease_owner=PEER_A,
+            )
+    pending = {item_id: ("token-pending", "row-pending", NODE_ID)}
+    assert scheduler.reads.can_relinquish_pending(run_id=RUN_ID, caller_owner=LEADER, pending=pending) is expected
+    assert not scheduler.reads.can_relinquish_pending(run_id=OTHER_RUN_ID, caller_owner=LEADER, pending=pending)
+    assert not scheduler.reads.can_relinquish_pending(run_id=RUN_ID, caller_owner=LEADER, pending={})
 
 
 def test_rm05_repository_inputs_are_run_scoped_and_status_exact() -> None:

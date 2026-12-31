@@ -2,7 +2,7 @@
 
 Index of the documentation shipped in this repository.
 
-**Framework status:** `0.8.20`
+**Framework status:** `0.8.21`
 **Archive note:** current release, architecture, contract, guide, reference, and
 runbook docs remain visible here. Implemented plans, superseded specs, generated
 review sidecars, and other internal work product are removed from active public
@@ -26,15 +26,15 @@ history.
 | Contributing to the codebase | [Contributing](../CONTRIBUTING.md) |
 | Developing a web or agent head | [Architecture Overview](../ARCHITECTURE.md), then [Local web development](guides/web-local-development.md) |
 | Evaluating ELSPETH | [Composer Guide](release/composer-guide.md), [Platform Architecture](release/platform-architecture.md), and [Audit and Lineage Guarantees](release/guarantees.md) |
-| Reviewing delivery confidence and decisions | [Project Control](project-control/README.md) — the control registers are maintained by the project but not published in the repository |
+| Reviewing delivery confidence and decisions | [Project Control](project-control/README.md) — status and access for the unpublished control registers |
 
 ---
 
 ## Project Control
 
-ELSPETH uses a lean four-document control set, not a full project-management
+ELSPETH plans a lean four-document control set, not a full project-management
 method: a Project Control Report with supporting T&M, RAID, and milestone and
-forecast registers. They are maintained by the project but are not published
+forecast registers. The RAID register is held locally. The registers are not published
 in this repository; [docs/project-control/README.md](project-control/README.md)
 explains the arrangement and how to request them.
 
@@ -94,6 +94,8 @@ Tutorials and operator/developer how-to material.
 
 Lookup material for configuration, tools, and plugin-specific behavior.
 
+- Remote desktop API for 0.8.20, including authenticated workflows, telemetry and diagnostics. [Markdown](reference/remote-desktop-api/0.8.20/remote-desktop-api.md) · [PDF](reference/remote-desktop-api/0.8.20/remote-desktop-api.pdf) · [Plain text](reference/remote-desktop-api/0.8.20/remote-desktop-api.txt)
+- Recover a run after an interrupted execute request. [Remote desktop API changes for 0.8.21](reference/remote-desktop-api/0.8.21.md)
 - [Configuration Reference](reference/configuration.md)
 - [Environment Variables](reference/environment-variables.md)
 - [Composer Tools](reference/composer-tools.md)

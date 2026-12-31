@@ -159,6 +159,9 @@ class _BuilderMockSink:
         # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
         return frozenset(self.declared_required_fields)
 
+    def write_target(self) -> None:
+        return None
+
     input_schema = None
     config: ClassVar[dict[str, Any]] = {}
     _on_write_failure: str = "discard"
@@ -201,6 +204,7 @@ def _build_prep_then_fork_graph(
         name="splitter",
         input="prepped",
         condition="True",
+        on_error="discard",
         routes={"true": "fork", "false": "fork"},
         fork_to=["branch_a", "branch_b"],
     )
@@ -261,6 +265,7 @@ class TestGateGuaranteeTransparency:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "fork"},
             fork_to=["branch_a", "branch_b"],
         )

@@ -17,7 +17,6 @@ from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.credential_material import find_credential_material
 from elspeth.web.composer import llm_response_parsing as _parsing
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
-from elspeth.web.validation import _redact_sensitive_content
 
 
 def _is_ordinary_dotted_name(candidate: str) -> bool:
@@ -342,7 +341,7 @@ def test_short_header_dotted_token_preserves_base_redaction(length: int, wrapper
 def test_database_url_password_is_whole_redacted(scheme: str, special: str) -> None:
     password = "first" + special + "last"
     message = scheme + "://" + "user:" + password + "@db.example.test/data"
-    finding = find_credential_material(message, purpose="conservative")
+    finding = find_credential_material(message)
     assert finding is not None and finding.category == "credential_url"
     stored = _stored_error(message)
     leaked = password in stored
@@ -355,17 +354,6 @@ def test_database_url_password_is_whole_redacted(scheme: str, special: str) -> N
 def test_ordinary_numbers_survive_in_provider_error(detail: str) -> None:
     preserved = _stored_error(detail) == detail
     assert preserved
-
-
-def test_provider_error_keeps_email_and_ssn_redaction() -> None:
-    message = "Contact " + "person@example.test" + "; identity " + "123-45-6789"
-    stored = _stored_error(message)
-    assert "<redacted-sensitive:email>" in stored
-    assert "<redacted-sensitive:ssn_like>" in stored
-
-
-def test_default_sensitive_redactor_still_redacts_phone() -> None:
-    assert "<redacted-sensitive:phone>" in _redact_sensitive_content("Call 1234567890")
 
 
 @pytest.mark.parametrize(
@@ -381,8 +369,6 @@ def test_default_sensitive_redactor_still_redacts_phone() -> None:
         "https://example.test/path?" + "X-Amz-Signature=secretvalue",
         "https://example.test/path?" + "code=" + "a" * 32,
         "-----BEGIN " + "PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----",
-        "Contact " + "person@example.test",
-        "Identity " + "123-45-6789",
         "prefix" + "eyJ" + "a" * 8 + "." + "b" * 8 + "." + "c" * 8,
     ],
 )
@@ -403,15 +389,11 @@ def test_old_pattern_oracle_preserves_redaction_except_dotted_fields() -> None:
         re.compile(r"sk-[A-Za-z0-9]{40,}"),
         re.compile(r"\b[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"),
         re.compile(r"https?://[^\s'\"<>]+", re.I),
-        re.compile(r"\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}\b"),
-        re.compile(r"\b\d{3}[-\s]\d{2}[-\s]\d{4}\b"),
     )
     jwt = "eyJ" + "a" * 8 + "." + "b" * 8 + "." + "c" * 8
     pem = "-----BEGIN " + "PRIVATE KEY-----\nsecret\n-----END PRIVATE KEY-----"
     corpus = (
         ("Field customer.address.street is missing", None),
-        ("Contact " + "person@example.test", "person@example.test"),
-        ("Identity " + "123-45-6789", "123-45-6789"),
         ("https://" + "user:secret@example.test/path", "user:secret"),
         ('{"url":"https://' + "user:secret@example.test/path" + '"}', "user:secret"),
         ("https://" + "user:pass%40word@example.test/path", "user:pass%40word"),
@@ -439,7 +421,7 @@ def test_old_pattern_oracle_preserves_redaction_except_dotted_fields() -> None:
 
 
 def test_base_pattern_oracle_over_dotted_token_corpus() -> None:
-    # Reconstruct the base's ten patterns here; no git subprocess or fixture copy.
+    # Reconstruct the base's eight credential patterns here; no git subprocess or fixture copy.
     base_patterns = (
         re.compile(r"\bAuthorization\s*[:=]\s*[^\s,;}]+(?:\s+[^\s,;}]+)?", re.I),
         re.compile(r"Bearer\s+[A-Za-z0-9._-]{20,}", re.I),
@@ -449,8 +431,6 @@ def test_base_pattern_oracle_over_dotted_token_corpus() -> None:
         re.compile(r"sk-[A-Za-z0-9]{40,}"),
         re.compile(r"\b[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b"),
         re.compile(r"https?://[^\s'\"<>]+", re.I),
-        re.compile(r"\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}\b"),
-        re.compile(r"\b\d{3}[-\s]\d{2}[-\s]\d{4}\b"),
     )
     headers = [
         '{"alg":"HS256"}',

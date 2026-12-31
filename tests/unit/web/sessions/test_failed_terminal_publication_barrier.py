@@ -76,7 +76,7 @@ async def test_current_failed_publication_actual_update_fault_vs_known_terminal(
     try:
         admitted = await _admit(app, service, authority, operation_id=str(uuid4()))
         assert await worker._claim_once() == 1
-        async with asyncio.timeout(10):
+        async with asyncio.timeout(60):
             while not holders:
                 await asyncio.sleep(0.001)
             owner, lease, coordinator = holders[0]

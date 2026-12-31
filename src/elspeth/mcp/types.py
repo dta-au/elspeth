@@ -21,6 +21,7 @@ from typing import Any, Literal, Required, TypedDict
 
 from elspeth.contracts import OPERATION_TYPE_VALUES as OPERATION_TYPE_VALUES
 from elspeth.contracts import OperationType
+from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.export_records import (
     SinkEffectAttemptExportRecord,
     SinkEffectExportRecord,
@@ -38,7 +39,6 @@ NodeStateStatusValue = Literal["open", "pending", "completed", "failed"]
 NodeTypeValue = Literal["source", "transform", "gate", "aggregation", "coalesce", "row_union", "collector", "queue", "sink"]
 RoutingModeValue = Literal["move", "copy", "divert"]
 DAGFlowTypeValue = Literal["normal", "divert"]
-SchemaModeValue = Literal["fixed", "flexible", "observed", "parse"]
 ContractModeValue = Literal["FIXED", "FLEXIBLE", "OBSERVED"]
 ContractViolationTypeValue = Literal["type_mismatch", "missing_field", "extra_field"]
 DiagnosticSeverityValue = Literal["CRITICAL", "WARNING", "INFO"]
@@ -209,6 +209,7 @@ class OperationCallRecord(TypedDict):
     call_type: CallTypeValue
     status: CallStatusValue
     latency_ms: float | None
+    limiter_wait_ms: float | None
     request_hash: str
     response_hash: str | None
     approved_prompt_artifact_hash: str | None
@@ -441,7 +442,7 @@ class ValidationErrorGroup(TypedDict):
     """Validation error group by source plugin."""
 
     source_plugin: str
-    schema_mode: SchemaModeValue
+    schema_mode: ValidationErrorSchemaMode
     count: int
 
 
@@ -519,21 +520,20 @@ class ErrorAnalysisReport(TypedDict):
 
 
 class LLMSummary(TypedDict):
-    """LLM call summary totals."""
+    """Timing aggregates are null when their measurement is absent."""
 
     total_calls: int
-    total_latency_ms: float
+    total_latency_ms: float | None
     avg_latency_ms: float | None
+    total_limiter_wait_ms: float | None
+    avg_limiter_wait_ms: float | None
 
 
-class LLMPluginStats(TypedDict):
+class LLMPluginStats(LLMSummary):
     """Per-plugin LLM statistics."""
 
-    total_calls: int
     successful: int
     failed: int
-    avg_latency_ms: float
-    total_latency_ms: float
 
 
 class LLMUsageReport(TypedDict, total=False):
@@ -609,7 +609,7 @@ class ValidationErrorDetail(TypedDict):
     node_id: str | None
     row_hash: str
     row_data: dict[str, Any] | None
-    schema_mode: SchemaModeValue
+    schema_mode: ValidationErrorSchemaMode
     created_at: str | None
 
 
@@ -793,7 +793,7 @@ class ContractViolationRecord(TypedDict):
     expected_type: str | None
     actual_type: str | None
     error: str
-    schema_mode: SchemaModeValue
+    schema_mode: ValidationErrorSchemaMode
     destination: str
     created_at: str
 

@@ -16,7 +16,7 @@ import {
 } from "react";
 import { useSessionStore } from "@/stores/sessionStore";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
-import { Button, Input } from "@/components/ui";
+import { Button, Icon, Input } from "@/components/ui";
 import { relativeTime } from "@/utils/time";
 import type { Session } from "@/types/index";
 
@@ -284,7 +284,7 @@ export function HeaderSessionSwitcher(): JSX.Element {
         >
           <span aria-hidden="true">Session:</span>{" "}
           <strong>{triggerLabel}</strong>
-          <span aria-hidden="true"> ▾</span>
+          <Icon name="chevron-down" width="1em" height="1em" />
         </Button>
         {archiveError !== null && (
           <div role="alert" className="header-session-switcher-archive-error">

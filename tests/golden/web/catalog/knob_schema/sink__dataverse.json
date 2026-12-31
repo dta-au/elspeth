@@ -12,7 +12,7 @@
         "tier": "common"
       },
       {
-        "description": "Dataverse environment URL (e.g., https://myorg.crm.dynamics.com)",
+        "description": "Dataverse environment URL supplied by the user for this deployment.",
         "kind": "text",
         "label": "Environment URL",
         "name": "environment_url",

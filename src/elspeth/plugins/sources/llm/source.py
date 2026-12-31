@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Generator, Iterator, Mapping
 from dataclasses import replace
 from functools import reduce
@@ -20,8 +19,8 @@ from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.contexts import LifecycleContext, SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
-from elspeth.contracts.errors import FrameworkBugError
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.errors import FrameworkBugError, LimiterWaitExceeded
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, PluginCapability, WebConfigAuthority
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema import SchemaConfig
@@ -30,8 +29,9 @@ from elspeth.contracts.token_usage import TokenUsage
 from elspeth.contracts.value_source import register_value_source_plugin
 from elspeth.core.landscape.plugin_audit_writer import PluginAuditWriterAdapter
 from elspeth.core.llm_profiles import require_lowered_llm_profile_alias
+from elspeth.engine.retry import RetryManager, is_transient_error
 from elspeth.plugins.infrastructure.base import BaseSource
-from elspeth.plugins.infrastructure.clients.base import TelemetryEmitCallback
+from elspeth.plugins.infrastructure.clients.base import CallTiming, TelemetryEmitCallback
 from elspeth.plugins.infrastructure.clients.llm import LLMClientError, build_llm_call_request
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.telemetry import emit_resource_cleanup_failed, make_warn_telemetry_before_start
@@ -126,7 +126,7 @@ class LLMSource(BaseSource):
     name = "llm"
     determinism = Determinism.NON_DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f3f3d16dfbdfbe3c"
+    source_file_hash: str | None = "sha256:fd66cefaefccc2fc"
     web_config_authority = WebConfigAuthority.OPERATOR_PROFILED
     policy_capabilities = frozenset({CapabilityDeclaration(PluginCapability.LLM)})
     capability_tags: tuple[str, ...] = ("llm", "generation", "single-row")
@@ -240,9 +240,12 @@ class LLMSource(BaseSource):
         )
         self.output_schema = self._schema_class
         initial_contract = create_contract_from_config(self._schema_config)
-        nullable_output_fields = tuple(
-            field for field in _llm_created_output_fields(self._response_field, "", self._output_fields) if field.nullable
-        )
+        # Every field of the row. An answer without a structured field is
+        # rejected when it is parsed, so past that point the row is the
+        # source's own work.
+        created_fields = _llm_created_output_fields(self._response_field, "", self._output_fields)
+        self._written_fields = frozenset(field.name for field in created_fields)
+        nullable_output_fields = tuple(field for field in created_fields if field.nullable)
         if self._schema_config.is_observed and nullable_output_fields:
             # The output descriptor already fixes the scalar type. A null
             # first value must not replace that required nullable declaration
@@ -404,33 +407,47 @@ class LLMSource(BaseSource):
         if provider is None:
             raise FrameworkBugError("LLMSource provider disappeared after load admission")
         trace_parent = LLMAuditParent.for_operation(operation_id=operation_id, coordination_token=ctx.require_coordination_token())
-        started_at = time.monotonic()
-        try:
-            result = provider.execute_query(
-                messages,
-                model=self._model,
-                temperature=self._temperature,
-                max_tokens=self._max_tokens,
-                audit_parent=trace_parent,
-                response_format=response_format,
-            )
-        except LLMClientError as exc:
-            latency_ms = (time.monotonic() - started_at) * 1000
-            self._trace_error(
-                parent=trace_parent,
-                prompt=provider_prompt,
-                error_message=str(exc),
-                model=self._model,
-                latency_ms=latency_ms,
-            )
-            raise
-        latency_ms = (time.monotonic() - started_at) * 1000
+
+        def execute_attempt() -> tuple[LLMQueryResult, CallTiming]:
+            timing = CallTiming()
+            try:
+                result = provider.execute_query(
+                    messages,
+                    model=self._model,
+                    temperature=self._temperature,
+                    max_tokens=self._max_tokens,
+                    audit_parent=trace_parent,
+                    response_format=response_format,
+                    timing=timing,
+                )
+            except (LLMClientError, LimiterWaitExceeded) as exc:
+                self._trace_error(
+                    parent=trace_parent,
+                    prompt=provider_prompt,
+                    error_message=str(exc),
+                    model=self._model,
+                    timing=timing,
+                )
+                raise
+            return result, timing
+
+        # A run cannot resume past an unfinished source, so one passing error
+        # here would discard the work already done for the other sources. Each
+        # attempt waits on the rate limiter and records its own calls.
+        result, timing = RetryManager(ctx.retry_config).execute_with_retry(
+            execute_attempt,
+            is_retryable=is_transient_error,
+            shutdown_event=ctx.shutdown_event,
+            # A stop here only ends this advance of the source. The run asks
+            # its caller before the stop decides anything about the run.
+            check_coordination_latch=None,
+        )
         yield from self._validated_result_rows(
             result,
             ctx,
             trace_parent=trace_parent,
             prompt=provider_prompt,
-            latency_ms=latency_ms,
+            timing=timing,
         )
 
     def _validated_result_rows(
@@ -440,7 +457,7 @@ class LLMSource(BaseSource):
         *,
         trace_parent: LLMAuditParent,
         prompt: str,
-        latency_ms: float,
+        timing: CallTiming,
     ) -> Iterator[SourceRow]:
         failure = classify_finish_reason_failure(result.finish_reason)
         if failure is not None:
@@ -449,7 +466,7 @@ class LLMSource(BaseSource):
                 prompt=prompt,
                 error_message=failure.error_message,
                 model=result.model,
-                latency_ms=latency_ms,
+                timing=timing,
             )
             raise LLMClientError(failure.error_message, retryable=False)
 
@@ -460,7 +477,7 @@ class LLMSource(BaseSource):
                 prompt=prompt,
                 error_message="LLM source returned empty content after markdown fence cleanup",
                 model=result.model,
-                latency_ms=latency_ms,
+                timing=timing,
             )
             raise LLMClientError("LLM source returned empty content after markdown fence cleanup", retryable=False)
 
@@ -490,7 +507,7 @@ class LLMSource(BaseSource):
             response_content=content,
             model=result.model,
             usage=result.usage,
-            latency_ms=latency_ms,
+            timing=timing,
         )
 
         try:
@@ -503,6 +520,8 @@ class LLMSource(BaseSource):
             admitted = admit_source_row(
                 validated,
                 schema_config=self._schema_config,
+                guaranteed_fields=self.declared_guaranteed_fields,
+                source_written_fields=self._written_fields,
                 builder=self._contract_builder,
                 contract=self.get_schema_contract(),
                 resolution=None,
@@ -531,6 +550,9 @@ class LLMSource(BaseSource):
                 destination=self._on_validation_failure,
                 source_row_index=0,
             )
+        # This was the only answer. Resume needs a contract even when no row was accepted.
+        if self._contract_builder is not None:
+            self.set_schema_contract(self._contract_builder.contract.with_locked())
 
     def _trace_success(
         self,
@@ -540,7 +562,7 @@ class LLMSource(BaseSource):
         response_content: str,
         model: str,
         usage: TokenUsage,
-        latency_ms: float,
+        timing: CallTiming,
     ) -> None:
         tracer = self._tracer
         if tracer is None:
@@ -554,7 +576,8 @@ class LLMSource(BaseSource):
             response_content=response_content,
             model=model,
             usage=usage,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             extra_metadata=None,
             system_prompt=self._system_prompt,
         )
@@ -566,7 +589,7 @@ class LLMSource(BaseSource):
         prompt: str,
         error_message: str,
         model: str,
-        latency_ms: float,
+        timing: CallTiming,
     ) -> None:
         tracer = self._tracer
         if tracer is None:
@@ -577,7 +600,8 @@ class LLMSource(BaseSource):
             prompt=prompt,
             error_message=error_message,
             model=model,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             extra_metadata=None,
             system_prompt=self._system_prompt,
         )
@@ -758,9 +782,17 @@ class LLMSource(BaseSource):
             issue_code=None,
             summary="Call one operator-profiled LLM with a static prompt and emit at most one validated source row.",
             composer_hints=(
-                "Use this source only when the prompt needs no incoming row data; use the LLM transform for row-dependent prompts.",
-                "The response field and its usage/model diagnostic fields are emitted automatically.",
-                "Choose quarantine when an invalid generated row must remain inspectable; choose discard only for intentional dropping.",
+                ComposerHint(
+                    "Use this source only when the prompt needs no incoming row data; use the LLM transform for row-dependent prompts.",
+                    requires_tools=frozenset(),
+                ),
+                ComposerHint(
+                    "The response field and its usage/model diagnostic fields are emitted automatically.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Choose quarantine when an invalid generated row must remain inspectable; choose discard only for intentional dropping.",
+                    requires_tools=frozenset(),
+                ),
             ),
         )
 

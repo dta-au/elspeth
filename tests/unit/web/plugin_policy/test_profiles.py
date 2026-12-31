@@ -591,7 +591,7 @@ def test_search_public_schema_hides_every_private_binding() -> None:
     knob_names = {knob["name"] for knob in public.knob_schema["fields"]}
     assert knob_names == set(properties)
     assert public.secret_requirements == ()
-    assert any("Azure RAG" in hint for hint in public.composer_hints)
+    assert any("Azure RAG" in hint.text for hint in public.composer_hints)
     Draft202012Validator.check_schema(public.json_schema)
 
 
@@ -997,7 +997,7 @@ def test_textract_profile_summary_and_assistance_speak_profile_and_relative_keys
 
     assert "profile: acceptance-docs" in (summary.example_use or "")
     assert "bucket_field" not in (summary.example_use or "")
-    rendered_hints = " ".join(assistance.composer_hints)
+    rendered_hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "bucket_field" not in rendered_hints
     assert "key" in rendered_hints
 
@@ -2603,3 +2603,33 @@ def test_gateway_public_schema_excludes_private_fields() -> None:
         "GATEWAY_BEARER_TOKEN",
     ):
         assert private_name not in rendered
+
+
+def test_every_profile_of_the_settings_is_configured_whether_its_credential_is_there_or_not() -> None:
+    registry, _plugin_id = _search_registry(
+        deployment_aws_region="us-east-1",
+        llm_profiles={"house": {"provider": "openrouter", "model": "m", "credential_scope": "server", "credential_ref": "KEY"}},
+        bedrock_guardrail_profiles=(
+            {
+                "plugin": "aws_bedrock_prompt_shield",
+                "alias": "shield",
+                "guardrail_identifier": "privateguardrailmarker",
+                "guardrail_version": "7",
+                "region": "us-east-1",
+            },
+        ),
+        aws_s3_source_profiles=({"alias": "input", "bucket": "operator-owned-docs", "prefix": "incoming"},),
+        aws_textract_profiles=({"alias": "documents", "bucket": "operator-owned-docs", "key_prefix": "org"},),
+        azure_search_profiles=(_SEARCH_KEY,),
+    )
+
+    assert {(str(plugin_id), alias) for plugin_id, alias in registry.configured_profiles} == {
+        ("source:llm", "house"),
+        ("transform:llm", "house"),
+        ("transform:aws_bedrock_prompt_shield", "shield"),
+        ("source:aws_s3", "input"),
+        ("transform:aws_textract_document_analysis", "documents"),
+        ("transform:azure_ai_search", "contracts"),
+    }
+    # A new kind of profile must be counted as configured too.
+    assert {plugin_id for plugin_id, _alias in registry.configured_profiles} == set(registry._resolvers)

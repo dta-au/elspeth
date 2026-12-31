@@ -148,7 +148,8 @@ value or any file content. As stored in `transform_errors.error_details_json`:
 
 The other policies:
 
-* `on_miss: null` writes `guidance: null` and the row continues. Use it only
+* `on_miss: "null"` writes `guidance: null` and the row continues. Keep the
+  quotes: a bare `null` means unset, so the row fails. Use it only
   when something downstream checks for the null. A prompt rendered from a null
   looks like any other prompt at a sink.
 * `on_miss: default` writes `default_content`, a literal value in the settings.

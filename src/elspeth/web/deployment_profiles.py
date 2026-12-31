@@ -51,6 +51,7 @@ from typing import Final, Literal
 from sqlalchemy import Engine
 
 from elspeth import __version__
+from elspeth.contracts.database_url import DatabaseURLRejection
 from elspeth.web import aws_ecs_startup, external_state_startup
 from elspeth.web.config import DeploymentTarget, WebSettings
 from elspeth.web.deployment_contract import ResolvedDeploymentStateMode
@@ -180,12 +181,12 @@ class DeploymentStartupProfile:
             return
         external_state_startup.validate_only_schema_or_raise(settings, session_engine)
 
-    def session_engine_not_ready_error(self) -> ExternalStateSchemaNotReadyError:
+    def session_engine_not_ready_error(self, *, reason: DatabaseURLRejection | None = None) -> ExternalStateSchemaNotReadyError:
         """The error raised when the session engine itself cannot be constructed."""
         detail = f"{self.display_name} session_schema engine could not be constructed. Run '{self.doctor_command}' for full diagnostics."
         if self.contract_family == "aws-ecs":
-            return aws_ecs_startup.AwsEcsSchemaNotReadyError(detail)
-        return ExternalStateSchemaNotReadyError(detail)
+            return aws_ecs_startup.AwsEcsSchemaNotReadyError(detail, label="session_schema", reason=reason)
+        return ExternalStateSchemaNotReadyError(detail, label="session_schema", reason=reason)
 
 
 def _external_state_profile(target: DeploymentTarget) -> DeploymentStartupProfile:

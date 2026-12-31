@@ -21,9 +21,12 @@ import respx
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import Call
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.plugins.infrastructure.clients.fingerprinting import row_url_fingerprint_refusal
+from elspeth.plugins.transforms.blob_fetch import BlobFetch
 from elspeth.plugins.transforms.web_scrape import WebScrapeTransform
 from elspeth.testing import make_pipeline_row
 from tests.fixtures.mock_audit import mock_item_audit_authority
+from tests.unit.plugins.transforms.test_blob_fetch import _config as blob_config
 
 _IP = "104.18.27.120"
 
@@ -150,6 +153,75 @@ def test_control_character_row_url_refused_with_allowed_origins(context: PluginC
     assert calls == 0
 
 
+@pytest.mark.parametrize("source", ["web", "blob", "query"])
+def test_row_needing_a_fingerprint_is_refused_before_dns(context: PluginContext, monkeypatch: pytest.MonkeyPatch, source: str) -> None:
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    transform: BlobFetch | WebScrapeTransform
+    if source == "query":
+        options = dict(_transform(None).config)
+        del options["url_field"]
+        options.update(url="https://example.com/private", query_fields={"code": "country"})
+        transform = WebScrapeTransform(options)
+        row = {"country": "aB3-" * 13 + "xy=="}
+    else:
+        transform = BlobFetch(blob_config()) if source == "blob" else _transform(None)
+        row = {"url": "https://example.com/private?%73ig=hidden"}
+    with patch("socket.getaddrinfo", side_effect=AssertionError("unexpected DNS")):
+        result = transform.process(make_pipeline_row(row), context)
+    assert result.status == "error" and not result.retryable
+    assert result.reason is not None and result.reason["reason"] == "validation_failed"
+    assert "Set ELSPETH_FINGERPRINT_KEY" in result.reason["error"]
+    assert all(part not in repr(result.reason) for part in ("example.com", "private", "hidden", "aB3-"))
+
+
+@pytest.mark.parametrize("blob", [False, True], ids=["web", "blob"])
+@respx.mock
+def test_redirect_needing_a_fingerprint_fails_only_its_row(
+    context: PluginContext, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, blob: bool
+) -> None:
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    transform = BlobFetch(blob_config()) if blob else _transform(None)
+    target = "https://example.com/marker-path?X-Amz-Signature=marker-value"
+    caplog.set_level("DEBUG")
+    route = respx.get().respond(302, headers={"Location": target})
+    assert context.landscape is not None
+    with (
+        patch("socket.getaddrinfo", side_effect=_dns) as dns,
+        patch.object(context.landscape, "record_call", wraps=context.landscape.record_call) as calls,
+    ):
+        transform.on_start(context)
+        result = transform.process(make_pipeline_row({"url": "https://example.com/start"}), context)
+    assert result.status == "error" and not result.retryable
+    assert result.reason is not None and result.reason == row_url_fingerprint_refusal(target)
+    assert route.call_count == dns.call_count == calls.call_count == 1
+    assert "marker-" not in repr((result.reason, calls.call_args_list, caplog.text))
+
+
+@respx.mock
+def test_oversized_query_withheld_as_a_whole_needs_no_fingerprint(context: PluginContext, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+    monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    options = dict(_transform(None).config)
+    options.update(query_fields={"code": "country", "q": "text"})
+    transform = WebScrapeTransform(options)
+    route = respx.get().respond(200, headers={"content-type": "text/html"}, text="<p>hi</p>")
+    row = {"url": "https://example.com/start", "country": "aB3-" * 13 + "xy==", "text": "x" * 4097}
+    assert context.landscape is not None
+    with (
+        patch("socket.getaddrinfo", side_effect=_dns),
+        patch.object(context.landscape, "record_call", wraps=context.landscape.record_call) as calls,
+    ):
+        transform.on_start(context)
+        result = transform.process(make_pipeline_row(row), context)
+    assert result.status == "success"
+    assert route.call_count == 1
+    assert route.calls.last.request.url.params["code"] == row["country"]
+    assert calls.call_count == 1
+    assert row["country"] not in repr(calls.call_args_list)
+
+
 @pytest.mark.parametrize("query", QUERIES)
 def test_clean_row_url_still_fetches(context: PluginContext, query: dict[str, str] | None) -> None:
     """Negative control: the refusal must not catch an ordinary URL."""
@@ -159,3 +231,57 @@ def test_clean_row_url_still_fetches(context: PluginContext, query: dict[str, st
     assert result is not None
     assert result.status == "success"
     assert calls == 1
+
+
+@pytest.mark.parametrize("blob", [False, True], ids=["web", "blob"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://example.com/private name",
+        " https://example.com/private",
+        "https://example.com/café?q=private name",
+        r"https://example.com/private\file",
+        r"https://example.com/page?name=private\file",
+        "https://example.com/private%zz",
+        "https://example.com/private{tag}",
+    ],
+)
+@respx.mock
+def test_malformed_row_url_refused_before_dns(context: PluginContext, url: str, blob: bool) -> None:
+    transform = BlobFetch(blob_config()) if blob else _transform(None)
+    route = respx.get().respond(200, headers={"content-type": "text/plain"}, text="ok")
+    with patch("socket.getaddrinfo", side_effect=_dns) as dns:
+        transform.on_start(context)
+        result = transform.process(make_pipeline_row({"url": url}), context)
+    assert result.status == "error" and not result.retryable
+    assert result.reason["reason"] == "validation_failed" and result.reason["cause"] == "malformed_url"
+    assert "private" not in repr(result.reason)
+    message = result.reason["error"]
+    assert "control characters" in message
+    assert "/ between path segments" in message
+    assert "spaces as %20" in message
+    assert "backslashes as %5C" in message
+    assert "percent signs as %25" in message
+    dns.assert_not_called()
+    assert not route.called
+
+
+@pytest.mark.parametrize("blob", [False, True], ids=["web", "blob"])
+@pytest.mark.parametrize(
+    ("url", "wire"),
+    [
+        ("https://example.com/a/b?progress=75%25", b"/a/b?progress=75%25"),
+        ("https://example.com/a%20b%5Cc?word=%20", b"/a%20b%5Cc?word=%20"),
+        ("https://éxample.com/café?word=海", b"/caf%C3%A9?word=%E6%B5%B7"),
+    ],
+)
+@respx.mock
+def test_valid_row_url_passes_through_unchanged(context: PluginContext, blob: bool, url: str, wire: bytes) -> None:
+    transform = BlobFetch(blob_config()) if blob else _transform(None)
+    route = respx.get().respond(200, headers={"content-type": "text/plain"}, text="ok")
+    with patch("socket.getaddrinfo", _dns):
+        transform.on_start(context)
+        result = transform.process(make_pipeline_row({"url": url}), context)
+    assert result.status == "success"
+    assert result.row["url"] == url
+    assert route.calls.last.request.url.raw_path == wire

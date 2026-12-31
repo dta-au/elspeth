@@ -12,14 +12,14 @@ def test_post_request_freezes_owned_json_without_url_authority():
     from elspeth.contracts.sink_effect_http import SinkEffectHTTPPostRequest
 
     original = {"data": {"nested": [1, 2]}}
-    request = SinkEffectHTTPPostRequest(json_body=original)
+    request = SinkEffectHTTPPostRequest(json_body=original, parse_response=bytes)
     original["data"]["nested"].append(3)
     assert isinstance(request.json_body, MappingProxyType)
     assert request.json_body["data"]["nested"] == (1, 2)
     with pytest.raises(TypeError):
         request.json_body["url"] = "https://other.example"
     with pytest.raises(ValueError, match="finite"):
-        SinkEffectHTTPPostRequest(json_body={"data": float("nan")})
+        SinkEffectHTTPPostRequest(json_body={"data": float("nan")}, parse_response=bytes)
 
 
 def test_response_requires_actual_call_and_payload_references():
@@ -29,6 +29,7 @@ def test_response_requires_actual_call_and_payload_references():
         status_code=200,
         content_type="application/json",
         body=b"{}",
+        parsed=b"{}",
         call_id="call-1",
         request_ref="a" * 64,
         response_ref="b" * 64,
@@ -39,6 +40,7 @@ def test_response_requires_actual_call_and_payload_references():
             status_code=200,
             content_type=None,
             body=b"{}",
+            parsed=b"{}",
             call_id="call-1",
             request_ref="",
             response_ref="b" * 64,
@@ -48,6 +50,7 @@ def test_response_requires_actual_call_and_payload_references():
             status_code=True,
             content_type=None,
             body=b"{}",
+            parsed=b"{}",
             call_id="call-1",
             request_ref="a" * 64,
             response_ref="b" * 64,

@@ -129,14 +129,19 @@ def _verify_declared_types(
     # the input field ``name`` (header ``Name``) and a copied value would pass
     # as unchanged, although the input check, keyed by normalized name, never
     # held it to the ``Name`` declaration (review-S1a-r3 F1).
-    input_values = None if input_row is None else input_row.to_dict()
+    input_values = None
 
     for emitted_index, emitted in enumerate(emitted_rows):
+        typed_fields = [fc for fc in emitted.contract.fields if fc.source == "declared" and fc.python_type is not object]
+        if not typed_fields:
+            continue
+        if input_values is None and input_row is not None:
+            input_values = input_row.to_dict()
         emitted_values = emitted.to_dict()
         produced_fields: list[FieldContract] = []
-        for fc in emitted.contract.fields:
+        for fc in typed_fields:
             key = fc.normalized_name
-            if fc.source != "declared" or fc.python_type is object or key not in emitted_values:
+            if key not in emitted_values:
                 continue
             if input_values is None:
                 produced = key in created

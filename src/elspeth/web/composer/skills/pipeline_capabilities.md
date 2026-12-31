@@ -57,10 +57,11 @@ supplied for the whole request, so repair through step 3's structured-repair
 reads, which carry what a re-read cannot. Where your palette also carries
 state-mutating tools, a turn's calls apply in order against the state each one
 leaves behind. When a successful mutation result includes `applied_component`,
-that field is the authoritative post-change state of everything it names; do
+that field is the authoritative post-change state of everything it names,
+except that its review rows omit `id` and `status`; do
 not call `get_pipeline_state` to confirm those components. Use
 `get_pipeline_state` only for an untouched component, a whole-document
-question, or a successful mutation that omits the echo. A successful result
+question, a review's status, or a successful mutation that omits the echo. A successful result
 whose hint reports the pipeline unchanged needs no confirming read. A
 routing-only `upsert_node` returns `routing_update` instead of the echo; it is
 authoritative for the routes it names.
@@ -69,9 +70,8 @@ For an existing transform's routing edit, send `upsert_node` with
 `routing_only=true`, `id`, `node_type`, `input` (the current one when it does
 not change) and only the routes that change; its plugin, options, description
 and every route you leave out stay as stored, and a null route is refused. A
-review of what feeds the step (prompt shield), of where an auto-wired control
-sits, or of a gate's routes re-opens when the rewire changes that fact; the
-result names each in `reopened_reviews`, and each must be approved again
+review of what feeds the step (prompt shield) re-opens when the rewire changes
+that fact; the result names each in `reopened_reviews`, and each must be approved again
 before a run. Any other change to a step re-sends it whole. `upsert_node`
 replaces the whole node: an omitted `description` is dropped and the supplied
 `options` replace the old ones, so resupply both; an omitted `on_error` keeps
@@ -79,8 +79,11 @@ the existing choice.
 
 Use `get_pipeline_state(since_start=true)` for the net changes since this turn
 began: exact values, components keyed by identity, their order reported
-separately. A whole-graph read too large to return becomes a structural `view`
-without option values or descriptions. Read an exact value with `field_path`;
+separately (`sources_order` and a merge's `branches_order` only when it
+changed). A whole-graph read too large to return becomes a structural `view`
+without option values or descriptions, or is refused
+(`inspection_response_too_large`) when diagnostics fill the response: name a
+component or a `field_path` instead. Read an exact value with `field_path`;
 continue a page from `next_offset_chars`, passing the returned `sha256` as
 `expected_sha256`. A structural view or a partial page is not the whole graph.
 
@@ -120,15 +123,13 @@ Pipelines have one or more named sources, zero or more structural/processing
 nodes, explicit connections, and one or more named outputs. Connection strings
 are the routing contract: a producer's `on_success`, `routes`, or `fork_to`
 value must match a downstream node's `input` or an output's `sink_name`.
-New sources, transforms, aggregations and sinks require an explicit non-empty
+New sources, transforms, aggregations, gates and sinks require an explicit non-empty
 failure choice. Do not rely on an implicit discard default. Choose `discard`
 or an eligible named route according to the requested workflow; named routing
 still must satisfy sink and required-control policy. An incremental update may
 omit the field to preserve that same component's existing choice. Full pipeline
-replacement requires the choices again. Null and empty are not choices. New gates
-omit the field for fail-fast; updates preserve an omitted prior choice and can
-clear it to fail-fast with null. Structural nodes retain their
-own contracts. Public YAML import uses this explicit-choice rule even for
+replacement requires the choices again. Null and empty are not choices.
+Public YAML import uses this explicit-choice rule even for
 internal placeholder plugin names; it grants no resume authority.
 
 For a CSV retention sink, `require_all_rows=true` makes a refused row stop
@@ -139,7 +140,7 @@ Its two optional reason modes are mutually exclusive: `include_error_reason`
 requires a readable durable source/transform failure; `include_disposition_reason`
 also accepts a unique completed Boolean gate route to that sink without
 reclassifying a successful gate decision as an error. Missing, ambiguous or
-redacted disposition evidence and linked sink diversions stop preparation.
+unproven disposition evidence and linked sink diversions stop preparation.
 Inspect current CSV assistance for the full supported contract; a fallback
 route alone does not disprove required-row retention.
 
@@ -164,11 +165,13 @@ component; `row_union` requires an explicit `on_success` connection.
   authority. A boolean `condition` routes on exactly the labels `"true"` and
   `"false"`; each route value is a sink name, a downstream node's `input`
   connection, `fork`, or `discard`.
-  Gate expression-evaluation failures use the optional node-level `on_error`
-  policy: set it to `discard`, a declared sink name, or an eligible enclosing
-  bound-region closer as described above. Omit it to preserve
-  fail-fast behavior. Gate `on_error` is authored on the gate node, never as an
-  `on_error` edge.
+  Every gate requires node-level `on_error`, never an edge. It handles
+  rows where the condition fails to evaluate, returns an unknown route, or
+  returns neither a boolean nor text (null, a number, or a list).
+  Name a declared sink when those rows matter. Inside a valid bound region,
+  you may also name an eligible enclosing closer as described above.
+  Choose `discard` to send those rows to no output.
+  Ask the user if the choice is unclear. Use `discard` for a gate that only copies rows.
   Gate semantics are the user's, never invented: use the user's stated
   thresholds and comparison values VERBATIM in `condition`; never invent a
   category literal the user or a reviewed schema fact did not state; never
@@ -286,6 +289,8 @@ inspection records, not a substitute for exact `set_pipeline_arguments`.
 Named sources use the same routing semantics as the singular source without
 inline custody fields. `inline_blob` sits on `source` beside `options`, never
 inside it, and a source bound by `inline_blob` or `blob_id` authors no `path`.
+For `source.blob_id` and `source.inline_blob`, `null` means absent.
+Two non-null bindings are ambiguous and rejected.
 
 Use `source` only for the canonical single-source custody shape; use `sources`
 for plural named roots. Use stable, descriptive source/node/output ids. Edges
@@ -353,8 +358,8 @@ refuses any field it does not declare; use `flexible`, or project first, when
 an upstream node adds fields. `fixed` and `flexible` both require `fields`;
 only `observed` takes none.
 A downstream input type declaration validates arriving values without converting them:
-value-dependent mismatches use `on_error`; provable contradictions may be refused
-at build. Only `int` widens to `float`. Declare actual types; use `any` for created
+value-dependent mismatches use `on_error`, and at a sink `on_write_failure`, for
+that row only; provable contradictions may be refused at build. Only `int` widens to `float`. Declare actual types; use `any` for created
 fields with varying types. Model structured outputs bind row types: `integer` →
 `int`, `number` → `float`, `boolean` → `bool`, `string`/`enum` → `str`. Node schemas
 must admit these types (`int` over `number` is refused); `<response>_usage` is

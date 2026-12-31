@@ -1,5 +1,7 @@
 landscape:
   url: sqlite:///examples/template_lookups/runs/audit.db
+payload_store:
+  base_path: examples/template_lookups/runs/payloads
 sources:
   primary:
     plugin: csv
@@ -39,7 +41,7 @@ transforms:
   on_error: quarantine
   options:
     provider: openrouter
-    model: anthropic/claude-3-haiku
+    model: anthropic/claude-haiku-4.5
     api_key: ${OPENROUTER_API_KEY}
     template_file: prompts/classify.j2
     lookup_file: prompts/categories.yaml

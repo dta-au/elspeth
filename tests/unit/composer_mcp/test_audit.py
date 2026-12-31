@@ -1,11 +1,12 @@
 """Unit tests for the JSONL events sidecar recorder + integrity verifier.
 
 Pin the invariants reviewers identified:
-- pre-resolution buffering and flush on first concrete session_id
+- sessionless records are durable before the first checkout
 - per-record fsync (durable on return)
 - byte-integrity verifier (recomputed sha256 over stored canonical bytes)
+- result attribution on flat records, including outcomes without a reply
 - tampering with hash alone OR canonical alone is detected
-- _drain_buffer_to holds buffer-lock across the disk write
+- concurrent resolution cannot redirect a write
 - recorder.record() raising propagates (audit primacy: don't fail silently)
 """
 
@@ -14,17 +15,21 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
+from elspeth.composer_mcp import audit
 from elspeth.composer_mcp.audit import (
     JsonlEventRecorder,
     events_sidecar_path,
+    recovery_sidecar_path,
     verify_events_sidecar_integrity,
 )
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.errors import AuditIntegrityError
 
 
 def _make_invocation(seq: int, *, args: dict | None = None) -> ComposerToolInvocation:
@@ -51,37 +56,240 @@ def _make_invocation(seq: int, *, args: dict | None = None) -> ComposerToolInvoc
     )
 
 
-def test_pre_resolution_buffer_flushes_on_first_record(tmp_path: Path) -> None:
-    """Records pushed before session_id resolves should land in the sidecar
-    once the next record is made under a resolved session_id."""
+@pytest.mark.parametrize(
+    ("status", "result", "category", "display"),
+    [
+        pytest.param(ComposerToolStatus.SUCCESS, '{"data":[],"success":true}', None, "completed", id="success"),
+        pytest.param(ComposerToolStatus.FAILED, '{"error":"refused","success":false}', None, "completed", id="refusal"),
+        pytest.param(
+            ComposerToolStatus.ARG_ERROR,
+            '{"error":"Tool error: invalid","isError":true}',
+            ToolArgumentErrorCategory.SCHEMA_SHAPE,
+            "argument_error",
+            id="argument-reply",
+        ),
+        pytest.param(ComposerToolStatus.ARG_ERROR, None, ToolArgumentErrorCategory.CREDENTIAL_MATERIAL, "argument_error", id="no-reply"),
+        pytest.param(ComposerToolStatus.CANCELLED, None, None, "substitution", id="cancelled"),
+        pytest.param(ComposerToolStatus.PLUGIN_CRASH, None, None, "substitution", id="crash"),
+    ],
+)
+def test_flat_sidecar_records_result_variants(
+    tmp_path: Path, status: ComposerToolStatus, result: str | None, category: ToolArgumentErrorCategory | None, display: str
+) -> None:
+    sid = "abc123def456"
+    invocation = replace(
+        _make_invocation(1, args={}),
+        tool_name="list_sources",
+        status=status,
+        result_canonical=result,
+        result_hash=hashlib.sha256(result.encode()).hexdigest() if result is not None else None,
+        error_category=category,
+        version_after=1 if status in (ComposerToolStatus.SUCCESS, ComposerToolStatus.FAILED) else None,
+    )
+    JsonlEventRecorder(tmp_path, lambda: sid).record(invocation)
+    sidecar = events_sidecar_path(tmp_path, sid)
+    row = json.loads(sidecar.read_text(encoding="utf-8"))
+    expected = invocation.to_dict()
+    expected["display_result_variant"] = display
+    if result is not None:
+        expected["result_variant"] = display
+    else:
+        assert "result_variant" not in row
+    assert row == expected
+    verify_events_sidecar_integrity(sidecar)
+
+
+@pytest.mark.parametrize(
+    ("status", "tags"),
+    [
+        pytest.param("success", {}, id="untagged"),
+        pytest.param("success", {"result_variant": "completed"}, id="missing-display"),
+        pytest.param("success", {"display_result_variant": "completed"}, id="missing-result"),
+        pytest.param("success", {"display_result_variant": None, "result_variant": "completed"}, id="null-display"),
+        pytest.param("success", {"display_result_variant": "completed", "result_variant": None}, id="null-result"),
+        pytest.param("success", {"display_result_variant": "completed", "result_variant": 1}, id="non-string"),
+        pytest.param("success", {"display_result_variant": "other", "result_variant": "other"}, id="unknown"),
+        pytest.param("success", {"display_result_variant": "completed", "result_variant": "planner_schema"}, id="planner-only"),
+        pytest.param("success", {"display_result_variant": "substitution", "result_variant": "completed"}, id="wrong-display"),
+        pytest.param("failed", {"display_result_variant": "argument_error", "result_variant": "argument_error"}, id="mislabelled-refusal"),
+        pytest.param("cancelled", {"display_result_variant": "completed", "result_variant": "completed"}, id="cancelled-with-result"),
+        pytest.param("plugin_crash", {"display_result_variant": "completed", "result_variant": "completed"}, id="crash-with-result"),
+        pytest.param("unknown", {"display_result_variant": "completed", "result_variant": "completed"}, id="unknown-status"),
+    ],
+)
+def test_integrity_rejects_invalid_attribution_with_intact_hashes(tmp_path: Path, status: str, tags: dict[str, object]) -> None:
+    sid = "abc123def456"
+    sidecar = events_sidecar_path(tmp_path, sid)
+    JsonlEventRecorder(tmp_path, lambda: sid).record(_make_invocation(1))
+    row = replace(_make_invocation(2), tool_name="get_plugin_schema", version_after=2).to_dict()
+    with sidecar.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({**row, "status": status, **tags}) + "\n")
+    with pytest.raises(ValueError, match=r"events\.jsonl:2\b"):
+        verify_events_sidecar_integrity(sidecar)
+
+
+def test_integrity_rejects_duplicate_result_variant(tmp_path: Path) -> None:
+    sidecar = events_sidecar_path(tmp_path, "abc123def456")
+    line = json.dumps({**_make_invocation(1).to_dict(), "result_variant": "completed", "display_result_variant": "completed"}) + "\n"
+    # A last-key-wins decoder would see only the untouched valid tag.
+    duplicate = line.replace("{", '{"result_variant":"argument_error",', 1)
+    assert json.loads(duplicate) == json.loads(line)
+    sidecar.write_text(duplicate, encoding="utf-8")
+    with pytest.raises(ValueError, match=r"events\.jsonl:1\b"):
+        verify_events_sidecar_integrity(sidecar)
+
+
+@pytest.mark.parametrize("key", ["status", "arguments_canonical", "arguments_hash", "result_canonical", "result_hash"])
+def test_integrity_requires_explicit_binding_fields(tmp_path: Path, key: str) -> None:
+    sid = "abc123def456"
+    recorder = JsonlEventRecorder(tmp_path, lambda: sid)
+    cancelled = replace(
+        _make_invocation(1), status=ComposerToolStatus.CANCELLED, result_canonical=None, result_hash=None, version_after=None
+    )
+    recorder.record(cancelled)
+    sidecar = events_sidecar_path(tmp_path, sid)
+    row = json.loads(sidecar.read_text(encoding="utf-8"))
+    del row[key]
+    sidecar.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"events\.jsonl:1\b"):
+        verify_events_sidecar_integrity(sidecar)
+
+
+@pytest.mark.parametrize("field", ["status", "arguments_hash", "result_hash", "display_result_variant", "result_variant"])
+def test_integrity_diagnostics_omit_rejected_values(tmp_path: Path, field: str) -> None:
+    sid = "abc123def456"
+    JsonlEventRecorder(tmp_path, lambda: sid).record(_make_invocation(1))
+    sidecar = events_sidecar_path(tmp_path, sid)
+    row = json.loads(sidecar.read_text(encoding="utf-8"))
+    row[field] = "sidecar-value-marker"
+    sidecar.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"events\.jsonl:1\b") as error:
+        verify_events_sidecar_integrity(sidecar)
+    assert "sidecar-value-marker" not in str(error.value)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        pytest.param({"result_variant": None}, id="explicit-null"),
+        pytest.param({"result_variant": "substitution"}, id="spurious-tag"),
+        pytest.param({"display_result_variant": "completed"}, id="wrong-display"),
+        pytest.param({"status": "failed", "version_after": 1}, id="refusal-without-result"),
+    ],
+)
+def test_integrity_rejects_invalid_attribution_without_result(tmp_path: Path, changes: dict[str, object]) -> None:
+    sid = "abc123def456"
+    sidecar = events_sidecar_path(tmp_path, sid)
+    crash = replace(
+        _make_invocation(1), status=ComposerToolStatus.PLUGIN_CRASH, result_canonical=None, result_hash=None, version_after=None
+    )
+    JsonlEventRecorder(tmp_path, lambda: sid).record(crash)
+    verify_events_sidecar_integrity(sidecar)
+    row = json.loads(sidecar.read_text(encoding="utf-8"))
+    row.update(changes)
+    sidecar.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"events\.jsonl:1\b"):
+        verify_events_sidecar_integrity(sidecar)
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        pytest.param(replace(_make_invocation(2), result_hash=None), id="missing-hash"),
+        pytest.param(replace(_make_invocation(2), result_canonical=None), id="missing-result"),
+        pytest.param(replace(_make_invocation(2), arguments_hash="0" * 64), id="wrong-arguments-hash"),
+        pytest.param(replace(_make_invocation(2), result_hash="0" * 64), id="wrong-result-hash"),
+        pytest.param(replace(_make_invocation(2), status=ComposerToolStatus.PLUGIN_CRASH, version_after=None), id="crash-with-result"),
+    ],
+)
+def test_invalid_result_rejected_before_append(tmp_path: Path, invalid: ComposerToolInvocation) -> None:
+    recorder = JsonlEventRecorder(tmp_path, lambda: None)
+    recorder.record(_make_invocation(1))
+    with pytest.raises((AuditIntegrityError, ValueError)):
+        recorder.record(invalid)
+    recorder.record(_make_invocation(3))
+    recorder.resolve_session("abc123def456")
+    sidecar = tmp_path / "sessionless.events.jsonl"
+    rows = [json.loads(line) for line in sidecar.read_text(encoding="utf-8").splitlines()]
+    assert [row["tool_call_id"] for row in rows] == ["tc-1", "tc-3"]
+    assert [row["result_variant"] for row in rows] == ["completed", "completed"]
+    verify_events_sidecar_integrity(sidecar)
+
+
+def test_unbound_calls_stay_in_their_own_file(tmp_path: Path) -> None:
     sid_holder: list[str | None] = [None]
     rec = JsonlEventRecorder(tmp_path, lambda: sid_holder[0])
     rec.record(_make_invocation(1))
     rec.record(_make_invocation(2))
-    # Sidecar should not exist yet.
-    assert not list(tmp_path.glob("*.events.jsonl"))
+    unbound = tmp_path / "sessionless.events.jsonl"
+    before = unbound.read_bytes()
+    assert [json.loads(line)["tool_call_id"] for line in before.splitlines()] == ["tc-1", "tc-2"]
     sid_holder[0] = "abc123def456"
     rec.record(_make_invocation(3))
     sidecar = events_sidecar_path(tmp_path, "abc123def456")
-    assert sidecar.exists()
-    lines = sidecar.read_text().splitlines()
-    assert len(lines) == 3
-    # Order preserved: seq 1, 2, 3.
-    parsed = [json.loads(line) for line in lines]
-    assert [p["tool_call_id"] for p in parsed] == ["tc-1", "tc-2", "tc-3"]
+    assert json.loads(sidecar.read_bytes())["tool_call_id"] == "tc-3"
+    assert unbound.read_bytes() == before
 
 
-def test_resolve_session_drains_buffer_without_new_record(tmp_path: Path) -> None:
-    """When the LLM stops after new_session, resolve_session() must flush
-    the pre-resolution buffer."""
+def test_resolution_without_a_call_never_moves_a_record(tmp_path: Path) -> None:
     sid_holder: list[str | None] = [None]
     rec = JsonlEventRecorder(tmp_path, lambda: sid_holder[0])
     rec.record(_make_invocation(1))
     sid_holder[0] = "abc123def456"
     rec.resolve_session("abc123def456")
     sidecar = events_sidecar_path(tmp_path, "abc123def456")
+    assert not sidecar.exists()
+    assert json.loads((tmp_path / "sessionless.events.jsonl").read_bytes())["tool_call_id"] == "tc-1"
+
+
+def test_resolution_just_before_the_lock_leaves_no_stranded_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Schedule a complete resolution between entering record() and acquiring its lock."""
+    session_id: str | None = None
+    recorder = JsonlEventRecorder(tmp_path, lambda: session_id)
+    lock = recorder._lock
+
+    class ResolveFirst:
+        def __enter__(self) -> None:
+            nonlocal session_id
+            if session_id is None:
+                session_id = "abc123def456"
+                recorder.resolve_session(session_id)
+            lock.acquire()
+
+        def __exit__(self, *args: object) -> None:
+            lock.release()
+
+    monkeypatch.setattr(recorder, "_lock", ResolveFirst())
+    recorder.record(_make_invocation(7))
+    sidecar = events_sidecar_path(tmp_path, "abc123def456")
     assert sidecar.exists()
-    assert len(sidecar.read_text().splitlines()) == 1
+    assert [json.loads(line)["version_before"] for line in sidecar.read_text().splitlines()] == [7]
+
+
+def test_session_switch_during_serialization_preserves_destination(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Publish the next session while the first resolved call is being serialized."""
+    session_id: str | None = None
+    recorder = JsonlEventRecorder(tmp_path, lambda: session_id)
+    recorder.record(_make_invocation(1))
+    first = "abc123def456"
+    second = "def456abc123"
+    session_id = first
+    serialize = audit._sidecar_line
+
+    def switch_session(invocation: ComposerToolInvocation) -> str:
+        nonlocal session_id
+        session_id = second
+        return serialize(invocation)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit, "_sidecar_line", switch_session)
+        recorder.record(_make_invocation(2))
+    recorder.resolve_session(second)
+    recorder.record(_make_invocation(3))
+    for sid, expected in (("sessionless", ["tc-1"]), (first, ["tc-2"]), (second, ["tc-3"])):
+        sidecar = events_sidecar_path(tmp_path, sid)
+        assert [json.loads(line)["tool_call_id"] for line in sidecar.read_text(encoding="utf-8").splitlines()] == expected
+        verify_events_sidecar_integrity(sidecar)
 
 
 def test_resolve_session_idempotent(tmp_path: Path) -> None:
@@ -208,17 +416,9 @@ def test_concurrent_records_preserve_order_under_resolved_session(tmp_path: Path
     verify_events_sidecar_integrity(sidecar)
 
 
-def test_drain_buffer_holds_lock_across_disk_write(tmp_path: Path) -> None:
-    """Pre-resolution records, when drained concurrent with a fresh record,
-    must land before the post-resolution record in file order.
-
-    Tests the QA-review fix where _drain_buffer_to holds the buffer-lock
-    across _append. Without that fix, a concurrent record could land
-    BEFORE the drained batch.
-    """
+def test_concurrent_resolution_keeps_records_separate_and_ordered(tmp_path: Path) -> None:
     sid_holder: list[str | None] = [None]
     rec = JsonlEventRecorder(tmp_path, lambda: sid_holder[0])
-    # Buffer 10 records pre-resolution.
     for i in range(10):
         rec.record(_make_invocation(i))
     # Now resolve and concurrently emit a post-resolution record.
@@ -229,26 +429,21 @@ def test_drain_buffer_holds_lock_across_disk_write(tmp_path: Path) -> None:
         barrier.wait()
         rec.record(_make_invocation(99))
 
-    def drain_resolve() -> None:
+    def resolve() -> None:
         barrier.wait()
         rec.resolve_session("abc123def456")
 
     t1 = threading.Thread(target=post_record)
-    t2 = threading.Thread(target=drain_resolve)
+    t2 = threading.Thread(target=resolve)
     t1.start()
     t2.start()
     t1.join()
     t2.join()
 
     sidecar = events_sidecar_path(tmp_path, "abc123def456")
-    lines = sidecar.read_text().splitlines()
-    seqs = [json.loads(line)["version_before"] for line in lines]
-    # Pre-resolution batch (0..9) must appear contiguously and the
-    # post-resolution record (seq=99) must come AFTER all of them.
-    pre_indices = [i for i, s in enumerate(seqs) if s < 90]
-    post_indices = [i for i, s in enumerate(seqs) if s == 99]
-    assert pre_indices == list(range(10))
-    assert post_indices == [10]
+    assert json.loads(sidecar.read_bytes())["version_before"] == 99
+    lines = (tmp_path / "sessionless.events.jsonl").read_bytes().splitlines()
+    assert [json.loads(line)["version_before"] for line in lines] == list(range(10))
 
 
 def test_recorder_failure_propagates(tmp_path: Path) -> None:
@@ -264,3 +459,82 @@ def test_recorder_failure_propagates(tmp_path: Path) -> None:
     rec = JsonlEventRecorder(bad_parent / "subdir", lambda: sid)
     with pytest.raises((NotADirectoryError, FileExistsError, OSError)):
         rec.record(_make_invocation(1))
+
+
+def test_failed_sessionless_append_cannot_silently_resolve_or_redirect(tmp_path: Path) -> None:
+    sid = "sessionless"
+    recorder = JsonlEventRecorder(tmp_path, lambda: None)
+    path = events_sidecar_path(tmp_path, sid)
+    path.mkdir()
+    recovery = recovery_sidecar_path(tmp_path, sid)
+    recovery.mkdir()
+    with pytest.raises(OSError) as refused:
+        recorder.record(_make_invocation(1))
+    assert refused.value.filename == str(path)
+    path.rmdir()
+    recovery.rmdir()
+    with pytest.raises(AuditIntegrityError, match="append failed"):
+        recorder.resolve_session(sid)
+    with pytest.raises(AuditIntegrityError, match="append failed"):
+        recorder.resolve_session("def456abc123")
+    with pytest.raises(AuditIntegrityError, match="append failed"):
+        recorder.record(_make_invocation(2))
+    assert not list(tmp_path.glob("*.events*.jsonl"))
+
+
+def test_one_refused_sidecar_keeps_its_records_and_leaves_the_other_sessions(tmp_path: Path) -> None:
+    sid, other = "abc123def456", "def456abc123"
+    recorder = JsonlEventRecorder(tmp_path, lambda: sid)
+    path = events_sidecar_path(tmp_path, sid)
+    path.mkdir()
+    recorder.record(_make_invocation(1))
+    recorder.resolve_session(sid)
+    assert recorder.events_unwritable(sid) and not recorder.events_unwritable(other)
+    # The first file stays out of use, so one session's later records are together.
+    path.rmdir()
+    recorder.record_for_session(_make_invocation(2), sid)
+    recorder.record_for_session(_make_invocation(3), other)
+    recovery = recovery_sidecar_path(tmp_path, sid)
+    verify_events_sidecar_integrity(recovery)
+    assert [json.loads(line)["tool_call_id"] for line in recovery.read_text(encoding="utf-8").splitlines()] == ["tc-1", "tc-2"]
+    assert [json.loads(line)["tool_call_id"] for line in events_sidecar_path(tmp_path, other).read_text(encoding="utf-8").splitlines()] == [
+        "tc-3"
+    ]
+    assert not path.exists()
+
+
+@pytest.mark.parametrize("session_id", [None, "abc123def456"])
+def test_uncertain_fsync_stops_recorder_without_replaying(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, session_id: str | None) -> None:
+    sid = session_id or "sessionless"
+    recorder = JsonlEventRecorder(tmp_path, lambda: session_id)
+    invocation = _make_invocation(1)
+
+    def fail_after_flush(fd: int) -> None:
+        raise OSError("simulated durability failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(audit.os, "fsync", fail_after_flush)
+        with pytest.raises(OSError, match="simulated durability failure"):
+            recorder.record(invocation)
+
+    sidecar = events_sidecar_path(tmp_path, sid)
+    original = sidecar.read_bytes()
+    assert json.loads(original)["tool_call_id"] == "tc-1"
+    assert not recovery_sidecar_path(tmp_path, sid).exists()
+    with pytest.raises(AuditIntegrityError, match="append failed"):
+        recorder.resolve_session(sid)
+    with pytest.raises(AuditIntegrityError, match="append failed"):
+        recorder.record(_make_invocation(2))
+    with pytest.raises(AuditIntegrityError, match="append failed"):
+        recorder.record_for_session(_make_invocation(3), sid)
+    assert sidecar.read_bytes() == original
+
+
+def test_bound_completion_does_not_move_unsaved_calls(tmp_path: Path) -> None:
+    recorder = JsonlEventRecorder(tmp_path, lambda: None)
+    recorder.record(_make_invocation(1))
+    recorder.record_for_session(_make_invocation(2), "abc123def456")
+    recorder.resolve_session("def456abc123")
+    assert json.loads(events_sidecar_path(tmp_path, "abc123def456").read_bytes())["tool_call_id"] == "tc-2"
+    assert json.loads((tmp_path / "sessionless.events.jsonl").read_bytes())["tool_call_id"] == "tc-1"
+    assert not events_sidecar_path(tmp_path, "def456abc123").exists()

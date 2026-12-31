@@ -9,7 +9,6 @@ tests (name, schema, determinism) are now included in BatchTransformContractTest
 from __future__ import annotations
 
 from typing import Any
-from unittest.mock import MagicMock
 
 import pytest
 
@@ -17,8 +16,8 @@ from elspeth.plugins.infrastructure.batching.mixin import BatchTransformMixin
 from elspeth.plugins.transforms.azure.prompt_shield import AzurePromptShield
 
 from ._azure_batch_helpers import (
-    patch_httpx_client_with_default,
-    set_httpx_response,
+    AzureBatchResponse,
+    mock_azure_http,
     submit_and_collect_single_result,
 )
 from .test_batch_transform_protocol import BatchTransformContractTestBase, CollectingOutputPort
@@ -51,10 +50,8 @@ class TestAzurePromptShieldBatchContract(BatchTransformContractTestBase):
     """
 
     @pytest.fixture(autouse=True)
-    def mock_httpx_for_batch(self):
-        """Mock httpx.Client for all batch contract tests."""
-        with patch_httpx_client_with_default(_make_clean_response) as mock_client_class:
-            yield mock_client_class
+    def mock_httpx_for_batch(self, monkeypatch: pytest.MonkeyPatch) -> AzureBatchResponse:
+        return mock_azure_http(monkeypatch, _make_clean_response())
 
     @pytest.fixture
     def batch_transform(self) -> BatchTransformMixin:
@@ -80,11 +77,10 @@ class TestAzurePromptShieldBatchContract(BatchTransformContractTestBase):
         valid_input: dict[str, Any],
         mock_ctx_factory: Any,
         output_port: CollectingOutputPort,
-        mock_httpx_for_batch: MagicMock,
+        mock_httpx_for_batch: AzureBatchResponse,
     ) -> None:
         """Contract: user-prompt attacks produce structured on_error routing data."""
-        set_httpx_response(
-            mock_httpx_for_batch,
+        mock_httpx_for_batch.set_response(
             _make_prompt_shield_response(user_attack=True),
         )
 
@@ -111,11 +107,10 @@ class TestAzurePromptShieldBatchContract(BatchTransformContractTestBase):
         valid_input: dict[str, Any],
         mock_ctx_factory: Any,
         output_port: CollectingOutputPort,
-        mock_httpx_for_batch: MagicMock,
+        mock_httpx_for_batch: AzureBatchResponse,
     ) -> None:
         """Contract: document attacks also fail closed through the batch output path."""
-        set_httpx_response(
-            mock_httpx_for_batch,
+        mock_httpx_for_batch.set_response(
             _make_prompt_shield_response(document_attack=True),
         )
 
@@ -142,11 +137,10 @@ class TestAzurePromptShieldBatchContract(BatchTransformContractTestBase):
         valid_input: dict[str, Any],
         mock_ctx_factory: Any,
         output_port: CollectingOutputPort,
-        mock_httpx_for_batch: MagicMock,
+        mock_httpx_for_batch: AzureBatchResponse,
     ) -> None:
         """Contract: mixed attack signals are preserved in the error payload."""
-        set_httpx_response(
-            mock_httpx_for_batch,
+        mock_httpx_for_batch.set_response(
             _make_prompt_shield_response(user_attack=True, document_attack=True),
         )
 
@@ -173,11 +167,10 @@ class TestAzurePromptShieldBatchContract(BatchTransformContractTestBase):
         valid_input: dict[str, Any],
         mock_ctx_factory: Any,
         output_port: CollectingOutputPort,
-        mock_httpx_for_batch: MagicMock,
+        mock_httpx_for_batch: AzureBatchResponse,
     ) -> None:
         """Contract: Prompt Shield HTTP failures route to on_error, not success."""
-        set_httpx_response(
-            mock_httpx_for_batch,
+        mock_httpx_for_batch.set_response(
             {"error": {"message": "azure rejected request"}},
             status_code=400,
         )
@@ -202,11 +195,10 @@ class TestAzurePromptShieldBatchContract(BatchTransformContractTestBase):
         valid_input: dict[str, Any],
         mock_ctx_factory: Any,
         output_port: CollectingOutputPort,
-        mock_httpx_for_batch: MagicMock,
+        mock_httpx_for_batch: AzureBatchResponse,
     ) -> None:
         """Contract: document result count must match the submitted document count."""
-        set_httpx_response(
-            mock_httpx_for_batch,
+        mock_httpx_for_batch.set_response(
             {
                 "userPromptAnalysis": {"attackDetected": False},
                 "documentsAnalysis": [

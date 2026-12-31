@@ -11,10 +11,12 @@ import pytest
 from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.plugins.transforms.aws.textract_result import (
     MalformedTextractResponse,
+    TextractWarning,
     _mapping,
     _sequence,
     normalize_analyze_document_result,
     normalize_textract_result,
+    parse_textract_page,
 )
 
 
@@ -149,6 +151,8 @@ def _normalize(*pages: dict[str, Any], max_blocks: int = 200_000, max_result_byt
 
 
 def test_normalize_text_pages_metadata_and_native_result() -> None:
+    page = parse_textract_page(_first_page(), index=0, max_blocks=200_000)
+    assert page.warnings == (TextractWarning("PAGE_CHARACTERS_EXCEEDED", (1,)),)
     result = _normalize()
 
     assert result.text == "Invoice\nTotal $42\n\f\nThank you"

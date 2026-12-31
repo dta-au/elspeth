@@ -17,6 +17,8 @@ from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import NodeType, RoutingMode
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.config import SourceSettings
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
@@ -469,6 +471,8 @@ def test_run_sources_and_source_scoped_rows_are_schema_enforced() -> None:
                 started_at=now,
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="test",
                 status="running",
                 openrouter_catalog_sha256="0" * 64,
@@ -620,6 +624,8 @@ def test_run_sources_foreign_key_rejects_node_from_different_run() -> None:
                     started_at=now,
                     config_hash=fake_sha256("cfg"),
                     settings_json="{}",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="test",
                     status="running",
                     openrouter_catalog_sha256="0" * 64,
@@ -703,7 +709,7 @@ def test_run_lifecycle_records_per_source_contract_and_resolution() -> None:
         schema_contract=contract,
         field_resolution_mapping={"Order ID": "id"},
         normalization_version="v1",
-        lifecycle_state="loaded",
+        lifecycle_state="exhausted",
         coordination_token=leader_coordination_token(factory, run.run_id),
     )
     factory.run_lifecycle.record_run_source(
@@ -714,7 +720,7 @@ def test_run_lifecycle_records_per_source_contract_and_resolution() -> None:
         source_schema_json='{"title":"Refunds"}',
         field_resolution_mapping={"Refund ID": "id"},
         normalization_version="v1",
-        lifecycle_state="loaded",
+        lifecycle_state="exhausted",
         coordination_token=leader_coordination_token(factory, run.run_id),
     )
 
@@ -1991,82 +1997,36 @@ def test_scheduler_claim_ready_two_workers_claim_distinct_items() -> None:
 
 
 def test_scheduler_claim_ready_tiebreaks_by_work_item_id_on_same_tick() -> None:
-    """Regression: cross-source same-tick collisions must order by ``work_item_id``.
-
-    When two rows share ``(ingest_sequence, step_index, created_at)``
-    (cross-source ingests in the same monotonic tick), the ORDER BY appended
-    ``work_item_id`` as the final tiebreaker (elspeth-6cb89db535). Without it,
-    SQLite ordering is implementation-defined for the tied prefix, and a
-    downstream observer that hashes the order of emitted RowResults would see
-    a non-deterministic sequence across re-runs.
-
-    The test forces the tie by writing two ``token_work_items`` rows directly
-    with identical ordering columns and asserts ``claim_ready`` returns the
-    lex-min ``work_item_id`` first.
-    """
+    """Sibling tokens share one ingest sequence. The lower work item ID wins a tie even when inserted last."""
     from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
-    from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository, TokenWorkStatus
+    from elspeth.core.landscape.scheduler.work_items import work_item_id
+    from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 
     engine = _make_tier1_engine()
     metadata.create_all(engine)
     repo = TokenSchedulerRepository(engine)
-    now = landscape_database_now(engine)
     payload = repo.serialize_row_payload(PipelineRow({"id": 1}, SchemaContract(mode="OBSERVED", fields=(), locked=True)))
-    _insert_scheduler_owner_records(
-        engine,
-        token_specs=(("token-1", "row-1", 0), ("token-2", "row-2", 1)),
-        node_ids=("normalize",),
-    )
-    # Force identical ordering columns on the work items themselves. Rows from
-    # different sources can produce work items sharing
-    # ``(ingest_sequence, step_index, created_at)`` after upstream
-    # coalescing/forking even though the underlying ``rows`` records carry
-    # distinct ``ingest_sequence`` values (one per source). ``work_item_id`` is
-    # the only discriminator left.
+    _insert_scheduler_owner_records(engine, token_specs=(("token-1", "row-1", 0), ("token-2", "row-1", 0)))
+    producer = _scheduler_member(engine, "producer")
+    siblings = sorted((work_item_id("run-1", token, "normalize", 1), token) for token in ("token-1", "token-2"))
+    for _, token in reversed(siblings):
+        repo.enqueue_ready(
+            member_token=producer,
+            token_id=token,
+            row_id="row-1",
+            node_id="normalize",
+            step_index=1,
+            ingest_sequence=0,
+            row_payload_json=payload,
+        )
+    now = landscape_database_now(engine)
     with engine.begin() as conn:
-        conn.execute(
-            token_work_items_table.insert().values(
-                work_item_id="wi-zzz",
-                run_id="run-1",
-                token_id="token-2",
-                row_id="row-2",
-                node_id="normalize",
-                step_index=1,
-                ingest_sequence=0,
-                row_payload_json=payload,
-                status=TokenWorkStatus.READY.value,
-                attempt=0,
-                available_at=now,
-                created_at=now,
-                updated_at=now,
-                lineage_path_json="[]",
-            )
-        )
-        conn.execute(
-            token_work_items_table.insert().values(
-                work_item_id="wi-aaa",
-                run_id="run-1",
-                token_id="token-1",
-                row_id="row-1",
-                node_id="normalize",
-                step_index=1,
-                ingest_sequence=0,
-                row_payload_json=payload,
-                status=TokenWorkStatus.READY.value,
-                attempt=0,
-                available_at=now,
-                created_at=now,
-                updated_at=now,
-                lineage_path_json="[]",
-            )
-        )
+        assert conn.execute(token_work_items_table.update().values(created_at=now, available_at=now)).rowcount == 2
 
     first = repo.claim_ready(member_token=_scheduler_member(engine, "worker-a"), lease_owner="worker-a", lease_seconds=30)
     second = repo.claim_ready(member_token=_scheduler_member(engine, "worker-b"), lease_owner="worker-b", lease_seconds=30)
     assert first is not None and second is not None
-    # Lex-min wins the tie.
-    assert first.work_item_id == "wi-aaa"
-    assert second.work_item_id == "wi-zzz"
+    assert [(first.work_item_id, first.token_id), (second.work_item_id, second.token_id)] == siblings
 
 
 def _apply_scheduler_transition(
@@ -2133,8 +2093,10 @@ def _insert_scheduler_owner_records(
                     started_at=now,
                     config_hash=fake_sha256("config"),
                     settings_json="{}",
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version="v1",
                     status="running",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
                     openrouter_catalog_sha256="0" * 64,
                     openrouter_catalog_source="bundled",
                 )
@@ -2409,17 +2371,42 @@ def test_scheduler_repository_rejects_duplicate_enqueue_with_incompatible_cursor
 
 @pytest.mark.parametrize("transition", ["blocked", "terminal", "failed"])
 def test_scheduler_transitions_raise_for_missing_work_item(transition: _SchedulerTransition) -> None:
+    from sqlite3 import Cursor
+
+    from elspeth.contracts.errors import SchedulerLeaseLostError
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
+    from elspeth.core.landscape.schema import scheduler_events_table
 
     engine = _make_tier1_engine()
     repo = TokenSchedulerRepository(engine)
     landscape_database_now(engine)
     _enqueue_scheduler_test_item(repo, engine=engine)
 
-    with pytest.raises(AuditIntegrityError, match=f"transition to .*work_item_id='missing-{transition}'"):
-        _apply_scheduler_transition(
-            repo, transition, member_token=_scheduler_member(engine, "worker-a"), work_item_id=f"missing-{transition}"
-        )
+    member = _scheduler_member(engine, "worker-a")
+    missing = f"missing-{transition}"
+    with engine.connect() as conn:
+        item_before = conn.execute(select(token_work_items_table)).one()
+        events_before = conn.execute(select(scheduler_events_table)).all()
+
+    # A claimed item can disappear during legitimate lease recovery. Check
+    # the requested transition reached the write before testing that distinction.
+    updates: list[tuple[str, int]] = []
+
+    @event.listens_for(engine, "after_cursor_execute", named=True)
+    def observe_transition(cursor: Cursor, context: DefaultExecutionContext, **kwargs: object) -> None:
+        if _is_token_work_items_update(context):
+            updates.append((context.compiled_parameters[0]["status"], cursor.rowcount))
+
+    with pytest.raises(AuditIntegrityError, match=r"^Missing claimed scheduler item without a recovery event$") as refused:
+        _apply_scheduler_transition(repo, transition, member_token=member, work_item_id=missing)
+
+    assert updates == [(transition, 0)]
+    lost = refused.value.__cause__
+    assert isinstance(lost, SchedulerLeaseLostError)
+    assert (lost.run_id, lost.work_item_id, lost.lease_owner) == ("run-1", missing, "worker-a")
+    with engine.connect() as conn:
+        assert conn.execute(select(token_work_items_table)).one() == item_before
+        assert conn.execute(select(scheduler_events_table)).all() == events_before
 
 
 @pytest.mark.parametrize("transition", ["blocked", "terminal", "failed"])

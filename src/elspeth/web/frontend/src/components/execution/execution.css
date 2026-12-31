@@ -143,6 +143,11 @@
   font-weight: 600;
 }
 
+/* Match the inline icon alignment in chat.css. */
+.runs-history-item-corruption svg {
+  vertical-align: -0.125em;
+}
+
 /* Why the system stopped a cancelled run (the typed settlement message), shown
    in the normal view beside the StatusBadge. It takes the type and spacing of
    .runs-history-item-corruption, its neighbour in the same actions row, so the

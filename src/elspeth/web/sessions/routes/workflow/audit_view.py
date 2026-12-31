@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict
 from sqlalchemy import bindparam, select
 
+from elspeth.contracts.database_url import database_url_location
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import auth_events_table, run_attributions_table, runs_table
@@ -115,7 +116,7 @@ def _utc(value: datetime) -> datetime:
 def _read_landscape_half(settings: WebSettings, identity_ids: tuple[str, ...]) -> _LandscapeHalf:
     landscape_url = settings.get_landscape_url()
     if _sqlite_database_file_missing(landscape_url):
-        raise AuditIntegrityError(f"Landscape audit database is missing at {landscape_url}")
+        raise AuditIntegrityError(f"Landscape audit database is missing at {database_url_location(landscape_url)}")
     parameters = {"identity_ids": list(identity_ids)}
     with (
         LandscapeDB.from_url(landscape_url, passphrase=settings.landscape_passphrase, create_tables=False, read_only=True) as db,

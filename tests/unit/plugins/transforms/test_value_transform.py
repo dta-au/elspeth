@@ -939,12 +939,12 @@ class TestComposerHintsMatchSandboxReality:
 
         assistance = ValueTransform.get_agent_assistance()
         assert assistance is not None
-        achievable_hints = [hint for hint in assistance.composer_hints if hint.startswith("Achievable here:")]
+        achievable_hints = [hint.text for hint in assistance.composer_hints if hint.text.startswith("Achievable here:")]
         assert len(achievable_hints) == 1, "composer_hints must carry exactly one achievable-capabilities hint"
         hint = achievable_hints[0]
         assert "uppercase" not in hint, "uppercase has no sandbox-accepted spelling (elspeth-18bcf7dd09)"
         assert "regex" not in hint, "regex extraction has no sandbox-accepted spelling (elspeth-18bcf7dd09)"
-        not_achievable_hints = [hint for hint in assistance.composer_hints if hint.startswith("NOT achievable here:")]
+        not_achievable_hints = [hint.text for hint in assistance.composer_hints if hint.text.startswith("NOT achievable here:")]
         assert len(not_achievable_hints) == 1, "composer_hints must state what the sandbox rejects"
 
 

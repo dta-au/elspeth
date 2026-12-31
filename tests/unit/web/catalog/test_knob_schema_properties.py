@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from enum import StrEnum
+from enum import IntEnum, StrEnum
 from typing import Any, Literal
 
 from hypothesis import given, settings
@@ -112,6 +112,26 @@ def test_enum_default_lowers_to_its_plain_json_value() -> None:
     assert field["enum"] == ["standard", "structured"]
     assert type(field["default"]) is str
     assert field["default"] == "standard"
+
+
+def test_numeric_enum_and_literal_defaults_match_string_choices() -> None:
+    class Mode(IntEnum):
+        FIRST = 1
+        SECOND = 2
+
+    class NumericChoiceModel(BaseModel):
+        mode: Mode = Mode.FIRST
+        selected: Literal[1, 2] = 2
+        optional: Literal[1, 2] | None = None
+
+    schema = lower_model_to_knob_schema(NumericChoiceModel, plugin_kind="property", plugin_name="numeric-choice")
+    mode, selected, optional = schema["fields"]
+    for field in (mode, selected, optional):
+        assert field["kind"] == "enum"
+        assert field["enum"] == ["1", "2"]
+    assert mode["default"] == "1"
+    assert selected["default"] == "2"
+    assert optional["default"] is None
 
 
 def test_rich_shapes_lower_to_fallback_knobs_without_raising() -> None:

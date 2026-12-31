@@ -24,8 +24,8 @@ from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from sqlalchemy import Engine, event
-from sqlalchemy.engine import make_url
 
+from elspeth.contracts.database_url import parse_database_url
 from elspeth.web.async_workers import LEASE_UPKEEP_MAX_WORKERS, on_lease_upkeep_worker
 from elspeth.web.sessions.engine import create_session_engine
 
@@ -76,7 +76,7 @@ def has_separate_lease_upkeep_pool(url: str) -> bool:
     engine would open a different, empty database. Upkeep shares the main
     engine there (test configurations only).
     """
-    parsed = make_url(url)
+    parsed = parse_database_url(url)
     return not (parsed.get_backend_name() == "sqlite" and parsed.database in (None, "", ":memory:"))
 
 

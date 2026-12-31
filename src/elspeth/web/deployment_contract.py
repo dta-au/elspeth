@@ -9,11 +9,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
-from urllib.parse import parse_qsl, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
-from sqlalchemy.engine.url import URL, make_url
-from sqlalchemy.exc import ArgumentError
+from sqlalchemy.engine.url import URL
 
+from elspeth.contracts.database_dialect import DATABASE_DRIVERS
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.web import aws_rds_trust
 from elspeth.web.config import (
     DeploymentTarget,
@@ -27,7 +28,6 @@ from elspeth.web.schema_probe import DatabaseTargetConflictError, require_distin
 ResolvedDeploymentStateMode = Literal["sqlite-single", "external-postgresql"]
 DEPLOYMENT_TARGET_AWS_ECS = "aws-ecs"
 EXTERNAL_POSTGRESQL_TARGETS: frozenset[DeploymentTarget] = frozenset({"aws-ecs", "azure-container-apps", "kubernetes"})
-_SUPPORTED_EXTERNAL_POSTGRES_DRIVERS = frozenset({"postgresql", "postgresql+psycopg2", "postgresql+psycopg"})
 _EXTERNAL_STATE_TARGETS: frozenset[DeploymentTarget] = frozenset(
     {"default", "docker-compose", "linux-systemd", "aws-ecs", "azure-container-apps", "kubernetes"}
 )
@@ -50,25 +50,11 @@ class DeploymentConfigurationError(ValueError):
 
 def _database_dialect(field_name: Literal["session_db_url", "landscape_url"], url: str) -> Literal["sqlite", "postgresql"]:
     try:
-        drivername = make_url(url).drivername
-    except (ArgumentError, ValueError):
-        raise DeploymentConfigurationError(f"{field_name} could not be parsed as a SQLAlchemy URL") from None
+        drivername = parse_database_url(url).drivername
+    except InvalidDatabaseURL as error:
+        raise DeploymentConfigurationError(f"{field_name} could not be parsed as a SQLAlchemy URL ({error.reason.value})") from None
 
-    driver_parts = drivername.split("+")
-    valid_shape = len(driver_parts) == 1 or (len(driver_parts) == 2 and bool(driver_parts[1]))
-    if not valid_shape:
-        raise DeploymentConfigurationError(
-            "session_db_url and landscape_url SQLAlchemy driver names must use a base dialect alone or exactly one non-empty +driver suffix"
-        )
-
-    base_dialect = driver_parts[0]
-    if base_dialect == "sqlite":
-        return "sqlite"
-    if base_dialect == "postgresql":
-        return "postgresql"
-    raise DeploymentConfigurationError(
-        "session_db_url and landscape_url must use the exact base SQLAlchemy dialect 'sqlite' or 'postgresql'"
-    )
+    return DATABASE_DRIVERS[drivername]
 
 
 def resolve_deployment_state_mode(settings: WebSettings) -> ResolvedDeploymentStateMode:
@@ -129,6 +115,10 @@ def _has_approved_aws_ecs_tls_query(parsed: URL) -> bool:
     )
 
 
+class _ACAURLSpellingError(ValueError):
+    """A fixed diagnostic for an unsupported ACA database URL spelling."""
+
+
 def _check_external_postgres_url(
     name: str,
     env_var: str,
@@ -139,11 +129,15 @@ def _check_external_postgres_url(
     if url is None:
         return ContractCheck(name, False, f"{env_var} must be explicitly set for external PostgreSQL state")
     try:
-        parsed = make_url(url)
+        parsed = parse_database_url(url)
         aca_tls_approved = deployment_target != "azure-container-apps" or _has_approved_aca_tls_query(url, parsed)
-    except (ArgumentError, TypeError, ValueError):
+    except InvalidDatabaseURL as error:
+        return ContractCheck(name, False, f"{env_var} must be a supported synchronous PostgreSQL SQLAlchemy URL ({error.reason.value})")
+    except _ACAURLSpellingError as error:
+        return ContractCheck(name, False, f"{env_var} {error}")
+    except (TypeError, ValueError):
         return ContractCheck(name, False, f"{env_var} must be a supported synchronous PostgreSQL SQLAlchemy URL")
-    if parsed.drivername not in _SUPPORTED_EXTERNAL_POSTGRES_DRIVERS or not parsed.host or not parsed.database:
+    if DATABASE_DRIVERS[parsed.drivername] != "postgresql" or not parsed.host or not parsed.database:
         return ContractCheck(
             name,
             False,
@@ -160,43 +154,37 @@ def _check_external_postgres_url(
             name,
             False,
             f"{env_var} must use one sslmode=verify-full and one sslrootcert=system or absolute CA path; "
-            "requiressl and competing GSS encryption options are not supported",
+            "dsn, conninfo, requiressl and competing GSS encryption options are not supported",
         )
     return ContractCheck(name, True, f"{env_var} is configured for supported synchronous PostgreSQL access")
 
 
 def _has_approved_aca_tls_query(raw_url: str, parsed: URL) -> bool:
-    # SQLAlchemy discards blank query values. Preserve raw decoded occurrences
-    # for policy checks, while leaving connection interpretation to SQLAlchemy.
+    # Check spelling only. Refuse characters stripped by urlsplit and require
+    # both decoded userinfo fields to match the connection parser.
+    if any(character in raw_url for character in "\t\n\r"):
+        raise _ACAURLSpellingError("must not contain literal tabs or line breaks")
     parts = urlsplit(raw_url, allow_fragments=False)
-    pairs = parse_qsl(parts.query, keep_blank_values=True)
-    # An unescaped '?' in SQLAlchemy userinfo can move the standard parser's
-    # query boundary and conceal its first real parameter. Refuse disagreement.
+    userinfo = parts.netloc.rpartition("@")[0]
+    if any(character in userinfo for character in "@?#/"):
+        raise _ACAURLSpellingError("must percent-encode delimiters in userinfo")
     username = None if parts.username is None else unquote(parts.username)
     password = None if parts.password is None else unquote(parts.password)
     if username != parsed.username or password != parsed.password:
+        raise _ACAURLSpellingError("decoded userinfo disagrees with the SQLAlchemy URL")
+
+    # SQLAlchemy drops blank values before passing parameters to the driver.
+    query = parse_qs(parts.query, keep_blank_values=False)
+    if {key: tuple(values) for key, values in query.items()} != parsed.normalized_query:
+        raise _ACAURLSpellingError("non-blank query parameters disagree with the SQLAlchemy query")
+    if "sslmode" not in parsed.query or parsed.query["sslmode"] != "verify-full" or "sslrootcert" not in parsed.query:
         return False
-    modes = [value for key, value in pairs if key == "sslmode"]
-    roots = [value for key, value in pairs if key == "sslrootcert"]
-    gss_modes = [value for key, value in pairs if key == "gssencmode"]
-    if modes != ["verify-full"] or len(roots) != 1:
-        return False
-    root = roots[0]
-    if root != "system" and not Path(root).is_absolute():
-        return False
-    if "requiressl" in parsed.query or any(key == "requiressl" for key, _value in pairs) or gss_modes not in ([], ["disable"]):
-        return False
-    if "gssencmode" in parsed.query:
-        if parsed.query["gssencmode"] != "disable" or gss_modes != ["disable"]:
-            return False
-    elif gss_modes:
-        return False
-    # Refuse ambiguous noncanonical URLs when the two parsers disagree.
+    root = parsed.query["sslrootcert"]
     return (
-        "sslmode" in parsed.query
-        and parsed.query["sslmode"] == modes[0]
-        and "sslrootcert" in parsed.query
-        and parsed.query["sslrootcert"] == root
+        isinstance(root, str)
+        and (root == "system" or Path(root).is_absolute())
+        and not {"dsn", "conninfo", "requiressl"}.intersection(parsed.query)
+        and ("gssencmode" not in parsed.query or parsed.query["gssencmode"] == "disable")
     )
 
 

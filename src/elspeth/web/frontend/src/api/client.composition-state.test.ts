@@ -4,7 +4,7 @@ import { clearAllSessionOperationRetries } from "@/stores/sessionOperationRetry"
 import fixture from "../../../../../../tests/fixtures/web/composer/composition_state_validation_errors.json";
 import emptyStateResponse from "../../../../../../tests/fixtures/web/composer/empty_composition_state_response.json";
 
-import { fetchCompositionState, fetchStateVersions, importCompositionYaml, revertToVersion } from "./client";
+import { apiErrorFromBody, fetchCompositionState, fetchStateVersions, importCompositionYaml, revertToVersion } from "./client";
 import { decodeCompositionState, decodeCompositionStateVersions } from "./compositionDecoder";
 
 function stateWithErrors(validation_errors: unknown) {
@@ -155,13 +155,40 @@ describe("composition state HTTP admission", () => {
     expect(await fetchCompositionState("session-1")).toBeNull();
   });
 
-  it("preserves the explicitly unavailable graph's scalar identity", async () => {
-    const head = { state_id: "44444444-4444-4444-8444-444444444444", version: 7 };
+  const headId = "44444444-4444-4444-8444-444444444444";
+  it("preserves the pre-ingress graph refusal independently from the public wording", () => {
+    const error = { error_type: "audit_integrity_error", reason: "stored_graph_unavailable",
+      request_id: "request-reference", detail: "Localized graph refusal" };
+    expect(apiErrorFromBody(500, error)).toMatchObject({ status: 500, ...error });
+  });
+
+  const checkpoint = { state_id: "55555555-5555-4555-8555-555555555555", version: 4 };
+  it.each([checkpoint, "empty"])("preserves the server's available rollback %j", async (revert_target) => {
+    const head = { state_id: headId, version: 7, revert_target };
     vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ detail: {
       error_type: "composition_state_unavailable", detail: "Saved graph unavailable", ...head,
     } }), { status: 409 }));
     await expect(fetchCompositionState("session-1")).rejects.toMatchObject({
       status: 409, error_type: "composition_state_unavailable", unavailable_state_head: head,
+    });
+  });
+
+  it.each([
+    undefined, null, "latest", {}, { ...checkpoint, state_id: "invalid" },
+    { ...checkpoint, state_id: headId }, { ...checkpoint, version: 0 },
+    { ...checkpoint, version: 4.5 }, { ...checkpoint, version: 7 }, { ...checkpoint, version: 8 },
+  ])("never infers a recovery action from an invalid target %j", async (revert_target) => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ detail: {
+      error_type: "composition_state_unavailable", detail: "Unavailable", state_id: headId, version: 7, revert_target,
+    } }), { status: 409 }));
+    await expect(fetchCompositionState("session-1")).rejects.toMatchObject({ unavailable_state_head: undefined });
+  });
+
+  it.each([checkpoint.state_id, "empty"])("binds the chosen target %s to the unavailable head", async (target) => {
+    vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify(fixture.states.coded)));
+    await revertToVersion("session-1", target, "operation-1", headId);
+    expect(JSON.parse(String(vi.mocked(fetch).mock.calls[0][1]?.body))).toEqual({
+      operation_id: "operation-1", state_id: target, expected_current_state_id: headId,
     });
   });
 
@@ -172,7 +199,7 @@ describe("composition state HTTP admission", () => {
     { state_id: null, version: 7 },
   ])("refuses malformed unavailable graph identity %j", async (head) => {
     vi.mocked(fetch).mockResolvedValueOnce(new Response(JSON.stringify({ detail: {
-      error_type: "composition_state_unavailable", detail: "Saved graph unavailable", ...head,
+      error_type: "composition_state_unavailable", detail: "Saved graph unavailable", revert_target: "empty", ...head,
     } }), { status: 409 }));
     await expect(fetchCompositionState("session-1")).rejects.toMatchObject({ unavailable_state_head: undefined });
   });
@@ -183,6 +210,40 @@ describe("composition state HTTP admission", () => {
       state_id: "44444444-4444-4444-8444-444444444444", version: 7,
     } }), { status }));
     await expect(fetchCompositionState("session-1")).rejects.toMatchObject({ unavailable_state_head: undefined });
+  });
+
+  const unavailableVersion = {
+    id: checkpoint.state_id, session_id: headId, version: 2, created_at: "2026-09-13T00:00:00Z",
+    error_type: "composition_state_unavailable" as const,
+  };
+
+  it.each(["composition_state_unavailable", "session_conversation_earlier_release"])("preserves %s between readable versions", async (error_type) => {
+    const state = { ...stateWithErrors(null), session_id: headId, is_milestone: false };
+    const history = [state, { ...unavailableVersion, error_type }, { ...state, version: 3, id: "state-3" }];
+    vi.mocked(fetch).mockImplementation(async (input) => new Response(JSON.stringify(
+      String(input).endsWith("/state/head") ? { state_id: "state-3", version: 3 } : history,
+    )));
+    expect(await fetchStateVersions(headId)).toEqual(history);
+    await expect(fetchStateVersions(checkpoint.state_id)).rejects.toThrow(/session_id/);
+    expect(() => decodeCompositionState(history[1])).toThrow();
+  });
+
+  it.each([
+    { id: "bad" }, { session_id: null }, { version: 0 }, { version: 1.1 }, { created_at: "bad" },
+    { error_type: "other" }, { nodes: [] }, { is_milestone: false },
+  ])("rejects malformed scalar history %j", (changes) => {
+    expect(() => decodeCompositionStateVersions([{ ...unavailableVersion, ...changes }])).toThrow(/composition_states/);
+  });
+
+  it("refuses to submit a known unavailable history target", async () => {
+    const previous = useSessionStore.getState();
+    try {
+      useSessionStore.setState({ activeSessionId: headId, stateVersions: [unavailableVersion], isComposing: false });
+      await useSessionStore.getState().revertToVersion(unavailableVersion.id);
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      useSessionStore.setState(previous);
+    }
   });
 
   it("decodes full state history records using the same contract", async () => {

@@ -31,8 +31,10 @@ import pytest
 import structlog
 from sqlalchemy import Engine, insert
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.sessions.test_archive_in_place import unsupported_rename
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
@@ -77,7 +79,9 @@ async def test_in_place_archive_drains_a_writer_paused_after_authority_validatio
         original_replace(source, target)
 
     monkeypatch.setattr("elspeth.web.blobs.service.os.replace", pause_before_publish)
-    write_task = asyncio.create_task(blobs.create_blob(session.id, "source.csv", b"x\n1\n", "text/csv", session_operation_context=context))
+    write_task = asyncio.create_task(
+        blobs.create_blob(session.id, "source.csv", b"x\n1\n", "text/csv", session_operation_context=context, origin=UserRequest())
+    )
     archive_task = None
     try:
         assert await asyncio.to_thread(entered.wait, 10)
@@ -109,7 +113,7 @@ async def test_in_place_archive_drains_a_writer_paused_after_authority_validatio
     assert not blob_dir.exists()
     assert quarantine.archive_quarantine_operation_ids(shared, session.id) == ()
     with pytest.raises(SessionOperationFenceLost):
-        await blobs.create_blob(session.id, "late.csv", b"x\n2\n", "text/csv", session_operation_context=context)
+        await blobs.create_blob(session.id, "late.csv", b"x\n2\n", "text/csv", session_operation_context=context, origin=UserRequest())
     assert not blob_dir.exists()
 
 
@@ -128,9 +132,11 @@ async def test_postgres_uncertain_lock_connections_are_invalidated(deployment, m
         def fail_exec(statement, *args, **kwargs):
             acquisition = "pg_advisory_lock(" in statement or "pg_try_advisory_lock(" in statement
             if failure_phase == "release_sql" and "pg_advisory_unlock(" in statement:
+                entered()
                 raise OSError("private unlock detail")
             result = original_exec(statement, *args, **kwargs)
             if failure_phase == "acquire_ack" and acquisition:
+                entered()
                 raise OSError("private acquisition acknowledgement")
             return result
 
@@ -138,11 +144,13 @@ async def test_postgres_uncertain_lock_connections_are_invalidated(deployment, m
             nonlocal commit_count
             commit_count += 1
             if (failure_phase == "acquire_commit" and commit_count == 1) or (failure_phase == "release_commit" and commit_count == 2):
+                entered()
                 raise OSError("private commit acknowledgement")
             original_commit()
 
         def fail_rollback():
             if failure_phase == "release_rollback":
+                entered()
                 raise OSError("private transaction reset")
             original_rollback()
 
@@ -150,6 +158,7 @@ async def test_postgres_uncertain_lock_connections_are_invalidated(deployment, m
         monkeypatch.setattr(connection, "commit", fail_commit)
         monkeypatch.setattr(connection, "rollback", fail_rollback)
         with (
+            require_stage_entry() as entered,
             pytest.raises(OSError),
             _postgres_advisory_session_lock(
                 connection, ELSPETH_BLOB_CUSTODY_LOCK_CLASSID, key, label="test custody", blocking=blocking
@@ -313,6 +322,7 @@ async def test_postgres_lease_renew_is_not_blocked_by_an_in_flight_blob_persist(
                     b"x\n1\n",
                     "text/csv",
                     session_operation_context=lease.context,
+                    origin=UserRequest(),
                 )
             )
             try:

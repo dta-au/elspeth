@@ -10,12 +10,14 @@ nothing of the kind.
 
 The census is an AST walk, not a grep, over ``error_class=`` keywords,
 ``"error_class":`` dict keys and ``error_class = ...`` assignments under
-``src/elspeth/web/composer``. A string-literal label must be
+``src/elspeth/web/composer`` and the session auto-title provider. A string
+literal or direct ``Class.__name__`` label must be
 backed by an enclosing ``except`` clause or an annotated parameter. A
 ``type(X).__name__`` label must resolve ``X`` to a caught exception, a
-parameter, or an owned rejection constructor; building a builtin exception only
-to name it is flagged (Codex review of S0). Anything else must be on one of
-the two short, reasoned lists below.
+parameter, or an owned rejection constructor (including the proven planner
+factory); building a builtin exception only to name it is flagged (Codex
+review of S0). Anything else must be on one of the two short, reasoned lists
+below.
 
 A second census pins ``redaction._SAFE_ARG_ERROR_CLASSES`` to the classes the
 ARG_ERROR producers actually raise, measured by triggering each producer.
@@ -28,6 +30,7 @@ import json
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from textwrap import dedent
 
 import pytest
 
@@ -47,9 +50,6 @@ _OUT_OF_SCOPE: dict[tuple[str, str, str], str] = {
     ("pipeline_planner.py", "_compile_planner_feedback", "SchemaValidationError"): (
         "planner feedback entry label for a canonical-schema rejection; sent to the planner, never an audit field"
     ),
-    ("provider_discovery_response.py", "to_wire", "ToolArgumentError"): (
-        "_ArgumentErrorResponse is built only from a ToolArgumentError (_argument_error_response); planner-facing projection"
-    ),
     ("pipeline_planner.py", "_assistant_tool_calls_message", "ToolArgumentError"): (
         "closed provider replay placeholder for a call with a retained wire_error; redacts rejected arguments, never an audit field"
     ),
@@ -65,6 +65,14 @@ class _Label:
     function: str
     label: str
     backed: bool
+
+
+def _direct_labels(expression: ast.expr) -> Iterator[str]:
+    """Resolve direct class names alongside the string-literal labels."""
+    if isinstance(expression, ast.Attribute) and expression.attr == "__name__" and isinstance(expression.value, ast.Name):
+        yield expression.value.id
+    else:
+        yield from _labels(expression)
 
 
 def _labels(expression: ast.expr) -> Iterator[str]:
@@ -103,13 +111,21 @@ def _parameter_typed(function: ast.AST | None, label: str) -> bool:
 # ELSPETH-owned rejection types a site may build and record without raising:
 # the server decided the rejection, and the class names that owned decision,
 # never a builtin failure that did not happen.
-_OWNED_REJECTION_CONSTRUCTORS: frozenset[str] = frozenset({"ToolArgumentError", "_pre_dispatch_argument_error", "PipelinePlannerError"})
+_OWNED_REJECTION_CONSTRUCTORS: frozenset[str] = frozenset({"ToolArgumentError", "PipelinePlannerError"})
 
 # ``type(X).__name__`` origins the binding walk cannot resolve on its own,
 # keyed by (file under web/composer, enclosing function, ``type(X)`` text).
 _REVIEWED_ORIGINS: dict[tuple[str, str, str], str] = {
+    ("pipeline_planner.py", "execute_one_discovery", "type(canonicalization_failed)"): (
+        "begin_dispatch_or_arg_error returns the exception caught during argument canonicalization in its second slot. "
+        "test_noncanonical_discovery_object_is_audited_then_repaired checks the actual class on the recorded planner invocation."
+    ),
     ("tool_batch.py", "run_tool_batch", "type(canonicalization_failed)"): (
         "unpacked from begin_dispatch_or_arg_error, which returns the ValueError/TypeError it caught (audit.py)"
+    ),
+    ("tool_batch.py", "run_tool_batch", "type(offer_refusal)"): (
+        "ToolOffer.refusal returns the owned ToolArgumentError it builds (tool_offer.py). "
+        "test_loop_refuses_a_registered_tool_that_its_request_did_not_offer checks the recorded class."
     ),
     ("tool_batch.py", "run_tool_batch", "type(first_party_exc)"): (
         "advisor_outcome.original_exc is the exception the advisor dispatch caught"
@@ -139,6 +155,134 @@ def _bindings(function: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[str, lis
 
 def _owned_constructor(call: ast.Call) -> bool:
     return ast.unparse(call.func).rsplit(".", 1)[-1] in _OWNED_REJECTION_CONSTRUCTORS
+
+
+def _bound_names(node: ast.AST) -> tuple[str, ...]:
+    """Static binders, including captures that do not have an ``ast.Name``."""
+    match node:
+        case ast.Name(id=name, ctx=ast.Store() | ast.Del()) | ast.arg(arg=name):
+            return (name,)
+        case ast.FunctionDef(name=name) | ast.AsyncFunctionDef(name=name) | ast.ClassDef(name=name):
+            return (name,)
+        case ast.TypeVar(name=name) | ast.TypeVarTuple(name=name) | ast.ParamSpec(name=name):
+            return (name,)
+        case ast.ExceptHandler(name=str() as name) | ast.MatchAs(name=str() as name) | ast.MatchStar(name=str() as name):
+            return (name,)
+        case ast.MatchMapping(rest=str() as name):
+            return (name,)
+        case ast.Import(names=aliases) | ast.ImportFrom(names=aliases):
+            return tuple(alias.asname or alias.name.partition(".")[0] for alias in aliases)
+        case ast.Global(names=names) | ast.Nonlocal(names=names):
+            # The new proof requires an ordinary local assignment, not a write through a declaration.
+            return tuple(names)
+    return ()
+
+
+def _without_docstring(body: list[ast.stmt]) -> list[ast.stmt]:
+    match body:
+        case [ast.Expr(value=ast.Constant(value=str())), *statements]:
+            return statements
+    return body
+
+
+def _calls_name(expression: ast.expr | None, name: str) -> bool:
+    return isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name) and expression.func.id == name
+
+
+@dataclass(frozen=True, slots=True)
+class _PlannerErrorEvidence:
+    """Narrow static proof for the planner's local concrete exception factory.
+
+    Consider bindings visible from the factory and the evidence site.
+    Refuse ambiguous bindings without trying to resolve branch order.
+    """
+
+    bindings: dict[str, list[ast.AST]]
+    parents: dict[ast.AST, ast.AST]
+
+    def _scope(self, node: ast.AST) -> ast.AST:
+        scope = self.parents[node]
+        while scope in self.parents and not isinstance(
+            scope,
+            (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda),
+        ):
+            scope = self.parents[scope]
+        return scope
+
+    def _bindings_in(self, name: str, scopes: set[ast.AST]) -> list[ast.AST]:
+        return [node for node in self.bindings.get(name, ()) if self._scope(node) in scopes]
+
+    @classmethod
+    def from_module(cls, module: ast.Module) -> _PlannerErrorEvidence | None:
+        bindings: dict[str, list[ast.AST]] = {}
+        parents: dict[ast.AST, ast.AST] = {}
+        protected = {"_planner_error", "PipelinePlannerError", "RuntimeError", "type"}
+        for node in ast.walk(module):
+            for name in _bound_names(node):
+                bindings.setdefault(name, []).append(node)
+            parents.update((child, node) for child in ast.iter_child_nodes(node))
+            if isinstance(node, (ast.Global, ast.Nonlocal)) and protected.intersection(node.names):
+                return None
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.ctx, (ast.Store, ast.Del))
+                and (node.attr == "__class__" or (isinstance(node.value, ast.Name) and node.value.id in protected))
+            ):
+                return None
+
+        evidence = cls(bindings, parents)
+        module_scope: set[ast.AST] = {module}
+        if any(evidence._bindings_in(name, module_scope) for name in ("*", "RuntimeError", "type")):
+            return None
+        match evidence._bindings_in("PipelinePlannerError", module_scope):
+            case [ast.ClassDef(bases=[ast.Name(id="RuntimeError")], keywords=[], decorator_list=[], type_params=[]) as error_class] if (
+                error_class in module.body
+            ):
+                pass
+            case _:
+                return None
+        match _without_docstring(error_class.body):
+            case [ast.FunctionDef(name="__init__", decorator_list=[], type_params=[])]:
+                pass
+            case _:
+                return None
+        match evidence._bindings_in("_planner_error", module_scope):
+            case [ast.FunctionDef(decorator_list=[], type_params=[]) as factory] if factory in module.body:
+                pass
+            case _:
+                return None
+        match _without_docstring(factory.body):
+            case [ast.Return(value=returned)] if _calls_name(returned, "PipelinePlannerError"):
+                if not evidence._bindings_in("PipelinePlannerError", {factory}) and not any(
+                    isinstance(node, (ast.Yield, ast.YieldFrom)) for node in ast.walk(factory)
+                ):
+                    return evidence
+        return None
+
+    def backs(self, origin: ast.expr, function: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+        scopes: set[ast.AST] = set()
+        scope = self._scope(origin)
+        while not isinstance(scope, ast.Module):
+            scopes.add(scope)
+            scope = self._scope(scope)
+        if any(self._bindings_in(name, scopes) for name in ("_planner_error", "type")):
+            return False
+        if _calls_name(origin, "_planner_error"):
+            return True
+        if not isinstance(origin, ast.Name):
+            return False
+        if self._scope(origin) is not function or any(isinstance(node, ast.Nonlocal) for node in self.bindings.get(origin.id, ())):
+            return False
+        match self._bindings_in(origin.id, {function}):
+            case [ast.Name(ctx=ast.Store()) as target]:
+                assignment = self.parents[target]
+            case _:
+                return False
+        if not isinstance(assignment, (ast.Assign, ast.AnnAssign)) or not _calls_name(assignment.value, "_planner_error"):
+            return False
+        if assignment.end_lineno is None or assignment.end_col_offset is None:
+            return False
+        return (assignment.end_lineno, assignment.end_col_offset) <= (origin.lineno, origin.col_offset)
 
 
 def _backed_origin(expression: ast.expr, bindings: dict[str, list[ast.AST]], seen: frozenset[str] = frozenset()) -> bool:
@@ -192,8 +336,11 @@ def _error_class_labels(relative_path: str, source: str) -> list[_Label]:
     annotated with it. Function-wide evidence is deliberately not enough:
     ``run_tool_batch`` is thousands of lines long and catches ``TypeError`` for
     one site only. A ``type(X).__name__`` label is backed when ``X`` resolves to
-    a caught exception or an owned rejection (``_backed_origin``).
+    a caught exception or an owned rejection. The planner's factory requires
+    separate proof of its concrete definition and the value reaching the site.
     """
+    module = ast.parse(source)
+    planner_error_evidence = _PlannerErrorEvidence.from_module(module) if relative_path == "pipeline_planner.py" else None
     labels: list[_Label] = []
     bindings_by_function: dict[int, dict[str, list[ast.AST]]] = {}
 
@@ -216,7 +363,7 @@ def _error_class_labels(relative_path: str, source: str) -> list[_Label]:
             if any(isinstance(target, ast.Name) and target.id == "error_class" for target in targets):
                 expressions.append(node.value)
         for expression in expressions:
-            for label in _labels(expression):
+            for label in _direct_labels(expression):
                 if label.startswith("<redacted-"):
                     continue  # a redaction sentinel, not a class name
                 backed = any(_handler_catches(handler, label) for handler in handlers) or _parameter_typed(function, label)
@@ -225,11 +372,14 @@ def _error_class_labels(relative_path: str, source: str) -> list[_Label]:
                 bindings = bindings_by_function.setdefault(id(function), _bindings(function))
                 for origin in _type_name_origins(expression):
                     text = f"type({ast.unparse(origin)})"
-                    labels.append(_Label(relative_path, function_name, text, _backed_origin(origin, bindings)))
+                    backed = _backed_origin(origin, bindings) or (
+                        planner_error_evidence is not None and planner_error_evidence.backs(origin, function)
+                    )
+                    labels.append(_Label(relative_path, function_name, text, backed))
         for child in ast.iter_child_nodes(node):
             visit(child, function, function_name, handlers)
 
-    visit(ast.parse(source), None, "<module>", ())
+    visit(module, None, "<module>", ())
     return labels
 
 
@@ -238,6 +388,8 @@ def _live_labels() -> list[_Label]:
     for path in iter_gate_files(_COMPOSER):
         relative = path.relative_to(_COMPOSER)
         labels.extend(_error_class_labels(relative.as_posix(), path.read_text()))
+    auto_title = "sessions/_auto_title.py"
+    labels.extend(_error_class_labels(auto_title, (_COMPOSER.parent / auto_title).read_text()))
     return labels
 
 
@@ -245,7 +397,38 @@ def _dishonest(labels: list[_Label]) -> set[tuple[str, str, str]]:
     return {(label.path, label.function, label.label) for label in labels if not label.backed} - set(_OUT_OF_SCOPE) - set(_REVIEWED_ORIGINS)
 
 
+_PLANNER_FACTORY = dedent("""\
+    class PipelinePlannerError(RuntimeError):
+        def __init__(self, message):
+            super().__init__(message)
+
+    def _planner_error(message) -> PipelinePlannerError:
+        return PipelinePlannerError(message)
+    """)
+_PLANNER_WRITER = dedent("""\
+    def enclosing():
+        def site(submitted):
+            rejection = _planner_error(submitted)
+            record(error_class=type(rejection).__name__)
+            raise rejection
+    """)
+
+
 class TestErrorClassProducerCensus:
+    def test_auto_title_provider_errors_have_caught_origins(self) -> None:
+        labels = {label.label for label in _live_labels() if label.path == "sessions/_auto_title.py" and label.backed}
+        assert {"type(exc)", "InvalidHTTPHeaderValue", "ProviderTransportEncodingFailure"} <= labels
+
+    def test_instrument_flags_an_unrelated_class_name(self) -> None:
+        planted = dedent("""\
+            def record():
+                try:
+                    attempt()
+                except ValueError:
+                    error_class = TypeError.__name__
+            """)
+        assert _dishonest(_error_class_labels("sessions/_auto_title.py", planted)) == {("sessions/_auto_title.py", "record", "TypeError")}
+
     def test_instrument_flags_a_planted_hand_label(self) -> None:
         planted = "def site(audit):\n    return finish_arg_error(audit, error_class='TypeError', error_message='m')\n"
         assert _dishonest(_error_class_labels("planted.py", planted)) == {("planted.py", "site", "TypeError")}
@@ -271,6 +454,17 @@ class TestErrorClassProducerCensus:
             ("planted.py", "site", "type(ValueError())"),
         }
 
+    def test_provider_feedback_cannot_reintroduce_an_unbacked_error_class(self) -> None:
+        path = "provider_discovery_response.py"
+        planted = "def to_wire(self):\n    return {'error_class': 'ToolArgumentError'}\n"
+        assert _dishonest(_error_class_labels(path, planted)) == {(path, "to_wire", "ToolArgumentError")}
+
+    def test_retired_pre_dispatch_helper_has_no_constructor_authority(self) -> None:
+        planted = (
+            "def site():\n    rejection = _pre_dispatch_argument_error('t', category)\n    record(error_class=type(rejection).__name__)\n"
+        )
+        assert _dishonest(_error_class_labels("planted.py", planted)) == {("planted.py", "site", "type(rejection)")}
+
     def test_instrument_accepts_caught_and_owned_rejection_origins(self) -> None:
         honest = (
             "def site(audit, raw):\n"
@@ -280,11 +474,106 @@ class TestErrorClassProducerCensus:
             "        record(error_class=type(exc).__name__)\n"
             "        cause = exc.__cause__\n"
             "        record(error_class=type(cause).__name__)\n"
-            "    rejection = _pre_dispatch_argument_error('t', category)\n"
+            "    rejection = ToolArgumentError(argument='a', expected='b', actual_type='c', code='semantic_rule')\n"
             "    record(error_class=type(rejection).__name__)\n"
-            "    record(error_class=type(ToolArgumentError(argument='a')).__name__)\n"
+            "    record(error_class=type(ToolArgumentError(argument='a', expected='b', actual_type='c', code='semantic_rule')).__name__)\n"
         )
         assert _dishonest(_error_class_labels("honest.py", honest)) == set()
+
+    def test_instrument_accepts_only_the_planner_modules_owned_factory(self) -> None:
+        source = _PLANNER_FACTORY + _PLANNER_WRITER
+        assert _error_class_labels("pipeline_planner.py", source) == [
+            _Label("pipeline_planner.py", "site", "type(rejection)", backed=True),
+        ]
+        assert _dishonest(_error_class_labels("other_module.py", source)) == {("other_module.py", "site", "type(rejection)")}
+        assert _dishonest(_error_class_labels("pipeline_planner.py", _PLANNER_WRITER)) == {
+            ("pipeline_planner.py", "site", "type(rejection)"),
+        }
+
+    def test_unrelated_bindings_do_not_obscure_planner_factory_evidence(self) -> None:
+        source = (
+            _PLANNER_FACTORY
+            + _PLANNER_WRITER
+            + "\ndef unrelated(rejection, type, RuntimeError):\n    return rejection, type, RuntimeError\n"
+        )
+        assert _dishonest(_error_class_labels("pipeline_planner.py", source)) == set()
+
+    @pytest.mark.parametrize(
+        ("original", "replacement"),
+        [
+            pytest.param("return PipelinePlannerError(message)", "return message", id="annotated-user-value"),
+            pytest.param("return PipelinePlannerError(message)", "return TypeError(message)", id="builtin-return"),
+            pytest.param(
+                "return PipelinePlannerError(message)",
+                "return message if message else PipelinePlannerError(message)",
+                id="conditional-return",
+            ),
+            pytest.param("def _planner_error(", "@wrapper\ndef _planner_error(", id="decorated-factory"),
+            pytest.param("def _planner_error(", "async def _planner_error(", id="async-factory"),
+            pytest.param("return PipelinePlannerError(message)", "return PipelinePlannerError((yield message))", id="generator-factory"),
+            pytest.param("class PipelinePlannerError", "@wrapper\nclass PipelinePlannerError", id="decorated-class"),
+            pytest.param("class PipelinePlannerError", "RuntimeError = supplied\nclass PipelinePlannerError", id="rebound-base"),
+            pytest.param("class PipelinePlannerError", "type = supplied\nclass PipelinePlannerError", id="rebound-type"),
+            pytest.param(
+                "    def __init__",
+                "    def __new__(cls, message):\n        return message\n    def __init__",
+                id="custom-construction",
+            ),
+            pytest.param(
+                "super().__init__(message)",
+                "super().__init__(message)\n        self.__class__ = supplied",
+                id="changed-instance-class",
+            ),
+            pytest.param("def enclosing():", "PipelinePlannerError.__new__ = supplied\ndef enclosing():", id="rebound-construction"),
+            pytest.param("def enclosing():", "_planner_error = supplied\ndef enclosing():", id="rebound-module-factory"),
+            pytest.param("def enclosing():", "del _planner_error\ndef enclosing():", id="deleted-module-factory"),
+            pytest.param("def enclosing():", "from other_module import *\ndef enclosing():", id="unresolved-module-import"),
+            pytest.param("def enclosing():", "def enclosing(_planner_error):", id="enclosing-parameter"),
+            pytest.param("def site(submitted):", "def site(submitted, *, _planner_error):", id="local-parameter"),
+            pytest.param(
+                "        rejection =", "        from other_module import factory as _planner_error\n        rejection =", id="local-import"
+            ),
+            pytest.param(
+                "    def site",
+                "    match supplied:\n        case {'key': _, **_planner_error}:\n            pass\n    def site",
+                id="capture",
+            ),
+            pytest.param("_planner_error(submitted)", "other_module._planner_error(submitted)", id="qualified-lookalike"),
+        ],
+    )
+    def test_instrument_rejects_unproven_planner_factories(self, original: str, replacement: str) -> None:
+        source = _PLANNER_FACTORY + _PLANNER_WRITER
+        assert original in source
+        mutated = source.replace(original, replacement)
+        assert _dishonest(_error_class_labels("pipeline_planner.py", mutated)) == {
+            ("pipeline_planner.py", "site", "type(rejection)"),
+        }
+
+    @pytest.mark.parametrize(
+        ("original", "replacement"),
+        [
+            pytest.param("record(", "rejection = submitted\n        record(", id="assignment"),
+            pytest.param("record(", "(rejection := submitted)\n        record(", id="named-expression"),
+            pytest.param("record(", "for rejection in submitted: pass\n        record(", id="loop-target"),
+            pytest.param("record(", "from other_module import value as rejection\n        record(", id="local-import"),
+            pytest.param("record(", "del rejection\n        record(", id="deletion"),
+            pytest.param("rejection =", "global rejection\n        rejection =", id="global-declaration"),
+            pytest.param("rejection =", "def unrelated():\n            rejection =", id="different-scope"),
+            pytest.param("rejection =", "type = submitted\n        rejection =", id="local-type-shadow"),
+            pytest.param("def enclosing():", "def enclosing(type):", id="enclosing-type-shadow"),
+            pytest.param(
+                "record(",
+                "def rebind():\n            nonlocal rejection\n            rejection = submitted\n        record(",
+                id="nonlocal-assignment",
+            ),
+        ],
+    )
+    def test_instrument_rejects_unproven_planner_factory_values(self, original: str, replacement: str) -> None:
+        assert original in _PLANNER_WRITER
+        source = _PLANNER_FACTORY + _PLANNER_WRITER.replace(original, replacement)
+        assert _dishonest(_error_class_labels("pipeline_planner.py", source)) == {
+            ("pipeline_planner.py", "site", "type(rejection)"),
+        }
 
     def test_instrument_accepts_a_caught_class(self) -> None:
         honest = "async def site():\n    try:\n        pass\n    except TimeoutError:\n        error_class = 'TimeoutError'\n"
@@ -306,6 +595,21 @@ class TestErrorClassProducerCensus:
     def test_every_error_class_label_names_a_raised_class(self) -> None:
         assert _dishonest(_live_labels()) == set()
 
+    def test_advisor_transport_label_has_a_caught_origin(self) -> None:
+        module = ast.parse((_COMPOSER / "advisor_checkpoint.py").read_text())
+        (handler,) = (
+            node
+            for node in ast.walk(module)
+            if isinstance(node, ast.ExceptHandler) and _handler_catches(node, "ProviderTransportEncodingFailure")
+        )
+        (assignment,) = (
+            node
+            for node in handler.body
+            if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "error_class" for target in node.targets)
+        )
+        (origin,) = _type_name_origins(assignment.value)
+        assert isinstance(origin, ast.Name) and origin.id == handler.name
+
     def test_out_of_scope_entries_all_still_exist(self) -> None:
         live = {(label.path, label.function, label.label) for label in _live_labels()}
         assert set(_OUT_OF_SCOPE) - live == set()
@@ -316,10 +620,14 @@ class TestErrorClassProducerCensus:
         assert set(_REVIEWED_ORIGINS) - unresolved == set()
 
     def test_instrument_sees_type_name_origins_in_the_live_tree(self) -> None:
-        # Known positives: the owned pre-dispatch rejection and a caught exception.
+        # Known positives: the owned pre-dispatch/planner rejections and a caught exception.
         labels = _live_labels()
-        assert any(label.label == "type(not_object)" and label.backed for label in labels)
-        assert any(label.path == "pipeline_commit.py" and label.label == "type(exc)" and label.backed for label in labels)
+        assert {"type(not_object)", "type(schema_rejection)"} <= {
+            label.label for label in labels if label.path == "tool_batch.py" and label.function == "run_tool_batch" and label.backed
+        }
+        assert {"type(malformed_usage)", "type(truncated_response)"} <= {
+            label.label for label in labels if label.path == "pipeline_planner.py" and label.function == "call_model_body" and label.backed
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -368,7 +676,11 @@ def _produced_arg_error_classes() -> set[str]:
         # Wire decode: a malformed set_pipeline envelope.
         _raised_class_name(lambda: decode_wire_arguments("set_pipeline", ToolContractDialect.NONE, {})),
         # Every other gate records a ToolArgumentError it raised or built.
-        type(ToolArgumentError(argument="a", expected="b", actual_type="c", category=ToolArgumentErrorCategory.SEMANTIC_RULE)).__name__,
+        type(
+            ToolArgumentError(
+                argument="a", expected="b", actual_type="c", code="semantic_rule", category=ToolArgumentErrorCategory.SEMANTIC_RULE
+            )
+        ).__name__,
         # The advisor's pydantic model rejection records pydantic's class.
         _raised_class_name(lambda: _Strict.model_validate({"value": "x", "extra": 1})),
     }
@@ -388,12 +700,12 @@ def test_non_text_provider_arguments_never_reach_the_wire_gate() -> None:
     """Why ``TypeError`` is not produced: admission refuses non-text arguments first."""
     from types import SimpleNamespace
 
-    from elspeth.contracts.errors import AuditIntegrityError
+    from elspeth.web.composer._compose_loop_carriers import UnusableModelResponse
     from elspeth.web.composer.tool_batch import _admit_tool_batch
 
     text_call = SimpleNamespace(id="call_text", function=SimpleNamespace(name="get_pipeline_state", arguments="{}"))
     assert _admit_tool_batch([text_call]).calls[0].function.arguments == "{}"
     for non_text in (None, b"{}", {"a": 1}):
         call = SimpleNamespace(id="call_non_text", function=SimpleNamespace(name="get_pipeline_state", arguments=non_text))
-        with pytest.raises(AuditIntegrityError, match="malformed provider function metadata"):
+        with pytest.raises(UnusableModelResponse, match="malformed provider function metadata"):
             _admit_tool_batch([call])

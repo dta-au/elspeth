@@ -30,6 +30,9 @@ from sqlalchemy import (
     and_,
     event,
     false,
+    func,
+    literal,
+    literal_column,
     or_,
     select,
     text,
@@ -38,8 +41,11 @@ from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.compiler import SQLCompiler
 
 from elspeth.contracts.enums import CollectorGroupFailureReason, FrameKind, TerminalOutcome, TerminalPath
-from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.pending_decision import PendingDecisionKind
+from elspeth.contracts.scheduler import CHILDREN_OWED_PAIRS, SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.types import NODE_ID_MAX_LENGTH
+from elspeth.core.index_use import fix_index_order
 from elspeth.core.schema_identity import create_schema_identity_table
 
 # Shared metadata for all tables
@@ -116,6 +122,22 @@ def _compile_sqlite_sha256_content_ref(element: _Sha256ContentRefCheck, _compile
 @compiles(_Sha256ContentRefCheck, "postgresql")
 def _compile_postgres_sha256_content_ref(element: _Sha256ContentRefCheck, _compiler: SQLCompiler, **_kw: object) -> str:
     return f"{element.reference_column}::text = ('sha256:'::text || {element.hash_column}::text)"
+
+
+class _LimiterWaitCheck(ColumnElement[bool]):
+    """PostgreSQL reflects the zero bound in the column's comparison type."""
+
+    inherit_cache = True
+
+
+@compiles(_LimiterWaitCheck, "sqlite")
+def _compile_sqlite_limiter_wait(_element: _LimiterWaitCheck, _compiler: SQLCompiler, **_kw: object) -> str:
+    return "limiter_wait_ms IS NULL OR limiter_wait_ms >= 0"
+
+
+@compiles(_LimiterWaitCheck, "postgresql")
+def _compile_postgres_limiter_wait(_element: _LimiterWaitCheck, _compiler: SQLCompiler, **_kw: object) -> str:
+    return "limiter_wait_ms IS NULL OR limiter_wait_ms >= 0::double precision"
 
 
 class _SignedManifestSizeCheck(ColumnElement[bool]):
@@ -484,9 +506,326 @@ def _optional_enum_in_check(column_name: str, enum_type: type[StrEnum]) -> str:
 #   51 → run_prompt_inputs records the exact approved prompt-file identities
 #        and bytes admitted for a Web run in the runs-row transaction, with
 #        a run foreign key, before its first provider call.
-SQLITE_SCHEMA_EPOCH = 51
+#   52 → calls records limiter wait separately from provider latency.
+#        runs records the effective rate limit policy at startup.
+#        Group releases are indexed by the group they closed.
+#        Requeue events are indexed by run, token and previous attempt.
+#   53 → the payload ledger and durable journal offsets require a new
+#        Landscape and matching payload store.
+#   54 → pending sink failures retain the producing decision through
+#        terminalization. Earlier stores cannot identify it unambiguously.
+#        One sink effect stream orders all effects of an output, whatever
+#        role they have. No release had epoch 54 before this, so it carries
+#        no bump; the renamed stream index refuses an earlier 54 store.
+#        Waiting work items are indexed in the order of the two claims and
+#        held rows in the order of their intake. Groups without members and
+#        losses that no leader replayed have an index.
+#   55 → the end of a payload pin and of a RUN reservation may move later
+#        while its owner makes progress. It never moves back.
+#        node_states records the attempt at which the claim of each attempt
+#        began, so that a row taken up again is told from a retried one.
+#   56 → run_sources.lifecycle_state says ``cut_short`` for a source that
+#        stopped before the end of its input, and cut_short_error_id names
+#        the validation error that says why. The state ``loaded``, which no
+#        path wrote, is gone. An earlier store says ``exhausted`` for both.
+#   57 → Immutable payload uses, row refusals and missing or damaged file events. Requires newly paired stores.
+SQLITE_SCHEMA_EPOCH = 57
 
 schema_identity_table = create_schema_identity_table(metadata)
+
+# === Payload ledger ===
+
+
+class PayloadProvisioningState(StrEnum):
+    PENDING = "PENDING"
+    READY = "READY"
+
+
+def _payload_text_storage(column: str, width: int | None = None, *, nullable: bool = False) -> CheckConstraint:
+    """Enforce PostgreSQL text storage and character bounds on SQLite."""
+    # SQLite length and GLOB stop at NUL. PostgreSQL text excludes NUL.
+    predicate = f"typeof({column}) = 'text' AND instr({column}, char(0)) = 0"
+    if width is not None:
+        predicate += f" AND length({column}) <= {width}"
+    if nullable:
+        predicate = f"{column} IS NULL OR ({predicate})"
+    return CheckConstraint(predicate, name=f"ck_payload_{column}_storage").ddl_if(dialect="sqlite")
+
+
+# One immutable identity per Landscape. Each physical root has its own
+# registration, which is also the row locked for namespace arbitration.
+payload_store_identity_table = Table(
+    "payload_store_identity",
+    metadata,
+    Column("singleton_id", Integer, primary_key=True, autoincrement=False),
+    Column("store_id", String(64), nullable=False, unique=True),
+    CheckConstraint("singleton_id = 1", name="ck_payload_store_singleton"),
+    CheckConstraint("length(store_id) > 0", name="ck_payload_store_id"),
+    _payload_text_storage("store_id", 64),
+)
+
+payload_namespaces_table = Table(
+    "payload_namespaces",
+    metadata,
+    Column("namespace", String(64), primary_key=True),
+    Column("store_id", String(64), ForeignKey("payload_store_identity.store_id"), nullable=False),
+    Column("root_id", String(64), nullable=False, unique=True),
+    Column("state", String(16), nullable=False),
+    Column("schema_epoch", Integer, nullable=False),
+    CheckConstraint("length(namespace) > 0 AND length(root_id) > 0", name="ck_payload_namespace_identity"),
+    _payload_text_storage("namespace", 64),
+    _payload_text_storage("store_id", 64),
+    _payload_text_storage("root_id", 64),
+    CheckConstraint(_enum_in_check("state", PayloadProvisioningState), name="ck_payload_namespace_state"),
+    CheckConstraint(f"schema_epoch = {SQLITE_SCHEMA_EPOCH}", name="ck_payload_namespace_epoch"),
+)
+
+
+def _payload_record(table: Table) -> Table:
+    """Apply the same storage rules to ledger records on both databases."""
+    for column in table.columns:
+        name = column.name
+        if column.nullable is None:
+            raise TypeError(f"Unknown nullability for {table.name}.{name}")
+        if isinstance(column.type, String):
+            if name in ("digest", "decision_key") or name.endswith(("_sha256", "_hash")):
+                table.append_constraint(_payload_text_storage(name, nullable=column.nullable))
+                table.append_constraint(CheckConstraint(_LowerHex64Check(name), name=f"ck_{table.name}_{name}_hex"))
+            elif name == "site":
+                table.append_constraint(_payload_text_storage(name, 128))
+            else:
+                table.append_constraint(_payload_text_storage(name, column.type.length, nullable=column.nullable))
+                table.append_constraint(CheckConstraint(f"length({name}) > 0", name=f"ck_{table.name}_{name}_text"))
+        elif isinstance(column.type, BigInteger):
+            nullable = f"{name} IS NULL OR " if column.nullable else ""
+            table.append_constraint(
+                CheckConstraint(f"{nullable}typeof({name}) = 'integer'", name=f"ck_{table.name}_{name}_type").ddl_if(dialect="sqlite")
+            )
+        elif isinstance(column.type, Boolean):
+            table.append_constraint(CheckConstraint(f"{name} IN (0, 1)", name=f"ck_{table.name}_{name}_bool").ddl_if(dialect="sqlite"))
+    return table
+
+
+def _live_index(name: str, table: Table, columns: tuple[str, ...], where: ColumnElement[bool], *, unique: bool = False) -> None:
+    Index(name, *(table.c[column] for column in columns), unique=unique, sqlite_where=where, postgresql_where=where)
+
+
+payload_grants_table = _payload_record(
+    Table(
+        "payload_grants",
+        metadata,
+        Column("grant_id", String(64), primary_key=True),
+        Column("namespace", String(64), ForeignKey("payload_namespaces.namespace"), nullable=False),
+        Column("scope", String(128), nullable=False),
+        Column("grant_hash", String(64), nullable=False),
+        Column("opened_at", DateTime(timezone=True), nullable=False),
+        Column("expires_at", DateTime(timezone=True), nullable=False),
+        Column("closed_at", DateTime(timezone=True)),
+        CheckConstraint("scope IN ('inspect', 'import')", name="ck_payload_grant_scope"),
+        CheckConstraint("expires_at > opened_at", name="ck_payload_grant_window"),
+    )
+)
+_live_index(
+    "ix_payload_grant_expiry",
+    payload_grants_table,
+    ("namespace", "expires_at", "grant_id"),
+    payload_grants_table.c.closed_at.is_(None),
+)
+
+# A lost import response is resolved by this exact, immutable receipt. Closing
+# the grant must never turn the accepted copy back into a pending destination.
+payload_imports_table = _payload_record(
+    Table(
+        "payload_imports",
+        metadata,
+        Column("import_id", String(64), primary_key=True),
+        Column("grant_id", String(64), ForeignKey("payload_grants.grant_id"), nullable=False),
+        Column("destination_id", String(128), nullable=False),
+        Column("manifest_hash", String(64), nullable=False),
+        Column("decided_at", DateTime(timezone=True), nullable=False),
+        Column("accepted", Boolean, nullable=False),
+        UniqueConstraint("destination_id", name="uq_payload_import_destination"),
+    )
+)
+
+
+payload_uses_table = _payload_record(
+    Table(
+        "payload_uses",
+        metadata,
+        Column("namespace", String(64), ForeignKey("payload_namespaces.namespace"), primary_key=True),
+        Column("owner_kind", String(8), primary_key=True),
+        Column("owner_id", String(64), primary_key=True),
+        Column("purpose", String(8), primary_key=True),
+        Column("site", String(128), primary_key=True),
+        Column("digest", String(64), primary_key=True),
+        CheckConstraint(
+            "(owner_kind = 'RUN' AND (purpose = 'CONTENT' OR (purpose = 'SUPPLIED' AND site = ''))) OR "
+            "(owner_kind = 'GRANT' AND purpose IN ('CONTENT','SNAPSHOT') AND site = '') OR "
+            "(owner_kind = 'IMPORT' AND purpose = 'CONTENT' AND site = '')",
+            name="ck_payload_use_owner",
+        ),
+        CheckConstraint("site = '' OR (length(site) = 128 AND site NOT GLOB '*[^0-9a-f]*')", name="ck_payload_site").ddl_if(
+            dialect="sqlite"
+        ),
+        CheckConstraint("site = '' OR site ~ '^[0-9a-f]{128}$'", name="ck_payload_site").ddl_if(dialect="postgresql"),
+    )
+)
+Index("ix_payload_use_digest", payload_uses_table.c.namespace, payload_uses_table.c.digest)
+# Registration checks know the purpose and digest, but not the publication site.
+Index(
+    "ix_payload_use_membership",
+    payload_uses_table.c.namespace,
+    payload_uses_table.c.owner_kind,
+    payload_uses_table.c.purpose,
+    payload_uses_table.c.digest,
+    payload_uses_table.c.owner_id,
+)
+_live_index(
+    "uq_payload_use_site", payload_uses_table, ("namespace", "owner_kind", "owner_id", "site"), payload_uses_table.c.site != "", unique=True
+)
+
+payload_refusals_table = _payload_record(
+    Table(
+        "payload_refusals",
+        metadata,
+        Column("namespace", String(64), primary_key=True),
+        Column("run_id", String(64), primary_key=True),
+        Column("decision_key", String(64), primary_key=True),
+        Column("row_id", String(64), nullable=False),
+        Column("digest", String(64)),
+        Column("worker_id", String(128), nullable=False),
+        Column("evidence_json", Text, nullable=False),
+        ForeignKeyConstraint(["run_id", "namespace"], ["runs.run_id", "runs.payload_namespace"], name="fk_payload_refusal_run"),
+    )
+)
+Index("ix_payload_refusal_row", payload_refusals_table.c.run_id, payload_refusals_table.c.row_id, payload_refusals_table.c.digest)
+
+# A synced batch remains resolvable after the outbox row is acknowledged.
+# The newest receipt by destination is also its durable append checkpoint.
+sidecar_journal_receipts_table = Table(
+    "sidecar_journal_receipts",
+    metadata,
+    Column("journal_owner", String(64), primary_key=True),
+    Column("sequence", BigInteger, primary_key=True),
+    Column("batch_id", String(32), nullable=False),
+    Column("start_offset", BigInteger, nullable=False),
+    Column("end_offset", BigInteger, nullable=False),
+    Column("payload_sha256", String(64), nullable=False),
+    UniqueConstraint("journal_owner", "batch_id", name="uq_sidecar_receipt_batch"),
+    CheckConstraint("sequence > 0", name="ck_sidecar_receipt_sequence"),
+    CheckConstraint("start_offset >= 0 AND end_offset > start_offset", name="ck_sidecar_receipt_offsets"),
+    CheckConstraint(
+        "typeof(sequence) = 'integer' AND typeof(start_offset) = 'integer' AND typeof(end_offset) = 'integer'",
+        name="ck_sidecar_receipt_counters",
+    ).ddl_if(dialect="sqlite"),
+    CheckConstraint(_LowerHex64Check("journal_owner"), name="ck_sidecar_receipt_owner"),
+    CheckConstraint(_LowerHex64Check("payload_sha256"), name="ck_sidecar_receipt_digest"),
+    CheckConstraint("length(batch_id) > 0", name="ck_sidecar_receipt_batch"),
+    _payload_text_storage("journal_owner"),
+    _payload_text_storage("batch_id", 32),
+    _payload_text_storage("payload_sha256"),
+)
+
+
+def _retain_columns(table: Table, *, changing: frozenset[str]) -> str:
+    """Freeze all other evidence, including nullable identity components."""
+    if not changing.issubset(table.c.keys()):
+        raise ValueError(f"Unknown mutable column for {table.name}")
+    terms = []
+    for column in table.columns:
+        if column.name in changing:
+            continue
+        old, new = f"OLD.{column.name}", f"NEW.{column.name}"
+        if column.nullable:
+            terms.append(f"(({old} IS NULL AND {new} IS NULL) OR ({old} IS NOT NULL AND {new} IS NOT NULL AND {old} = {new}))")
+        else:
+            terms.append(f"{old} = {new}")
+    return " AND ".join(terms)
+
+
+_PAYLOAD_UPDATE_RULES = (
+    (payload_uses_table, "FALSE"),
+    (payload_refusals_table, "FALSE"),
+    (
+        payload_grants_table,
+        _retain_columns(payload_grants_table, changing=frozenset({"closed_at"}))
+        + " AND OLD.closed_at IS NULL AND NEW.closed_at IS NOT NULL",
+    ),
+    (payload_imports_table, "FALSE"),
+    (sidecar_journal_receipts_table, "FALSE"),
+    (payload_store_identity_table, "FALSE"),
+    (
+        payload_namespaces_table,
+        "OLD.state = 'PENDING' AND NEW.state = 'READY' AND NEW.namespace = OLD.namespace "
+        "AND NEW.store_id = OLD.store_id AND NEW.root_id = OLD.root_id AND NEW.schema_epoch = OLD.schema_epoch",
+    ),
+)
+
+
+def _install_payload_guards(table: Table, allow_update: str) -> tuple[str, ...]:
+    """Attach identical row retention and update rules on both dialects."""
+    ddl = cast(Callable[[str], DDL], DDL)
+    name = table.name
+    # Keep inserts distinct from updates, including SQLite's REPLACE form.
+    same_key = " AND ".join(f"{column.name} = NEW.{column.name}" for column in table.primary_key.columns)
+    if table is payload_namespaces_table:
+        same_key += " OR root_id = NEW.root_id"
+    elif table is sidecar_journal_receipts_table:
+        same_key += " OR (journal_owner = NEW.journal_owner AND batch_id = NEW.batch_id)"
+    elif table is payload_imports_table:
+        same_key += " OR destination_id = NEW.destination_id"
+    owner = ""
+    if table is payload_uses_table:
+        owner = (
+            "(NEW.owner_kind = 'RUN' AND EXISTS (SELECT 1 FROM runs r WHERE r.run_id = NEW.owner_id "
+            "AND r.payload_namespace = NEW.namespace AND r.payload_mode = 'RUNNABLE') AND "
+            "(NEW.purpose <> 'SUPPLIED' OR EXISTS (SELECT 1 FROM run_attributions a WHERE a.run_id = NEW.owner_id))) OR "
+            "(NEW.owner_kind = 'GRANT' AND EXISTS (SELECT 1 FROM payload_grants g WHERE g.grant_id = NEW.owner_id "
+            "AND g.namespace = NEW.namespace AND g.closed_at IS NULL AND (NEW.purpose <> 'SNAPSHOT' OR g.grant_hash = NEW.digest))) OR "
+            "(NEW.owner_kind = 'IMPORT' AND EXISTS (SELECT 1 FROM payload_imports i JOIN payload_grants g ON g.grant_id = i.grant_id "
+            "WHERE i.import_id = NEW.owner_id AND i.accepted AND g.namespace = NEW.namespace))"
+        )
+    invalid = f"NOT ({owner}) OR " if owner else ""
+    if table is payload_uses_table:
+        # A single OR in the primary key lookup scans every use of this owner.
+        invalid += (
+            "(NEW.site <> '' AND EXISTS (SELECT 1 FROM payload_uses WHERE site <> '' AND namespace = NEW.namespace "
+            "AND owner_kind = NEW.owner_kind AND owner_id = NEW.owner_id AND site = NEW.site)) OR "
+        )
+    event.listen(
+        table,
+        "after_create",
+        ddl(
+            f"CREATE TRIGGER trg_{name}_insert BEFORE INSERT ON {name} "
+            f"WHEN {invalid}EXISTS (SELECT 1 FROM {name} WHERE {same_key}) "
+            f"BEGIN SELECT RAISE(ABORT, '{name} already registered'); END"
+        ).execute_if(dialect="sqlite"),
+    )
+    function = f"fn_{name}_guard"
+    insert_rule = f"IF TG_OP = 'INSERT' THEN IF {owner} THEN RETURN NEW; END IF; END IF; " if owner else ""
+    postgres = [
+        f"CREATE FUNCTION {function}() RETURNS trigger AS $$ "
+        f"BEGIN {insert_rule}IF TG_OP = 'UPDATE' THEN IF {allow_update} THEN RETURN NEW; END IF; END IF; "
+        f"RAISE EXCEPTION '{name} transition refused' USING ERRCODE = '23000'; END; $$ LANGUAGE plpgsql"
+    ]
+    if owner:
+        postgres.append(f"CREATE TRIGGER trg_{name}_insert BEFORE INSERT ON {name} FOR EACH ROW EXECUTE FUNCTION {function}()")
+    for action in ("UPDATE", "DELETE"):
+        trigger = f"CREATE TRIGGER trg_{name}_{action.lower()} BEFORE {action} ON {name}"
+        condition = f" WHEN NOT ({allow_update})" if action == "UPDATE" else ""
+        sqlite = f"{trigger}{condition} BEGIN SELECT RAISE(ABORT, '{name} transition refused'); END"
+        event.listen(table, "after_create", ddl(sqlite).execute_if(dialect="sqlite"))
+        postgres.append(f"{trigger} FOR EACH ROW EXECUTE FUNCTION {function}()")
+    for statement in postgres:
+        event.listen(table, "after_create", ddl(statement).execute_if(dialect="postgresql"))
+    return tuple(postgres)
+
+
+_POSTGRES_PAYLOAD_TRIGGER_DDL = tuple(
+    statement for _table, _allow in _PAYLOAD_UPDATE_RULES for statement in _install_payload_guards(_table, _allow)
+)
+
 
 sidecar_journal_outbox_table = Table(
     "sidecar_journal_outbox",
@@ -515,20 +854,23 @@ class RunSourceLifecycleState(StrEnum):
     READY = "ready"
     LOADING = "loading"
     EXHAUSTED = "exhausted"
-    LOADED = "loaded"
+    # The source stopped before the end of its input (SourceNotReadToEndError).
+    CUT_SHORT = "cut_short"
     INTERRUPTED = "interrupted"
 
 
-# ADR-038: the source lifecycle states from which a resume can rebuild source
-# evidence. Shared by the resume gate (``IncompleteSourceResumeError``,
+# ADR-038: the source lifecycle states in which the source delivers no more
+# rows, so that a resume can go on with the rows the run has. A source that was
+# cut short is one of them: it was not read to its end, and no resume can read
+# the rest. Shared by the resume gate (``IncompleteSourceResumeError``,
 # engine/orchestrator/resume.py) and the run-finalization abandonment sweep
 # (run_lifecycle_repository) — the sweep abandons exactly when the gate would
 # refuse, and drift between the two predicates is the bug class this shared
 # constant prevents.
-SOURCE_COMPLETE_LIFECYCLE_STATES: frozenset[str] = frozenset(
+SOURCE_DELIVERS_NO_MORE_STATES: frozenset[str] = frozenset(
     {
         RunSourceLifecycleState.EXHAUSTED.value,
-        RunSourceLifecycleState.LOADED.value,
+        RunSourceLifecycleState.CUT_SHORT.value,
     }
 )
 
@@ -543,9 +885,25 @@ runs_table = Table(
     Column("completed_at", DateTime(timezone=True)),
     Column("config_hash", String(64), nullable=False),
     Column("settings_json", Text, nullable=False),
+    Column("rate_limit_policy_json", Text, nullable=False),
     Column("run_mode", String(16), nullable=False, server_default="live"),
     Column("replay_from_run_id", String(64), ForeignKey("runs.run_id"), nullable=True),
     Column("reproducibility_grade", String(32)),
+    Column("payload_namespace", String(64), ForeignKey("payload_namespaces.namespace")),
+    Column("payload_inputs_json", Text),
+    Column("payload_mode", String(16), nullable=False),
+    Column("payload_admission_hash", String(64)),
+    UniqueConstraint("run_id", "payload_namespace", name="uq_runs_payload_namespace"),
+    _payload_text_storage("payload_inputs_json", nullable=True),
+    CheckConstraint(_enum_in_check("payload_mode", PayloadRunMode), name="ck_runs_payload_mode"),
+    CheckConstraint(
+        "(payload_mode = 'AUDIT_ONLY' AND payload_namespace IS NULL AND payload_inputs_json IS NULL AND payload_admission_hash IS NULL) OR "
+        "(payload_mode IN ('RUNNABLE', 'CANCELLED') AND payload_namespace IS NOT NULL "
+        "AND payload_inputs_json IS NOT NULL AND payload_admission_hash IS NOT NULL)",
+        name="ck_runs_payload_admission",
+    ),
+    CheckConstraint(_LowerHex64Check("payload_admission_hash"), name="ck_runs_payload_hash"),
+    _payload_text_storage("payload_admission_hash", nullable=True),
     Column("canonical_version", String(64), nullable=False),
     # Source schema for resume type restoration
     # Stores serialized PluginSchema class info to enable proper type coercion
@@ -605,6 +963,29 @@ runs_table = Table(
     CheckConstraint(_LowerHex64Check("openrouter_catalog_sha256"), name="ck_runs_openrouter_catalog_sha256_hex"),
 )
 Index("uq_runs_export_witness", runs_table.c.run_id, runs_table.c.status, runs_table.c.completed_at, unique=True)
+
+# The original input selection and replay lineage belong to the INSERT.
+_run_payload_columns = frozenset(
+    {"run_id", "payload_namespace", "payload_inputs_json", "payload_mode", "payload_admission_hash", "run_mode", "replay_from_run_id"}
+)
+_run_payload_guard = _retain_columns(runs_table, changing=frozenset(runs_table.c.keys()) - _run_payload_columns)
+_run_payload_ddl = cast(Callable[[str], DDL], DDL)
+for _run_payload_sqlite in (
+    "CREATE TRIGGER trg_run_payload_insert BEFORE INSERT ON runs "
+    "WHEN EXISTS (SELECT 1 FROM runs WHERE run_id = NEW.run_id) "
+    "BEGIN SELECT RAISE(ABORT, 'Run identity already registered'); END",
+    f"CREATE TRIGGER trg_run_payload_update BEFORE UPDATE ON runs WHEN NOT ({_run_payload_guard}) "
+    "BEGIN SELECT RAISE(ABORT, 'Run payload admission is immutable'); END",
+):
+    event.listen(runs_table, "after_create", _run_payload_ddl(_run_payload_sqlite).execute_if(dialect="sqlite"))
+_POSTGRES_RUN_PAYLOAD_DDL = (
+    "CREATE FUNCTION fn_run_payload_guard() RETURNS trigger AS $$ "
+    f"BEGIN IF {_run_payload_guard} THEN RETURN NEW; END IF; "
+    "RAISE EXCEPTION 'Run payload admission is immutable' USING ERRCODE = '23000'; END; $$ LANGUAGE plpgsql",
+    "CREATE TRIGGER trg_run_payload_update BEFORE UPDATE ON runs FOR EACH ROW EXECUTE FUNCTION fn_run_payload_guard()",
+)
+for _run_payload_postgres in _POSTGRES_RUN_PAYLOAD_DDL:
+    event.listen(runs_table, "after_create", _run_payload_ddl(_run_payload_postgres).execute_if(dialect="postgresql"))
 
 # Written with the run row by begin_run in the same transaction.
 run_prompt_inputs_table = Table(
@@ -728,6 +1109,8 @@ run_sources_table = Table(
     Column("source_name", String(64), nullable=False),
     Column("plugin_name", String(128), nullable=False),
     Column("lifecycle_state", String(32), nullable=False),
+    # The refusal that says why a source stopped before the end of its input.
+    Column("cut_short_error_id", String(32), ForeignKey("validation_errors.error_id")),
     Column("config_hash", String(64), nullable=False),
     Column("schema_json", Text),
     Column("schema_contract_json", Text),
@@ -742,6 +1125,10 @@ run_sources_table = Table(
     CheckConstraint(
         _enum_in_check("lifecycle_state", RunSourceLifecycleState),
         name="ck_run_sources_lifecycle_state",
+    ),
+    CheckConstraint(
+        f"(lifecycle_state = '{RunSourceLifecycleState.CUT_SHORT}') = (cut_short_error_id IS NOT NULL)",
+        name="ck_run_sources_cut_short_error",
     ),
     CheckConstraint(_LowerHex64Check("config_hash"), name="ck_run_sources_config_hash_hex"),
     CheckConstraint(_OptionalLowerHex32Check("schema_contract_hash"), name="ck_run_sources_schema_contract_hash_hex"),
@@ -985,6 +1372,11 @@ token_work_items_table = Table(
     Column("pending_path", String(64)),
     Column("pending_error_hash", String(64)),
     Column("pending_error_message", Text),
+    # The reference names an error, batch, routing event or expansion state.
+    # Only a transform error also needs the state of the producing attempt.
+    Column("pending_decision_kind", String(32)),
+    Column("pending_decision_ref", String(64)),
+    Column("pending_decision_state_id", String(64)),
     Column("join_group_id", String(128)),
     # Epoch 35: the token's typed lineage path (outermost first), serialized by
     # contracts.identity.lineage_path_to_json. The journal is authoritative for
@@ -1034,7 +1426,40 @@ token_work_items_table = Table(
     ForeignKeyConstraint(["coalesce_node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
     CheckConstraint(_OptionalLowerHex16Check("pending_error_hash"), name="ck_token_work_items_pending_error_hash_hex"),
 )
-Index("ix_token_work_items_ready", token_work_items_table.c.run_id, token_work_items_table.c.status, token_work_items_table.c.available_at)
+
+
+def waiting_work_clause(status: TokenWorkStatus) -> ColumnElement[bool]:
+    """Items that wait for one of the two claims, READY or PENDING_SINK.
+
+    The status is written into the statement and not bound: PostgreSQL can use
+    the partial index below in a generic plan only when the query states the
+    index's condition itself.
+    """
+    if status not in _CLAIM_INDEXES:
+        raise ValueError(f"No claim serves items of status {status.value!r}")
+    return token_work_items_table.c.status == literal_column(_sql_string_literal(status.value))
+
+
+# Each claim takes the first waiting item in the order of
+# ``SchedulerLeaseRepository._candidate_on`` and reads it from an index that
+# holds the waiting items alone. An index over every status is not enough: when
+# PostgreSQL's statistics do not show the waiting items yet, it expects next to
+# none, takes another index and sorts them all.
+_CLAIM_INDEXES = {
+    TokenWorkStatus.READY: "ix_token_work_items_ready",
+    TokenWorkStatus.PENDING_SINK: "ix_token_work_items_pending_sink",
+}
+for _status, _name in _CLAIM_INDEXES.items():
+    Index(
+        _name,
+        token_work_items_table.c.run_id,
+        token_work_items_table.c.ingest_sequence,
+        token_work_items_table.c.step_index,
+        token_work_items_table.c.created_at,
+        token_work_items_table.c.work_item_id,
+        sqlite_where=waiting_work_clause(_status),
+        postgresql_where=waiting_work_clause(_status),
+    )
 Index(
     "ix_token_work_items_lease", token_work_items_table.c.run_id, token_work_items_table.c.status, token_work_items_table.c.lease_expires_at
 )
@@ -1075,6 +1500,66 @@ Index(
 )
 
 
+def _pending_decision_clause(*, postgres: bool = False) -> ColumnElement[bool]:
+    """Bind a decision to its error path independently of the item's lease or terminal status.
+
+    CHECK accepts UNKNOWN, so every nullable discriminator needs an explicit
+    presence test. PostgreSQL reflects trim as btrim on varchar columns.
+    """
+    c = token_work_items_table.c
+    kind, ref, state = c.pending_decision_kind, c.pending_decision_ref, c.pending_decision_state_id
+    path = c.pending_path
+    routed = TerminalPath.ON_ERROR_ROUTED.value
+    quarantine = TerminalPath.QUARANTINED_AT_SOURCE.value
+    # Batch terminalization uses executemany, which requires fixed binds
+    # instead of the expanding parameter produced by IN over plain strings.
+    routed_without_state = (
+        literal(PendingDecisionKind.BATCH.value),
+        literal(PendingDecisionKind.GATE_DIVERT.value),
+        literal(PendingDecisionKind.EXPANSION_REFUSAL.value),
+    )
+    trim = func.btrim if postgres else func.trim
+    # Keep simple terms at both ends. PostgreSQL reflection strips a
+    # leading '(' and trailing ')' even when they belong to separate groups.
+    return or_(
+        and_(
+            kind.is_(None),
+            ref.is_(None),
+            state.is_(None),
+            or_(path.is_(None), and_(path != routed, path != quarantine)),
+        ),
+        and_(
+            path.is_not(None),
+            c.pending_outcome.is_not(None),
+            c.pending_outcome == TerminalOutcome.FAILURE.value,
+            kind.is_not(None),
+            ref.is_not(None),
+            func.length(trim(ref)) > 0,
+            or_(
+                and_(
+                    path == routed,
+                    kind.in_((literal(PendingDecisionKind.TRANSFORM_ERROR.value), literal(PendingDecisionKind.TRANSFORM_EXCEPTION.value))),
+                    func.length(ref) <= 32,
+                    state.is_not(None),
+                    func.length(trim(state)) > 0,
+                    func.length(state) <= 64,
+                ),
+                and_(path == routed, kind.in_(routed_without_state), state.is_(None)),
+                and_(path == quarantine, kind == PendingDecisionKind.SOURCE_QUARANTINE.value, state.is_(None)),
+            ),
+            func.length(ref) <= 64,
+        ),
+    )
+
+
+for _dialect in ("sqlite", "postgresql"):
+    token_work_items_table.append_constraint(
+        CheckConstraint(_pending_decision_clause(postgres=_dialect == "postgresql"), name="ck_token_work_items_pending_decision").ddl_if(
+            dialect=_dialect
+        )
+    )
+
+
 def pending_sink_bundle_clause() -> ColumnElement[bool]:
     """Return the complete durable sink-redrive subtype predicate.
 
@@ -1100,6 +1585,7 @@ def pending_sink_bundle_clause() -> ColumnElement[bool]:
         token_work_items_table.c.pending_error_message.is_(None),
     )
     return and_(
+        _pending_decision_clause(),
         token_work_items_table.c.row_payload_json != "",
         token_work_items_table.c.pending_sink_name.is_not(None),
         token_work_items_table.c.pending_sink_name != "",
@@ -1140,17 +1626,34 @@ def pending_sink_bundle_clause() -> ColumnElement[bool]:
     )
 
 
-def work_item_token_decided_clause() -> ColumnElement[bool]:
-    """EXISTS: the work item's token carries a completed terminal outcome in its run.
+def failed_work_finished_clause() -> ColumnElement[bool]:
+    """A FAILED work item's token carries an outcome that leaves its claim nothing to do.
+
+    A completed outcome is that, except a fork or expansion parent's. The
+    parent's outcome commits with its children, and the claim's close, which
+    also makes the parent's item TERMINAL, creates their work items. A FAILED
+    parent therefore still owes every child its item.
 
     Correlated to ``token_work_items`` (a SELECT over it or an UPDATE of it).
+    The one rule for the payload purge of ``mark_failed`` and, through
+    ``undecided_failed_work_clause``, for resume's return to READY.
+
+    A lookup of one value (a token has at most one completed outcome), not
+    EXISTS. PostgreSQL turns NOT EXISTS into a join, and on tables without
+    statistics that join compares every item with the outcomes of the whole
+    run. The lookup names the token alone, and both tables' foreign keys tie a
+    token to its one run. Naming the run as well would let PostgreSQL read each
+    outcome through the index on ``run_id``, which again visits the whole run.
     """
     return (
         select(token_outcomes_table.c.outcome_id)
-        .where(token_outcomes_table.c.run_id == token_work_items_table.c.run_id)
         .where(token_outcomes_table.c.token_id == token_work_items_table.c.token_id)
         .where(token_outcomes_table.c.completed == 1)
-        .exists()
+        # One bound value per path, not an IN list: SQLAlchemy cannot expand a
+        # list in the executemany that rotates several items at once.
+        .where(and_(*(token_outcomes_table.c.path != path for path in sorted(path.value for _outcome, path in CHILDREN_OWED_PAIRS))))
+        .scalar_subquery()
+        .is_not(None)
     )
 
 
@@ -1172,19 +1675,20 @@ def token_decided_clause() -> ColumnElement[bool]:
 
 
 def undecided_failed_work_clause() -> ColumnElement[bool]:
-    """Predicate selecting FAILED work items whose token has no completed outcome.
+    """Predicate selecting FAILED work items that still owe work.
 
     FAILED is a disposition, not a fate. A routed failure records the token's
-    outcome before ``mark_failed``; a FAILED item whose token has none is a
-    claim that died on an exception mid-row (the drain's exception arm marks
-    it FAILED and the worker exits), so the row is undecided. Resume returns
-    exactly these items to READY for re-drive
-    (``requeue_undecided_failed_work``); ``complete_run``'s undecided-token
-    arm (``token_decided_clause``) refuses a success stamp over their tokens.
+    outcome before ``mark_failed``; a FAILED item whose token has none, or
+    only that of a parent whose children have no work items yet, is a claim
+    that died on an exception mid-row (the drain's exception arm marks it
+    FAILED and the worker exits). Resume returns exactly these items to READY
+    for re-drive (``requeue_undecided_failed_work``); ``complete_run``'s
+    undecided-token arm (``token_decided_clause``) refuses a success stamp
+    over the token, or over the parent's children.
     """
     return and_(
         token_work_items_table.c.status == TokenWorkStatus.FAILED.value,
-        ~work_item_token_decided_clause(),
+        ~failed_work_finished_clause(),
     )
 
 
@@ -1201,12 +1705,29 @@ def blocked_barrier_hold_clause() -> ColumnElement[bool]:
     ``TokenSchedulerRepository.list_blocked_barrier_items`` and
     ``count_blocked_barrier_items``. The literal ``'blocked'`` MUST match
     ``TokenWorkStatus.BLOCKED.value`` (a lowercase ``StrEnum``), consistent
-    with the status literals in this module's CHECK constraints.
+    with the status literals in this module's CHECK constraints. It is written
+    into the statement and not bound: PostgreSQL can use the partial index below
+    in a generic plan only when the query states the index's condition itself.
     """
     return and_(
-        token_work_items_table.c.status == "blocked",
+        token_work_items_table.c.status == literal_column("'blocked'"),
         token_work_items_table.c.barrier_key.is_not(None),
     )
+
+
+# Barrier holds that no leader has adopted, in the order in which an intake pass
+# adopts them. Every pass asks for them; without the index it would visit every
+# row held in the run. A row has an entry only from its hold to its adoption.
+_awaiting_intake = and_(blocked_barrier_hold_clause(), token_work_items_table.c.barrier_adopted_epoch.is_(None))
+Index(
+    "ix_token_work_items_intake",
+    token_work_items_table.c.run_id,
+    token_work_items_table.c.barrier_key,
+    token_work_items_table.c.ingest_sequence,
+    token_work_items_table.c.work_item_id,
+    sqlite_where=_awaiting_intake,
+    postgresql_where=_awaiting_intake,
+)
 
 
 scheduler_events_table = Table(
@@ -1280,6 +1801,16 @@ Index(
     scheduler_events_table.c.work_item_id,
     scheduler_events_table.c.seq,
 )
+# A failed claim is linked to its successor by attempt, since requeue
+# changes the work ID. Only retries need an entry in this index.
+Index(
+    "ix_scheduler_events_requeue",
+    scheduler_events_table.c.run_id,
+    scheduler_events_table.c.token_id,
+    scheduler_events_table.c.from_attempt,
+    sqlite_where=scheduler_events_table.c.event_type == SchedulerEventType.RESUME_REQUEUE_FAILED.value,
+    postgresql_where=scheduler_events_table.c.event_type == SchedulerEventType.RESUME_REQUEUE_FAILED.value,
+)
 
 # === Multi-worker run coordination (epoch 21, ADR-030) ===
 
@@ -1351,15 +1882,15 @@ run_coordination_events_table = Table(
     Column("leader_epoch", Integer),
     Column("recorded_at", DateTime(timezone=True), nullable=False),  # forensic wall-clock; NOT the replay order
     Column("context_json", Text, nullable=False, server_default=text("'{}'")),
-    # All 10 event types from the design DDL (§A.2), including the slice-4
-    # producers worker_stalled and heartbeat_degraded — pinned into the
-    # epoch-21 CHECK now so slice 4 needs no schema change — plus epoch 48's
-    # resume_refused: the resuming leader's value-free record of a run whose
+    # The 10 event types of the design DDL (§A.2), and three later ones:
+    # resume_refused is the resuming leader's value-free record of a run whose
     # tokens resume cannot account for (SchedulerLeaseRepository.verify_resume_coverage).
+    # payload_missing and payload_damaged record a stored payload file that a
+    # run could not read, once per run, file and kind.
     CheckConstraint(
         "event_type IN ('worker_register', 'worker_depart', 'worker_evict', 'worker_stalled', "
         "'leader_acquire', 'leader_release', 'leadership_lost', "
-        "'fence_refusal', 'heartbeat_degraded', 'finalize', 'resume_refused')",
+        "'fence_refusal', 'heartbeat_degraded', 'finalize', 'resume_refused', 'payload_missing', 'payload_damaged')",
         name="ck_run_coordination_events_event_type",
     ),
     # Mandatory: without the table kwarg, SQLAlchemy emits a bare INTEGER
@@ -1399,10 +1930,17 @@ token_lineage_frames_table = Table(
     ForeignKeyConstraint(["token_id", "run_id"], ["tokens.token_id", "tokens.run_id"]),
 )
 Index(
-    "ix_token_lineage_frames_group",
+    "ix_token_lineage_frames_group_member_token",
     token_lineage_frames_table.c.run_id,
     token_lineage_frames_table.c.group_id,
     token_lineage_frames_table.c.member_key,
+    token_lineage_frames_table.c.token_id,
+)
+Index(
+    "ix_token_lineage_frames_group_kind",
+    token_lineage_frames_table.c.run_id,
+    token_lineage_frames_table.c.group_id,
+    token_lineage_frames_table.c.kind,
 )
 
 group_records_table = Table(
@@ -1456,6 +1994,26 @@ Index(
     group_records_table.c.opener_token_id,
     unique=True,
 )
+Index("ix_group_records_closed", group_records_table.c.run_id, group_records_table.c.closes_group_id)
+
+
+def empty_group_clause() -> ColumnElement[bool]:
+    """Groups without members, with the condition of the partial index below written into the statement."""
+    return group_records_table.c.member_count == literal_column("0")
+
+
+# Every intake pass of a run with a collector asks for the empty groups that no
+# verdict has closed. Without the index it would visit every group of the run.
+# It has every column that the search reads.
+Index(
+    "ix_group_records_empty",
+    group_records_table.c.run_id,
+    group_records_table.c.kind,
+    group_records_table.c.closes_group_id,
+    group_records_table.c.group_id,
+    sqlite_where=empty_group_clause(),
+    postgresql_where=empty_group_clause(),
+)
 
 collector_group_failures_table = Table(
     "collector_group_failures",
@@ -1506,6 +2064,16 @@ Index(
     group_losses_table.c.group_id,
     group_losses_table.c.member_key,
     unique=True,
+)
+# The leader reads the losses it has not replayed before each claim. The index
+# holds only those, in the order of the replay, so adopted ones cost nothing.
+Index(
+    "ix_group_losses_unadopted",
+    group_losses_table.c.run_id,
+    group_losses_table.c.recorded_at,
+    group_losses_table.c.loss_id,
+    sqlite_where=group_losses_table.c.adopted_epoch.is_(None),
+    postgresql_where=group_losses_table.c.adopted_epoch.is_(None),
 )
 
 
@@ -1591,6 +2159,11 @@ node_states_table = Table(
     Column("node_id", String(NODE_ID_COLUMN_LENGTH), nullable=False),
     Column("step_index", Integer, nullable=False),
     Column("attempt", Integer, nullable=False, default=0),
+    # The attempt at which the claim that wrote this state began at its nodes
+    # (contracts.audit.NodeAttempt). Equal numbers at one node are retries
+    # inside one claim; only the highest one belongs to the claim that ended
+    # the token there. No default: the writer has to know its claim.
+    Column("claim_first_attempt", Integer, nullable=False),
     Column("status", String(32), nullable=False),
     Column("input_hash", String(64), nullable=False),
     Column("output_hash", String(64)),
@@ -1624,6 +2197,7 @@ node_states_table = Table(
     ForeignKeyConstraint(["token_id", "run_id"], ["tokens.token_id", "tokens.run_id"]),
     # Composite FK to nodes (node_id, run_id)
     ForeignKeyConstraint(["node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
+    CheckConstraint("claim_first_attempt >= 0 AND claim_first_attempt <= attempt", name="ck_node_states_claim_first_attempt"),
     CheckConstraint(_LowerHex64Check("input_hash"), name="ck_node_states_input_hash_hex"),
     CheckConstraint(_OptionalLowerHex64Check("output_hash"), name="ck_node_states_output_hash_hex"),
 )
@@ -1744,7 +2318,6 @@ sink_effect_streams_table = Table(
     Column("stream_id", String(64), primary_key=True),
     Column("run_id", String(64), nullable=False),
     Column("sink_node_id", String(NODE_ID_COLUMN_LENGTH), nullable=False),
-    Column("role", String(16), nullable=False),
     Column("requested_target_hash", String(64), nullable=False),
     Column("resolved_target", String(512)),
     Column("next_sequence", Integer, nullable=False),
@@ -1752,18 +2325,17 @@ sink_effect_streams_table = Table(
     Column("head_effect_id", String(64)),
     Column("head_descriptor_hash", String(64)),
     UniqueConstraint("stream_id", "run_id"),
-    CheckConstraint("role IN ('primary','failsink')", name="ck_sink_effect_streams_role"),
     CheckConstraint("next_sequence >= 0", name="ck_sink_effect_streams_next_sequence"),
     CheckConstraint(_LowerHex64Check("requested_target_hash"), name="ck_sink_effect_streams_requested_target_hash_hex"),
     CheckConstraint(_OptionalLowerHex64Check("head_descriptor_hash"), name="ck_sink_effect_streams_head_descriptor_hash_hex"),
     ForeignKeyConstraint(["run_id"], ["runs.run_id"]),
     ForeignKeyConstraint(["sink_node_id", "run_id"], ["nodes.node_id", "nodes.run_id"]),
 )
+# One stream per output of a run, whatever role its effects have.
 Index(
-    "uq_sink_effect_stream_identity",
+    "uq_sink_effect_stream_output",
     sink_effect_streams_table.c.run_id,
     sink_effect_streams_table.c.sink_node_id,
-    sink_effect_streams_table.c.role,
     sink_effect_streams_table.c.requested_target_hash,
     unique=True,
 )
@@ -2333,7 +2905,9 @@ for _trigger_ddl in _POSTGRES_AUDIT_EXPORT_TRIGGER_DDL:
 
 # Every PostgreSQL plpgsql trigger DDL the Landscape emits. The MCP audit
 # profile derives each admitted trigger function's canonical body from here.
-POSTGRES_LANDSCAPE_TRIGGER_DDL: tuple[str, ...] = _POSTGRES_RUN_PROMPT_INPUT_TRIGGER_DDL + _POSTGRES_AUDIT_EXPORT_TRIGGER_DDL
+POSTGRES_LANDSCAPE_TRIGGER_DDL: tuple[str, ...] = (
+    _POSTGRES_RUN_PROMPT_INPUT_TRIGGER_DDL + _POSTGRES_AUDIT_EXPORT_TRIGGER_DDL + _POSTGRES_PAYLOAD_TRIGGER_DDL + _POSTGRES_RUN_PAYLOAD_DDL
+)
 
 # === Operations (Source/Sink I/O) ===
 # Operations are the source/sink equivalent of node_states - they provide
@@ -2354,9 +2928,9 @@ operations_table = Table(
     Column("completed_at", DateTime(timezone=True)),
     Column("status", String(16), nullable=False),  # 'open' | 'completed' | 'failed' | 'pending'
     Column("input_data_ref", String(256)),  # Payload store reference for operation input
-    Column("input_data_hash", String(64)),  # SHA-256 of canonical JSON (survives purge)
+    Column("input_data_hash", String(64)),  # SHA-256 of canonical JSON
     Column("output_data_ref", String(256)),  # Payload store reference for operation output
-    Column("output_data_hash", String(64)),  # SHA-256 of canonical JSON (survives purge)
+    Column("output_data_hash", String(64)),  # SHA-256 of canonical JSON
     Column("error_message", Text),  # Error details if failed
     Column("duration_ms", Float),
     # Composite FK to nodes (node_id, run_id)
@@ -2430,6 +3004,8 @@ calls_table = Table(
     CheckConstraint("reasoning_tokens >= 0", name="calls_reasoning_tokens_nonnegative"),
     Column("error_json", Text),
     Column("latency_ms", Float),
+    Column("limiter_wait_ms", Float, nullable=True),
+    CheckConstraint(_LimiterWaitCheck(), name="calls_limiter_wait_nonnegative"),
     Column("created_at", DateTime(timezone=True), nullable=False),
     # XOR constraint: exactly one parent (state OR operation)
     CheckConstraint(
@@ -2689,6 +3265,65 @@ Index("ix_batches_run_status", batches_table.c.run_id, batches_table.c.status)
 Index("ix_batch_members_batch", batch_members_table.c.batch_id)
 Index("ix_aggregation_results_run", aggregation_results_table.c.run_id)
 Index("ix_aggregation_result_outputs_ref", aggregation_result_outputs_table.c.token_data_ref)
+# The independent payload evidence check looks up the digest before it
+# compares ownership. Keep absent references out of both database indexes.
+Index(
+    "ix_rows_source_data_ref",
+    rows_table.c.source_data_ref,
+    rows_table.c.run_id,
+    sqlite_where=rows_table.c.source_data_ref.is_not(None),
+    postgresql_where=rows_table.c.source_data_ref.is_not(None),
+)
+Index(
+    "ix_tokens_token_data_ref",
+    tokens_table.c.token_data_ref,
+    tokens_table.c.run_id,
+    sqlite_where=tokens_table.c.token_data_ref.is_not(None),
+    postgresql_where=tokens_table.c.token_data_ref.is_not(None),
+)
+Index(
+    "ix_operations_input_data_ref",
+    operations_table.c.input_data_ref,
+    operations_table.c.run_id,
+    sqlite_where=operations_table.c.input_data_ref.is_not(None),
+    postgresql_where=operations_table.c.input_data_ref.is_not(None),
+)
+Index(
+    "ix_operations_output_data_ref",
+    operations_table.c.output_data_ref,
+    operations_table.c.run_id,
+    sqlite_where=operations_table.c.output_data_ref.is_not(None),
+    postgresql_where=operations_table.c.output_data_ref.is_not(None),
+)
+Index(
+    "ix_calls_request_ref",
+    calls_table.c.request_ref,
+    sqlite_where=calls_table.c.request_ref.is_not(None),
+    postgresql_where=calls_table.c.request_ref.is_not(None),
+)
+Index(
+    "ix_calls_response_ref",
+    calls_table.c.response_ref,
+    sqlite_where=calls_table.c.response_ref.is_not(None),
+    postgresql_where=calls_table.c.response_ref.is_not(None),
+)
+Index(
+    "ix_routing_events_reason_ref",
+    routing_events_table.c.reason_ref,
+    routing_events_table.c.run_id,
+    sqlite_where=routing_events_table.c.reason_ref.is_not(None),
+    postgresql_where=routing_events_table.c.reason_ref.is_not(None),
+)
+Index(
+    "ix_coalesce_effects_expected_token_data_ref",
+    coalesce_effects_table.c.expected_token_data_ref,
+    coalesce_effects_table.c.run_id,
+)
+Index(
+    "ix_sink_effect_members_payload_hash",
+    sink_effect_members_table.c.payload_hash,
+    sink_effect_members_table.c.run_id,
+)
 Index("ix_batch_outputs_batch", batch_outputs_table.c.batch_id)
 
 # Indexes for existing Phase 1 tables
@@ -2732,7 +3367,7 @@ validation_errors_table = Table(
     Column("row_hash", String(64), nullable=False),
     Column("row_data_json", Text),  # Store the row for debugging
     Column("error", Text, nullable=False),
-    Column("schema_mode", String(16), nullable=False),  # "fixed", "flexible", "observed", "parse"
+    Column("schema_mode", String(32), nullable=False),  # ValidationErrorSchemaMode covers schema modes and source processing stages.
     Column("destination", String(255), nullable=False),  # Sink name or "discard"
     Column("created_at", DateTime(timezone=True), nullable=False),
     # Schema contract violation details (Phase 5: Unified Schema Contracts)
@@ -2934,3 +3569,5 @@ preflight_results_table = Table(
 )
 
 Index("ix_preflight_results_run", preflight_results_table.c.run_id)
+
+fix_index_order(metadata)

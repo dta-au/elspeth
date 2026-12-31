@@ -10,7 +10,9 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, ToolCallRecord, UserMessage, lower_for_provider
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts, PromptGuardTrust
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.advisor_abandonment import build_abandonment_review
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
@@ -28,6 +30,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer import test_advisor_checkpoint as checkpoint_tests
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import _composer_service_with_session, _empty_state, _make_settings
 
 make_service = checkpoint_tests.make_service
@@ -72,14 +75,14 @@ def review_with_snapshot(owner, state, policy):
 
 
 def arguments(review, extras=False):
-    return {
-        "trigger": ADVISOR_TRIGGER_DETERMINISTIC_END,
-        "problem_summary": "Review reply",
-        "recent_errors": ["prior finding"] if extras else [],
-        "attempted_actions": ["inspection"] if extras else [],
-        "publication_review": review,
-        "schema_excerpt": "draft summary" if extras else "",
-    }
+    return advisor_request(
+        trigger=ADVISOR_TRIGGER_DETERMINISTIC_END,
+        problem_summary="Review reply",
+        recent_errors=["prior finding"] if extras else [],
+        attempted_actions=["inspection"] if extras else [],
+        publication_review=review,
+        schema_excerpt="draft summary" if extras else "",
+    )
 
 
 @pytest.mark.parametrize("extras", [False, True])
@@ -101,12 +104,17 @@ def test_end_capabilities_equal_abandonment_and_precede_projection(extras, simpl
     assert review.capability_record == record
     args = arguments(review, extras)
     message = build_advisor_user_message(args)
-    rendered_record = record.provider_message()["content"]
+    evidence_message = record.provider_message()
+    assert isinstance(evidence_message, UserMessage)
+    assert evidence_message.trust is None and not evidence_message.user_authored
+    rendered_record = evidence_message.content
+    assert lower_for_provider([evidence_message]).messages == [{"role": "user", "content": rendered_record}]
     assert message.count(rendered_record) == 1
     assert message.index(rendered_record) < message.index("Candidate/request and server-owned saved-effect/inspection projection")
     parts = advisor_user_content_parts(args)
     assert "".join(part.text for part in parts) == message
-    record_parts = record.provider_message()["_elspeth_prompt_guard_content_parts"]
+    record_parts = evidence_message.content_parts
+    assert record_parts is not None
     assert any(parts[index : index + len(record_parts)] == record_parts for index in range(len(parts) - len(record_parts) + 1))
     assert json.loads(record.content) == {
         "available_ids": ["source:csv"],
@@ -116,6 +124,36 @@ def test_end_capabilities_equal_abandonment_and_precede_projection(extras, simpl
     }
     assert CANDIDATE in message
     assert CAPABILITY_RULE in advisor_system_instructions_for_trigger(ADVISOR_TRIGGER_DETERMINISTIC_END)
+
+
+def test_abandonment_preserves_tool_argument_positions_and_reference_parts(simple_state):
+    arguments = '{ "component": "nodes" }'
+    argument_parts = (PromptGuardContentPart(arguments, inspection_text="nodes"),)
+    reference = PromptGuardContentPart("schema", trust=PromptGuardTrust.REFERENCE)
+    review = build_abandonment_review(
+        request=REQUEST,
+        state=simple_state,
+        plugin_snapshot=snapshot(),
+        messages=(
+            SystemMessage("internal setup"),
+            UserMessage("trusted setup", trust=PromptGuardTrust.INSTRUCTION),
+            UserMessage(REQUEST),
+            UserMessage("schema draft", content_parts=(reference, PromptGuardContentPart(" draft"))),
+            AssistantMessage(
+                None,
+                tool_calls=(ToolCallRecord("one", "list_sources", "{}"), ToolCallRecord("two", "get_pipeline_state", arguments)),
+                tool_argument_parts=(PromptGuardToolArgumentParts(1, argument_parts),),
+            ),
+        ),
+        request_identity="request",
+        request_scope=(None, None, "request"),
+        registration_revision=0,
+    )
+    mixed, first, second = review.records[3:]
+    assert mixed.content == "schema draft" and mixed.parts[0] == reference
+    assert first.label == "attempted tool list_sources, transcript record 4" and first.content == "{}"
+    assert second.label == "attempted tool get_pipeline_state, transcript record 4"
+    assert second.content == arguments and second.parts == argument_parts
 
 
 def test_snapshot_hash_binds_publication_and_semantic_repair(simple_state):
@@ -294,7 +332,8 @@ async def test_unpublished_reply_repair_is_the_first_message(make_service, simpl
     messages = []
     outcome = await drive_try_terminate(service, simple_state, advisor_checkpoint_passes_used=0, llm_messages=messages)
     assert outcome.action == "continue"
-    content = messages[0]["content"]
+    assert isinstance(messages[0], UserMessage)
+    content = messages[0].content
     assert "The user has not seen this draft" in content
     assert "first and only message" in content
     assert "Correct the reply's" not in content

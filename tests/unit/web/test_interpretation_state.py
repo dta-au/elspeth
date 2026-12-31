@@ -33,6 +33,7 @@ from elspeth.web.interpretation_state import (
     strip_authoring_options,
     vague_term_wiring_count,
 )
+from tests.helpers.composer_graphs import state_of
 
 
 def _state_with_llm(options: dict[str, object]) -> CompositionState:
@@ -205,7 +206,7 @@ def _state_with_web_scrape_gate_to_llm() -> CompositionState:
                 plugin=None,
                 input="scraped_rows",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="row['interesting'] == true",
                 routes={"true": "llm_input", "false": "discard"},
@@ -246,7 +247,7 @@ def _state_with_web_scrape_gate_shield_to_llm() -> CompositionState:
         input="llm_input",
         on_success="shielded_rows",
         on_error="stop",
-        options={},
+        options={"fields": "all"},
         condition=None,
         routes=None,
         fork_to=None,
@@ -915,7 +916,7 @@ def _shield(node_id: str, *, input_stream: str, on_success: str) -> NodeSpec:
         input=input_stream,
         on_success=on_success,
         on_error="stop",
-        options={},
+        options={"fields": "all"},
         condition=None,
         routes=None,
         fork_to=None,
@@ -1191,11 +1192,11 @@ def test_row_union_artifact_hash_covers_every_branch_path() -> None:
 
     assert pipeline_decision_artifact_hash(
         baseline_llm,
-        baseline.nodes,
+        baseline,
         user_term=PROMPT_SHIELD_USER_TERM,
     ) != pipeline_decision_artifact_hash(
         changed_llm,
-        changed.nodes,
+        changed,
         user_term=PROMPT_SHIELD_USER_TERM,
     )
 
@@ -1241,7 +1242,7 @@ def test_queue_fan_in_artifact_hash_covers_all_sorted_predecessor_paths() -> Non
 
     def _hash(state: CompositionState) -> str:
         llm = next(node for node in state.nodes if node.plugin == "llm")
-        return pipeline_decision_artifact_hash(llm, state.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+        return pipeline_decision_artifact_hash(llm, state, user_term=PROMPT_SHIELD_USER_TERM)
 
     baseline_hash = _hash(baseline)
 
@@ -1379,7 +1380,7 @@ def test_resolved_pipeline_decision_requires_matching_node_hash() -> None:
     reviewed = _state_with_cleanup_node(_pipeline_decision_options())
     artifact_hash = pipeline_decision_artifact_hash(
         reviewed.nodes[0],
-        reviewed.nodes,
+        reviewed,
         user_term=RAW_HTML_CLEANUP_USER_TERM,
     )
     state = _state_with_cleanup_node(_pipeline_decision_options(status="resolved", artifact_hash=artifact_hash))
@@ -1401,38 +1402,37 @@ def test_resolved_cleanup_paraphrase_remains_bound_to_reviewed_mapping(drift: bo
     options[INTERPRETATION_REQUIREMENTS_KEY] = [requirement]
     reviewed = _state_with_web_scrape_cleanup_node(options)
     requirement["accepted_artifact_hash"] = pipeline_decision_artifact_hash(
-        reviewed.nodes[1], reviewed.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM
+        reviewed.nodes[1], reviewed, user_term=RAW_HTML_CLEANUP_USER_TERM
     )
     if drift:
         options["mapping"] = {"url": "renamed_url"}
     state = _state_with_web_scrape_cleanup_node(options)
 
     if drift:
-        with pytest.raises(ValueError, match="pipeline-decision review hash drifted"):
-            materialize_state_for_execution(state)
+        assert [site.kind for site in interpretation_sites(state)] == [InterpretationKind.PIPELINE_DECISION]
+        assert isinstance(materialize_state_for_execution(state), InterpretationReviewPending)
     else:
         assert isinstance(materialize_state_for_execution(state), CompositionState)
 
 
 def test_display_title_does_not_change_approved_pipeline_decision_artifact() -> None:
     reviewed = _state_with_cleanup_node(_pipeline_decision_options())
-    artifact_hash = pipeline_decision_artifact_hash(reviewed.nodes[0], reviewed.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM)
+    artifact_hash = pipeline_decision_artifact_hash(reviewed.nodes[0], reviewed, user_term=RAW_HTML_CLEANUP_USER_TERM)
     options = _pipeline_decision_options(status="resolved", artifact_hash=artifact_hash)
     requirements = options[INTERPRETATION_REQUIREMENTS_KEY]
     assert isinstance(requirements, list)
     requirements[0]["display_title"] = "Remove raw page content"
     titled = _state_with_cleanup_node(options)
-    assert pipeline_decision_artifact_hash(titled.nodes[0], titled.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM) == artifact_hash
+    assert pipeline_decision_artifact_hash(titled.nodes[0], titled, user_term=RAW_HTML_CLEANUP_USER_TERM) == artifact_hash
     materialized = materialize_state_for_execution(titled)
     assert isinstance(materialized, CompositionState)
     assert strip_authoring_options(materialized.nodes[0].options) == strip_authoring_options(reviewed.nodes[0].options)
 
 
-def test_resolved_pipeline_decision_hash_drift_fails_closed() -> None:
+def test_resolved_pipeline_decision_about_another_step_shape_blocks_execution() -> None:
     state = _state_with_cleanup_node(_pipeline_decision_options(status="resolved", artifact_hash=stable_hash("old node shape")))
 
-    with pytest.raises(ValueError, match="pipeline-decision review hash drifted"):
-        materialize_state_for_execution(state)
+    assert isinstance(materialize_state_for_execution(state), InterpretationReviewPending)
 
 
 def test_resolved_raw_html_cleanup_decision_rejects_mapping_that_preserves_raw_fields() -> None:
@@ -1444,7 +1444,7 @@ def test_resolved_raw_html_cleanup_decision_rejects_mapping_that_preserves_raw_f
         "primary_colours": "primary_colours",
     }
     reviewed = _state_with_web_scrape_cleanup_node(bad_options)
-    artifact_hash = pipeline_decision_artifact_hash(reviewed.nodes[1], reviewed.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM)
+    artifact_hash = pipeline_decision_artifact_hash(reviewed.nodes[1], reviewed, user_term=RAW_HTML_CLEANUP_USER_TERM)
     requirement = dict(reviewed.nodes[1].options[INTERPRETATION_REQUIREMENTS_KEY][0])
     requirement["accepted_artifact_hash"] = artifact_hash
     patched_options = dict(bad_options)
@@ -1476,7 +1476,7 @@ def test_resolved_raw_html_cleanup_decision_rejects_custom_raw_field_preservatio
     state_without_hash = replace(base, nodes=(scrape, mapper))
     artifact_hash = pipeline_decision_artifact_hash(
         state_without_hash.nodes[1],
-        state_without_hash.nodes,
+        state_without_hash,
         user_term=RAW_HTML_CLEANUP_USER_TERM,
     )
     requirement = dict(options[INTERPRETATION_REQUIREMENTS_KEY][0])  # type: ignore[index]
@@ -1510,8 +1510,10 @@ def test_resolved_llm_prompt_template_requires_matching_hash() -> None:
         }
     )
 
-    with pytest.raises(ValueError, match="prompt-template review hash drifted"):
-        materialize_state_for_execution(state)
+    result = materialize_state_for_execution(state)
+
+    assert isinstance(result, InterpretationReviewPending)
+    assert [(site.user_term, site.kind) for site in result.sites] == [("rating prompt", InterpretationKind.LLM_PROMPT_TEMPLATE)]
 
 
 def test_plain_llm_prompt_template_without_review_metadata_blocks_execution() -> None:
@@ -1971,8 +1973,8 @@ def test_prompt_shield_hash_is_stable_across_model_swap() -> None:
         _shield_review_llm_options(model="anthropic/claude-3.5-sonnet", prompt_template="Identify colours: {{ row.url }} {{ row.content }}")
     )
 
-    hash_v37 = pipeline_decision_artifact_hash(state_v37.nodes[1], state_v37.nodes, user_term=PROMPT_SHIELD_USER_TERM)
-    hash_v35 = pipeline_decision_artifact_hash(state_v35.nodes[1], state_v35.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_v37 = pipeline_decision_artifact_hash(state_v37.nodes[1], state_v37, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_v35 = pipeline_decision_artifact_hash(state_v35.nodes[1], state_v35, user_term=PROMPT_SHIELD_USER_TERM)
 
     assert hash_v37 == hash_v35
 
@@ -1989,8 +1991,8 @@ def test_prompt_shield_hash_is_stable_across_prompt_template_edit() -> None:
         )
     )
 
-    hash_a = pipeline_decision_artifact_hash(state_a.nodes[1], state_a.nodes, user_term=PROMPT_SHIELD_USER_TERM)
-    hash_b = pipeline_decision_artifact_hash(state_b.nodes[1], state_b.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_a = pipeline_decision_artifact_hash(state_a.nodes[1], state_a, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_b = pipeline_decision_artifact_hash(state_b.nodes[1], state_b, user_term=PROMPT_SHIELD_USER_TERM)
 
     assert hash_a == hash_b
 
@@ -2010,8 +2012,8 @@ def test_prompt_shield_hash_changes_when_authorized_shield_inserted() -> None:
         _shield_review_llm_options(model="anthropic/claude-3.7-sonnet", prompt_template="Identify: {{ row.content }}")
     )
 
-    hash_unshielded = pipeline_decision_artifact_hash(unshielded.nodes[1], unshielded.nodes, user_term=PROMPT_SHIELD_USER_TERM)
-    hash_shielded = pipeline_decision_artifact_hash(shielded.nodes[2], shielded.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_unshielded = pipeline_decision_artifact_hash(unshielded.nodes[1], unshielded, user_term=PROMPT_SHIELD_USER_TERM)
+    hash_shielded = pipeline_decision_artifact_hash(shielded.nodes[2], shielded, user_term=PROMPT_SHIELD_USER_TERM)
 
     assert hash_unshielded != hash_shielded
 
@@ -2039,10 +2041,10 @@ def test_prompt_shield_hash_survives_model_swap() -> None:
     prompt = "Identify: {{ row.url }} {{ row.content }}"
 
     pre_swap = _state_with_web_scrape_llm_pair(_shield_review_llm_options(model="anthropic/claude-3.7-sonnet", prompt_template=prompt))
-    pre_swap_hash = pipeline_decision_artifact_hash(pre_swap.nodes[1], pre_swap.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    pre_swap_hash = pipeline_decision_artifact_hash(pre_swap.nodes[1], pre_swap, user_term=PROMPT_SHIELD_USER_TERM)
 
     post_swap = _state_with_web_scrape_llm_pair(_shield_review_llm_options(model="anthropic/claude-3.5-sonnet", prompt_template=prompt))
-    post_swap_hash = pipeline_decision_artifact_hash(post_swap.nodes[1], post_swap.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    post_swap_hash = pipeline_decision_artifact_hash(post_swap.nodes[1], post_swap, user_term=PROMPT_SHIELD_USER_TERM)
 
     assert pre_swap_hash == post_swap_hash
 
@@ -2052,7 +2054,7 @@ def test_web_scrape_http_identity_hash_binds_wire_visible_defaults() -> None:
 
     artifact_hash = pipeline_decision_artifact_hash(
         state.nodes[0],
-        state.nodes,
+        state,
         user_term="web_scrape_http_identity",
     )
 
@@ -2071,8 +2073,8 @@ def test_web_scrape_http_identity_hash_changes_when_identity_changes() -> None:
     state_a = _state_with_web_scrape_identity_node()
     state_b = _state_with_web_scrape_identity_node(abuse_contact="ops@agency.gov.au")
 
-    hash_a = pipeline_decision_artifact_hash(state_a.nodes[0], state_a.nodes, user_term="web_scrape_http_identity")
-    hash_b = pipeline_decision_artifact_hash(state_b.nodes[0], state_b.nodes, user_term="web_scrape_http_identity")
+    hash_a = pipeline_decision_artifact_hash(state_a.nodes[0], state_a, user_term="web_scrape_http_identity")
+    hash_b = pipeline_decision_artifact_hash(state_b.nodes[0], state_b, user_term="web_scrape_http_identity")
 
     assert hash_a != hash_b
 
@@ -2083,12 +2085,12 @@ def test_web_scrape_http_identity_hash_treats_omitted_allowed_hosts_as_public_on
 
     hash_explicit = pipeline_decision_artifact_hash(
         state_explicit.nodes[0],
-        state_explicit.nodes,
+        state_explicit,
         user_term="web_scrape_http_identity",
     )
     hash_omitted = pipeline_decision_artifact_hash(
         state_omitted.nodes[0],
-        state_omitted.nodes,
+        state_omitted,
         user_term="web_scrape_http_identity",
     )
 
@@ -2099,8 +2101,8 @@ def test_web_scrape_http_identity_hash_changes_when_fetch_boundary_changes() -> 
     state_a = _state_with_web_scrape_identity_node()
     state_b = _state_with_web_scrape_identity_node(allowed_hosts=["10.0.0.0/8"])
 
-    hash_a = pipeline_decision_artifact_hash(state_a.nodes[0], state_a.nodes, user_term="web_scrape_http_identity")
-    hash_b = pipeline_decision_artifact_hash(state_b.nodes[0], state_b.nodes, user_term="web_scrape_http_identity")
+    hash_a = pipeline_decision_artifact_hash(state_a.nodes[0], state_a, user_term="web_scrape_http_identity")
+    hash_b = pipeline_decision_artifact_hash(state_b.nodes[0], state_b, user_term="web_scrape_http_identity")
 
     assert hash_a != hash_b
 
@@ -2136,7 +2138,7 @@ def test_raw_html_cleanup_hash_includes_upstream_raw_field_set() -> None:
     """
 
     base = _state_with_web_scrape_cleanup_node({"mapping": {"url": "url", "primary_colours": "primary_colours"}, "select_only": True})
-    hash_a = pipeline_decision_artifact_hash(base.nodes[1], base.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM)
+    hash_a = pipeline_decision_artifact_hash(base.nodes[1], base, user_term=RAW_HTML_CLEANUP_USER_TERM)
 
     # Upstream web_scrape now also exports a "fingerprint" field via fingerprint_field.
     extended_nodes = list(base.nodes)
@@ -2166,7 +2168,7 @@ def test_raw_html_cleanup_hash_includes_upstream_raw_field_set() -> None:
         metadata=PipelineMetadata(),
         version=1,
     )
-    hash_b = pipeline_decision_artifact_hash(extended_state.nodes[1], extended_state.nodes, user_term=RAW_HTML_CLEANUP_USER_TERM)
+    hash_b = pipeline_decision_artifact_hash(extended_state.nodes[1], extended_state, user_term=RAW_HTML_CLEANUP_USER_TERM)
 
     assert hash_a != hash_b
 
@@ -2181,7 +2183,7 @@ def test_pipeline_decision_artifact_hash_rejects_unknown_user_term() -> None:
     state = _state_with_cleanup_node({"mapping": {"url": "url"}, "select_only": True})
 
     with pytest.raises(ValueError, match="unknown pipeline_decision user_term"):
-        pipeline_decision_artifact_hash(state.nodes[0], state.nodes, user_term="some_new_review_we_havent_implemented")
+        pipeline_decision_artifact_hash(state.nodes[0], state, user_term="some_new_review_we_havent_implemented")
 
 
 # --------------------------------------------------------------------------- #
@@ -2282,8 +2284,8 @@ def test_prompt_shield_state_for_node_returns_A_when_shielded() -> None:
 
     state = _state_with_web_scrape_gate_shield_to_llm()
     llm = next(n for n in state.nodes if n.plugin == "llm")
-    assert prompt_shield_state_for_node(llm, state.nodes, shield_available=True) == "A"
-    assert prompt_shield_state_for_node(llm, state.nodes, shield_available=False) == "A"
+    assert prompt_shield_state_for_node(llm, state, shield_available=True) == "A"
+    assert prompt_shield_state_for_node(llm, state, shield_available=False) == "A"
 
 
 def test_prompt_shield_state_for_node_B_vs_C() -> None:
@@ -2291,8 +2293,8 @@ def test_prompt_shield_state_for_node_B_vs_C() -> None:
 
     state = _state_with_plain_llm_only()
     llm = next(n for n in state.nodes if n.plugin == "llm")
-    assert prompt_shield_state_for_node(llm, state.nodes, shield_available=True) == "B"
-    assert prompt_shield_state_for_node(llm, state.nodes, shield_available=False) == "C"
+    assert prompt_shield_state_for_node(llm, state, shield_available=True) == "B"
+    assert prompt_shield_state_for_node(llm, state, shield_available=False) == "C"
 
 
 # refine_prompt_shield_warnings_for_availability — B-vs-C post-processor
@@ -2383,7 +2385,7 @@ def _gate(
         plugin=None,
         input="inbound",
         on_success=None,
-        on_error=None,
+        on_error="discard",
         options=options if options is not None else {},
         condition=condition,
         routes=routes,
@@ -2440,7 +2442,6 @@ def test_registered_pipeline_decision_user_terms_is_the_exact_closed_set() -> No
                 "drop_raw_html_fields",
                 "gate_condition_authored",
                 "prompt_injection_shield_recommendation",
-                "required_control_auto_wired",
                 "web_scrape_http_identity",
             }
         )
@@ -2540,9 +2541,9 @@ def test_gate_condition_authored_artifact_hash_is_deterministic() -> None:
 
     gate = _gate()
     twin = _gate()
-    assert pipeline_decision_artifact_hash(gate, (gate,), user_term=GATE_CONDITION_AUTHORED_USER_TERM) == pipeline_decision_artifact_hash(
-        twin, (twin,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    )
+    assert pipeline_decision_artifact_hash(
+        gate, state_of(gate), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) == pipeline_decision_artifact_hash(twin, state_of(twin), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 def test_gate_condition_authored_artifact_hash_is_route_order_insensitive() -> None:
@@ -2553,8 +2554,8 @@ def test_gate_condition_authored_artifact_hash_is_route_order_insensitive() -> N
     forward = _gate(routes={"true": "accepted", "false": "rejected"})
     reversed_order = _gate(routes={"false": "rejected", "true": "accepted"})
     assert pipeline_decision_artifact_hash(
-        forward, (forward,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    ) == pipeline_decision_artifact_hash(reversed_order, (reversed_order,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+        forward, state_of(forward), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) == pipeline_decision_artifact_hash(reversed_order, state_of(reversed_order), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 def test_gate_condition_authored_artifact_hash_tracks_the_condition() -> None:
@@ -2567,9 +2568,9 @@ def test_gate_condition_authored_artifact_hash_tracks_the_condition() -> None:
 
     at_80 = _gate(condition="row.score >= 80")
     at_70 = _gate(condition="row.score >= 70")
-    assert pipeline_decision_artifact_hash(at_80, (at_80,), user_term=GATE_CONDITION_AUTHORED_USER_TERM) != pipeline_decision_artifact_hash(
-        at_70, (at_70,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    )
+    assert pipeline_decision_artifact_hash(
+        at_80, state_of(at_80), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) != pipeline_decision_artifact_hash(at_70, state_of(at_70), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 @pytest.mark.parametrize(
@@ -2593,8 +2594,8 @@ def test_gate_condition_authored_artifact_hash_tracks_each_route_destination(mut
     baseline = _gate(routes={"true": "accepted", "false": "rejected"})
     mutated = _gate(routes=mutated_routes)
     assert pipeline_decision_artifact_hash(
-        baseline, (baseline,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    ) != pipeline_decision_artifact_hash(mutated, (mutated,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+        baseline, state_of(baseline), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) != pipeline_decision_artifact_hash(mutated, state_of(mutated), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 def test_gate_condition_authored_artifact_hash_tracks_fork_destinations() -> None:
@@ -2605,8 +2606,8 @@ def test_gate_condition_authored_artifact_hash_tracks_fork_destinations() -> Non
     forked = _gate(fork_to=("fast_path", "slow_path"))
     reforked = _gate(fork_to=("fast_path", "manual_path"))
     assert pipeline_decision_artifact_hash(
-        forked, (forked,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    ) != pipeline_decision_artifact_hash(reforked, (reforked,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+        forked, state_of(forked), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) != pipeline_decision_artifact_hash(reforked, state_of(reforked), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 def test_gate_condition_authored_artifact_hash_ignores_unrelated_option_edits() -> None:
@@ -2616,9 +2617,9 @@ def test_gate_condition_authored_artifact_hash_ignores_unrelated_option_edits() 
 
     plain = _gate(options={})
     annotated = _gate(options={"description": "score cutoff gate"})
-    assert pipeline_decision_artifact_hash(plain, (plain,), user_term=GATE_CONDITION_AUTHORED_USER_TERM) == pipeline_decision_artifact_hash(
-        annotated, (annotated,), user_term=GATE_CONDITION_AUTHORED_USER_TERM
-    )
+    assert pipeline_decision_artifact_hash(
+        plain, state_of(plain), user_term=GATE_CONDITION_AUTHORED_USER_TERM
+    ) == pipeline_decision_artifact_hash(annotated, state_of(annotated), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
 
 def test_staged_gate_pipeline_decision_survives_the_non_llm_kind_filter() -> None:
@@ -2670,7 +2671,7 @@ def test_resolved_gate_pipeline_decision_round_trips_through_materialization() -
     from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM
 
     bare = _gate()
-    accepted_hash = pipeline_decision_artifact_hash(bare, (bare,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+    accepted_hash = pipeline_decision_artifact_hash(bare, state_of(bare), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
     resolved = _gate(
         options={
             INTERPRETATION_REQUIREMENTS_KEY: [
@@ -2695,10 +2696,10 @@ def test_resolved_gate_pipeline_decision_round_trips_through_materialization() -
     # so this asserts only that the resolved review clears the execution gate.
     assert not isinstance(materialize_state_for_execution(_gate_state(resolved)), InterpretationReviewPending)
 
-    # Re-cutting the threshold after acceptance must NOT silently execute.
-    drifted = _gate_state(replace(resolved, condition="row.score >= 70"))
-    with pytest.raises(ValueError, match="drifted"):
-        materialize_state_for_execution(drifted)
+    # Re-cutting the threshold after acceptance must NOT silently execute: the decision is open again.
+    drifted = materialize_state_for_execution(_gate_state(replace(resolved, condition="row.score >= 70")))
+    assert isinstance(drifted, InterpretationReviewPending)
+    assert [(site.component_id, site.user_term) for site in drifted.sites] == [("score_gate", GATE_CONDITION_AUTHORED_USER_TERM)]
 
 
 def test_gate_condition_authored_artifact_hash_survives_the_persistence_bridge() -> None:
@@ -2719,11 +2720,11 @@ def test_gate_condition_authored_artifact_hash_survives_the_persistence_bridge()
     from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM
 
     gate = _gate(routes={"true": "accepted", "false": "rejected"}, fork_to=("fast_path", "slow_path"))
-    in_memory = pipeline_decision_artifact_hash(gate, (gate,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+    in_memory = pipeline_decision_artifact_hash(gate, state_of(gate), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
     # Exactly the bridge sessions/service uses: state.to_dict() -> NodeSpec.from_dict.
     round_tripped = NodeSpec.from_dict(dict(_gate_state(gate).to_dict()["nodes"][0]))
-    reloaded = pipeline_decision_artifact_hash(round_tripped, (round_tripped,), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+    reloaded = pipeline_decision_artifact_hash(round_tripped, state_of(round_tripped), user_term=GATE_CONDITION_AUTHORED_USER_TERM)
 
     assert reloaded == in_memory
 
@@ -2870,11 +2871,13 @@ def test_validate_pipeline_decision_semantics_rejects_malformed_http_mapping() -
 
 
 def test_web_scrape_http_identity_artifact_hash_rejects_malformed_http_mapping() -> None:
-    from elspeth.web.interpretation_state import _web_scrape_http_identity_artifact_hash
+    from elspeth.web.interpretation_state import _web_scrape_http_identity_artifact_hash, _web_scrape_http_identity_matter
 
     node = _web_scrape("scrape", input_stream="rows", on_success="inbound")
     node = replace(node, options={"http": "not-a-mapping"})
 
+    with pytest.raises(ValueError, match=r"requires options\.http"):
+        _web_scrape_http_identity_matter(node=node)
     with pytest.raises(ValueError, match=r"requires options\.http"):
         _web_scrape_http_identity_artifact_hash(node=node)
 
@@ -2981,7 +2984,7 @@ def test_multi_query_review_anchor_covers_every_prompt_the_model_receives() -> N
     assert prompt_review_anchor_hash_from_options(_multi_query_options(prompt_template="Different dead prompt.")) != base
     # Order-insensitive to unrelated keys, deterministic across calls.
     assert prompt_review_anchor_hash_from_options(_multi_query_options(model="x")) == base
-    assert PROMPT_SURFACE_HASH_DOMAIN == "llm_prompt_surface/v1"
+    assert PROMPT_SURFACE_HASH_DOMAIN == "llm_prompt_surface/v2"
 
 
 def test_multi_query_review_draft_shows_the_live_prompts_and_marks_the_dead_slot() -> None:
@@ -3008,13 +3011,12 @@ def test_multi_query_review_draft_shows_the_live_prompts_and_marks_the_dead_slot
 
 
 def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
-    """Captured from the code BEFORE the invalid-template state was added
-    (HEAD 818d04577 + round-2 working set, 2026-09-14): a well-formed surface's
-    anchor must never move, or every resolved multi-query review reopens."""
+    """A moved anchor reopens every resolved multi-query review, so it moves only
+    with what the review covers. Measured when each query's input fields joined it."""
     from elspeth.web.interpretation_state import prompt_review_anchor_hash_from_options
 
     assert (
-        prompt_review_anchor_hash_from_options(_multi_query_options()) == "18a8f2c191fa96d7b5eca1f1afb6d79533be2d484b5bcc9e62f73e82d00ed014"
+        prompt_review_anchor_hash_from_options(_multi_query_options()) == "31c044c6bc26fec877b13017206c21eb314b45077c06a033d8deccd4e39db72c"
     )
     queries = {
         "good_pair": {
@@ -3025,7 +3027,7 @@ def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
     }
     assert (
         prompt_review_anchor_hash_from_options(_multi_query_options(queries=queries))
-        == "e50b5fc7d96ac7bc5bf8baaca8b9d7ee18c55b14c9bd26d0b2b48792622e9f80"
+        == "beabf92fc305061b24127e8e360b497fd082bf28be65f9f0a0246768c81d2333"
     )
     list_form = {
         "prompt_template": "Dead node prompt",
@@ -3034,7 +3036,7 @@ def test_well_formed_multi_query_review_anchors_are_pinned() -> None:
             {"name": "two", "input_fields": {"a": "b"}},
         ],
     }
-    assert prompt_review_anchor_hash_from_options(list_form) == "4a07d052ce6efd9ef81ec3075b17eb861105935380c0070a7efbc75a3b6946f8"
+    assert prompt_review_anchor_hash_from_options(list_form) == "0b489b36418b4e0a4bb4840a38f30e589f2754a7e4ea7933d6dac55d155feb50"
 
 
 @pytest.mark.parametrize("bad_template", [["not", "text"], 7, {"nested": "x"}])
@@ -3086,6 +3088,62 @@ def test_multi_query_review_draft_invalid_template_beside_a_fallback_query() -> 
     draft = surface.render_for_review()
     assert "Node-level prompt_template, used by queries without their own template: good_pair\n" in draft
     assert "Query 'hex_code': (template value is not text; plugin validation rejects this node)" in draft
+
+
+def test_multi_query_review_covers_the_field_behind_each_variable() -> None:
+    from elspeth.web.interpretation_state import (
+        multi_query_prompt_surface_from_options,
+        prompt_review_anchor_hash_from_options,
+        prompt_review_draft_from_options,
+    )
+
+    def options(fields: object, **more: object) -> dict[str, object]:
+        queries = [
+            {"name": "own", "input_fields": fields, "template": "Is this kind? {{ row.text }}"},
+            {"name": "shared", "input_fields": {"text": "note"}},
+        ]
+        return _multi_query_options(prompt_template="Is this clear? {{ row.text }}", queries=queries, **more)
+
+    base = options({"text": "note", "about": 'a "b"\nc'})
+    draft = prompt_review_draft_from_options(base)
+    assert draft is not None
+    assert 'Query \'own\':\nReads: row.about = "a \\"b\\"\\nc", row.text = "note"\nIs this kind? {{ row.text }}\n' in draft
+    assert "Query 'shared': uses the node-level prompt_template (below).\nReads: row.text = \"note\"\n" in draft
+
+    # Another field behind the same text is another review; the order of the pairs is not.
+    anchor = prompt_review_anchor_hash_from_options(base)
+    assert prompt_review_anchor_hash_from_options(options({"text": "private_note", "about": 'a "b"\nc'})) != anchor
+    turned = options({"about": 'a "b"\nc', "text": "note"})
+    assert (prompt_review_anchor_hash_from_options(turned), prompt_review_draft_from_options(turned)) == (anchor, draft)
+
+    ordered = options({"text": "note", "about": 'a "b"\nc'}, query_input_mode="ordered")
+    assert prompt_review_anchor_hash_from_options(ordered) != anchor
+    ordered_draft = prompt_review_draft_from_options(ordered)
+    assert ordered_draft is not None
+    assert "can be the answer of an earlier query." in ordered_draft
+    assert "can be the answer of an earlier query." not in draft
+    assert prompt_review_anchor_hash_from_options(options({"text": "note", "about": 'a "b"\nc'}, query_input_mode="upstream")) == anchor
+
+    # A value that is no such mapping is said to be one and is no other review.
+    broken = {repr(value): options(value) for value in (["text"], {"text": 1}, "note")}
+    for malformed in broken.values():
+        assert "Reads: (input_fields does not map names to fields; plugin validation rejects this node)" in str(
+            prompt_review_draft_from_options(malformed)
+        )
+        assert prompt_review_anchor_hash_from_options(malformed) not in (anchor, prompt_review_anchor_hash_from_options(options({})))
+    surface = multi_query_prompt_surface_from_options(base)
+    assert surface is not None and len(surface.query_settings) == len(surface.queries)
+
+
+def test_multi_query_review_draft_with_many_input_fields_stays_under_the_wire_bound() -> None:
+    from elspeth.web.interpretation_state import PROMPT_SURFACE_REVIEW_MAX_CHARS, prompt_review_draft_from_options
+
+    fields = {f"variable_{n}": f"field_{n}" for n in range(60)}
+    queries = {f"q{n}": {"input_fields": fields, "template": f"Q{n} " + "x" * 300} for n in range(12)}
+    draft = prompt_review_draft_from_options(_multi_query_options(queries=queries))
+    assert draft is not None
+    assert len(draft) <= PROMPT_SURFACE_REVIEW_MAX_CHARS
+    assert "the review attests their names, fields and templates in full." in draft
 
 
 def test_multi_query_review_draft_stays_under_the_wire_bound_and_says_what_it_cut() -> None:
@@ -3165,28 +3223,28 @@ def _byte_stability_options(name: str) -> dict[str, object]:
     raise AssertionError(f"unknown byte-stability fixture {name!r}")
 
 
-# (len, sha256) of ``render_for_review()`` captured from the pre-fix code for
-# inputs it terminated on and fitted under the bound. The draft is the review's
+# (len, sha256) of ``render_for_review()`` for inputs that fit under the bound,
+# measured when each query's input fields joined the draft. The draft is the review's
 # idempotency key, so a moved byte re-stages every such review.
-_PRE_FIX_REVIEW_DRAFTS: dict[str, tuple[int, str]] = {
-    "base": (446, "ef7ad5702eed2184a6b1f894d5c7ea1fb13eddb7eb30923d732c81183cf60ae6"),
-    "single_long": (5370, "afff75e694d255c141419d60690600c47e9e0ebf1f43daf2172e9818368da675"),
-    "six_x_3000": (6879, "2b2291236c7907742cdad092cc431761f3892166bedc1e7743606b639f3a84a5"),
-    "mix": (7351, "49998c97e1262561a9981b53be06bfae90465dff81374d62af535939c83fa130"),
-    "ten_x_1000": (7009, "6ff7c7511a4a0b6cd2f0f012af74a5d100d13fc49bf2edd93f07f616b8799da4"),
-    "twenty_four_x_250": (6603, "8a989c7bf760791f810f466e4cbb24bb0c8cf652596dc1f420e82ad95dd50c6c"),
-    "twenty_three_x_300": (6652, "0ca8a997fbc0f3f9a55fedb7465b8b91adb3948d0ab22d1c2a4dee51c79c425a"),
+_FITTING_REVIEW_DRAFTS: dict[str, tuple[int, str]] = {
+    "base": (504, "196bde4f9eb86c3d2b340b1d90f9d7bffc26da6270c722159e364a08bbc1db55"),
+    "single_long": (5399, "9adad0bcf2eb3b242d555ca433b70fabfc801aacd2e9b32acfbd331f7df15de2"),
+    "six_x_3000": (7053, "efe9b95e725511edfd726fddcaa75c6be0c9ee170d7d833c7646027e18b9ae79"),
+    "mix": (7467, "e6ca05c9b698a32f39dbab1b73617fcf210fb5663cf9d3d4ce7a1dccd378c8ca"),
+    "ten_x_1000": (7299, "72c9a3eeae58952becf1f629ed07ea7e67b55d94093baef8606204341ef14ce8"),
+    "twenty_four_x_250": (7299, "fd41d11668a49de8d02d4b015a0ebfa8e416652b8398a83b95fd62f7513143ff"),
+    "twenty_three_x_300": (7281, "a5741e37006655be31e7f6d0dde7f51e96287db8fd52ea2a4c6227eb0bf5d187"),
 }
 
 
-@pytest.mark.parametrize("name", sorted(_PRE_FIX_REVIEW_DRAFTS))
-def test_multi_query_review_draft_is_byte_identical_to_the_pre_fix_render_that_fit(name: str) -> None:
+@pytest.mark.parametrize("name", sorted(_FITTING_REVIEW_DRAFTS))
+def test_multi_query_review_draft_that_fits_keeps_its_bytes(name: str) -> None:
     from elspeth.web.interpretation_state import multi_query_prompt_surface_from_options
 
     surface = multi_query_prompt_surface_from_options(_byte_stability_options(name))
     assert surface is not None
     draft = surface.render_for_review()
-    assert (len(draft), hashlib.sha256(draft.encode()).hexdigest()) == _PRE_FIX_REVIEW_DRAFTS[name]
+    assert (len(draft), hashlib.sha256(draft.encode()).hexdigest()) == _FITTING_REVIEW_DRAFTS[name]
 
 
 def _limit_review_draft_shortening_steps(monkeypatch: pytest.MonkeyPatch, *, text_count: int) -> list[int]:
@@ -3233,7 +3291,7 @@ def test_multi_query_review_draft_terminates_when_every_template_sits_at_the_flo
     assert len(draft) <= PROMPT_SURFACE_REVIEW_MAX_CHARS
     # A 250-char template cannot shrink (its shortened form is longer), so it
     # is shown in full; the floor alone fits this surface, so nothing is omitted.
-    assert "Query 'q24':\n" + _exact_length_template("Q24", 250) in draft
+    assert "Query 'q24':\nReads: row.colour = \"colour\"\n" + _exact_length_template("Q24", 250) in draft
     assert "not shown in this draft" not in draft
     assert "not listed in this draft" not in draft
 
@@ -3260,7 +3318,7 @@ def test_multi_query_review_draft_omits_whole_templates_from_the_end_when_the_fl
     assert f"Query templates not shown in this draft: {omitted} of 60; the review attests every template in full." in draft
     # From the END: the last query is a fact line, the first is shown in full.
     assert "Query 'q59': (template of 250 chars not shown; the review attests the full text)" in draft
-    assert "Query 'q0':\n" + _exact_length_template("Q0", 250) in draft
+    assert "Query 'q0':\nReads: row.colour = \"colour\"\n" + _exact_length_template("Q0", 250) in draft
     assert "not listed in this draft" not in draft
     # The anchor still covers an omitted template.
     changed = dict(queries)
@@ -3420,15 +3478,14 @@ def _node_template_anchored_multi_query_options(anchor_kind: str) -> dict[str, o
 
 
 @pytest.mark.parametrize("anchor_kind", ["text_hash", "skeleton_hash"])
-def test_multi_query_review_anchored_to_the_node_level_template_is_drift(anchor_kind: str) -> None:
+def test_multi_query_review_anchored_to_the_node_level_template_is_an_open_review(anchor_kind: str) -> None:
     """The node-level template's hash is not a multi-query node's anchor (the surface
     anchor is), so a review carrying it takes the path every other anchor mismatch
-    takes: no review site, and the execution gate refuses it as drift."""
+    takes: it is a review site, and the execution gate waits for it."""
     state = _state_with_llm(_node_template_anchored_multi_query_options(anchor_kind))
 
-    assert interpretation_sites(state) == ()
-    with pytest.raises(ValueError, match="prompt-template review hash drifted"):
-        materialize_state_for_execution(state)
+    assert [site.kind for site in interpretation_sites(state)] == [InterpretationKind.LLM_PROMPT_TEMPLATE]
+    assert isinstance(materialize_state_for_execution(state), InterpretationReviewPending)
 
 
 def test_resolved_surface_anchored_multi_query_review_is_not_a_site() -> None:
@@ -3453,18 +3510,17 @@ def test_resolved_single_prompt_review_with_its_text_hash_anchor_is_not_a_site()
     assert interpretation_sites(_state_with_llm(options)) == ()
 
 
-def test_multi_query_execution_guard_still_reports_a_genuine_drift() -> None:
+def test_multi_query_execution_waits_for_a_review_approved_for_other_content() -> None:
     options = _multi_query_options()
     options[INTERPRETATION_REQUIREMENTS_KEY] = [_resolved_prompt_review("0" * 64, "whatever")]
 
-    with pytest.raises(ValueError, match="prompt-template review hash drifted"):
-        materialize_state_for_execution(_state_with_llm(options))
+    assert isinstance(materialize_state_for_execution(_state_with_llm(options)), InterpretationReviewPending)
 
 
 def _reconcile_multi_query(previous_options: dict[str, object], proposed_options: dict[str, object]) -> dict[str, object]:
     from elspeth.web.interpretation_state import reconcile_authoritative_reviews
 
-    reconciled = reconcile_authoritative_reviews(_state_with_llm(previous_options), _state_with_llm(proposed_options))
+    reconciled = reconcile_authoritative_reviews(_state_with_llm(previous_options), _state_with_llm(proposed_options), turn_start=None)
     return dict(reconciled.nodes[0].options)
 
 
@@ -3533,9 +3589,11 @@ def test_reconcile_reopens_a_multi_query_review_when_only_the_node_level_prompt_
     assert reopened["resolved_prompt_template_hash"] is None
 
 
-def test_reconcile_raises_on_a_multi_query_review_anchored_to_the_node_level_text_hash() -> None:
+def test_reconcile_opens_a_multi_query_review_anchored_to_the_node_level_text_hash() -> None:
     """The node-level text hash is not a multi-query node's anchor, so reconcile treats
     a review carrying it exactly like any other mismatched anchor."""
+    from elspeth.web.interpretation_state import prompt_review_draft_from_options
+
     previous = _multi_query_options()
     text_hash_anchor = stable_hash(previous["prompt_template"])
     review = _resolved_prompt_review(text_hash_anchor, str(previous["prompt_template"]))
@@ -3543,13 +3601,16 @@ def test_reconcile_raises_on_a_multi_query_review_anchored_to_the_node_level_tex
     proposed = _multi_query_options()
     proposed[INTERPRETATION_REQUIREMENTS_KEY] = [dict(review)]
 
-    with pytest.raises(ValueError, match="hash drifted"):
-        _reconcile_multi_query(previous, proposed)
+    opened = _prompt_review_of(_reconcile_multi_query(previous, proposed))
+
+    assert opened["status"] == "pending"
+    assert opened["event_id"] is None
+    assert opened["draft"] == prompt_review_draft_from_options(proposed)
 
 
-def test_reconcile_still_raises_on_a_genuinely_drifted_multi_query_review() -> None:
+def test_reconcile_still_raises_on_a_multi_query_review_without_a_hash() -> None:
     previous = _multi_query_options()
-    review = _resolved_prompt_review("0" * 64, "whatever")
+    review = _resolved_prompt_review("no hash", "whatever")
     previous[INTERPRETATION_REQUIREMENTS_KEY] = [review]
     proposed = _multi_query_options()
     proposed[INTERPRETATION_REQUIREMENTS_KEY] = [dict(review)]

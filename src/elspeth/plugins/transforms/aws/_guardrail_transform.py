@@ -11,8 +11,9 @@ from typing import Any, ClassVar, Self
 
 from pydantic import Field, field_validator, model_validator
 
-from elspeth.contracts import Determinism, RunMode
+from elspeth.contracts import CallType, Determinism, RunMode
 from elspeth.contracts.audit_protocols import PluginAuditWriter
+from elspeth.contracts.batch_runtime import TimeBoundedCall
 from elspeth.contracts.contexts import LifecycleContext, TransformContext
 from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError, TransformErrorCategory
 from elspeth.contracts.events import TelemetryEvent
@@ -20,6 +21,7 @@ from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.plugins.infrastructure.row_time_limit import RowTimeLimit
 from elspeth.plugins.transforms.aws.guardrail_profiles import (
     check_bedrock_local_requirements,
     validate_guardrail_arn_binding,
@@ -28,6 +30,7 @@ from elspeth.plugins.transforms.aws.guardrail_profiles import (
     validate_guardrail_version,
 )
 from elspeth.plugins.transforms.aws.guardrails_client import (
+    LONGEST_GUARDRAIL_CALL_SECONDS,
     MAX_REQUEST_TEXT_CHARS,
     BedrockGuardrailsClient,
     GuardrailPartialCoverageError,
@@ -111,7 +114,7 @@ class BedrockGuardrailTransformConfig(TransformDataConfig):
         return self
 
 
-class BedrockGuardrailTransformBase(BaseTransform, ABC):
+class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
     """Common row scanning, audited call construction, and fail-closed aggregation."""
 
     determinism = Determinism.EXTERNAL_CALL
@@ -231,6 +234,11 @@ class BedrockGuardrailTransformBase(BaseTransform, ABC):
             self._telemetry_emit = prior_telemetry
             self._sdk_client = prior_sdk
 
+    @property
+    def longest_call_seconds(self) -> float:
+        """The last field call starts before the row deadline."""
+        return float(self._row_deadline_seconds) + LONGEST_GUARDRAIL_CALL_SECONDS
+
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
         if self._recorder is None or self._sdk_client is None or not self._run_id:
             raise FrameworkBugError("Bedrock Guardrail transform used before on_start")
@@ -259,7 +267,9 @@ class BedrockGuardrailTransformBase(BaseTransform, ABC):
         )
 
         row_started_at = self._monotonic()
-        row_deadline = row_started_at + self._row_deadline_seconds
+        limit = RowTimeLimit(
+            lambda: self._monotonic() - row_started_at, session=ctx.call_mode_session, state_id=ctx.state_id, call_type=CallType.HTTP
+        )
         # Validate every configured field before the first Bedrock call, as
         # azure/base.py does: an invalid later field must not let an earlier
         # field be sent, billed, and recorded before the row fails.
@@ -299,17 +309,19 @@ class BedrockGuardrailTransformBase(BaseTransform, ABC):
                     },
                     retryable=False,
                 )
-            if self._monotonic() >= row_deadline:
-                return TransformResult.error(
-                    {
-                        "reason": "retry_timeout",
-                        "field": field_name,
-                        "error": "Bedrock Guardrail row deadline passed before this field was scanned",
-                        "error_type": "row_deadline_exceeded",
-                        "elapsed_seconds": self._monotonic() - row_started_at,
-                        "max_seconds": self._row_deadline_seconds,
-                    },
-                    retryable=False,
+            if limit.reached(self._row_deadline_seconds):
+                return limit.confirm(
+                    TransformResult.error(
+                        {
+                            "reason": "retry_timeout",
+                            "field": field_name,
+                            "error": "Bedrock Guardrail row deadline passed before this field was scanned",
+                            "error_type": "row_deadline_exceeded",
+                            "elapsed_seconds": limit.spent(),
+                            "max_seconds": self._row_deadline_seconds,
+                        },
+                        retryable=False,
+                    )
                 )
             try:
                 decision = client.apply_guardrail(

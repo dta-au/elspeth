@@ -9,6 +9,7 @@ from typing import Any, get_args
 from uuid import UUID
 
 import pytest
+from sqlalchemy import update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.composer_interpretation import (
@@ -18,9 +19,11 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationSource,
     InterpretationSurfaceOrigin,
 )
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.secrets import SecretInventoryItem
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
-from elspeth.web.audit_readiness.service import ReadinessService
+from elspeth.web.audit_readiness.models import ReadinessRow
+from elspeth.web.audit_readiness.service import RETENTION_ROW_DETAIL, RETENTION_ROW_SUMMARY, ReadinessService
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -40,11 +43,16 @@ from elspeth.web.execution.schemas import (
     ValidationResult,
 )
 from elspeth.web.sessions.engine import create_session_engine
+from elspeth.web.sessions.models import composer_tool_effect_receipts_table
 from elspeth.web.sessions.schema import initialize_session_schema
+from tests.fixtures import composer_operation_store
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_receipts import seed_create_effect_receipts
+from tests.helpers.session_fences import fenced_operation_context
 
 _TEST_SESSION_ID = UUID("11111111-1111-1111-1111-111111111111")
 _session_operation_context: SessionOperationContext | None = None
+operation_store = composer_operation_store.operation_store
 
 
 def _blob_read_context() -> SessionOperationContext:
@@ -114,9 +122,7 @@ def make_node_spec(
 ) -> NodeSpec:
     """Factory for NodeSpec covering all 13 required fields.
 
-    Required-but-structural fields (on_error, condition, routes, fork_to,
-    branches, policy, merge) are passed as None — they are required kwargs but
-    are None for standard transform nodes.
+    Gates declare a failure route even when only their topology matters.
     """
     return NodeSpec(
         id=nid,
@@ -124,7 +130,7 @@ def make_node_spec(
         plugin=plugin,
         input=input,
         on_success=on_success,
-        on_error=None,
+        on_error="discard" if node_type == "gate" else None,
         options={},
         condition=None,
         routes=None,
@@ -221,11 +227,6 @@ class _ScopedSecretResolverDouble:
         self.list_refs = _CallRecorder(return_value=list(inventory))
 
 
-class _SettingsDouble:
-    def __init__(self, *, payload_store_retention_days: int = 90) -> None:
-        self.payload_store_retention_days = payload_store_retention_days
-
-
 def _ready_readiness() -> ValidationReadiness:
     return ValidationReadiness(authoring_valid=True, execution_ready=True, completion_ready=True, blockers=[])
 
@@ -281,6 +282,7 @@ class _SessionServiceDouble:
     def __init__(self, record: Any, events_by_source_and_state: dict[str, list[InterpretationEventRecord]] | None = None) -> None:
         self.get_current_state = _AsyncCallRecorder(return_value=record)
         self.list_interpretation_events = _InterpretationEventRecordsDispatch(events_by_source_and_state or {})
+        self.unsettled_effect_receipts = _AsyncCallRecorder(return_value=())
 
 
 def _make_session_service(events_by_source_and_state=None, composer_meta=None):
@@ -301,12 +303,10 @@ def _make_service(state, validation_result, inventory=(), interpretation_events=
     # Use scoped_secret_resolver mock (list_refs(user_id) only — no auth_provider_type).
     # Matches app.py:470 precedent and the _SecretServiceLike Protocol (fix C4).
     scoped_resolver = _ScopedSecretResolverDouble(inventory)
-    settings = _SettingsDouble(payload_store_retention_days=90)
     return ReadinessService(
         execution_service=exec_svc,
         session_service=sess_svc,
         scoped_secret_resolver=scoped_resolver,
-        settings=settings,
         state_from_record=lambda _record: state,
     )
 
@@ -314,12 +314,10 @@ def _make_service(state, validation_result, inventory=(), interpretation_events=
 def _make_service_with_execution_service(state, exec_svc, inventory=()):
     sess_svc = _make_session_service()
     scoped_resolver = _ScopedSecretResolverDouble(inventory)
-    settings = _SettingsDouble(payload_store_retention_days=90)
     return ReadinessService(
         execution_service=exec_svc,
         session_service=sess_svc,
         scoped_secret_resolver=scoped_resolver,
-        settings=settings,
         state_from_record=lambda _record: state,
     )
 
@@ -387,7 +385,7 @@ def _make_event(
             session_id=UUID("11111111-1111-1111-1111-111111111111"),
             composition_state_id=None,
             affected_node_id=None,
-            tool_call_id=None,
+            tool_call_id="call_rate_capped",
             user_term=None,
             kind=InterpretationKind.VAGUE_TERM,
             llm_draft=None,
@@ -764,6 +762,53 @@ def test_compute_snapshot_populates_utc_checked_at():
     assert snap.checked_at.tzinfo is UTC
 
 
+def _readiness_with_receipts(sessions):
+    session_reader = _make_session_service()
+    session_reader.unsettled_effect_receipts = sessions.unsettled_effect_receipts
+    return ReadinessService(
+        execution_service=_ExecutionServiceDouble(_OK),
+        session_service=session_reader,
+        scoped_secret_resolver=_ScopedSecretResolverDouble(()),
+        state_from_record=lambda _record: _state(transforms=(("t", "passthrough"),)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_receipt_readiness_counts_are_owner_scoped_and_distinct(operation_store) -> None:
+    engine, _repository, _authority, sessions, session_id = operation_store
+    svc = _readiness_with_receipts(sessions)
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(sessions, context, {"missing": None, "partial": False})
+        compose = await svc.compute_snapshot(session_id=session_id, user_id="alice", session_operation_context=context)
+    assert "composer_effect_receipts" not in compose.model_dump()
+
+    with fenced_operation_context(engine, session_id, operation_kind=SessionOperationKind.BLOB_READ) as context:
+        blob_read = await svc.compute_snapshot(session_id=session_id, user_id="alice", session_operation_context=context)
+    assert blob_read.model_dump()["composer_effect_receipts"] == {"missing_evidence": 1, "audited_partial": 1}
+
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(sessions, context, {"second-partial": False})
+    with fenced_operation_context(engine, session_id, operation_kind=SessionOperationKind.BLOB_READ) as context:
+        blob_read = await svc.compute_snapshot(session_id=session_id, user_id="alice", session_operation_context=context)
+    assert blob_read.model_dump()["composer_effect_receipts"] == {"missing_evidence": 1, "audited_partial": 2}
+
+
+@pytest.mark.asyncio
+async def test_receipt_readiness_refuses_corrupt_selected_snapshot(operation_store) -> None:
+    engine, _repository, _authority, sessions, session_id = operation_store
+    svc = _readiness_with_receipts(sessions)
+    with fenced_operation_context(engine, session_id) as context:
+        await seed_create_effect_receipts(sessions, context, {"partial": False, "settled": True})
+    receipts = composer_tool_effect_receipts_table
+    with engine.begin() as connection:
+        assert connection.execute(update(receipts).where(receipts.c.tool_call_id == "partial").values(result_hash="0" * 64)).rowcount == 1
+    with (
+        fenced_operation_context(engine, session_id, operation_kind=SessionOperationKind.BLOB_READ) as context,
+        pytest.raises(AuditIntegrityError, match="Composer effect receipt has inconsistent resource snapshot"),
+    ):
+        await svc.compute_snapshot(session_id=session_id, user_id="alice", session_operation_context=context)
+
+
 def test_compute_snapshot_validates_already_read_state():
     state = _state(transforms=(("t", "passthrough"),))
     exec_svc = _ExecutionServiceDouble(_OK)
@@ -834,7 +879,6 @@ def test_compute_snapshot_passes_persisted_completion_gates():
             }
         ),
         scoped_secret_resolver=_ScopedSecretResolverDouble(()),
-        settings=_SettingsDouble(payload_store_retention_days=90),
         state_from_record=lambda _record: state,
     )
 
@@ -1214,8 +1258,7 @@ def test_provenance_not_applicable_when_validation_failed_before_identity_adviso
     assert row.detail == "Validation failed before provenance advisory analysis could run"
 
 
-def test_retention_row_reports_system_value():
-    svc = _make_service(_state(), _OK)
+def _retention_row(svc: ReadinessService) -> ReadinessRow:
     snap = asyncio.run(
         svc.compute_snapshot(
             session_id=UUID("11111111-1111-1111-1111-111111111111"),
@@ -1223,9 +1266,26 @@ def test_retention_row_reports_system_value():
             session_operation_context=_blob_read_context(),
         )
     )
-    row = _row(snap, "retention")
-    assert row.status == "not_applicable"
-    assert "90" in row.summary
+    return _row(snap, "retention")
+
+
+def test_retention_row_describes_unavailable_cleanup():
+    row = _retention_row(_make_service(_state(), _OK))
+    assert row == ReadinessRow(
+        id="retention",
+        label="Retention",
+        status="not_applicable",
+        summary=RETENTION_ROW_SUMMARY,
+        detail=RETENTION_ROW_DETAIL,
+        component_ids=(),
+    )
+    assert "Payload cleanup is unavailable" in row.summary
+    assert row.detail is not None
+    assert "purge" not in row.detail
+    assert "retention_days" not in row.detail
+    assert "replay" in row.detail
+    assert "Keep payloads with their database" in row.detail
+    assert not any(character.isdigit() for character in row.summary + row.detail)
 
 
 def test_llm_interpretations_not_applicable_when_no_llm_transforms():
@@ -1886,12 +1946,10 @@ def test_snapshot_raises_when_no_state():
     exec_svc = _ExecutionServiceDouble(_OK)
     sess_svc = _SessionServiceDouble(record=None)
     scoped_resolver = _ScopedSecretResolverDouble([])
-    settings = _SettingsDouble(payload_store_retention_days=90)
     svc = ReadinessService(
         execution_service=exec_svc,
         session_service=sess_svc,
         scoped_secret_resolver=scoped_resolver,
-        settings=settings,
     )
     with pytest.raises(LookupError, match="No composition state"):
         asyncio.run(

@@ -27,7 +27,7 @@ from sqlalchemy import Engine, create_engine, insert, select
 from sqlalchemy.engine import make_url
 from tests.helpers.postgres_target import postgres_test_target
 
-from elspeth.web.auth.sso import ConsumedHandoff, handoff_code_hash, new_handoff_code
+from elspeth.web.auth.sso import ConsumedHandoff, handoff_code_hash, new_browser_binding, new_handoff_code
 from elspeth.web.coordination.database_clock import database_now
 from elspeth.web.schema_probe import init_session_schema
 from elspeth.web.sessions.models import identities_table, sso_handoffs_table
@@ -37,6 +37,12 @@ pytestmark = pytest.mark.testcontainer
 
 _IDENTITY = "identity-racer"
 _CONTENDERS = 8
+_BINDING = new_browser_binding()
+
+
+def _code_hash(code: str) -> str:
+    """What the store is given for ``code``. The store sees only the hash, so one binding serves every row."""
+    return handoff_code_hash(code, browser_binding=_BINDING)
 
 
 @pytest.fixture(scope="module")
@@ -99,9 +105,9 @@ def _race(postgres_engine: Engine, *, code_hash: str, contenders: int) -> list[C
 def test_exactly_one_of_two_racing_consumers_wins(postgres_engine: Engine) -> None:
     """The minimal race, and the one a double-submitted form produces."""
     code = new_handoff_code()
-    SsoHandoffRepository(postgres_engine).issue(code_hash=handoff_code_hash(code), identity_id=_IDENTITY, request_id="req-1")
+    SsoHandoffRepository(postgres_engine).issue(code_hash=_code_hash(code), identity_id=_IDENTITY, request_id="req-1")
 
-    results = _race(postgres_engine, code_hash=handoff_code_hash(code), contenders=2)
+    results = _race(postgres_engine, code_hash=_code_hash(code), contenders=2)
 
     assert sorted(results, key=lambda value: value is None) == [ConsumedHandoff(_IDENTITY, "req-1"), None]
 
@@ -110,9 +116,9 @@ def test_exactly_one_of_many_racing_consumers_wins(postgres_engine: Engine) -> N
     """Widened past two: a claim that merely NARROWS the window would pass the
     two-contender case often enough to look green and fail under load."""
     code = new_handoff_code()
-    SsoHandoffRepository(postgres_engine).issue(code_hash=handoff_code_hash(code), identity_id=_IDENTITY, request_id="req-1")
+    SsoHandoffRepository(postgres_engine).issue(code_hash=_code_hash(code), identity_id=_IDENTITY, request_id="req-1")
 
-    results = _race(postgres_engine, code_hash=handoff_code_hash(code), contenders=_CONTENDERS)
+    results = _race(postgres_engine, code_hash=_code_hash(code), contenders=_CONTENDERS)
 
     assert results.count(ConsumedHandoff(_IDENTITY, "req-1")) == 1, results
     assert results.count(None) == _CONTENDERS - 1, results
@@ -123,16 +129,16 @@ def test_the_losers_did_not_leave_the_row_half_claimed(postgres_engine: Engine) 
     one consume, not the last writer's timestamp over an earlier one."""
     code = new_handoff_code()
     store = SsoHandoffRepository(postgres_engine)
-    store.issue(code_hash=handoff_code_hash(code), identity_id=_IDENTITY, request_id="req-1")
+    store.issue(code_hash=_code_hash(code), identity_id=_IDENTITY, request_id="req-1")
 
-    _race(postgres_engine, code_hash=handoff_code_hash(code), contenders=_CONTENDERS)
+    _race(postgres_engine, code_hash=_code_hash(code), contenders=_CONTENDERS)
 
     with postgres_engine.connect() as conn:
-        rows = conn.execute(select(sso_handoffs_table.c.consumed_at).where(sso_handoffs_table.c.code_hash == handoff_code_hash(code))).all()
+        rows = conn.execute(select(sso_handoffs_table.c.consumed_at).where(sso_handoffs_table.c.code_hash == _code_hash(code))).all()
 
     assert len(rows) == 1
     assert rows[0].consumed_at is not None
-    assert store.consume(code_hash=handoff_code_hash(code)) is None
+    assert store.consume(code_hash=_code_hash(code)) is None
 
 
 def test_racing_distinct_codes_all_succeed(postgres_engine: Engine) -> None:
@@ -144,14 +150,14 @@ def test_racing_distinct_codes_all_succeed(postgres_engine: Engine) -> None:
     codes = [new_handoff_code() for _ in range(_CONTENDERS)]
     store = SsoHandoffRepository(postgres_engine)
     for index, code in enumerate(codes):
-        store.issue(code_hash=handoff_code_hash(code), identity_id=_IDENTITY, request_id=f"req-{index}")
+        store.issue(code_hash=_code_hash(code), identity_id=_IDENTITY, request_id=f"req-{index}")
 
     engines = [create_engine(postgres_engine.url) for _ in codes]
     barrier = threading.Barrier(len(codes))
 
     def consume(engine: Engine, code: str) -> ConsumedHandoff | None:
         barrier.wait()
-        return SsoHandoffRepository(engine).consume(code_hash=handoff_code_hash(code))
+        return SsoHandoffRepository(engine).consume(code_hash=_code_hash(code))
 
     try:
         with ThreadPoolExecutor(max_workers=len(codes)) as pool:

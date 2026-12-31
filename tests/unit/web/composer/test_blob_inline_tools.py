@@ -15,6 +15,7 @@ import pytest
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService, PluginKind
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
@@ -27,18 +28,24 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tools import ToolResult, get_tool_definitions
 from elspeth.web.composer.tools import blobs as blob_tools
-from elspeth.web.composer.tools import execute_tool as _execute_tool
 from elspeth.web.composer.tools._common import _SERVER_OWNED_SOURCE_OPTION_KEYS
 from elspeth.web.composer.yaml_generator import generate_pipeline_dict
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
-from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, pending_execution_interpretation_sites
+from elspeth.web.interpretation_state import (
+    INTERPRETATION_REQUIREMENTS_KEY,
+    InterpretationReviewPending,
+    materialize_state_for_execution,
+    pending_execution_interpretation_sites,
+)
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.provider_config_policy import AWS_S3_ENDPOINT_URL_POLICY_ERROR
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import blobs_table, chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _execute_tool
 
 
 def _empty_state() -> CompositionState:
@@ -225,7 +232,7 @@ class _Catalog:
         plugin_name: str,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         return ()
 
 
@@ -242,6 +249,10 @@ def execute_tool(
 ) -> ToolResult:
     """Invoke the strict dispatcher with an explicit trained-operator snapshot."""
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    if "effect_origin" not in kwargs:
+        kwargs["effect_origin"] = effect_binder(
+            kwargs.get("session_engine"), kwargs.get("session_operation_context"), tool_name, kwargs.get("user_message_id")
+        )
     return _execute_tool(
         tool_name,
         arguments,
@@ -649,9 +660,10 @@ class TestWireBlobInlineRef:
         assert result.updated_state is state
         assert "prompt_template_parts" in result.updated_state.nodes[0].options
 
-    def test_a_drifted_review_of_another_kind_still_refuses_the_replacement(self, blob_env: dict[str, Any]) -> None:
-        """Replacing the prompt retires its term reviews only; a drifted model review is still refused."""
+    def test_a_drifted_model_review_reopens_on_prompt_replacement(self, blob_env: dict[str, Any]) -> None:
+        """A new prompt can be wired while the current model still needs approval."""
         blob = _create_blob(blob_env, content="Replacement prompt")
+        assert isinstance(blob.data, Mapping)
         state = _inline_ref_state()
         node = _structured_rating_node(state.nodes[0])
         drifted_model_review = {
@@ -680,9 +692,24 @@ class TestWireBlobInlineRef:
             session_operation_authority=blob_env["authority"],
         )
 
-        assert result.success is False
-        assert result.validation.errors[0].error_code == "review_reconciliation_failed"
-        assert result.updated_state is state
+        assert result.success is True, result.validation.errors
+        options = result.updated_state.nodes[0].options
+        assert options["prompt_template"]["blob_ref"] == blob.data["blob_id"]
+        (model_review,) = [row for row in options[INTERPRETATION_REQUIREMENTS_KEY] if row["kind"] == "llm_model_choice"]
+        assert model_review == {
+            **drifted_model_review,
+            "draft": options["model"],
+            "status": "pending",
+            "event_id": None,
+            "accepted_value": None,
+            "resolved_prompt_template_hash": None,
+        }
+        assert options["model"] == "openai/gpt-4o"
+        blocked = materialize_state_for_execution(result.updated_state)
+        assert isinstance(blocked, InterpretationReviewPending)
+        assert ("classify", "llm_model_choice", "llm_model_choice:classify") in {
+            (site.component_id, site.kind.value, site.user_term) for site in blocked.sites
+        }
 
     def test_replacing_a_prompt_retires_every_vague_term_review_of_the_old_text(self, blob_env: dict[str, Any]) -> None:
         """A pending term no part cites would otherwise block the run with no card to clear it."""
@@ -1533,7 +1560,7 @@ def test_tool_definitions_include_inline_blob_authoring_tools() -> None:
     assert "list_composer_blobs" in definitions
     assert definitions["list_composer_blobs"]["parameters"] == {
         "type": "object",
-        "properties": {},
+        "properties": {"offset": {"type": "integer", "minimum": 0, "maximum": 2**53 - 1}},
         "required": [],
         "additionalProperties": False,
     }
@@ -1598,6 +1625,15 @@ def test_set_nested_option_never_creates_a_mapping_key_from_a_list_position(opti
     with pytest.raises(ValueError, match="is a list position"):
         _set_nested_option(options, keys, "Replacement")
     assert options == original
+
+
+def test_import_fills_only_vacant_list_positions() -> None:
+    from elspeth.web.composer.tools.blobs import _set_nested_option
+
+    options = {"columns": [None, "b"]}
+    with pytest.raises(ValueError, match="already holds a value"):
+        _set_nested_option(options, ["columns", "1"], "marker", replace_existing=False)
+    assert _set_nested_option(options, ["columns", "0"], "marker", replace_existing=False) == {"columns": ["marker", "b"]}
 
 
 def test_set_nested_option_does_not_overwrite_occupied_list_template_when_rebinding() -> None:

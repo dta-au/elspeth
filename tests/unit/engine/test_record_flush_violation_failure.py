@@ -21,6 +21,7 @@ from elspeth.contracts.errors import AuditIntegrityError, PassThroughContractVio
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import AggregationSettings, TriggerConfig
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.engine.processor import _FlushContext
 from elspeth.testing import make_contract, make_token_info
@@ -92,9 +93,12 @@ def test_recorder_failure_mid_loop_raises_audit_integrity_error() -> None:
         run_id="test-run",
         source_node_id=NodeID("source-0"),
         source_on_success="default",
+        group_bindings=GroupBindingRegistry(bindings=()),
         traversal=traversal,
         scheduler=setup.factory.scheduler,
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
+        check_coordination_latch=None,
+        stop_cause=None,
     )
     # Swap the recorder for one that fails.
     original_record = processor._data_flow.record_token_outcome_leader
@@ -162,9 +166,12 @@ def test_non_landscape_recorder_bug_mid_loop_propagates_plainly() -> None:
         run_id="test-run",
         source_node_id=NodeID("source-0"),
         source_on_success="default",
+        group_bindings=GroupBindingRegistry(bindings=()),
         traversal=traversal,
         scheduler=setup.factory.scheduler,
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
+        check_coordination_latch=None,
+        stop_cause=None,
     )
     original_record = processor._data_flow.record_token_outcome_leader
 

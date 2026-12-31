@@ -31,7 +31,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
-from tests.unit.web.composer.test_service import _make_llm_response
+from tests.unit.web.composer._helpers import _make_llm_response
 from tests.unit.web.composer.test_tools import _mock_catalog
 from tests.unit.web.sessions.routes.composer.test_explicit_approve_accept_review_cards import (
     NODE,

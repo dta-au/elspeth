@@ -17,6 +17,7 @@ import pytest
 
 from elspeth.contracts.composer_planner_audit import ComposerPlannerInformationClass
 from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_capabilities import CapabilityDeclaration, ControlRole, PluginCapability, WebConfigAuthority
 from elspeth.plugins.infrastructure.manager import PluginManager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -27,6 +28,7 @@ from elspeth.web.composer.planner_authoring_aids import discovery_digest
 from elspeth.web.composer.tools import generation, transforms
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.unit.web.composer.test_inventory_inspection_response_contracts import _context, _state
 
 _INDEX_KEYS = {"name", "description", "capability_tags", "web_config_authority", "policy_capabilities"}
@@ -55,7 +57,7 @@ def _heavy_summary() -> PluginSummary:
         example_use=_LARGE,
         capability_tags=("llm",),
         policy_capabilities=(CapabilityDeclaration(PluginCapability.CONTENT_SAFETY, ControlRole.OUTPUT, True),),
-        composer_hints=(_LARGE,),
+        composer_hints=(ComposerHint(_LARGE),),
         secret_requirements=(PluginSecretRequirement(field="api_key", candidates=("OPENAI_API_KEY",)),),
     )
 
@@ -65,7 +67,7 @@ def _listing(summary: PluginSummary) -> tuple[dict[str, object], object]:
     catalog.list_transforms.return_value = [summary]
     catalog.list_prohibited_transforms.return_value = [summary]
     declaration = transforms._LIST_TRANSFORMS_DECLARATION
-    result = declaration.handler({}, _state(), _context(catalog))
+    result = call_declared_tool(declaration.name, {}, _state(), _context(catalog))
     assert result.success
     contract = declaration.response_contract
     assert contract is not None
@@ -149,7 +151,7 @@ def test_every_builtin_transform_projects_to_the_index() -> None:
     catalog = MagicMock(spec=PolicyCatalogView)
     catalog.list_transforms.return_value = summaries
     catalog.list_prohibited_transforms.return_value = []
-    result = transforms._LIST_TRANSFORMS_DECLARATION.handler({}, _state(), _context(catalog))
+    result = call_declared_tool("list_transforms", {}, _state(), _context(catalog))
     contract = transforms._LIST_TRANSFORMS_DECLARATION.response_contract
     assert contract is not None
     wire = contract.admit(result.data).to_wire()
@@ -200,7 +202,7 @@ def test_an_omitted_transform_prohibition_is_returned_whole_by_that_plugins_sche
 
     context = ToolContext(catalog=view, plugin_snapshot=snapshot)
     declaration = generation._GET_PLUGIN_SCHEMA_DECLARATION
-    result = declaration.handler({"plugin_type": "transform", "name": "passthrough"}, _state(), context)
+    result = call_declared_tool(declaration.name, {"plugin_type": "transform", "name": "passthrough"}, _state(), context)
     assert result.success
     contract = declaration.response_contract
     assert contract is not None
@@ -211,7 +213,7 @@ def test_an_omitted_transform_prohibition_is_returned_whole_by_that_plugins_sche
     assert hashlib.sha256(wire["usage_when_not_to_use"].encode("utf-8")).hexdigest() == omission["sha256"]
 
     # The index the digest no longer points at does not carry it.
-    index = transforms._LIST_TRANSFORMS_DECLARATION.handler({}, _state(), context)
+    index = call_declared_tool("list_transforms", {}, _state(), context)
     index_contract = transforms._LIST_TRANSFORMS_DECLARATION.response_contract
     assert index_contract is not None
     assert prohibition not in json.dumps(index_contract.admit(index.data).to_wire())

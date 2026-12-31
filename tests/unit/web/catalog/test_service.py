@@ -229,7 +229,7 @@ class TestListTransforms:
 
         assert transform_cls is AWSTextractDocumentAnalysis
         assert assistance is not None
-        guidance = "\n".join((assistance.summary, *assistance.composer_hints))
+        guidance = "\n".join((assistance.summary, *(hint.text for hint in assistance.composer_hints)))
         assert "S3" in guidance
         assert "asynchronous" in guidance
         assert "{secret_ref:" in guidance

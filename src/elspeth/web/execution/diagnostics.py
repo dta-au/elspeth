@@ -12,15 +12,23 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Final, Literal, get_args
 
+from pydantic import JsonValue
 from sqlalchemy import and_, func, select
-from sqlalchemy.engine import Connection, make_url
+from sqlalchemy.engine import Connection
 
-from elspeth.contracts.errors import TransformErrorCategory
+from elspeth.contracts.database_url import database_url_location
+from elspeth.contracts.errors import TransformActionCategory, TransformErrorCategory
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.identifiers import is_valid_field_name
+from elspeth.contracts.results import require_recorded_database_location
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.index_use import checked_only
+from elspeth.core.landscape.data_flow.serialization import InvalidRecordedSyntaxError, read_node_error
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.export_mappers import artifact_producer_kind, validate_artifact_publication_projection
+from elspeth.core.landscape.lineage_frames import load_lineage_frame
+from elspeth.core.landscape.rejected_rows import discarded_by_source
 from elspeth.core.landscape.schema import (
     artifacts_table,
     node_states_table,
@@ -32,7 +40,7 @@ from elspeth.core.landscape.schema import (
     validation_errors_table,
 )
 from elspeth.web.config import WebSettings
-from elspeth.web.execution.discard_summary import DISCARD_DESTINATION, _sqlite_database_file_missing
+from elspeth.web.execution.discard_summary import _sqlite_database_file_missing
 from elspeth.web.execution.schemas import (
     RunDiagnosticArtifact,
     RunDiagnosticDiscard,
@@ -45,6 +53,7 @@ from elspeth.web.execution.schemas import (
     RunDiagnosticToken,
 )
 from elspeth.web.sessions.protocol import SessionRunStatus
+from elspeth.web.sessions.time_normalization import restore_utc
 
 _DEFAULT_DIAGNOSTIC_LIMIT = 50
 _MAX_DIAGNOSTIC_LIMIT = 100
@@ -132,11 +141,7 @@ class RunDiagnosticsAuditUnavailableError(RuntimeError):
     """
 
     def __init__(self, *, landscape_run_id: str, landscape_url: str) -> None:
-        parsed = make_url(landscape_url)
-        if parsed.drivername.startswith("sqlite"):
-            audit_location = parsed.database or landscape_url
-        else:
-            audit_location = parsed.render_as_string(hide_password=True)
+        audit_location = database_url_location(landscape_url, sqlite_path=True)
         self.landscape_run_id = landscape_run_id
         self.audit_location = audit_location
         super().__init__(f"Run diagnostics audit database is unavailable for landscape_run_id={landscape_run_id!r} at {audit_location!r}")
@@ -154,12 +159,38 @@ def llm_safe_diagnostics_snapshot(diagnostics: RunDiagnosticsResponse) -> dict[s
     for token in snapshot["tokens"]:
         for state in token["states"]:
             state["error"] = _summarize_error_payload_for_llm(state["error"])
+            if (reason := state["success_reason"]) is not None:
+                state["success_reason"] = _summarize_success_for_llm(reason)
     for operation in snapshot["operations"]:
         operation["error_message"] = _redacted_error_message_for_llm(operation["error_message"])
+    for discard in snapshot["discards"]:
+        discard["error"] = _redacted_error_message_for_llm(discard["error"])
     failure_detail = snapshot["failure_detail"]
     if failure_detail is not None:
         failure_detail["error_message"] = _redacted_error_message_for_llm(failure_detail["error_message"])
     return snapshot
+
+
+def _summarize_success_for_llm(reason: JsonValue) -> dict[str, bool | int | str | list[str] | dict[str, int | str]]:
+    summary: dict[str, bool | int | str | list[str] | dict[str, int | str]] = {"redacted": True}
+    if type(reason) is not dict:
+        return summary
+    for key, value in reason.items():
+        if key == "action" and type(value) is str and value in get_args(TransformActionCategory):
+            summary[key] = value
+        elif key in ("fields_added", "fields_modified", "fields_removed") and type(value) is list:
+            summary[key] = [name for name in value if is_valid_field_name(name)]
+        elif key == "queries_completed" and type(value) is int and value >= 0:
+            summary[key] = value
+        elif key == "validation_warnings" and type(value) is list:
+            summary["validation_warning_count"] = len(value)
+        elif key == "metadata" and type(value) is dict:
+            counts = ("row_count", "page_count", "block_count", "warning_count", "chunk_count", "skipped_count", "quarantined_count")
+            codes = (("result_status", "succeeded"), ("finish_reason", "stop"))
+            summary["metadata_count"] = len(value)
+            counted: dict[str, int | str] = {k: v for k, v in value.items() if k in counts and type(v) is int and v >= 0}
+            summary[key] = counted | {k: code for k, code in codes if k in value and value[k] == code}
+    return summary
 
 
 def _redacted_error_message_for_llm(error_message: str | None) -> str | None:
@@ -319,20 +350,22 @@ def _node_state_error_correlating_exception(error_json: str | None, operation_er
     decoded payload into an owned ``_NodeStateErrorEnvelope``, so everything
     below reads normalised owned attributes.
 
-    Returns None for anything it cannot positively correlate — an absent,
-    malformed, or unrecognised envelope, an empty message that would match
+    Returns None for an absent, syntactically undecodable, or unrecognised
+    exception envelope, an empty message that would match
     indiscriminately, or a fragment too short to identify a failure. A false
     negative costs scope-owner attribution (the prior behaviour); a false
     positive names an unrelated node, which is the defect this exists to
     prevent.
     """
-    if not operation_error_message:
+    if error_json is None:
         return None
     try:
-        payload = _decode_json(error_json)
-    except (TypeError, ValueError):
-        # error_json is a Text column: a malformed value must degrade this
-        # projection to scope attribution, never fail the diagnostics read.
+        payload = read_node_error(error_json)
+    except InvalidRecordedSyntaxError:
+        # Only this optional attribution scan may skip undecodable text.
+        # Duplicate fields, retired verdicts and damaged evidence still fail.
+        return None
+    if not operation_error_message:
         return None
     envelope = _node_state_error_envelope(payload)
     if envelope is None:
@@ -369,7 +402,7 @@ def _max_datetime(values: list[datetime | None]) -> datetime | None:
     present = [value for value in values if value is not None]
     if not present:
         return None
-    return max(present)
+    return restore_utc(max(present))
 
 
 def _count_by_value(conn: Connection, table: Any, column: Any, *, run_id: str) -> dict[Any, Any]:
@@ -525,8 +558,9 @@ def load_run_diagnostics_from_db(
                 .order_by(token_lineage_frames_table.c.token_id, token_lineage_frames_table.c.depth)
             )
             for frame_row in conn.execute(lineage_stmt):
+                _, frame = load_lineage_frame(frame_row, run_id=landscape_run_id)
                 lineage_by_token[frame_row.token_id].append(
-                    RunDiagnosticLineageFrame(kind=frame_row.kind, group_id=frame_row.group_id, member_key=frame_row.member_key)
+                    RunDiagnosticLineageFrame(kind=frame.kind.value, group_id=frame.group_id, member_key=frame.member_key)
                 )
 
         states_by_token: dict[str, list[RunDiagnosticNodeState]] = {token_id: [] for token_id in token_ids}
@@ -547,7 +581,7 @@ def load_run_diagnostics_from_db(
                 )
                 .where(
                     and_(
-                        node_states_table.c.run_id == landscape_run_id,
+                        checked_only(node_states_table.c.run_id == landscape_run_id),
                         node_states_table.c.token_id.in_(token_ids),
                     )
                 )
@@ -568,9 +602,9 @@ def load_run_diagnostics_from_db(
                         attempt=row.attempt,
                         status=row.status,
                         duration_ms=row.duration_ms,
-                        started_at=row.started_at,
-                        completed_at=row.completed_at,
-                        error=_decode_json(row.error_json),
+                        started_at=restore_utc(row.started_at),
+                        completed_at=None if row.completed_at is None else restore_utc(row.completed_at),
+                        error=read_node_error(row.error_json) if row.error_json is not None or row.status == "failed" else None,
                         success_reason=_decode_json(row.success_reason_json),
                     )
                 )
@@ -599,8 +633,8 @@ def load_run_diagnostics_from_db(
                 sink_effect_id=row.sink_effect_id,
                 status=row.status,
                 duration_ms=row.duration_ms,
-                started_at=row.started_at,
-                completed_at=row.completed_at,
+                started_at=restore_utc(row.started_at),
+                completed_at=None if row.completed_at is None else restore_utc(row.completed_at),
                 error_message=row.error_message,
             )
             for row in conn.execute(operation_stmt)
@@ -725,7 +759,7 @@ def load_run_diagnostics_from_db(
                 node_id=failure_node_id,
                 operation_type=failure_row.operation_type,
                 error_message=failure_row.error_message,
-                failed_at=failed_at,
+                failed_at=restore_utc(failed_at),
             )
 
         artifact_stmt = (
@@ -751,6 +785,7 @@ def load_run_diagnostics_from_db(
                 produced_by_state_id=row.produced_by_state_id,
                 sink_effect_id=row.sink_effect_id,
             )
+            require_recorded_database_location(row.artifact_type, row.path_or_uri)
             validate_artifact_publication_projection(
                 producer_kind=producer_kind,
                 publication_performed=row.publication_performed,
@@ -768,7 +803,7 @@ def load_run_diagnostics_from_db(
                     size_bytes=row.size_bytes,
                     publication_performed=row.publication_performed,
                     publication_evidence_kind=row.publication_evidence_kind,
-                    created_at=row.created_at,
+                    created_at=restore_utc(row.created_at),
                 )
             )
 
@@ -783,10 +818,7 @@ def load_run_diagnostics_from_db(
         # that already discloses its reason through `tokens`.
         discard_count = int(
             conn.execute(
-                select(func.count())
-                .select_from(validation_errors_table)
-                .where(validation_errors_table.c.run_id == landscape_run_id)
-                .where(validation_errors_table.c.destination == DISCARD_DESTINATION)
+                select(func.count()).select_from(validation_errors_table).where(discarded_by_source((landscape_run_id,)))
             ).scalar_one()
         )
         discards: list[RunDiagnosticDiscard] = []
@@ -798,8 +830,7 @@ def load_run_diagnostics_from_db(
                     validation_errors_table.c.error,
                     validation_errors_table.c.created_at,
                 )
-                .where(validation_errors_table.c.run_id == landscape_run_id)
-                .where(validation_errors_table.c.destination == DISCARD_DESTINATION)
+                .where(discarded_by_source((landscape_run_id,)))
                 .order_by(validation_errors_table.c.created_at.asc(), validation_errors_table.c.error_id.asc())
                 .limit(preview_limit)
             )
@@ -809,7 +840,7 @@ def load_run_diagnostics_from_db(
                     node_id=row.node_id,
                     schema_mode=row.schema_mode,
                     error=row.error,
-                    created_at=row.created_at,
+                    created_at=restore_utc(row.created_at),
                 )
                 for row in conn.execute(discard_stmt)
             ]
@@ -858,7 +889,7 @@ def load_run_diagnostics_from_db(
                 lineage=lineage_by_token[row.token_id],
                 join_group_id=row.join_group_id,
                 step_in_pipeline=row.step_in_pipeline,
-                created_at=row.created_at,
+                created_at=restore_utc(row.created_at),
                 terminal_outcome=row.terminal_outcome,
                 states=states_by_token[row.token_id],
             )

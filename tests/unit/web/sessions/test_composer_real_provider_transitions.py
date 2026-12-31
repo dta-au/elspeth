@@ -16,7 +16,7 @@ from litellm.exceptions import RateLimitError, ServiceUnavailableError
 from sqlalchemy import select
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, ToolContractDialect
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_audit import ADVISOR_CHECKPOINT_PASS_AUDIT_KIND
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
@@ -365,30 +365,6 @@ async def test_each_real_composer_transition_has_its_own_settled_provider_eviden
                     )
                 before = len(dispatches)
                 settled = await submit_and_settle(client, app, path=path, body=body)
-                if first_primary_failure is not None and quota_enabled:
-                    # A configured token quota cannot admit another call while
-                    # the failed call's usage is unknown: the retry decision is
-                    # reached on the common path and refused at re-admission.
-                    final = settled.final.json()
-                    assert final["status"] == "failed", settled.final.text
-                    assert final["error"]["body"]["detail"]["failure_code"] == "token_accounting_unavailable", settled.final.text
-                    assert [call.attempt_id for call in dispatches] == failed_attempt_ids
-                    assert {call.operation_id for call in dispatches} == {operation_id}
-                    with engine.connect() as conn:
-                        attempts = conn.execute(select(quota_provider_attempts_table)).mappings().all()
-                        usage = conn.execute(select(token_usage_ledger_table)).mappings().all()
-                    assert [row["attempt_id"] for row in attempts] == failed_attempt_ids
-                    assert all(row["settled_at"] is not None for row in attempts)
-                    assert [(row["prompt_tokens"], row["completion_tokens"]) for row in usage] == [(None, None)]
-                    messages = await service.get_messages(UUID(session_id), limit=None)
-                    assert [
-                        (entry["call"]["call_id"], entry["call"]["status"])
-                        for message in messages
-                        if message.role == "audit" and message.tool_calls is not None
-                        for entry in message.tool_calls
-                        if entry["_kind"] == "llm_call_audit"
-                    ] == [(failed_attempt_ids[0], ComposerLLMCallStatus.API_ERROR)]
-                    return
                 assert settled.final.json()["status"] == "completed", settled.final.text
                 this_transition = dispatches[before:]
                 assert this_transition, "transition bypassed the primary provider"
@@ -531,7 +507,15 @@ async def test_each_real_composer_transition_has_its_own_settled_provider_eviden
                 user_proposals = await client.get(f"/api/sessions/{session_id}/proposals")
                 assert user_proposals.status_code == 200, user_proposals.text
                 assert [(item["tool_name"], item["status"], item["summary"]) for item in user_proposals.json()] == [
-                    ("set_pipeline", "committed", "Replace the pipeline with 1 input, 0 processing nodes, and 1 output.")
+                    (
+                        "set_pipeline",
+                        "committed",
+                        "Replace the pipeline with 1 input, 0 processing nodes, and 1 output.\n"
+                        'Source "source" is added: plugin "text", on_success "main", on_validation_failure "discard", '
+                        "options (values not shown).\n"
+                        'Output "main" is added: plugin "csv", on_write_failure "discard", options (values not shown).\n'
+                        "The name or description of the pipeline changes (values not shown).",
+                    )
                 ]
                 current = await service.get_current_state(UUID(session_id))
                 assert current is not None and current.sources is not None
@@ -587,9 +571,8 @@ async def test_rootless_and_first_turn_retry_a_transient_failure_inside_the_tran
     # "initial" is the empty-session first turn the tutorial takes (PLANNER ->
     # END); "source_missing" is the rootless compose-loop turn. Neither has
     # its own retry: both reach the shared retry decision inside the same
-    # transition, with the failed physical call audited and settled. Without
-    # a token quota the retry runs; with one, the unknown usage of the failed
-    # call refuses re-admission (the existing accounting contract).
+    # transition. With or without a quota, the retry runs and the failed
+    # physical call remains audited and settled with NULL usage.
     await test_each_real_composer_transition_has_its_own_settled_provider_evidence(
         tmp_path, monkeypatch, transition, first_primary_failure=failure_kind, quota_enabled=quota == "quota_on"
     )
@@ -607,9 +590,7 @@ async def test_transition_instrument_rejects_primary_provider_bypass(tmp_path: P
         *,
         provider_custody: ProviderCallCustody | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         nonlocal calls
         calls += 1
@@ -620,9 +601,7 @@ async def test_transition_instrument_rejects_primary_provider_bypass(tmp_path: P
                 tools,
                 provider_custody=provider_custody,
                 credential_state=credential_state,
-                prompt_guard_trusted_message_indexes=prompt_guard_trusted_message_indexes,
-                prompt_guard_content_parts=prompt_guard_content_parts,
-                prompt_guard_tool_argument_parts=prompt_guard_tool_argument_parts,
+                prompt_guard_evidence=prompt_guard_evidence,
             )
         # First transition dispatches normally. Counterfeit the second path
         # while leaving accounting real: a positive per-walk total misses it.

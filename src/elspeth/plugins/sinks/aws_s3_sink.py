@@ -22,10 +22,11 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from elspeth.contracts import ArtifactDescriptor, CallType, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode, parse_header_mode
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     ResolvedSinkEffectMode,
@@ -56,8 +57,10 @@ from elspeth.plugins.infrastructure.display_headers import (
     apply_display_headers,
     get_effective_display_headers,
     init_display_headers,
+    missing_header_reason,
     set_resume_field_resolution,
 )
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._remote_object_effects import (
@@ -71,12 +74,15 @@ from elspeth.plugins.sinks._remote_object_effects import (
     remote_stage_missing,
     require_commit_authority,
     restage_remote_object,
+    target_template_identity,
     validate_remote_plan,
 )
 
 _SPOOL_MEMORY_BYTES = 8 * 1024 * 1024
 _WRITE_CHUNK_BYTES = 64 * 1024
 _MAX_BUCKET_CHARS = 2048
+_EXAMPLE_BUCKET = "audit-output"
+SAMPLE_CONNECTION_VALUES = frozenset({_EXAMPLE_BUCKET})
 _MAX_KEY_TEMPLATE_BYTES = 4096
 _MAX_RENDERED_KEY_BYTES = 1024
 _MAX_ENDPOINT_CHARS = 2048
@@ -137,6 +143,11 @@ class AWSS3SinkConfig(DataPluginConfig):
         if not value.strip() or len(value) > _MAX_BUCKET_CHARS:
             raise ValueError("bucket must be nonblank and at most 2048 characters")
         return reject_operator_required_placeholder_value(value, field_name="bucket")
+
+    @field_validator("bucket")
+    @classmethod
+    def require_deployment_bucket(cls, value: str) -> str:
+        return require_deployment_connection_value(value, field_name="bucket", samples=SAMPLE_CONNECTION_VALUES)
 
     @field_validator("key")
     @classmethod
@@ -286,8 +297,9 @@ class S3ObjectSizeLimitError(RuntimeError):
 class S3RecordSerializationError(ValueError):
     """A row cannot be represented without exposing its value in the error."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, kind: OutputRefusalKind = OutputRefusalKind.ENCODING) -> None:
         super().__init__("S3 output record could not be serialized safely.")
+        self.kind = kind
 
 
 class S3RecordSizeLimitError(S3RecordSerializationError):
@@ -295,6 +307,7 @@ class S3RecordSizeLimitError(S3RecordSerializationError):
 
     def __init__(self) -> None:
         ValueError.__init__(self, "S3 output record exceeds configured character limit.")
+        self.kind = OutputRefusalKind.REJECTED
 
 
 class S3HeaderSerializationError(ValueError):
@@ -548,7 +561,7 @@ def _serialize_rows_to_spool(
                 text_writer.fail_as(S3RecordSerializationError)
             for row in rows:
                 if set(row) - set(fieldnames):
-                    raise S3RecordSerializationError
+                    raise S3RecordSerializationError(kind=OutputRefusalKind.SCHEMA)
                 values = [_csv_scalar_text(row[field] if field in row else None) for field in fieldnames]
                 if _csv_record_chars(values, csv_options.delimiter) > max_record_chars:
                     raise S3RecordSizeLimitError
@@ -725,7 +738,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:ef42f750a3679d1f"
+    source_file_hash: str | None = "sha256:31ea0249d1bf4a59"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP
@@ -741,17 +754,21 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         "Do not use for per-row objects, multipart or unbounded uploads, append/resume, credentials embedded in YAML, "
         "or custom S3 endpoints in ordinary Web Composer."
     )
-    example_use: str = """sinks:
+    example_use: str = (
+        """sinks:
   results:
     plugin: aws_s3
     options:
-      bucket: audit-output
+      bucket: """
+        + _EXAMPLE_BUCKET
+        + """
       key: "runs/{{ run_id }}/results.csv"
       format: csv
       overwrite: false
       schema:
         mode: observed
 """
+    )
     capability_tags: tuple[str, ...] = ("aws", "s3", "cloud", "object-storage")
 
     @classmethod
@@ -773,12 +790,20 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
             issue_code=None,
             summary="Writes bounded pipeline output to an AWS S3 object as CSV, JSON, or JSONL.",
             composer_hints=(
-                "Use the default AWS credential chain and provide a real bucket plus key template.",
-                "endpoint_url is CLI/batch-only; web-authored pipelines must omit it or set it to null.",
-                "Choose format and headers for the downstream consumer; CSV can omit its header record.",
-                "Set overwrite=false for conditional create and cumulative ETag-protected rewrites.",
-                "Keep max_object_bytes appropriate for one bounded PutObject request.",
-                "Route row serialization faults with the output on_write_failure setting.",
+                ComposerHint(
+                    "Use the default AWS credential chain and provide a real bucket plus key template.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "endpoint_url is CLI/batch-only; web-authored pipelines must omit it or set it to null.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Choose format and headers for the downstream consumer; CSV can omit its header record.", requires_tools=frozenset()
+                ),
+                ComposerHint(
+                    "Set overwrite=false for conditional create and cumulative ETag-protected rewrites.", requires_tools=frozenset()
+                ),
+                ComposerHint("Keep max_object_bytes appropriate for one bounded PutObject request.", requires_tools=frozenset()),
+                ComposerHint("Route row serialization faults with the output on_write_failure setting.", requires_tools=frozenset()),
             ),
         )
 
@@ -790,6 +815,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         cfg = AWSS3SinkConfig.from_dict(config, plugin_name=self.name)
         self._bucket = cfg.bucket
         self._key_template = _compile_key_template(cfg.key)
+        self._key_template_source = cfg.key
         self._format = cfg.format
         self._overwrite = cfg.overwrite
         self._csv_options = cfg.csv_options
@@ -805,6 +831,8 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
             allow_coercion=False,
         )
         self.input_schema = self._schema_class
+        if self._format == "csv":
+            self.declared_header_fields = frozenset(self.input_schema.model_fields)
         self.declared_required_fields = self._schema_config.get_effective_required_fields()
         self._s3_client: _S3Client | None = None
         self._closed = False
@@ -856,7 +884,8 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         size: int | None = None
         if "ContentLength" in response:
             size_value = response["ContentLength"]
-            if type(size_value) is not int or size_value < 0:
+            # The exact size becomes an integer in canonical inspection evidence.
+            if type(size_value) is not int or not 0 <= size_value < 2**53:
                 raise RemoteObjectPreconditionError("S3 object inspection returned malformed ContentLength")
             size = size_value
 
@@ -940,6 +969,13 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
             raise RemoteObjectPreconditionError("S3 object inspection failed before effect dispatch") from None
         return self._observation_from_head(response)
 
+    def write_target(self) -> SinkWriteTarget:
+        return SinkWriteTarget(
+            location=f"s3:{self._endpoint_url or ''}:{self._bucket}/{target_template_identity(self._key_template_source)}",
+            display=f"s3://{self._bucket}/{self._key_template_source}",
+            on_existing="exclusive",
+        )
+
     def inspect_effect(
         self,
         request: SinkEffectInspectionRequest,
@@ -970,6 +1006,12 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         diverted_keys: set[tuple[str, str]] = set()
         for member in effect_input.members:
             row = deep_thaw(member.row)
+            if reason := missing_header_reason(self, row, self._schema_config):
+                self._divert_row(row, row_index=member.ordinal, reason=reason, kind=OutputRefusalKind.SCHEMA)
+                diverted.append(member.ordinal)
+                diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=reason))
+                diverted_keys.add((member.token_id, member.row_id))
+                continue
             probe_fields = self._get_fieldnames_from_schema_or_rows([row])
             probe_rows = apply_display_headers(self, [row]) if self._format in {"json", "jsonl"} else [row]
             # The probe writes the same display header the final object
@@ -987,15 +1029,15 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
                     max_record_chars=self._max_record_chars,
                     header_fields=probe_header,
                 )
-            except S3RecordSizeLimitError:
+            except S3RecordSizeLimitError as exc:
                 reason = "record exceeds configured character limit"
-                self._divert_row(row, row_index=member.ordinal, reason=reason)
+                self._divert_row(row, row_index=member.ordinal, reason=reason, kind=exc.kind)
                 diverted.append(member.ordinal)
                 diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=reason))
                 diverted_keys.add((member.token_id, member.row_id))
-            except S3RecordSerializationError:
+            except S3RecordSerializationError as exc:
                 reason = "CSV record could not be encoded safely" if self._format == "csv" else "JSON record could not be serialized safely"
-                self._divert_row(row, row_index=member.ordinal, reason=reason)
+                self._divert_row(row, row_index=member.ordinal, reason=reason, kind=exc.kind)
                 diverted.append(member.ordinal)
                 diversion_attribution.append(build_diversion_attribution(ordinal=member.ordinal, reason=reason))
                 diverted_keys.add((member.token_id, member.row_id))
@@ -1014,17 +1056,16 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
         effect_input: SinkEffectPipelineMembersInput,
     ) -> tuple[Any, tuple[int, ...], tuple[int, ...], tuple[Any, ...]]:
         rows, accepted, diverted, diversion_attribution = self._preflight_effect_members(effect_input)
-        data_fields = self._get_fieldnames_from_schema_or_rows(rows)
-        display_fields = self._display_fieldnames(data_fields)
+        data_fields = self._get_fieldnames_from_schema_or_rows(rows) if self._format == "csv" else []
         displayed_rows = apply_display_headers(self, rows) if self._format in {"json", "jsonl"} else rows
         serialized = _serialize_rows_to_spool(
             displayed_rows,
             format=self._format,
             csv_options=self._csv_options,
-            fieldnames=data_fields if self._format == "csv" else display_fields,
+            fieldnames=data_fields,
             max_object_bytes=self._max_object_bytes,
             max_record_chars=self._max_record_chars,
-            header_fields=display_fields if self._format == "csv" else None,
+            header_fields=self._display_fieldnames(data_fields) if self._format == "csv" else None,
         )
         return serialized, accepted, diverted, diversion_attribution
 

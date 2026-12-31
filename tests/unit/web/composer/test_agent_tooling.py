@@ -21,7 +21,10 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import func, insert, select
 
+from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
+from elspeth.contracts.composer_audit import SchemaViolationCode
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService, PluginKind
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
@@ -35,14 +38,13 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
 )
+from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools import (
     _ALLOWED_BLOB_MIME_TYPES,
     ToolResult,
     diff_states,
     generation,
-)
-from elspeth.web.composer.tools import (
-    execute_tool as _execute_tool,
+    get_tool_definitions,
 )
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -50,7 +52,9 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import blobs_table, chat_messages_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _execute_tool
 from tests.unit.web.composer.test_output_rejection_contracts import _context, _saved_state
 from tests.unit.web.composer.test_tools_discovery import _assert_discovery_refusal, _invoke_discovery
 
@@ -91,7 +95,7 @@ class _CatalogDouble:
         plugin_name: str,
         tool_name: str,
         config_snapshot: Any,
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         return ()
 
 
@@ -171,6 +175,10 @@ def execute_tool(
             user_message_content = f"Use this exact content:\n{content}"
             kwargs["user_message_id"] = _insert_user_message(session_engine, session_id, user_message_content)
             kwargs["user_message_content"] = user_message_content
+    if "effect_origin" not in kwargs:
+        kwargs["effect_origin"] = effect_binder(
+            session_engine, kwargs.get("session_operation_context"), tool_name, kwargs.get("user_message_id")
+        )
     return _execute_tool(
         tool_name,
         arguments,
@@ -276,12 +284,10 @@ class TestCreateBlob:
         assert result.data["originated_in"] == "this_tool_call"
 
     def test_rejects_unsupported_mime_type(self, blob_env: dict[str, Any]) -> None:
-        # _prepare_blob_create raises ToolArgumentError (CEC1 channel
-        # discipline) for MIME types outside the operator allowlist —
-        # propagates to the compose loop's ARG_ERROR branch, not
-        # masked as SUCCESS-with-success=False. Leak-prevention: the
-        # rejected mime_type value is NOT echoed in the message;
-        # only the allowlist appears.
+        # The declared schema carries the allowlist as an enum, so the call is
+        # refused before the handler, and the refusal propagates to the compose
+        # loop's ARG_ERROR branch. Leak-prevention: the refusal names the
+        # field and never repeats the rejected value.
         state = _empty_state()
         catalog = _mock_catalog()
         with pytest.raises(ToolArgumentError) as exc_info:
@@ -296,10 +302,16 @@ class TestCreateBlob:
                 session_operation_context=blob_env["operation"],
                 session_operation_authority=blob_env["authority"],
             )
-        assert exc_info.value.argument == "mime_type"
-        assert "one of:" in exc_info.value.expected
-        # Leak-prevention pin: the rejected value must not appear in args[0].
+        assert exc_info.value.code == "schema_validation"
+        assert [(violation.loc, violation.code) for violation in exc_info.value.schema_violations] == [
+            (("mime_type",), SchemaViolationCode.INVALID_CHOICE)
+        ]
+        # Leak-prevention pin: the rejected value must not appear in args[0]
+        # or in the body returned to the caller.
         assert "image/png" not in exc_info.value.args[0]
+        assert "image/png" not in json.dumps(arg_error_payload(exc_info.value, "create_blob"))
+        declared = next(tool for tool in get_tool_definitions() if tool["name"] == "create_blob")
+        assert set(declared["parameters"]["properties"]["mime_type"]["enum"]) == ALLOWED_MIME_TYPES
 
     def test_requires_session_context(self) -> None:
         state = _empty_state()

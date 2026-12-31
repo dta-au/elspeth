@@ -23,12 +23,12 @@ from typing import Any
 import pytest
 from sqlalchemy import event, insert, select
 from sqlalchemy.dialects.sqlite.pysqlite import SQLiteDialect_pysqlite
-from sqlalchemy.engine import Engine, ExecutionContext
+from sqlalchemy.engine import Connection, Engine, ExecutionContext
 from sqlalchemy.engine.interfaces import ExecuteStyle
 from sqlalchemy.pool import Pool
 
 from elspeth.contracts import NodeType
-from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken, mint_worker_id
 from elspeth.contracts.hashing import CANONICAL_VERSION
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.contracts.results import RowResult
@@ -427,8 +427,25 @@ def stamp_inside_next_transaction(engine: Any, statement: Any) -> Iterator[None]
     assert fired, "no transaction began on the engine while the boundary stamp was armed"
 
 
-def insert_crashed_leader_seat(conn: Any, *, run_id: str) -> None:
-    """Insert the expired ``run_coordination`` seat row a crashed leader leaves.
+def _insert_crashed_leader_membership(conn: Connection, *, run_id: str, lapsed: datetime) -> str:
+    """A crash leaves the original leader active until a takeover evicts it."""
+    worker_id = mint_worker_id(run_id)
+    conn.execute(
+        insert(run_workers_table).values(
+            run_id=run_id,
+            worker_id=worker_id,
+            role="leader",
+            entry_point="run",
+            status="active",
+            registered_at=lapsed - timedelta(seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS),
+            heartbeat_expires_at=lapsed,
+        )
+    )
+    return worker_id
+
+
+def insert_crashed_leader_seat(conn: Connection, *, run_id: str) -> None:
+    """Insert the expired seat and membership a crashed leader leaves.
 
     For fixtures that craft the ``runs`` row via raw SQL (bypassing
     ``begin_run``, which at epoch 21 mints the seat atomically with the run):
@@ -437,16 +454,15 @@ def insert_crashed_leader_seat(conn: Any, *, run_id: str) -> None:
     connection/transaction that inserted the ``runs`` row (FK). The lapsed
     deadline is relative to the Landscape database clock (ADR-047).
     """
-    from sqlalchemy import insert as sa_insert
-
     from elspeth.core.landscape.database_clock import read_landscape_transaction_time
     from elspeth.core.landscape.schema import run_coordination_table
 
     lapsed = read_landscape_transaction_time(conn) - timedelta(seconds=1)
+    worker_id = _insert_crashed_leader_membership(conn, run_id=run_id, lapsed=lapsed)
     conn.execute(
-        sa_insert(run_coordination_table).values(
+        insert(run_coordination_table).values(
             run_id=run_id,
-            leader_worker_id=f"worker:{run_id}:crashed-leader",
+            leader_worker_id=worker_id,
             leader_epoch=1,
             leader_heartbeat_expires_at=lapsed,
             updated_at=lapsed,
@@ -480,11 +496,12 @@ def reseat_crashed_leader(db: LandscapeDB, run_id: str) -> None:
         if seat.leader_worker_id is not None:
             raise AssertionError(f"run {run_id!r} seat is held by {seat.leader_worker_id!r}; reseat only a vacated seat")
         lapsed = read_landscape_transaction_time(conn) - timedelta(seconds=1)
+        worker_id = _insert_crashed_leader_membership(conn, run_id=run_id, lapsed=lapsed)
         conn.execute(
             update(run_coordination_table)
             .where(run_coordination_table.c.run_id == run_id)
             .values(
-                leader_worker_id=f"worker:{run_id}:crashed-leader",
+                leader_worker_id=worker_id,
                 leader_heartbeat_expires_at=lapsed,
                 updated_at=lapsed,
             )
@@ -780,6 +797,7 @@ def register_test_node(
     *,
     node_type: NodeType = NodeType.TRANSFORM,
     plugin_name: str = "transform",
+    sequence: int | None = None,
 ) -> str:
     """Register an additional test node with sensible defaults.
 
@@ -787,6 +805,8 @@ def register_test_node(
     after make_recorder_with_run() creates the source.
 
     Defaults plugin_version="1.0", config={}, schema_config=observed.
+    A run gives every node its place in the pipeline as ``sequence``; pass it
+    where the code under test reads that order.
     Returns the node_id for convenience.
     """
     node = data_flow.register_node(
@@ -797,6 +817,7 @@ def register_test_node(
         config={},
         node_id=node_id,
         schema_config=_OBSERVED_SCHEMA,
+        sequence=sequence,
     )
     return node.node_id
 
@@ -899,6 +920,7 @@ def ingest_quarantine_row_for_test(
     """
     from elspeth.contracts import RoutingMode
     from elspeth.contracts.types import NodeID
+    from elspeth.core.quarantine_storable import storable_quarantine_row
     from elspeth.engine.tokens import ingest_source_quarantine
 
     leader = leader_coordination_token(factory, run_id)
@@ -915,6 +937,7 @@ def ingest_quarantine_row_for_test(
         quarantine_edge_id = factory.data_flow.register_edge(
             source_node_id, sink.node_id, "__quarantine__", RoutingMode.DIVERT, coordination_token=leader
         ).edge_id
+    prepared = storable_quarantine_row(row)
     return ingest_source_quarantine(
         scheduler=factory.scheduler,
         data_flow=factory.data_flow,
@@ -924,7 +947,8 @@ def ingest_quarantine_row_for_test(
         row_index=row_index,
         source_row_index=source_row_index,
         ingest_sequence=ingest_sequence,
-        row=row,
+        row=prepared.value,
+        substitutions=prepared.substitutions,
         validation_error_id=validation_error_id,
         quarantine_sink=sink_name,
         quarantine_error=error,

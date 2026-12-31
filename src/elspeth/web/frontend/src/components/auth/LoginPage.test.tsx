@@ -16,7 +16,6 @@ vi.mock("../../api/client", () => ({
   fetchAuthConfig: vi.fn(),
   login: vi.fn(),
   register: vi.fn(),
-  verifyEmail: vi.fn(),
   completeSsoLogin: vi.fn(),
   fetchCurrentUser: vi.fn(),
   fetchUserComposerPreferences: vi.fn(),
@@ -216,24 +215,6 @@ describe("LoginPage", () => {
       expect(api.completeSsoLogin).not.toHaveBeenCalled();
       expect(fetch).not.toHaveBeenCalled();
       expect(useAuthStore.getState().token).toBeNull();
-    });
-
-    it("keeps verify_token on the separate email-verification path", async () => {
-      window.history.replaceState(null, "", "/?verify_token=email-token");
-      vi.mocked(api.fetchAuthConfig).mockResolvedValue(localConfig("email_verified"));
-      vi.mocked(api.verifyEmail).mockResolvedValue({ access_token: "verified-token" });
-      vi.mocked(api.fetchCurrentUser).mockResolvedValue({
-        user_id: "verified",
-        username: "verified",
-        display_name: null,
-        email: "verified@example.com",
-        groups: [],
-        dev_admin: false,
-      });
-      render(<LoginPage />);
-      expect(window.location.search).toBe("");
-      await waitFor(() => expect(api.verifyEmail).toHaveBeenCalledWith("email-token"));
-      expect(api.completeSsoLogin).not.toHaveBeenCalled();
     });
   });
 

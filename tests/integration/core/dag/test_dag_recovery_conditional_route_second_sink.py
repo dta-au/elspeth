@@ -132,7 +132,8 @@ def test_route_reopens_and_resumes_after_second_rejected_sink_boundary(
     assert interrupted.interrupted_artifact_id_present is True
 
     assert interrupted.checkpoint_id
-    assert interrupted.checkpoint_sequence == 2
+    # 0 at the start of the run, then one for the write of the two accepted rows.
+    assert interrupted.checkpoint_sequence == 1
     assert len(interrupted.checkpoint_topology_hash) == 64
 
     evidence = result.evidence

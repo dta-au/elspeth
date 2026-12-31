@@ -4,11 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.engine import Connection, RowMapping
 
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken
+from elspeth.contracts.error_hash import compute_error_hash
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.pending_decision import PendingDecisionKind
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.database import LandscapeDB
@@ -16,6 +18,7 @@ from elspeth.core.landscape.execution.node_states import NodeStateRepository
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.scheduler.payload_codec import deserialize_row_payload
 from elspeth.core.landscape.schema import (
+    pending_sink_bundle_clause,
     rows_table,
     scheduler_events_table,
     token_parents_table,
@@ -121,6 +124,32 @@ class SourceCompletionReconciler:
                 f"for initial work item {work_item_id!r}: {mismatches!r}."
             )
 
+    @staticmethod
+    def _is_source_rejection(witness: RowMapping) -> bool:
+        """Whether the item's own record says its row was rejected at the source.
+
+        The decision kind says so. The schema ties that kind to its outcome,
+        path and reference; a record that is incomplete, still names a node to
+        run, or whose error hash is not the hash of its message is conflicting
+        evidence, and so is a token with a parent or a step: a rejected row is
+        the token its source created. Every other item, whatever it is held
+        for, answers for a row its source completed.
+        """
+        if witness["pending_decision_kind"] != PendingDecisionKind.SOURCE_QUARANTINE.value:
+            return False
+        if (
+            not witness["_pending_sink_bundle_complete"]
+            or witness["node_id"] is not None
+            or witness["step_in_pipeline"] is not None
+            or witness["_has_parent"]
+            or witness["pending_error_hash"] != compute_error_hash(str(witness["pending_error_message"]))
+        ):
+            raise AuditIntegrityError(
+                f"Source completion reconciliation for token {witness['token_id']!r} found a work item whose record "
+                "of a source rejection is incomplete or contradicts itself."
+            )
+        return True
+
     def reconcile(
         self,
         *,
@@ -128,7 +157,12 @@ class SourceCompletionReconciler:
     ) -> int:
         """Repair pre-fix TS-02 gaps atomically before any plugin can run.
 
-        Existing source states are validated as exact source witnesses. A
+        Existing source states are validated as exact source witnesses. A dead
+        worker can hold two kinds of root item. A row its source accepted has a
+        COMPLETED state, whether the item was held for processing or for a sink
+        write after an error, a gate or a batch. A row rejected at the source
+        is held only for its sink write and has a FAILED state, accepted only
+        when the item's own record of the rejection agrees with it. A
         missing witness is repaired only for a root token whose current
         LEASED attempt-1 work item has the exact two-event initial scheduler
         history. Every ambiguity is an audit-integrity failure.
@@ -140,6 +174,14 @@ class SourceCompletionReconciler:
             window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
             verb="reconcile_source_completions_from_scheduler",
         ) as conn:
+            has_parent = (
+                select(token_parents_table.c.token_id)
+                .where(
+                    token_parents_table.c.token_id == token_work_items_table.c.token_id,
+                    token_parents_table.c.run_id == run_id,
+                )
+                .exists()
+            )
             witnesses = (
                 conn.execute(
                     select(
@@ -155,6 +197,13 @@ class SourceCompletionReconciler:
                         token_work_items_table.c.lease_expires_at,
                         token_work_items_table.c.available_at,
                         token_work_items_table.c.updated_at,
+                        token_work_items_table.c.pending_error_hash,
+                        token_work_items_table.c.pending_error_message,
+                        token_work_items_table.c.pending_decision_kind,
+                        token_work_items_table.c.pending_decision_ref,
+                        pending_sink_bundle_clause().label("_pending_sink_bundle_complete"),
+                        tokens_table.c.step_in_pipeline,
+                        has_parent.label("_has_parent"),
                         rows_table.c.source_node_id,
                         rows_table.c.source_data_hash,
                         rows_table.c.ingest_sequence.label("row_ingest_sequence"),
@@ -172,13 +221,10 @@ class SourceCompletionReconciler:
                     .where(
                         token_work_items_table.c.run_id == run_id,
                         token_work_items_table.c.status == TokenWorkStatus.LEASED.value,
-                        tokens_table.c.step_in_pipeline.is_(None),
-                        ~select(token_parents_table.c.token_id)
-                        .where(
-                            token_parents_table.c.token_id == token_work_items_table.c.token_id,
-                            token_parents_table.c.run_id == run_id,
-                        )
-                        .exists(),
+                        or_(
+                            token_work_items_table.c.pending_decision_kind == PendingDecisionKind.SOURCE_QUARANTINE.value,
+                            and_(tokens_table.c.step_in_pipeline.is_(None), ~has_parent),
+                        ),
                     )
                 )
                 .mappings()
@@ -194,6 +240,17 @@ class SourceCompletionReconciler:
                     )
                 source_node_id = str(witness["source_node_id"])
                 source_data_hash = str(witness["source_data_hash"])
+                if self._is_source_rejection(witness):
+                    self._node_states.validate_existing_source_rejected_node_state_on(
+                        conn,
+                        token_id=token_id,
+                        source_node_id=source_node_id,
+                        run_id=run_id,
+                        expected_hash=source_data_hash,
+                        error_message=str(witness["pending_error_message"]),
+                        decision_event_id=str(witness["pending_decision_ref"]),
+                    )
+                    continue
                 if self._node_states.validate_existing_source_completed_node_state_on(
                     conn,
                     token_id=token_id,

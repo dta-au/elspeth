@@ -48,15 +48,15 @@ def _load_first_source_contract(factory: AnalyzerRepositories, run_id: str) -> S
     ``RecoveryManager.verify_contract_integrity`` returns for the same
     legacy single-source view).
 
-    Raises ``_ContractLookupError`` carrying an ``ErrorResult`` payload
-    when the run has no contract stored or the per-source metadata is
-    corrupt; the public entry points translate the payload back into
-    the MCP-surface ``ErrorResult`` shape.
+    An absent contract raises ``_ContractLookupError`` for the ordinary
+    lookup result. Corrupt source metadata raises ``AuditIntegrityError``.
     """
     try:
         source_records = factory.run_lifecycle.get_run_source_resume_records(run_id)
     except AuditIntegrityError as exc:
-        raise _ContractLookupError({"error": f"Run '{run_id}' has corrupt source-contract metadata: {exc}"}) from exc
+        # The SDK uses the exception text as the tool error. Keep stored
+        # source identifiers and hash diagnostics in the local cause.
+        raise AuditIntegrityError("Landscape source contract integrity check failed.") from exc
     if not source_records:
         raise _ContractLookupError({"error": f"Run '{run_id}' has no contract stored"})
     first_source_node_id = sorted(source_records)[0]

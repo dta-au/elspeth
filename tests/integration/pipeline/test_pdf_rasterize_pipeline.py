@@ -32,6 +32,7 @@ from elspeth.core.config import resolve_config
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import token_outcomes_table, transform_errors_table
+from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine import Orchestrator, PipelineConfig
 from tests.fixtures.landscape import make_factory
@@ -50,10 +51,13 @@ def payload_store(tmp_path: Path) -> FilesystemPayloadStore:
 @pytest.fixture
 def pipeline_result(tmp_path: Path, payload_store: FilesystemPayloadStore) -> PipelineRunArtifacts:
     """Stage 4 documents (2 good, 2 bad), run the real pipeline, return (result, db, pages_path, errors_path)."""
-    doc_two_pages = payload_store.store(minimal_pdf(2))
-    doc_three_pages = payload_store.store(minimal_pdf(3))
-    doc_malformed = payload_store.store(MALFORMED_PDF)
-    doc_encrypted = payload_store.store(ENCRYPTED_PDF_PATH.read_bytes())
+    landscape_url = f"sqlite:///{tmp_path / 'audit.db'}"
+    db = LandscapeDB.from_url(landscape_url)
+    stage = RunPayloadContext.stage(db, root=payload_store.base_path, run_id="pdf-rasterize")
+    doc_two_pages = stage.store.store(minimal_pdf(2))
+    doc_three_pages = stage.store.store(minimal_pdf(3))
+    doc_malformed = stage.store.store(MALFORMED_PDF)
+    doc_encrypted = stage.store.store(ENCRYPTED_PDF_PATH.read_bytes())
 
     input_csv = tmp_path / "documents.csv"
     with input_csv.open("w", newline="", encoding="utf-8") as handle:
@@ -117,14 +121,13 @@ def pipeline_result(tmp_path: Path, payload_store: FilesystemPayloadStore) -> Pi
                 },
             },
         },
-        "landscape": {"url": f"sqlite:///{tmp_path / 'audit.db'}"},
+        "landscape": {"url": landscape_url},
+        "payload_store": {"backend": "filesystem", "base_path": str(payload_store.base_path)},
     }
 
     config_file = tmp_path / "settings.yaml"
     config_file.write_text(yaml.dump(config_dict))
     settings = load_settings(config_file)
-
-    db = LandscapeDB.from_url(settings.landscape.url)
 
     plugins = instantiate_plugins_from_config(settings)
     graph = ExecutionGraph.from_plugin_instances(
@@ -143,7 +146,7 @@ def pipeline_result(tmp_path: Path, payload_store: FilesystemPayloadStore) -> Pi
     )
 
     orchestrator = Orchestrator(db)
-    result = orchestrator.run(pipeline_config, graph=graph, settings=settings, payload_store=payload_store)
+    result = orchestrator.run(pipeline_config, graph=graph, settings=settings, payload_store=stage.store, payload_context=stage)
 
     return (result, db, pages_path, errors_path)
 

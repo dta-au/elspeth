@@ -24,6 +24,8 @@ from sqlalchemy import create_engine, insert, select, update
 
 from elspeth.contracts import NodeType
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
@@ -68,8 +70,10 @@ def _insert_run_and_nodes(engine: Tier1Engine, *, now: datetime) -> Coordination
                 started_at=now,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",
             )

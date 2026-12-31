@@ -13,9 +13,11 @@ from uuid import UUID, uuid4
 import pytest
 from sqlalchemy import Engine, delete, event, func, insert, select, update
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.proposal_admission import staged_admission
 
 from elspeth.contracts.blobs import blob_record_snapshot_hash
 from elspeth.contracts.blobs_inline import ResolvedBlobContent
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, ProposalAcceptance, UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.coordination.audit_access_log_authority import RepositoryAuditAccessLogAuthority
@@ -41,6 +43,7 @@ from elspeth.web.sessions.models import (
     sessions_table,
 )
 from elspeth.web.sessions.proposal_blob_effects import blob_record_snapshot_payload
+from elspeth.web.sessions.proposal_decoder import _tool_proposal_created_payload
 from elspeth.web.sessions.protocol import AuditAccessLogWriteError
 from elspeth.web.sessions.schema import initialize_session_schema
 
@@ -186,12 +189,13 @@ def test_postgres_blob_effect_receipt_commits_atomically_with_replacement_metada
                 proposal_id=str(proposal_id),
                 event_type="proposal.created",
                 actor="composer-web:user:alice",
-                payload={
-                    "schema": "tool_proposal_created.v1",
-                    "tool_call_id": f"call-{proposal_id}",
-                    "tool_name": "update_blob",
-                    "status": "pending",
-                },
+                payload=_tool_proposal_created_payload(
+                    tool_call_id=f"call-{proposal_id}",
+                    tool_name="update_blob",
+                    base_state_id=None,
+                    arguments=arguments,
+                    admission=staged_admission("update_blob", arguments, session_id=session.id).to_record(),
+                ),
                 created_at=now,
             )
         )
@@ -214,7 +218,7 @@ def test_postgres_blob_effect_receipt_commits_atomically_with_replacement_metada
             staging_path=f"{expected.storage_path}.{replacement_id}.stage",
             backup_path=f"{expected.storage_path}.{replacement_id}.backup",
             max_storage_per_session=100,
-            accepting_proposal_id=proposal_id,
+            origin=ProposalAcceptance(proposal_id),
         ),
     )
     staged = repository.mutate(
@@ -244,7 +248,8 @@ def test_postgres_blob_effect_receipt_commits_atomically_with_replacement_metada
             lambda transaction: transaction.blobs.commit_blob_replacement(
                 plan=staged,
                 max_storage_per_session=100,
-                accepting_proposal_id=proposal_id,
+                origin=ProposalAcceptance(proposal_id),
+                effect_arguments=EffectArgumentsDigest.empty(),
                 on_metadata_commit=None,
             ),
         )
@@ -261,7 +266,8 @@ def test_postgres_blob_effect_receipt_commits_atomically_with_replacement_metada
         lambda transaction: transaction.blobs.commit_blob_replacement(
             plan=staged,
             max_storage_per_session=100,
-            accepting_proposal_id=proposal_id,
+            origin=ProposalAcceptance(proposal_id),
+            effect_arguments=EffectArgumentsDigest.empty(),
             on_metadata_commit=None,
         ),
     )
@@ -620,7 +626,7 @@ def test_postgres_replacement_and_deletion_race_admits_exactly_one_recoverable_l
                     staging_path=str(staging),
                     backup_path=str(backup),
                     max_storage_per_session=1024,
-                    accepting_proposal_id=None,
+                    origin=UserRequest(),
                 ),
             )
         except AuditIntegrityError:
@@ -639,7 +645,7 @@ def test_postgres_replacement_and_deletion_race_admits_exactly_one_recoverable_l
                     expected_file_present=True,
                     expected_file_size=expected.size_bytes,
                     expected_file_hash=expected.content_hash,
-                    accepting_proposal_id=None,
+                    origin=UserRequest(),
                 ),
             )
         except AuditIntegrityError:

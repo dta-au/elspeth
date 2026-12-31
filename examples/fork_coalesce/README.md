@@ -10,7 +10,7 @@ After pre-processing (truncating long descriptions), every row is forked into tw
 source ─(raw)─> truncate ─(preprocessed)─> [fork_gate] ─┬─ path_a ─┐
                                                           └─ path_b ─┤
                                                                      ├─ [merge_results]
-                                                           (merged) ─> [route_output] ─> output
+                                                           (merge_results) ─> [route_output] ─> output
 ```
 
 ## Running
@@ -28,7 +28,7 @@ elspeth run --settings examples/fork_coalesce/settings_per_branch.yaml --execute
 
 ## Variants
 
-This example has two configuration files demonstrating different fork/coalesce patterns:
+This example has five configuration files demonstrating different fork/coalesce patterns:
 
 ### 1. `settings.yaml` — Basic Fork/Coalesce (Direct Wiring)
 
@@ -40,7 +40,7 @@ Both fork paths carry identical data to the coalesce — no transforms run on th
 ```
 source ─> truncate ─> [fork] ─┬─ path_a ─┐
                                └─ path_b ─┤
-                                          ├─ [coalesce] ─> output
+                                          ├─ [merge_results] ─> [route_output] ─> output
 ```
 
 **Use case:** Redundancy (send to 3 LLMs, take quorum) or fan-out pattern setup.
@@ -55,7 +55,7 @@ Each fork path runs **different transforms** before coalescing. This is the key 
 ```
 source ─> [fork] ─┬─ path_a ─> truncate ─────> truncated_a ─┐
                   └─ path_b ─> field_mapper ─> mapped_b ────┤
-                                                             ├─ [coalesce] ─> output
+                                                             ├─ [merge_results] ─> [route_output] ─> output
 ```
 
 **Transforms:**
@@ -94,7 +94,7 @@ In this minimal example both paths carry the same data. The real power emerges i
 
 | Scenario | Fork Paths | Merge Policy |
 |----------|-----------|-------------|
-| **LLM redundancy** | 3 different models | `quorum` (2-of-3 agree) |
+| **LLM redundancy** | 3 different models | `quorum` (2-of-3 arrive) |
 | **Multi-API enrichment** | Sentiment API + Entity API | `require_all` + `union` |
 | **Fastest wins** | Fast model + Accurate model | `first` |
 | **Best effort** | Primary + Fallback | `best_effort` with timeout |
@@ -118,11 +118,11 @@ In this minimal example both paths carry the same data. The real power emerges i
 
 ## Key Concepts
 
-- **Fork gate**: `routes: {true: fork}` with `fork_to: [path_a, path_b]` duplicates each row
+- **Fork gate**: `routes: {"true": fork}` with `fork_to: [path_a, path_b]` duplicates each row. The constant condition reads no fields, so use `on_error: discard`
 - **Token lineage**: Each forked token gets its own `token_id` with parent recorded for audit
 - **Pre-fork transforms**: Shared processing (like truncation) happens before the fork
 - **Post-coalesce routing**: The coalesce name (`merge_results`) becomes a connection for downstream gates
-- **Terminal state**: Parent tokens are marked `FORKED`; merged tokens are `COALESCED`
+- **Terminal state**: The parent is marked `FORKED` and the consumed branch tokens are `COALESCED`. The merged token continues to `route_output`
 
 ## Union Collision Policy Variants
 

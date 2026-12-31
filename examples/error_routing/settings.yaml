@@ -5,10 +5,10 @@
 #
 # DAG topology:
 #
-#   source ─(raw)─> content_filter ─┬─(clean)──> [amount_gate] ─┬─ high_value ─> [category_gate] ─┬─ enterprise
-#                                   │                            │                                  └─ commercial
-#                                   │                            └─ standard
-#                                   └─(on_error)──> quarantine
+#   source ─(raw)─> content_filter ─┬─(clean)─> truncate_notes ─(trimmed)─> [amount_gate] ─┬─ high_value ─> [category_gate] ─┬─ enterprise
+#                                   │                                                      │                                 └─ commercial
+#                                   │                                                      └─ standard
+#                                   └─(on_error)─> quarantine
 #
 # Key concepts demonstrated:
 #   - on_error routes blocked rows to a quarantine sink (not dropped!)
@@ -69,6 +69,7 @@ gates:
   routes:
     'true': high_value
     'false': standard
+  on_error: quarantine
 
 # Gate 2: High-value deals split by category
 - name: category_gate
@@ -77,6 +78,7 @@ gates:
   routes:
     'true': enterprise
     'false': commercial
+  on_error: quarantine
 
 sinks:
   enterprise:
@@ -134,3 +136,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/error_routing/runs/audit.db
+
+payload_store:
+  base_path: examples/error_routing/runs/payloads

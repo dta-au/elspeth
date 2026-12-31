@@ -18,14 +18,33 @@ import { useWebSocket } from "@/hooks/useWebSocket";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button, StatusBadge } from "@/components/ui";
 import { makePhraseFor } from "@/lib/validationHumaniser";
+import { plural } from "@/utils/plural";
 import {
   RUN_ACCOUNTING_CLOSURE_PHRASES,
   RUN_ACCOUNTING_GLOSSES,
   RUN_ACCOUNTING_LABELS,
   RUN_COUNTER_LABELS,
   terminalRunAnnouncement,
+  terminalRunPhrase,
 } from "./runTerminalPhrases";
 import { isTerminalRunStatus, type RunAccounting, type RunProgress } from "@/types/index";
+
+const WAIT_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const WAIT_DATE_TIME_FORMATTER = new Intl.DateTimeFormat(undefined, {
+  month: "short",
+  day: "numeric",
+  hour: "2-digit",
+  minute: "2-digit",
+});
+
+function auditWaitNotice(since: string, cancelRequested: boolean): string {
+  const start = new Date(since);
+  const today = start.toDateString() === new Date().toDateString();
+  const time = (today ? WAIT_TIME_FORMATTER : WAIT_DATE_TIME_FORMATTER).format(start);
+  return cancelRequested
+    ? `The cancel takes effect when the audit database is free. The run has been waiting for it since ${time}, because another program or run is using it.`
+    : `Waiting for the audit database since ${time}. Another program or run is using it. The pipeline goes on by itself when it is free.`;
+}
 
 function formattedCount(value: number): string {
   return value.toLocaleString();
@@ -33,9 +52,8 @@ function formattedCount(value: number): string {
 
 // M07 (WCAG 4.1.3): phase-driven announcement for the polite live region.
 // Derived from ``progress.status`` (the phase) rather than the counters, so the
-// string is stable across counter ticks while running and only changes on a
-// terminal transition — the live region then announces the run once per phase
-// instead of on every update.
+// string is stable across counter ticks while running. Final totals can
+// arrive with the terminal event or in the subsequent run list.
 //
 // The terminal phrasing is NOT owned here: it comes from runTerminalPhrases,
 // shared with the App-level RunOutcomeNotice so the two announcement surfaces
@@ -44,11 +62,12 @@ function formattedCount(value: number): string {
 // are local literals.
 function buildStatusAnnouncement(progress: RunProgress, cancelRequested: boolean): string {
   if (cancelRequested) return "Cancelling pipeline.";
-  const totals =
-    `${formattedCount(progress.source_rows_processed)} rows, ` +
-    `${formattedCount(progress.tokens_succeeded)} succeeded, ` +
-    `${formattedCount(progress.tokens_failed)} failed`;
   if (isTerminalRunStatus(progress.status)) {
+    if (progress.source_rows_processed === null) return terminalRunPhrase(progress.status);
+    const totals =
+      `${formattedCount(progress.source_rows_processed)} ${progress.source_rows_processed === 1 ? "row" : "rows"}, ` +
+      `${formattedCount(progress.tokens_succeeded)} succeeded, ` +
+      `${formattedCount(progress.tokens_failed)} failed`;
     return terminalRunAnnouncement(progress.status, totals);
   }
   switch (progress.status) {
@@ -59,6 +78,14 @@ function buildStatusAnnouncement(progress: RunProgress, cancelRequested: boolean
     case "running":
       return "Pipeline running.";
   }
+}
+
+// Capture what was known at the transition. The visible counters can update
+// later without speaking the same outcome again. Only this text is keyed,
+// so the containing live region exists before its content changes.
+function PhaseMessage({ message }: { message: string }) {
+  const [initialMessage] = useState(message);
+  return initialMessage;
 }
 
 function ProgressAccountingDetails({
@@ -77,7 +104,7 @@ function ProgressAccountingDetails({
     [RUN_ACCOUNTING_LABELS.tokensStructural, accounting.tokens.structural],
     [RUN_ACCOUNTING_LABELS.tokensPending, accounting.tokens.pending],
     [RUN_ACCOUNTING_LABELS.tokensAbandoned, accounting.tokens.abandoned],
-    [RUN_ACCOUNTING_LABELS.rowsDiscarded, accounting.routing.discarded],
+    [RUN_ACCOUNTING_LABELS.tokensDiscarded, accounting.routing.discarded],
     [RUN_ACCOUNTING_LABELS.collectorGroupsFailed, accounting.collector_groups_failed],
   ] as const;
   const integrityWarnings = [
@@ -121,9 +148,10 @@ function ProgressAccountingDetails({
   );
 }
 
-export function ProgressView() {
+export function ProgressView({ collapsed = false, announcementInAlert = false } = {}) {
   const { progress, wsDisconnected, activeRunId } = useWebSocket();
   const wsStreamEnded = useExecutionStore((s) => s.wsStreamEnded);
+  const auditWaitSince = useExecutionStore((s) => s.auditWaitSince);
   const cancel = useExecutionStore((s) => s.cancel);
   const runs = useExecutionStore((s) => s.runs);
   const [showCancelConfirm, setShowCancelConfirm] = useState(false);
@@ -134,35 +162,29 @@ export function ProgressView() {
   if (!progress || !activeRunId) return null;
   const settledRun = runs.find((run) => run.id === activeRunId);
 
-  // Phase 2.2 (elspeth-0de989c56d): the operator-completion subset
-  // (completed / completed_with_failures / empty) is also terminal — the
-  // older 3-value tuple ("completed", "cancelled", "failed") would leave the
-  // progress view appearing active for the two new terminal statuses.
-  const isTerminal =
-    progress.status === "completed" ||
-    progress.status === "completed_with_failures" ||
-    progress.status === "empty" ||
-    progress.status === "cancelled" ||
-    progress.status === "failed";
+  const isTerminal = isTerminalRunStatus(progress.status);
   const cancelRequested = progress.cancel_requested === true && !isTerminal;
   const isPending = progress.status === "pending";
   const settlementMessage = progress.status === "cancelled" && settledRun?.settlement != null
     ? settledRun.error
     : null;
-  const statusAnnouncement = settlementMessage ?? buildStatusAnnouncement(progress, cancelRequested);
+  // A settlement explains the cancellation and can arrive in a later list
+  // read. The discard alert can own the headline, never this explanation.
+  const statusAnnouncement = settlementMessage ??
+    (announcementInAlert ? "" : buildStatusAnnouncement(progress, cancelRequested));
   const displayStatus = cancelRequested ? ("cancelling" as const) : progress.status;
   const progressBarLabel = isPending ? "Pipeline execution queued" : "Pipeline execution in progress";
+  const announcement = (
+    <div role="status" aria-live="polite" className="sr-only">
+      <PhaseMessage key={`${activeRunId}:${displayStatus}:${settlementMessage != null}`} message={statusAnnouncement} />
+    </div>
+  );
+  // Keep the same live region when the visible controls are collapsed.
+  if (collapsed) return <div>{announcement}</div>;
 
   return (
     <div className="progress-container">
-      {/* Single phase-driven live region (M07 / WCAG 4.1.3): announces the run
-          phase (running → each terminal status) once per transition. The
-          visible cancelled/failed messages below are visual-only (no live
-          role) so a screen reader hears each terminal status exactly once,
-          politely, via this region rather than from a competing live region. */}
-      <div role="status" aria-live="polite" className="sr-only">
-        {statusAnnouncement}
-      </div>
+      {announcement}
 
       {/* WebSocket disconnect banner. Two causes, two truthful messages: a
           transient drop the socket is retrying, versus a stream the server
@@ -176,6 +198,13 @@ export function ProgressView() {
           {wsStreamEnded
             ? "Live progress connection ended. Checking run status..."
             : "Live progress connection lost. Reconnecting..."}
+        </div>
+      )}
+
+      {/* Why nothing moves. While the connection is lost nobody knows, so only the banner above speaks. */}
+      {auditWaitSince !== null && !wsDisconnected && !isTerminal && (
+        <div role="status" className="progress-ws-banner">
+          {auditWaitNotice(auditWaitSince, cancelRequested)}
         </div>
       )}
 
@@ -267,60 +296,7 @@ export function ProgressView() {
         </div>
       )}
 
-      {/* Source/token counters -- large and prominent. Labels from the shared
-          run-panel vocabulary (elspeth-406b503a82). */}
-      <div className="progress-counters">
-        <div>
-          <div className="progress-counter-label">
-            {RUN_COUNTER_LABELS.sourceRows}
-          </div>
-          <div className="progress-counter-value">
-            {progress.source_rows_processed.toLocaleString()}
-          </div>
-        </div>
-        <div>
-          <div className="progress-counter-label">
-            {RUN_COUNTER_LABELS.tokensSucceeded}
-          </div>
-          <div className="progress-counter-value">
-            {progress.tokens_succeeded.toLocaleString()}
-          </div>
-        </div>
-        <div>
-          <div className="progress-counter-label">
-            {RUN_COUNTER_LABELS.tokensFailed}
-          </div>
-          <div
-            className="progress-counter-value"
-            style={{
-              color:
-                progress.tokens_failed > 0
-                  ? "var(--color-error)"
-                  : "var(--color-text)",
-            }}
-          >
-            {progress.tokens_failed.toLocaleString()}
-          </div>
-        </div>
-      </div>
-
-      {(progress.tokens_quarantined > 0 ||
-        progress.tokens_routed_success > 0 ||
-        progress.tokens_routed_failure > 0) && (
-        <div className="progress-routing-summary">
-          {progress.tokens_routed_success > 0 && (
-            <span>{progress.tokens_routed_success.toLocaleString()} routed success</span>
-          )}
-          {progress.tokens_routed_failure > 0 && (
-            <span>{progress.tokens_routed_failure.toLocaleString()} routed failure</span>
-          )}
-          {progress.tokens_quarantined > 0 && (
-            <span title={RUN_ACCOUNTING_GLOSSES.quarantined}>
-              {progress.tokens_quarantined.toLocaleString()} quarantined
-            </span>
-          )}
-        </div>
-      )}
+      <ProgressCounters progress={progress} />
 
       {progress.accounting && (
         <ProgressAccountingDetails accounting={progress.accounting} showAdvanced={showAdvanced} />
@@ -345,9 +321,7 @@ export function ProgressView() {
       {progress.recent_errors.length > 0 && (
         <details className="progress-errors" open={showAdvanced}>
           <summary className="progress-errors-title">
-            {progress.recent_errors.length === 1
-              ? "1 row failed — view details"
-              : `${progress.recent_errors.length} rows failed — view details`}
+            {plural(progress.recent_errors.length, "recent error")} — view details
           </summary>
           <div className="progress-errors-container">
             {progress.recent_errors.map((err, i) => (
@@ -376,5 +350,50 @@ export function ProgressView() {
         </details>
       )}
     </div>
+  );
+}
+
+function ProgressCounters({ progress }: { progress: RunProgress }) {
+  if (progress.source_rows_processed === null) return null;
+  return (
+    <>
+      <div className="progress-counters">
+        <div>
+          <div className="progress-counter-label">{RUN_COUNTER_LABELS.sourceRows}</div>
+          <div className="progress-counter-value">{formattedCount(progress.source_rows_processed)}</div>
+        </div>
+        <div>
+          <div className="progress-counter-label">{RUN_COUNTER_LABELS.tokensSucceeded}</div>
+          <div className="progress-counter-value">{formattedCount(progress.tokens_succeeded)}</div>
+        </div>
+        <div>
+          <div className="progress-counter-label">{RUN_COUNTER_LABELS.tokensFailed}</div>
+          <div
+            className="progress-counter-value"
+            style={{ color: progress.tokens_failed > 0 ? "var(--color-error)" : "var(--color-text)" }}
+          >
+            {formattedCount(progress.tokens_failed)}
+          </div>
+        </div>
+      </div>
+      {(progress.tokens_quarantined > 0 ||
+        progress.tokens_routed_success > 0 ||
+        progress.tokens_routed_failure > 0) && (
+        <div className="progress-routing-summary">
+          {progress.tokens_routed_success > 0 && (
+            <span>{formattedCount(progress.tokens_routed_success)} routed success</span>
+          )}
+          {progress.tokens_routed_failure > 0 && (
+            <span>{formattedCount(progress.tokens_routed_failure)} routed failure</span>
+          )}
+          {progress.tokens_quarantined > 0 && (
+            <span title={RUN_ACCOUNTING_GLOSSES.quarantined}>
+              {formattedCount(progress.tokens_quarantined)} {progress.tokens_quarantined === 1 ? "token" : "tokens"}{" "}
+              quarantined at the source or discarded during processing
+            </span>
+          )}
+        </div>
+      )}
+    </>
   );
 }

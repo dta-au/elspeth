@@ -17,6 +17,7 @@ import pytest
 
 import elspeth.web.composer.boot_probe as bp
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.advisor_request import build_advisor_request_options
 from elspeth.web.composer.llm_response_parsing import apply_anthropic_cache_markers
@@ -288,15 +289,21 @@ def test_anthropic_routes_mirror_the_production_cache_markers(settings_factory: 
     loop = _request(settings, "loop_tools")
     planner = _request(settings, "planner_tools")
     loop_messages, loop_tools = apply_anthropic_cache_markers(
-        [{"role": "user", "content": _PROBE_PROMPT}], composer_loop_tool_definitions(ToolContractDialect.NONE), mark_history_tail=True
+        [UserMessage(_PROBE_PROMPT)], composer_loop_tool_definitions(ToolContractDialect.NONE), mark_history_tail=True
     )
     planner_messages, planner_tools = apply_anthropic_cache_markers(
-        [{"role": "user", "content": _PROBE_PROMPT}], planner_tool_definitions(dialect=ToolContractDialect.NONE)
+        [UserMessage(_PROBE_PROMPT)], planner_tool_definitions(dialect=ToolContractDialect.NONE)
     )
 
     assert "cache_control" in loop.to_litellm_kwargs()["tools"][-1]
-    assert (loop.to_litellm_kwargs()["messages"], loop.to_litellm_kwargs()["tools"]) == (loop_messages, loop_tools)
-    assert (planner.to_litellm_kwargs()["messages"], planner.to_litellm_kwargs()["tools"]) == (planner_messages, planner_tools)
+    assert (loop.to_litellm_kwargs()["messages"], loop.to_litellm_kwargs()["tools"]) == (
+        lower_for_provider(loop_messages).messages,
+        loop_tools,
+    )
+    assert (planner.to_litellm_kwargs()["messages"], planner.to_litellm_kwargs()["tools"]) == (
+        lower_for_provider(planner_messages).messages,
+        planner_tools,
+    )
 
 
 def test_request_repr_never_carries_the_endpoint_key(settings_factory: Any) -> None:

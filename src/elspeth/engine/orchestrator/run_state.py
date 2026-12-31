@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.freeze import freeze_fields
 
 if TYPE_CHECKING:
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from elspeth.contracts.types import CoalesceName, GateName, NodeID, SinkName
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.engine.coalesce_executor import CoalesceExecutor
+    from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrain
     from elspeth.engine.orchestrator.ports import RowProcessorHandle
     from elspeth.engine.orchestrator.types import ExecutionCounters, PipelineConfig
 
@@ -35,11 +37,29 @@ class _RunFailedWithPartialResultError(Exception):
     ``...orchestrator.core`` import path.
     """
 
-    def __init__(self, original_error: Exception, partial_result: RunResult) -> None:
+    def __init__(self, original_error: Exception | KeyboardInterrupt, partial_result: RunResult) -> None:
         super().__init__(str(original_error))
         self.original_error = original_error
         self.partial_result = partial_result
         self.original_traceback = original_error.__traceback__
+
+
+def interrupted_run(run_id: str, counters: ExecutionCounters | None = None) -> GracefulShutdownError:
+    """The signal that a stop ended the run, with the live counters where rows had been processed."""
+    if counters is None:
+        return GracefulShutdownError(rows_processed=0, run_id=run_id)
+    return GracefulShutdownError(
+        rows_processed=counters.rows_processed,
+        run_id=run_id,
+        rows_succeeded=counters.rows_succeeded,
+        rows_failed=counters.rows_failed,
+        rows_quarantined=counters.rows_quarantined,
+        rows_sent_to_fallback=counters.rows_sent_to_fallback,
+        rows_split_or_combined=counters.rows_split_or_combined,
+        rows_routed_success=counters.rows_routed_success,
+        rows_routed_failure=counters.rows_routed_failure,
+        routed_destinations=dict(counters.routed_destinations),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,10 +109,12 @@ class AggNodeEntry:
 class RunContext:
     """Return type for RunContextFactory.initialize_run_context().
 
-    Bundles the five objects created during run initialization that are
-    consumed by subsequent phases. Short-lived: consumed immediately to
-    build LoopContext. Mapping fields are wrapped for consistency with
-    GraphArtifacts.
+    Bundles the objects created during run initialization that are
+    consumed by subsequent phases. Mapping fields are wrapped for
+    consistency with GraphArtifacts.
+
+    ``transforms`` holds every transform instance that the run started and
+    must close: the configured ones, then the collectors' plugins.
     """
 
     ctx: PluginContext
@@ -100,6 +122,7 @@ class RunContext:
     coalesce_executor: CoalesceExecutor | None
     coalesce_node_map: Mapping[CoalesceName, NodeID]
     agg_transform_lookup: Mapping[str, AggNodeEntry]
+    transforms: tuple[TransformProtocol, ...]
 
     def __post_init__(self) -> None:
         freeze_fields(self, "coalesce_node_map", "agg_transform_lookup")
@@ -132,6 +155,7 @@ class LoopContext:
     agg_transform_lookup: Mapping[str, AggNodeEntry]
     coalesce_executor: CoalesceExecutor | None
     coalesce_node_map: Mapping[CoalesceName, NodeID]
+    peer_drain: LeaderFollowerDrain | None = None
 
     def __post_init__(self) -> None:
         freeze_fields(self, "agg_transform_lookup", "coalesce_node_map")

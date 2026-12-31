@@ -111,6 +111,26 @@ describe("parsePlannerAuditMessages", () => {
     });
   });
 
+  it("counts new authoring evidence while retaining the tutorial's state-read restriction", () => {
+    const evidence = parsePlannerAuditMessages([
+      plannerCall(1),
+      plannerAttempt(1, "discovery", {
+        selected_tools: ["get_pipeline_state"],
+        requested_information: ["pipeline.authoring_document"],
+        new_information: ["pipeline.authoring_document"],
+      }),
+      plannerCall(2),
+      plannerAttempt(2, "candidate"),
+    ]);
+
+    expect(classifyPlannerEfficiency(evidence, true)).toMatchObject({
+      passed: false,
+      violations: ["planner selected redundant state/list tools: get_pipeline_state"],
+      useful_discovery_turns: 1,
+      no_gain_turns: 0,
+    });
+  });
+
   it("accepts a successful one-call terminal candidate", () => {
     const evidence = parsePlannerAuditMessages([
       plannerCall(1),
@@ -133,7 +153,7 @@ describe("parsePlannerAuditMessages", () => {
       plannerAttempt(1, "candidate", {
         phase: "response",
         outcome: "malformed_response",
-        planner_code: "MALFORMED_RESPONSE",
+        planner_code: "malformed_response",
         selected_tools: [],
         candidate_shape_hash: null,
         led_to: "terminal",
@@ -143,7 +163,7 @@ describe("parsePlannerAuditMessages", () => {
     expect(evidence.attempts[0]).toMatchObject({
       phase: "response",
       outcome: "malformed_response",
-      planner_code: "MALFORMED_RESPONSE",
+      planner_code: "malformed_response",
     });
     expect(classifyPlannerEfficiency(evidence, true).passed).toBe(false);
   });
@@ -317,6 +337,7 @@ describe("parsePlannerAuditMessages", () => {
     ["unknown phase", { phase: "invented" }, "planner attempt phase has unknown value invented"],
     ["unknown outcome", { outcome: "invented" }, "planner attempt outcome has unknown value invented"],
     ["unknown planner code", { planner_code: "INVENTED" }, "planner attempt planner_code has unknown value INVENTED"],
+    ["old planner code", { planner_code: "TIMEOUT" }, "planner attempt planner_code has unknown value TIMEOUT"],
     [
       "instance information key",
       { requested_information: ["plugin.schema:transform/example"] },

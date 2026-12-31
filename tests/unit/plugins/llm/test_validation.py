@@ -198,6 +198,27 @@ class TestParseFieldValue:
     def test_integer_accepts_int(self) -> None:
         assert parse_field_value(42, self._field("integer")) == (42, None)
 
+    @pytest.mark.parametrize("sign", [-1, 1])
+    @pytest.mark.parametrize("conversion", [int, float])
+    def test_integer_must_fit_canonical_output(self, sign: int, conversion: type[int] | type[float]) -> None:
+        field = self._field("integer")
+        boundary = sign * (2**53 - 1)
+        value, error = parse_field_value(conversion(boundary), field)
+        assert error is None and type(value) is int and value == boundary
+        assert canonical_json(value) == str(boundary)
+        outside = sign * 2**53
+        with pytest.raises(ValueError):
+            canonical_json(outside)
+        value, error = parse_field_value(conversion(outside), field)
+        assert value is None and error is not None
+        assert str(outside) not in error
+
+    def test_extracted_strings_must_be_valid_unicode(self) -> None:
+        field = self._field("string", suffix="answer")
+        assert extract_structured_fields(r'{"answer":"\ud83e\udd89"}', (field,)) == ({"answer": "🦉"}, None)
+        values, failure = extract_structured_fields(r'{"answer":"\ud83e"}', (field,))
+        assert values == {} and failure is not None and failure["reason"] == "field_type_mismatch"
+
     def test_integer_parses_an_integral_float_into_the_int_it_denotes(self) -> None:
         """JSON has one number type: ``5.0`` under ``integer`` is the int 5, exactly (bound type = int)."""
         parsed, err = parse_field_value(42.0, self._field("integer"))

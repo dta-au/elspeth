@@ -260,6 +260,8 @@ def _extract_wrapped_plugin_config_error(
     - PydanticValidationError for model-level validation failures
     - ValueError for schema parsing failures before model validation
     """
+    if error.field is not None:
+        return [ValidationError(field=error.field, message=error.cause if error.cause is not None else str(error), value=None)]
     cause = error.__cause__
 
     if cause is None:

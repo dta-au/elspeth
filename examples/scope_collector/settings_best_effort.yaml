@@ -134,3 +134,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/scope_collector/runs/best_effort.db
+
+payload_store:
+  base_path: examples/scope_collector/runs/payloads/best_effort

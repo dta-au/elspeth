@@ -17,7 +17,17 @@ from typing import Any
 
 import pytest
 
-from elspeth.contracts.prompt_guard import detach_prompt_guard_messages
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    TextBlock,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+    lower_for_provider,
+)
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.context_budget import (
     CONTEXT_BUDGET_TOOL_RESULT_STUB,
@@ -26,8 +36,9 @@ from elspeth.web.composer.context_budget import (
     SheddableSegment,
     decide_context_budget,
 )
-from elspeth.web.composer.context_budget_apply import message_bytes, request_wire_bytes, stubbed_tool_message
+from elspeth.web.composer.context_budget_apply import detached_request_wire_bytes, message_bytes, stubbed_tool_message
 from elspeth.web.composer.context_budget_history import request_anchor
+from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.provider_context import capture_provider_context
 from tests.unit.web.composer.test_compose_loop_context_budget import (
     _advisor_end_gate_clean as _advisor_end_gate_clean_fixture,
@@ -50,6 +61,7 @@ from tests.unit.web.composer.test_provider_context import _messages, _tools
 _advisor_end_gate_clean = _advisor_end_gate_clean_fixture
 
 _TOOL_RESULT_INDEX = 3
+_STATE_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
 
 def _with_result(content: object, *, arguments: str = "{}") -> list[dict[str, Any]]:
@@ -61,8 +73,23 @@ def _with_result(content: object, *, arguments: str = "{}") -> list[dict[str, An
 
 def _stubbed_request() -> list[dict[str, Any]]:
     """The fixture request after the real stub producer replaced its tool result."""
-    messages: list[dict[str, Any]] = _messages("{}", '{"rows":"original result text"}')
-    messages[_TOOL_RESULT_INDEX] = stubbed_tool_message(messages[_TOOL_RESULT_INDEX])
+    # The real tool-result producer serializes with json.dumps defaults (tool_batch.py, session_tool.py).
+    content = json.dumps({"rows": "original result text"})
+    message = ToolResultMessage("call-1", content, json_content_parts(content), _STATE_ORIGIN)
+    stub = stubbed_tool_message(message)
+    assert stub.content_parts is None
+    assert stub.origin == ToolResultOrigin(_STATE_ORIGIN.tool_name, ToolResultVariant.SUBSTITUTION)
+    assert message.content_parts == json_content_parts(content)
+    messages = lower_for_provider(
+        [
+            SystemMessage((TextBlock("Input data: ordinary text.", cache_control=True),)),
+            UserMessage("Inspect the current pipeline."),
+            AssistantMessage(None, (ToolCallRecord("call-1", "get_pipeline_state", "{}"),)),
+            stub,
+            UserMessage("Transient validation feedback: inspect required input."),
+        ]
+    ).messages
+    assert messages == _messages("{}", CONTEXT_BUDGET_TOOL_RESULT_STUB)
     return messages
 
 
@@ -164,39 +191,37 @@ async def test_the_reply_stage_request_under_pressure_quotes_every_result_whole_
     selected, tools, record = await _prepare_reply(service, _two_round_turn(service, first, second))
 
     assert record.stubbed_tool_call_ids == ()
-    assert all(message["role"] != "tool" for message in selected)
-    assert CONTEXT_BUDGET_TOOL_RESULT_STUB not in selected[5]["content"] and first in selected[5]["content"]
+    assert all(message.role != "tool" for message in selected)
+    assert CONTEXT_BUDGET_TOOL_RESULT_STUB not in selected[5].content and first in selected[5].content
     # The gateway detaches the prompt-guard labels before it captures and sends.
-    wire_messages = detach_prompt_guard_messages(selected)[0]
+    wire_messages = lower_for_provider(selected).messages
     context = capture_provider_context(messages=wire_messages, tools=tools)
     assert context.disposition == "retained"
     assert context.canonical is not None
     assert json.loads(context.canonical)["messages"][5]["content"] == wire_messages[5]["content"]
 
 
-def _wire(message: dict[str, Any]) -> int:
-    return len(canonical_json(message).encode("utf-8"))
+def _wire(message: ComposerMessage) -> int:
+    (detached,) = lower_for_provider([message]).messages
+    return len(canonical_json(detached).encode("utf-8"))
 
 
-def _round(call_id: str, result: str) -> list[dict[str, Any]]:
-    return [
-        {
-            "role": "assistant",
-            "content": None,
-            "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
-        },
-        {"role": "tool", "tool_call_id": call_id, "content": json.dumps({"rows": result})},
-    ]
+def _round(call_id: str, result: str) -> tuple[AssistantMessage, ToolResultMessage]:
+    content = json.dumps({"rows": result})
+    return (
+        AssistantMessage(None, (ToolCallRecord(call_id, "get_pipeline_state", "{}"),)),
+        ToolResultMessage(call_id, content, json_content_parts(content), _STATE_ORIGIN),
+    )
 
 
-_PREFIX: list[dict[str, Any]] = [
-    {"role": "system", "content": "Read the input data and build the pipeline. " * 90},
-    {"role": "user", "content": "Build a CSV pipeline."},
+_PREFIX: list[ComposerMessage] = [
+    SystemMessage("Read the input data and build the pipeline. " * 90),
+    UserMessage("Build a CSV pipeline."),
 ]
 _ROUND_1, _ROUND_2, _ROUND_3, _ROUND_4 = (_round(f"call-{n}", str(n) * size) for n, size in ((1, 3000), (2, 3000), (3, 500), (4, 500)))
 _STUBBED_1 = stubbed_tool_message(_ROUND_1[1])
 
-_ACROSS_A_STUB: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], frozenset[int], frozenset[str], list[dict[str, Any]]]] = {
+_ACROSS_A_STUB: dict[str, tuple[list[ComposerMessage], list[ComposerMessage], frozenset[int], frozenset[str], list[ComposerMessage]]] = {
     # The anchor's request held the ORIGINAL first result; this decision stubs it.
     "original_in_anchor_stub_sent_now": (
         [*_PREFIX, *_ROUND_1, *_ROUND_2],
@@ -226,7 +251,7 @@ _ACROSS_A_STUB: dict[str, tuple[list[dict[str, Any]], list[dict[str, Any]], froz
 }
 
 
-def _provider_count(messages: list[dict[str, Any]], bytes_per_token: int) -> int:
+def _provider_count(messages: list[ComposerMessage], bytes_per_token: int) -> int:
     """A stand-in provider tokenizer: additive per message, at a fixed density."""
     return sum(math.ceil(_wire(message) / bytes_per_token) for message in messages)
 
@@ -241,7 +266,7 @@ def _expected_a2_tokens(size: int, anchor_tokens: int, anchor_wire_bytes: int, s
 def _decide_across_a_stub(case: str, bytes_per_token: int) -> dict[str, int]:
     """Run the real capture, anchor and budget decision for one case; only the tokenizer is a stand-in."""
     anchor_request, candidate, mutable, held, shared_messages = _ACROSS_A_STUB[case]
-    private_request = capture_provider_context(messages=anchor_request, tools=None)
+    private_request = capture_provider_context(messages=lower_for_provider(anchor_request).messages, tools=None)
     assert private_request.disposition == "retained"
     anchor_call = replace(
         _earlier_call(()), prompt_tokens=_provider_count(anchor_request, bytes_per_token), private_request=private_request
@@ -250,15 +275,18 @@ def _decide_across_a_stub(case: str, bytes_per_token: int) -> dict[str, int]:
         calls=[anchor_call], model=anchor_call.model_requested, dialect=None, messages=candidate, tools=None, mutable_positions=mutable
     )
     assert anchor.tokens == anchor_call.prompt_tokens
-    segments = [
-        SheddableSegment(
-            SheddableKind.TOOL_RESULT,
-            f"tool:{candidate[index]['tool_call_id']}",
-            _wire(candidate[index]) - _wire(stubbed_tool_message(candidate[index])),
+    segments = []
+    for index in sorted(mutable):
+        result = candidate[index]
+        assert isinstance(result, ToolResultMessage)
+        segments.append(
+            SheddableSegment(
+                SheddableKind.TOOL_RESULT,
+                f"tool:{result.tool_call_id}",
+                _wire(result) - _wire(stubbed_tool_message(result)),
+            )
         )
-        for index in sorted(mutable)
-    ]
-    request_bytes = request_wire_bytes(candidate, None)
+    request_bytes = detached_request_wire_bytes(lower_for_provider(candidate).messages, None)
     # Price the unshed request under A2 so the high mark forces a shed even when
     # its all-byte arm is cheaper than the anchored arm.
     unshed_estimate = _expected_a2_tokens(request_bytes, anchor.tokens, anchor.wire_bytes, anchor.shared_bytes)
@@ -275,16 +303,16 @@ def _decide_across_a_stub(case: str, bytes_per_token: int) -> dict[str, int]:
         anchor_status=anchor.reason,
     )
     shed_ids = {key.removeprefix("tool:") for key in decision.shed_keys}
-    sent = [stubbed_tool_message(m) if m["role"] == "tool" and m["tool_call_id"] in shed_ids else m for m in candidate]
+    sent = [stubbed_tool_message(m) if isinstance(m, ToolResultMessage) and m.tool_call_id in shed_ids else m for m in candidate]
     assert decision.pricing.mode == "authored_prefix"
     return {
         "anchor_tokens": anchor.tokens,
         "anchor_wire_bytes": anchor.wire_bytes,
         "shared_bytes": anchor.shared_bytes,
         "expected_shared_bytes": sum(_wire(message) for message in shared_messages) + len("[]"),
-        "stubs_sent": sum(m["role"] == "tool" and m["content"] == CONTEXT_BUDGET_TOOL_RESULT_STUB for m in sent),
+        "stubs_sent": sum(m.role == "tool" and m.content == CONTEXT_BUDGET_TOOL_RESULT_STUB for m in sent),
         "bytes_after": decision.request_bytes_after,
-        "sent_wire_bytes": request_wire_bytes(sent, None),
+        "sent_wire_bytes": detached_request_wire_bytes(lower_for_provider(sent).messages, None),
         "estimated_tokens_after": decision.estimated_tokens_after,
         "provider_count_of_sent": _provider_count(sent, bytes_per_token),
     }

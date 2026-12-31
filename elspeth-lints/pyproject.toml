@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "Workspace-only static analyzer for ELSPETH-specific CI invariants"
 readme = "README.md"
 requires-python = ">=3.14"
-dependencies = ["pyyaml>=6.0,<7", "python-dotenv>=1.2.2,<2"]
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["packaging>=26.3,<27", "pyyaml>=6.0,<7", "python-dotenv>=1.2.2,<2"]
 
 [project.optional-dependencies]
 # The 'judge' extra pulls in the OpenAI SDK used by the `justify`
@@ -48,3 +50,7 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/elspeth_lints"]
+# Rule fixtures may hold synthetic installed-distribution metadata. Keep it out
+# of the wheel so that image scanners do not report it as an installed package.
+# The fixture tests run from the source tree.
+exclude = ["src/elspeth_lints/rules/**/fixtures/**/*.dist-info"]

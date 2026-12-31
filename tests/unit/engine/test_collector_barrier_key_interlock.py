@@ -42,11 +42,14 @@ from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.types import CollectorName, NodeID
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
+from elspeth.core.landscape.scheduler import work_items
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.engine.barrier_coordination import BarrierIntakeCoordinator, BarrierIntakeDispositionKind
 from elspeth.engine.clock import MockClock
 from elspeth.engine.executors.collector import CollectorOutcome
 from elspeth.engine.work_items import WorkItemFactory
+from tests.fixtures.group_bindings import collector_binding
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run
 from tests.helpers.tree_gate import iter_gate_sources
 from tests.unit.engine.test_barrier_coordination import (
@@ -76,6 +79,8 @@ EXPECTED_HELPER_CALL_SITES = frozenset(
         # arrived limb matches collector journal rows by the compound
         # address — through the helper, never a re-derived format.
         ("src/elspeth/core/checkpoint/recovery.py", "_group_member_is_settled_or_live"),
+        # Reading a held envelope must address the same collector as intake.
+        ("src/elspeth/core/landscape/scheduler/work_items.py", "parse_collector_barrier_key"),
     }
 )
 
@@ -161,6 +166,30 @@ def test_every_production_collector_barrier_key_goes_through_the_helper() -> Non
     )
 
 
+@pytest.mark.parametrize(("name", "group"), [("stitch", "g1"), ("pages_2", "source:group-2")])
+def test_collector_reader_roundtrips_exact_compound_address(name: str, group: str) -> None:
+    key = collector_barrier_key(name, group)
+    assert work_items.parse_collector_barrier_key(key) == (name, group)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "",
+        "stitch",
+        "other:stitch:g",
+        "collector:stitch",
+        "collector::g",
+        "collector:stitch:",
+        "collector: stitch:g",
+        "collector:bad name:g",
+    ],
+)
+def test_collector_reader_rejects_ambiguous_or_incomplete_addresses(key: str) -> None:
+    with pytest.raises(AuditIntegrityError):
+        work_items.parse_collector_barrier_key(key)
+
+
 class RecordingCollectorExecutor:
     """Collector executor double: records accept() calls, returns a fixed outcome."""
 
@@ -231,6 +260,13 @@ def _make_collector_coordinator(
         settle_failed_coalesce_group=lambda consumed_tokens, **kwargs: [],
         record_group_member_terminals=lambda *args, **kwargs: [],
         take_pending_group_losses=lambda: (),
+        group_bindings=GroupBindingRegistry(
+            bindings=(
+                collector_binding(
+                    opener_node_id=NodeID("explode"), closer_node_id=NodeID("collector-node"), closer_name="stitch", policy="best_effort"
+                ),
+            )
+        ),
         collector_executor=collector_executor,  # type: ignore[arg-type]
         collector_node_ids={CollectorName("stitch"): NodeID("collector-node")},
         complete_collector_fire=lambda **kwargs: (_ for _ in ()).throw(AssertionError("not reached")),

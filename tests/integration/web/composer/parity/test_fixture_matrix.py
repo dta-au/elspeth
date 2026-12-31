@@ -59,6 +59,7 @@ def _assert_semantic_expectations(state: Any, fixture: dict[str, Any]) -> None:
             "plugin",
             "input",
             "on_success",
+            "on_error",
             "condition",
             "policy",
             "merge",

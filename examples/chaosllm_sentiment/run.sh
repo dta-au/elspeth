@@ -32,6 +32,7 @@ trap cleanup EXIT
 
 # Clean previous run artifacts
 rm -f examples/chaosllm_sentiment/runs/audit.db examples/chaosllm_sentiment/runs/audit.db-wal examples/chaosllm_sentiment/runs/audit.db-shm
+rm -rf examples/chaosllm_sentiment/runs/payloads  # belongs to the database
 rm -f examples/chaosllm_sentiment/output/results.json
 
 echo "=== ChaosLLM Sentiment Analysis Example ==="

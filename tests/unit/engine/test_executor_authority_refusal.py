@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import pytest
 
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT
 from elspeth.contracts.errors import RunLeadershipLostError, RunMembershipLostError
 from elspeth.engine.executors import TransformExecutor
 from elspeth.engine.executors.sink import SinkExecutor
@@ -21,12 +22,19 @@ def refusal(request: pytest.FixtureRequest) -> RunLeadershipLostError | RunMembe
 
 def test_transform_invocation_refusal_does_not_record_failed(refusal: Exception) -> None:
     factory = _make_factory()
-    executor = TransformExecutor(factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow)
+    executor = TransformExecutor(
+        factory.execution,
+        _make_span_factory(),
+        make_test_step_resolver(),
+        data_flow=factory.data_flow,
+        check_coordination_latch=None,
+        stop_cause=None,
+    )
     transform = _make_transform()
     transform.process.side_effect = refusal
 
     with pytest.raises(type(refusal)) as propagated:
-        executor.execute_transform(transform, _make_token(), make_context(), attempt=0)
+        executor.execute_transform(transform, _make_token(), make_context(), attempt=FIRST_NODE_ATTEMPT)
 
     assert propagated.value is refusal
     factory.execution.complete_node_state.assert_not_called()
@@ -48,7 +56,6 @@ def test_sink_partial_open_refusal_does_not_cleanup_prior_state(refusal: Excepti
             rows=[first.row_data.to_dict(), second.row_data.to_dict()],
             sink_node_id="sink",
             step_in_pipeline=1,
-            ctx=ctx,
         )
 
     assert propagated.value is refusal

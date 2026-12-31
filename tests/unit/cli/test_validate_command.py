@@ -111,7 +111,7 @@ class TestValidateCommand:
 
     @pytest.mark.parametrize(
         ("serialization_version", "expected_exit"),
-        [(None, 0), ("audit-export-v3", 0), ("audit-export-v2", 1), ("audit-export-v4", 1)],
+        [(None, 0), ("audit-export-v4", 0), ("audit-export-v2", 1), ("audit-export-v3", 1), ("audit-export-v5", 1)],
     )
     def test_validate_export_enabled_post_run_sink(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, serialization_version: str | None, expected_exit: int
@@ -193,7 +193,7 @@ class TestValidateCommand:
             assert "pipeline configuration valid" in result.stdout.lower()
         else:
             assert "serialization_version" in result.output
-            assert "audit-export-v3" in result.output
+            assert "audit-export-v4" in result.output
             assert "pipeline configuration valid" not in result.stdout.lower()
             assert not (tmp_path / "audit.db").exists()
             assert not (tmp_path / "output.json").exists()
@@ -249,6 +249,17 @@ class TestValidateCommand:
         # The exception may not produce output - just verify non-zero exit
         assert result.exit_code != 0 or result.exception is not None
 
+    def test_validate_says_once_how_to_supply_a_missing_variable(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv("ELSPETH_TEST_ABSENT", raising=False)
+        config_file = tmp_path / "missing_variable.yaml"
+        config_file.write_text('sources: {primary: {plugin: csv, options: {path: "${ELSPETH_TEST_ABSENT}"}}}\n')
+        result = runner.invoke(app, ["validate", "--settings", str(config_file)])
+        assert result.exit_code == 1
+        assert "Missing Environment Variable" in result.output
+        # Named in the message, and in the one example with a default.
+        assert result.output.count("ELSPETH_TEST_ABSENT") == 2
+        assert "Hint:" not in result.output
+
     def test_validate_missing_datasource(self, missing_datasource_config: Path) -> None:
         """Missing source shows error."""
         result = runner.invoke(app, ["validate", "-s", str(missing_datasource_config)])
@@ -294,6 +305,7 @@ gates:
   - name: my_gate
     input: my_gate
     condition: "True"
+    on_error: discard
     routes:
       "true": nonexistent_sink
       "false": output
@@ -343,6 +355,7 @@ gates:
   - name: classifier
     input: classifier
     condition: "row['suspicious'] == True"
+    on_error: discard
     routes:
       "true": flagged
       "false": results
@@ -401,6 +414,7 @@ gates:
   - name: variant_fork
     input: routed
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output

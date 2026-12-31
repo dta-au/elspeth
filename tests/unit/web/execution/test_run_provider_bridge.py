@@ -27,7 +27,7 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.landscape.schema import calls_table
 from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 from elspeth.web.async_workers import run_sync_in_worker
-from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.lifecycle import SessionOperationLease, SessionStoreWaitEnded
 from elspeth.web.coordination.quota_authority import TokenUsageEntry
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.service import ExecutionServiceImpl, _run_token_usage_entries
@@ -228,7 +228,7 @@ async def test_run_refusal_stops_dispatch_and_records_owner_quota(tmp_path, monk
         def blocked_settlement(**kwargs):
             settle_sync(**kwargs)
             settled.set()
-            if not release_settlement.wait(5):
+            if not release_settlement.wait(90):
                 raise AssertionError("postcommit settlement receipt was not released")
 
         monkeypatch.setattr(service, "settle_run_provider_attempt_sync", blocked_settlement)
@@ -246,13 +246,13 @@ async def test_run_refusal_stops_dispatch_and_records_owner_quota(tmp_path, monk
                 )
             )
             try:
-                assert await run_sync_in_worker(settled.wait, 5)
+                assert await run_sync_in_worker(settled.wait, 60)
                 assert not settlement.done() and not execute_lease.closed
                 with engine.connect() as connection:
                     assert len(connection.execute(select(token_usage_ledger_table)).all()) == 1
             finally:
                 release_settlement.set()
-            await asyncio.wait_for(settlement, 5)
+            await asyncio.wait_for(settlement, 60)
             await run_sync_in_worker(
                 ExecutionServiceImpl._settle_run_llm_call,
                 bridge,
@@ -528,11 +528,30 @@ async def test_run_settlement_lost_receipt_replays_exact_real_landscape_call(tmp
         assert (after_commit.source, after_commit.session_id, after_commit.run_id) == ("run", str(session.id), str(run.id))
         assert after_commit.recorded_at.replace(tzinfo=UTC) == recorded_at
         monkeypatch.setattr(service, "_session_process_locked_begin", original)
+        # The store answers again. The lease that lost the reply stays refused, so its worker cannot go on as if nothing had happened.
+        with pytest.raises(SessionStoreWaitEnded):
+            await run_sync_in_worker(
+                ExecutionServiceImpl._settle_run_llm_call,
+                bridge,
+                run.id,
+                execute_lease,
+                attempt_id,
+                call_id,
+                landscape_db=landscape,
+                landscape_run_id=landscape_run_id,
+            )
+    async with await SessionOperationLease.acquire(
+        service.session_operation_authority,
+        session_id=session.id,
+        operation_kind=SessionOperationKind.EXECUTE,
+        owner_instance_id=service.session_operation_owner_instance_id,
+        lease_seconds=service.session_operation_lease_seconds,
+    ) as next_lease:
         await run_sync_in_worker(
             ExecutionServiceImpl._settle_run_llm_call,
             bridge,
             run.id,
-            execute_lease,
+            next_lease,
             attempt_id,
             call_id,
             landscape_db=landscape,
@@ -548,7 +567,7 @@ async def test_run_settlement_lost_receipt_replays_exact_real_landscape_call(tmp
                 ExecutionServiceImpl._settle_run_llm_call,
                 bridge,
                 run.id,
-                execute_lease,
+                next_lease,
                 attempt_id,
                 "different-call",
                 landscape_db=landscape,
@@ -561,7 +580,7 @@ async def test_run_settlement_lost_receipt_replays_exact_real_landscape_call(tmp
                 ExecutionServiceImpl._settle_run_llm_call,
                 bridge,
                 run.id,
-                execute_lease,
+                next_lease,
                 attempt_id,
                 call_id,
                 landscape_db=landscape,

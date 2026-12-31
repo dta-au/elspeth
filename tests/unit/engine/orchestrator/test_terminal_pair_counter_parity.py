@@ -27,6 +27,9 @@ from elspeth.contracts.audit import TokenOutcome
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.results import FailureInfo
+from elspeth.contracts.source_end import SourceCutShort
+from elspeth.core.landscape.rejected_rows import RefusedFailedRows
+from elspeth.engine.executors.sink import DiversionCounts
 from elspeth.engine.orchestrator.counter_classification import (
     TERMINAL_PAIR_COUNTER_EFFECTS,
     TerminalPairCounterEffect,
@@ -42,11 +45,12 @@ _SINK = "output"
 
 # Counter fields the table governs. rows_processed and structural failure counts
 # are query-derived in the audit path (distinct source rows / FAILED coalesce
-# node_states), never per-record increments, so they are outside the table.
+# node_states), never per-record increments, so they are outside the table. A
+# source that was cut short is a fact of its lifecycle, not of any token.
 _TABLE_GOVERNED_FIELDS = tuple(
     f.name
     for f in fields(ExecutionCounters)
-    if f.name not in ("rows_processed", "rows_coalesce_failed", "collector_groups_failed", "routed_destinations")
+    if f.name not in ("rows_processed", "rows_coalesce_failed", "collector_groups_failed", "routed_destinations", "sources_cut_short")
 )
 
 
@@ -77,6 +81,7 @@ def _governed_field_pairs(actual: ExecutionCounters, expected: ExecutionCounters
         ("rows_expanded", actual.rows_expanded, expected.rows_expanded),
         ("rows_buffered", actual.rows_buffered, expected.rows_buffered),
         ("rows_diverted", actual.rows_diverted, expected.rows_diverted),
+        ("rows_sent_to_fallback", actual.rows_sent_to_fallback, expected.rows_sent_to_fallback),
     )
     covered = {name for name, _, _ in pairs}
     governed = set(_TABLE_GOVERNED_FIELDS)
@@ -115,6 +120,12 @@ class _FakeRunStatusProjection:
 
     def count_failed_collector_groups(self, run_id: str) -> int:
         return 0
+
+    def count_refused_failed_rows(self, run_id: str) -> RefusedFailedRows:
+        return RefusedFailedRows(on_fallback=0, rejected_by_source=0)
+
+    def sources_cut_short(self, run_id: str) -> tuple[SourceCutShort, ...]:
+        return ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -282,9 +293,17 @@ class TestReconcileMatchesTable:
             outcome=pair[0], path=pair[1], error_hash=error_hash, join_group_id=("join-1" if pair[1] is TerminalPath.COALESCED else None)
         )
 
-        reconcile_sink_write_diversions(counters, sink_name=_SINK, pending_outcome=pending, diversion_count=3)
+        # A row that had failed before stays failed on a fallback, and a discard brings its own failure.
+        # What its source found stays too. Every other row that a fallback took is in no count but that one.
+        expected = {
+            (TerminalOutcome.FAILURE, TerminalPath.QUARANTINED_AT_SOURCE): ExecutionCounters(rows_failed=2, rows_quarantined=3),
+            (TerminalOutcome.FAILURE, TerminalPath.ON_ERROR_ROUTED): ExecutionCounters(rows_failed=2),
+        }.get(pair, ExecutionCounters(rows_sent_to_fallback=2))
+        diversions = DiversionCounts(discard_mode=1, failsink_mode=2)
 
-        _assert_governed_fields_match(counters, ExecutionCounters(), context=f"reconcile {pair!r}")
+        reconcile_sink_write_diversions(counters, sink_name=_SINK, pending_outcome=pending, diversions=diversions)
+
+        _assert_governed_fields_match(counters, expected, context=f"reconcile {pair!r}")
 
     @pytest.mark.parametrize(
         "pair", [p for p in _ALL_TABLE_PAIRS if not TERMINAL_PAIR_COUNTER_EFFECTS[p].sink_reconcilable and p[0] is not None], ids=str
@@ -295,7 +314,9 @@ class TestReconcileMatchesTable:
             outcome=pair[0], path=pair[1], error_hash=error_hash, join_group_id=("join-1" if pair[1] is TerminalPath.COALESCED else None)
         )
         with pytest.raises(OrchestrationInvariantError, match="Unexpected sink-bound pending pair"):
-            reconcile_sink_write_diversions(ExecutionCounters(), sink_name=_SINK, pending_outcome=pending, diversion_count=1)
+            reconcile_sink_write_diversions(
+                ExecutionCounters(), sink_name=_SINK, pending_outcome=pending, diversions=DiversionCounts(discard_mode=1)
+            )
 
     @pytest.mark.parametrize("pair", _RECONCILABLE_PAIRS, ids=str)
     def test_underflow_fails_closed(self, pair: tuple[TerminalOutcome | None, TerminalPath]) -> None:
@@ -304,4 +325,6 @@ class TestReconcileMatchesTable:
             outcome=pair[0], path=pair[1], error_hash=error_hash, join_group_id=("join-1" if pair[1] is TerminalPath.COALESCED else None)
         )
         with pytest.raises(OrchestrationInvariantError, match="Cannot subtract"):
-            reconcile_sink_write_diversions(ExecutionCounters(), sink_name=_SINK, pending_outcome=pending, diversion_count=1)
+            reconcile_sink_write_diversions(
+                ExecutionCounters(), sink_name=_SINK, pending_outcome=pending, diversions=DiversionCounts(discard_mode=1)
+            )

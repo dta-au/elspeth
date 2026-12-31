@@ -178,42 +178,40 @@ def test_discovery_tolerates_a_peer_retiring_a_snapshotted_session(staged_archiv
         return iter(entries)
 
     monkeypatch.setattr(Path, "iterdir", retire_after_snapshot)
-    assert quarantine.archive_quarantine_session_ids(archive.data_dir) == ()
+    # The name was read before the peer was done; its listing finds nothing left.
+    session_id = archive.identity.session_id
+    assert quarantine.archive_quarantine_entries(archive.data_dir) == quarantine.ArchiveQuarantineEntries((session_id,), 0)
+    assert quarantine.list_archive_quarantine_manifests(archive.data_dir, session_id) == ()
+    assert quarantine.archive_quarantine_operation_ids(archive.data_dir, session_id) == ()
 
 
 @pytest.mark.parametrize("peer_state", ["absent", "symlink", "file"])
-def test_manifest_listing_tolerates_only_absent_peer_sessions(staged_archive, monkeypatch, peer_state):
+def test_manifest_listing_judges_only_its_own_session(staged_archive, peer_state):
+    """Whatever stands in a peer's place, this session's obligations are listed; the peer's own listing refuses it."""
     archive = staged_archive
     peer = quarantine.ArchiveQuarantineIdentity(
         UUID("44444444-4444-4a44-8b44-444444444444"), UUID("55555555-5555-4c55-8d55-555555555555"), 8
     )
     quarantine.prepare_archive_quarantine(archive.data_dir, peer, source_present=False)
     peer_paths = quarantine.archive_quarantine_paths(archive.data_dir, peer)
-    real_iterdir = Path.iterdir
-
-    def retire_peer_after_snapshot(path):
-        entries = tuple(real_iterdir(path))
-        if path == archive.paths.version_dir:
-            quarantine.retire_archive_quarantine(archive.data_dir, peer)
-            if peer_state == "symlink":
-                peer_paths.session_dir.symlink_to(archive.canonical.parent)
-            elif peer_state == "file":
-                peer_paths.session_dir.write_bytes(b"competitor")
-        return iter(entries)
-
-    monkeypatch.setattr(Path, "iterdir", retire_peer_after_snapshot)
+    quarantine.retire_archive_quarantine(archive.data_dir, peer)
+    if peer_state == "symlink":
+        peer_paths.session_dir.symlink_to(archive.canonical.parent)
+    elif peer_state == "file":
+        peer_paths.session_dir.write_bytes(b"competitor")
+    manifests = quarantine.list_archive_quarantine_manifests(archive.data_dir, archive.identity.session_id)
+    assert tuple(manifest.identity for manifest in manifests) == (archive.identity,)
     if peer_state == "absent":
-        manifests = quarantine.list_archive_quarantine_manifests(archive.data_dir, archive.identity.session_id)
-        assert tuple(manifest.identity for manifest in manifests) == (archive.identity,)
+        assert quarantine.list_archive_quarantine_manifests(archive.data_dir, peer.session_id) == ()
     else:
         with pytest.raises(quarantine.ArchiveQuarantineCollisionError):
-            quarantine.list_archive_quarantine_manifests(archive.data_dir, archive.identity.session_id)
+            quarantine.list_archive_quarantine_manifests(archive.data_dir, peer.session_id)
     assert (archive.canonical / "data.csv").read_bytes() == b"name\nAlice\n"
     assert archive.paths.in_place.is_file()
 
 
 @pytest.mark.parametrize("replacement", ["symlink", "file"])
-def test_discovery_rejects_substituted_session_entries(staged_archive, monkeypatch, replacement):
+def test_a_substituted_session_entry_is_refused_by_its_own_listing(staged_archive, monkeypatch, replacement):
     archive = staged_archive
     purge(archive)
     real_iterdir = Path.iterdir
@@ -229,8 +227,12 @@ def test_discovery_rejects_substituted_session_entries(staged_archive, monkeypat
         return iter(entries)
 
     monkeypatch.setattr(Path, "iterdir", substitute_after_snapshot)
+    session_id = archive.identity.session_id
+    assert quarantine.archive_quarantine_entries(archive.data_dir) == quarantine.ArchiveQuarantineEntries((session_id,), 0)
     with pytest.raises(quarantine.ArchiveQuarantineCollisionError):
-        quarantine.archive_quarantine_session_ids(archive.data_dir)
+        quarantine.list_archive_quarantine_manifests(archive.data_dir, session_id)
+    with pytest.raises(quarantine.ArchiveQuarantineCollisionError):
+        quarantine.archive_quarantine_operation_ids(archive.data_dir, session_id)
 
 
 def test_unsupported_stage_never_overwrites_empty_competing_payload(tmp_path, monkeypatch):

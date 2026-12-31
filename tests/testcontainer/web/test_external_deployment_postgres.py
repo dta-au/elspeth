@@ -34,12 +34,13 @@ from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from psycopg import sql
 from pydantic import SecretBytes
-from sqlalchemy import create_engine, event, inspect, update
+from sqlalchemy import create_engine, event, inspect, select, update
 from sqlalchemy.engine import URL, Engine, make_url
 from sqlalchemy.exc import OperationalError, ProgrammingError
 from typer.testing import CliRunner
 
 from elspeth.cli import app as cli_app
+from elspeth.core.landscape.schema import payload_namespaces_table
 from elspeth.web import readiness
 from elspeth.web.app import create_app
 from elspeth.web.config import WebSettings
@@ -204,8 +205,10 @@ class _DatabasePair:
         ``SELECT ... FOR UPDATE`` that claims the row) and INSERT (for a first
         registration). Quota population verification also needs UPDATE on
         ``quota_policies`` to authorize its table lock, even with no configured
-        ceiling. This does not grant quota INSERT or Landscape audit writes
-        needed for configured policy creation. Keep these grants narrow so a
+        ceiling. First startup registers each payload namespace under the
+        Landscape identity, then marks its provisioning state READY. This
+        does not grant quota INSERT or Landscape audit writes needed for
+        configured policy creation. Keep these grants narrow so a
         new boot write remains visible. "Validate-only" means DDL denied,
         which ``_assert_ddl_denied`` still pins, rather than no DML at boot.
         """
@@ -216,6 +219,14 @@ class _DatabasePair:
                 owner.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(self.runtime_role)))
                 owner.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA public TO {}").format(sql.Identifier(self.runtime_role)))
         _grant_runtime_startup_dml(self.session_owner_url, self.runtime_role)
+        with _psycopg_connect(self.landscape_owner_url) as owner:
+            # Some cases exercise startup before provisioning any schema.
+            identity = owner.execute("SELECT to_regclass('public.payload_store_identity')").fetchone()
+            if identity is not None and identity[0] is not None:
+                owner.execute(sql.SQL("GRANT INSERT ON payload_store_identity TO {}").format(sql.Identifier(self.runtime_role)))
+            namespaces = owner.execute("SELECT to_regclass('public.payload_namespaces')").fetchone()
+            if namespaces is not None and namespaces[0] is not None:
+                owner.execute(sql.SQL("GRANT INSERT, UPDATE (state) ON payload_namespaces TO {}").format(sql.Identifier(self.runtime_role)))
 
 
 @pytest.fixture
@@ -366,7 +377,8 @@ def _assert_all_green_report(stdout: str) -> None:
     assert all(isinstance(item, dict) and item.get("ok") is True for item in payload)
     names = [item["name"] for item in payload]
     assert len(names) == len(set(names))
-    assert names[-2:] == ["session_schema", "landscape_schema"]
+    assert names[-3:] == ["landscape_commit_route", "session_schema", "landscape_schema"]
+    assert payload[-3]["detail"].startswith("Locally durable PostgreSQL commits. Observed: service=postgresql, ")
 
 
 def _assert_redacted(rendered: str, databases: _DatabasePair) -> None:
@@ -471,7 +483,16 @@ def test_external_target_doctor_initializes_then_runtime_stays_validate_only(
         before_session = tuple(sorted(inspect(session_owner).get_table_names()))
         before_landscape = tuple(sorted(inspect(landscape_owner).get_table_names()))
         web_app = create_app(settings)
+        namespaces = select(payload_namespaces_table.c.namespace, payload_namespaces_table.c.state).order_by(
+            payload_namespaces_table.c.namespace
+        )
+        with landscape_owner.connect() as conn:
+            assert conn.execute(namespaces).all() == []
         with TestClient(web_app) as client:
+            assert web_app.state.share_grants.policy.reopen_policy.shared
+            assert web_app.state.share_grants.binding.root == settings.get_payload_store_path().resolve() / "shares"
+            with landscape_owner.connect() as conn:
+                assert conn.execute(namespaces).all() == [("parent", "READY"), ("shares", "READY")]
             try:
                 response = client.get("/api/ready")
                 if hold_first_probe:
@@ -634,6 +655,7 @@ def test_aca_doctor_untrusted_ca_prevents_all_schema_initialization(
     assert report["separate_db_targets"]["ok"] is True
     assert report[failed_tls]["ok"] is False
     assert report[healthy_tls]["ok"] is True
+    assert report["landscape_commit_route"]["ok"] is (field == "session_db_url")
     assert report["session_schema"]["ok"] is False
     assert report["landscape_schema"]["ok"] is False
     for url in (session_url, landscape_url):

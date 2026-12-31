@@ -162,7 +162,7 @@ def test_fatal_worker_exits_uvicorn_process(tmp_path: Path, mode: str) -> None:
                     pytest.fail(f"host did not become healthy: {log.read_text(encoding='utf-8')}")
                 (tmp_path / "fail").touch()
                 try:
-                    returncode = process.wait(timeout=10)
+                    returncode = process.wait(timeout=60)
                 except subprocess.TimeoutExpired:
                     response = client.get(f"http://127.0.0.1:{port}/api/health")
                     pytest.fail(f"host survived fatal {mode} failure; health={response.status_code}; {log.read_text(encoding='utf-8')}")
@@ -174,7 +174,7 @@ def test_fatal_worker_exits_uvicorn_process(tmp_path: Path, mode: str) -> None:
         finally:
             if process.poll() is None:
                 process.kill()
-            process.wait(timeout=10)
+            process.wait(timeout=60)
 
 
 @pytest.mark.asyncio

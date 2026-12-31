@@ -94,6 +94,7 @@ function makePluginSummary(
     example_use: null,
     capability_tags: [],
     audit_characteristics: [],
+    composer_hints: [],
     ...overrides,
   };
 }
@@ -973,18 +974,16 @@ describe("ExecuteButton", () => {
   //
   // Three tests pin the spec contract (18b lines 702-722, test §6-§8):
   //
-  //  §6 — pending event AND NOT opted out → aria-disabled + focusable +
+  //  §6 — pending event → aria-disabled + focusable +
   //       no-op activation + title + aria-describedby. Native `disabled`
   //       must NOT be set: it removes the button from the tab order and
   //       makes the blocked reason unreachable for exactly the keyboard/
   //       screen-reader users it exists for (WCAG 4.1.2, elspeth-94c32de486).
   //  §7 — last pending event resolved → button re-enables.
-  //  §8 — opted-out session → button enabled regardless of any residual
-  //       store entries (opt-out clears pendingBySession in production, but
-  //       this test guards the predicate logic directly so a future
-  //       store-reorder doesn't silently regress the contract).
+  //  §8 — opted-out session → a card that still waits blocks the button as
+  //       in any other session; the server settles the others itself.
 
-  it("blocks Run pipeline as focusable aria-disabled when a pending interpretation event exists and the session is NOT opted out (Phase 5b.18b.7 §6)", () => {
+  it("blocks Run pipeline as focusable aria-disabled when a pending interpretation event exists (Phase 5b.18b.7 §6)", () => {
     const execute = vi.fn();
     useExecutionStore.setState({
       validationResult: {
@@ -1066,7 +1065,10 @@ describe("ExecuteButton", () => {
     expect(button).not.toHaveAttribute("aria-describedby");
   });
 
-  it("keeps Run pipeline enabled when the session is opted out, even with residual store entries (Phase 5b.18b.7 §8)", () => {
+  it.each([
+    ["a missing prompt shield", { kind: "pipeline_decision", user_term: "prompt_injection_shield_recommendation" }],
+    ["a prompt read from a file", { kind: "llm_prompt_template", user_term: "llm_prompt_template:llm_classify" }],
+  ] as const)("blocks Run pipeline while a card still waits in a session that is opted out: %s (Phase 5b.18b.7 §8)", (_case, card) => {
     useExecutionStore.setState({
       validationResult: {
         is_valid: true,
@@ -1079,20 +1081,16 @@ describe("ExecuteButton", () => {
       progress: null,
     } as never);
     useSessionStore.setState({ activeSessionId: "sess-1" } as never);
-    // Opt-out true AND a residual pending entry. The production opt-out
-    // flow clears pendingBySession; this test pins the predicate's NOT-
-    // opted-out conjunction so a regression that flipped the conjunction
-    // (or omitted the opt-out check) would be caught here.
     useInterpretationEventsStore.setState({
-      pendingBySession: { "sess-1": { "evt-1": makeInterpretationEvent() } },
+      pendingBySession: { "sess-1": { "evt-1": makeInterpretationEvent(card) } },
       optedOutBySession: { "sess-1": true },
     });
 
     render(<ExecuteButton />);
 
     const button = screen.getByRole("button", { name: /run pipeline/i });
-    expect(button).not.toBeDisabled();
-    expect(button).not.toHaveAttribute("title");
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAttribute("title");
   });
 
   // ── Gate legibility (elspeth-088bf83922 T-2, option (a)) ──────────────────

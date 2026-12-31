@@ -178,18 +178,18 @@ def _all_hooks() -> list[LintHook]:
 def _textual_consumers(directory: str) -> list[str]:
     """Files outside pre-commit's file triggers that name the directory explicitly.
 
-    A CI-only workflow or the commit-msg script may be a directory's sole
-    consumer; a rule that loads its allowlist implicitly (by convention, not
-    by path) leaves no such trace and must be reached through a hook trigger.
+    A CI-only workflow may be a directory's sole consumer; a rule that loads
+    its allowlist implicitly (by convention, not by path) leaves no such trace
+    and must be reached through a hook trigger.
     """
-    candidates = [*sorted((REPO_ROOT / ".github" / "workflows").glob("*.yaml")), *sorted((REPO_ROOT / ".githooks").iterdir())]
+    candidates = sorted((REPO_ROOT / ".github" / "workflows").glob("*.yaml"))
     return [
         path.relative_to(REPO_ROOT).as_posix() for path in candidates if path.is_file() and directory in path.read_text(encoding="utf-8")
     ]
 
 
 def test_every_cicd_config_directory_has_a_consumer_that_reruns(tracked_paths: list[str]) -> None:
-    """Editing ``config/cicd/<name>/`` must re-run something: a hook trigger, a CI workflow, or the commit-msg script.
+    """Editing ``config/cicd/<name>/`` must re-run something: a hook trigger or a CI workflow.
 
     Pre-commit ANDs ``files`` with ``types``, so a ``types: [python]`` hook
     never fires on a YAML allowlist; only a trigger that names the directory

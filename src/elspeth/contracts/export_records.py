@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import Any, Literal, TypedDict
 
+from pydantic import JsonValue
+
 
 class AuditExportPublicConfig(TypedDict):
     auth_events: Literal["omitted", "deployment_snapshot"]
@@ -72,6 +74,7 @@ class RunExportRecord(TypedDict):
     initiated_by_user_id: str | None
     auth_provider_type: str | None
     settings: Any  # Resolved config — structure varies by pipeline
+    rate_limit_policy: dict[str, JsonValue]
     reproducibility_grade: str | None
 
 
@@ -234,6 +237,7 @@ class CallExportRecord(TypedDict):
     reasoning_tokens: int | None
     returned_model: str | None
     latency_ms: float | None
+    limiter_wait_ms: float | None
     request_ref: str | None
     response_ref: str | None
     error_json: str | None
@@ -368,6 +372,7 @@ class NodeStateExportRecord(TypedDict):
     node_id: str
     step_index: int
     attempt: int
+    claim_first_attempt: int
     status: str
     input_hash: str | None
     output_hash: str | None
@@ -440,7 +445,6 @@ class SinkEffectStreamExportRecord(TypedDict):
     run_id: str
     stream_id: str
     sink_node_id: str
-    role: str
     requested_target_hash: str
     next_sequence: int
     tail_effect_id: str | None

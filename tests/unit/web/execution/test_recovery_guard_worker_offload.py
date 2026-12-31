@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
@@ -29,6 +30,7 @@ from elspeth.web.execution.service import ExecutionServiceImpl, close_execute_le
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.protocol import RunRecord, SessionOperationAuthority
 from elspeth.web.sessions.service import SessionServiceImpl
+from tests.helpers.recovery_doubles import execution_service_double
 from tests.helpers.worker_probe import WorkerProbe, run_with_probe
 
 
@@ -42,6 +44,9 @@ def _run() -> Mock:
 def _sessions(run: Mock) -> Mock:
     sessions = Mock(spec=SessionServiceImpl)
     sessions.record_token_usage = AsyncMock(spec=SessionServiceImpl.record_token_usage, return_value=None)
+    sessions.unsettled_run_token_usage = AsyncMock(
+        spec=SessionServiceImpl.unsettled_run_token_usage, side_effect=lambda **kwargs: kwargs["entries"]
+    )
     sessions.get_run = AsyncMock(spec=SessionServiceImpl.get_run, return_value=run)
     sessions.session_operation_authority = Mock(spec=SessionOperationAuthority)
     sessions.session_operation_owner_instance_id = "recoverer"
@@ -50,9 +55,13 @@ def _sessions(run: Mock) -> Mock:
 
 
 def _coordinator(sessions: Mock, execution: Mock | None = None) -> RunRecoveryCoordinator:
+    if execution is None:
+        execution = execution_service_double()
+        # The token charge looks at the server's stop signal, which the registry holds.
+        execution.execution_lease_release_registry = SimpleNamespace(recovery=SimpleNamespace(instance_draining=threading.Event()))
     return RunRecoveryCoordinator(
         sessions,
-        execution if execution is not None else Mock(spec=ExecutionServiceImpl),
+        execution,
         Mock(spec=BlobServiceImpl),
         landscape_url="sqlite://",
         create_tables=False,
@@ -110,8 +119,9 @@ async def test_token_usage_guard_runs_in_a_worker_while_the_loop_runs() -> None:
     await run_with_probe(probe, _coordinator(sessions)._reconcile_token_usage(run, _token_usage_observation(), lease))
 
     assert probe.entered.is_set()
-    # True only if a loop task released the guard while it was running.
-    assert probe.outcomes == [True]
+    # True only if a loop task released the guard while it was running: once
+    # before the ledger is read, once before the page is charged.
+    assert probe.outcomes == [True, True]
     assert loop_thread not in probe.threads
     sessions.record_token_usage.assert_awaited_once()
 

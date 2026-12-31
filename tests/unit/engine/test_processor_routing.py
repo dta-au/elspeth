@@ -29,6 +29,7 @@ from elspeth.contracts.results import GateResult
 from elspeth.contracts.routing import RoutingAction
 from elspeth.contracts.types import BranchName, CoalesceName, NodeID, RowUnionName
 from elspeth.core.config import AggregationSettings, GateSettings
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.coalesce_executor import CoalesceExecutor, CoalesceOutcome
 from elspeth.engine.executors import GateOutcome
 from elspeth.engine.processor import (
@@ -153,9 +154,12 @@ class TestAuditStepResolutionInvariants:
             run_id="test-run",
             source_node_id=source_node,
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=traversal,
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, "test-run"),
+            check_coordination_latch=None,
+            stop_cause=None,
         )
 
         assert processor._resolve_audit_step_for_node(source_node) == 0
@@ -296,6 +300,7 @@ class TestProcessRowGateBranching:
             name="cfg_router",
             input="in_conn",
             condition="'branch_a'",
+            on_error="discard",
             routes={"branch_a": "branch_conn"},
         )
         expander = _make_mock_transform(
@@ -420,6 +425,7 @@ class TestProcessRowGateBranching:
                 coalesce_node: None,
             },
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            group_bindings=GroupBindingRegistry(bindings=()),
             # Intentionally omit coalesce_on_success_map
             # router-1 is plugin-less walk topology — declare it structural so
             # the jump walk reaches the coalesce on_success invariant under test.
@@ -545,6 +551,7 @@ class TestProcessRowGateBranching:
             name="fork-gate",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "sink_c"},
             fork_to=["sink_a", "sink_b"],
         )
@@ -703,7 +710,6 @@ class TestMaybeCoalesceToken:
             current_node_id=NodeID("coalesce::merge"),
             coalesce_node_id=NodeID("coalesce::merge"),
             coalesce_name=CoalesceName("merge"),
-            child_items=[],
         )
 
         assert handled is False
@@ -717,6 +723,7 @@ class TestMaybeCoalesceToken:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            group_bindings=GroupBindingRegistry(bindings=()),
             node_step_map={NodeID("coalesce::merge"): 1},
         )
         token = make_token_info()
@@ -732,7 +739,6 @@ class TestMaybeCoalesceToken:
             current_node_id=NodeID("coalesce::merge"),
             coalesce_node_id=NodeID("coalesce::merge"),
             coalesce_name=CoalesceName("merge"),
-            child_items=[],
         )
 
         assert handled is False
@@ -745,6 +751,7 @@ class TestMaybeCoalesceToken:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("coalesce::merge"): 5},
         )
         token = TokenInfo(
@@ -759,7 +766,6 @@ class TestMaybeCoalesceToken:
             current_node_id=NodeID("transform-3"),
             coalesce_node_id=NodeID("coalesce::merge"),
             coalesce_name=CoalesceName("merge"),
-            child_items=[],
         )
 
         assert handled is False
@@ -773,6 +779,7 @@ class TestMaybeCoalesceToken:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("coalesce::merge"): 2},
         )
         token = TokenInfo(
@@ -787,7 +794,6 @@ class TestMaybeCoalesceToken:
             current_node_id=NodeID("coalesce::merge"),
             coalesce_node_id=NodeID("coalesce::merge"),
             coalesce_name=CoalesceName("merge"),
-            child_items=[],
         )
 
         assert handled is True
@@ -823,6 +829,7 @@ class TestMaybeCoalesceToken:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("coalesce::merge"): 2},
         )
         ctx = make_context(
@@ -891,6 +898,7 @@ class TestMaybeCoalesceToken:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("coalesce::merge"): 3},
             coalesce_on_success_map={CoalesceName("merge"): "output"},
         )
@@ -964,6 +972,7 @@ class TestMaybeCoalesceToken:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("coalesce::merge"): 3},
             # Intentionally omit coalesce_on_success_map
         )
@@ -1024,6 +1033,7 @@ class TestMaybeCoalesceToken:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("coalesce::merge"): 2},
             node_to_next={NodeID("coalesce::merge"): NodeID("transform-5")},
         )
@@ -1074,6 +1084,7 @@ class TestMaybeCoalesceToken:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("coalesce::merge"): 2},
         )
         token = TokenInfo(
@@ -1184,6 +1195,7 @@ class TestCompleteCoalesceMerge:
         processor = _make_processor(
             factory,
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("source-0"): 0, coalesce_node: 1},
             node_to_next={NodeID("source-0"): coalesce_node, coalesce_node: None},
             coalesce_on_success_map={CoalesceName("merge"): "merged_sink"},
@@ -1766,6 +1778,7 @@ class TestCoalesceTraversalInvariant:
             },
             node_to_plugin={downstream_node: transform},
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             coalesce_on_success_map={CoalesceName("merge"): "output"},
         )
 
@@ -1813,6 +1826,7 @@ class TestCoalesceTraversalInvariant:
             node_step_map={source_node: 0, coalesce_node: 1},
             node_to_next={source_node: coalesce_node, coalesce_node: None},
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             coalesce_on_success_map={CoalesceName("merge"): "output"},
         )
 
@@ -1857,6 +1871,10 @@ class TestRowUnionTraversalInvariant:
             node_to_next={source_node: row_union_node, row_union_node: downstream_node, downstream_node: None},
             node_to_plugin={},
             row_union_node_ids={RowUnionName("variant_union"): row_union_node},
+            branch_to_row_union={
+                BranchName("variant_a"): RowUnionName("variant_union"),
+                BranchName("variant_b"): RowUnionName("variant_union"),
+            },
             structural_node_ids=frozenset({source_node, row_union_node, downstream_node}),
         )
         token = make_token_info(
@@ -1964,6 +1982,7 @@ class TestGateSinkRoutingNotifiesCoalesce:
             name="router-gate",
             input="default",
             condition="True",
+            on_error="discard",
             routes={"true": "error_sink", "false": "default"},
         )
 
@@ -2060,6 +2079,7 @@ class TestGateSinkRoutingNotifiesCoalesce:
             name="router-gate",
             input="default",
             condition="True",
+            on_error="discard",
             routes={"true": "error_sink", "false": "default"},
         )
 
@@ -2164,6 +2184,7 @@ class TestGateSinkRoutingNotifiesCoalesce:
             name="router-gate",
             input="default",
             condition="True",
+            on_error="discard",
             routes={"true": "error_sink", "false": "default"},
         )
 
@@ -2241,6 +2262,7 @@ class TestGateSinkRoutingNotifiesCoalesce:
             name="drop-gate",
             input="default",
             condition="False",
+            on_error="discard",
             routes={"true": "main", "false": "discard"},
         )
 
@@ -2325,6 +2347,7 @@ class TestGateJumpPastCoalesceInvariant:
             name="router",
             input="in_conn",
             condition="'skip_ahead'",
+            on_error="discard",
             routes={"skip_ahead": "skip_conn"},
         )
 
@@ -2356,6 +2379,7 @@ class TestGateJumpPastCoalesceInvariant:
                 past_coalesce_node: past_coalesce_transform,
             },
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            branch_to_coalesce={BranchName("branch_a"): CoalesceName("merge"), BranchName("branch_b"): CoalesceName("merge")},
         )
 
         gate_contract = _make_contract()
@@ -2413,6 +2437,7 @@ class TestGateJumpPastCoalesceInvariant:
             name="router",
             input="in_conn",
             condition="'skip_ahead'",
+            on_error="discard",
             routes={"skip_ahead": "skip_conn"},
         )
         processor = _make_processor(
@@ -2427,6 +2452,10 @@ class TestGateJumpPastCoalesceInvariant:
             },
             node_to_plugin={gate_node: config_gate},
             row_union_node_ids={RowUnionName("variant_union"): row_union_node},
+            branch_to_row_union={
+                BranchName("variant_a"): RowUnionName("variant_union"),
+                BranchName("variant_b"): RowUnionName("variant_union"),
+            },
             structural_node_ids=frozenset({source_node, row_union_node, past_row_union_node}),
         )
         gate_result = GateResult(
@@ -2481,6 +2510,7 @@ class TestGateJumpPastCoalesceInvariant:
             name="router",
             input="in_conn",
             condition="'jump_ok'",
+            on_error="discard",
             routes={"jump_ok": "ok_conn"},
         )
         transform = _make_mock_transform(
@@ -2516,6 +2546,7 @@ class TestGateJumpPastCoalesceInvariant:
                 transform_node: transform,
             },
             coalesce_node_ids={CoalesceName("merge"): coalesce_node},
+            branch_to_coalesce={BranchName("branch_a"): CoalesceName("merge"), BranchName("branch_b"): CoalesceName("merge")},
             coalesce_executor=coalesce_exec,
             coalesce_on_success_map={CoalesceName("merge"): "merge_sink"},
         )

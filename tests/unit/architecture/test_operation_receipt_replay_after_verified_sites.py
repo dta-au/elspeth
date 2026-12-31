@@ -28,7 +28,8 @@ _PRIMITIVE_NAME = "reserve_or_replay_operation_receipt"
 # -> exact call count. State revert repairs interpretation review surfacing only
 # after its replayed response hash has been checked; fork has no replay write.
 _EXPECTED_SITES: dict[tuple[str, str, bool], int] = {
-    ("web/sessions/routes/composer/state.py", "revert_state", True): 2,
+    # Initial replay, replay after a peer wins the race, or a fresh reservation.
+    ("web/sessions/routes/composer/state.py", "revert_state", True): 3,
     ("web/sessions/routes/sessions.py", "fork_from_message", False): 1,
 }
 

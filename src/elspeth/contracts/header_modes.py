@@ -11,11 +11,10 @@ with sink output configuration.
 
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from enum import StrEnum, auto
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:
-    from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 
 
 class HeaderMode(StrEnum):
@@ -24,6 +23,41 @@ class HeaderMode(StrEnum):
     NORMALIZED = auto()  # Python identifiers: "amount_usd"
     ORIGINAL = auto()  # Source headers: "'Amount USD'"
     CUSTOM = auto()  # Explicit mapping: "AMOUNT_USD"
+
+
+def merge_original_header_contracts(existing: SchemaContract, incoming: SchemaContract) -> SchemaContract:
+    """Join producer descriptions only if normalized and displayed names stay one-to-one."""
+    if existing is incoming or existing.version_hash() == incoming.version_hash():
+        return existing
+    by_original = {field.original_name: field.normalized_name for field in existing.fields}
+    for field in incoming.fields:
+        previous = existing.find_field(field.normalized_name)
+        if previous is not None and previous.original_name != field.original_name:
+            raise ValueError(
+                "headers: original received incompatible contracts for the same sink. "
+                f"The same normalized field maps to different original headers: {field.normalized_name}: "
+                f"{previous.original_name!r} != {field.original_name!r}."
+            )
+        if field.original_name in by_original and by_original[field.original_name] != field.normalized_name:
+            raise ValueError(
+                f"headers: original maps {by_original[field.original_name]!r} and {field.normalized_name!r} "
+                f"to the same original header {field.original_name!r}."
+            )
+    return existing.merge_for_batch(incoming)
+
+
+def with_rendered_headers(
+    contract: SchemaContract, rendered_fields: Iterable[str], known_headers: Mapping[str, str] | None = None
+) -> SchemaContract:
+    """Bind remaining rendered keys to their admitted target spelling or their literal name."""
+    missing = sorted(name for name in rendered_fields if contract.find_field(name) is None)
+    if not missing:
+        return contract
+    fields = tuple(
+        FieldContract(name, known_headers[name] if known_headers is not None else name, object, False, "inferred", nullable=True)
+        for name in missing
+    )
+    return merge_original_header_contracts(contract, SchemaContract("OBSERVED", fields))
 
 
 def parse_header_mode(

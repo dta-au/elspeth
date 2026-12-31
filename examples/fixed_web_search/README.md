@@ -19,7 +19,8 @@ Run the local fixtures with
 HTML list items; the second uses `term` and HTML articles with detail links
 and registration text. The form variant sends ordered URL-encoded POST fields,
 including a repeated `scope` field and a Unicode search value. The multipart
-variant submits ordered text and a content-addressed file part. It also has a
+variant first registers the attachments in a local preparation run with
+status `empty`, then submits ordered text and a content-addressed file part. It also has a
 fourth malformed input row that is routed to the error sink, both live and in
 replay and verify. Each variant asserts three HTTP requests and three output
 rows, including one result, multiple possible results, and no results. Each
@@ -43,8 +44,8 @@ completed node states, and the zero/one/multiple candidate counts. It prints
 the temporary directory, elapsed time, and peak child memory. This rate
 setting must not be copied into a public-site configuration.
 
-This batch checks a completed run. ELSPETH currently cannot resume a CSV
-source stopped before exhaustion; see the source-resume limitation in
+This batch checks a completed run. This CSV source has no
+`snapshot_for_resume`, so a stop before exhaustion prevents resume. See
 [`checkpoint_resume`](../checkpoint_resume/README.md).
 
 For a small live canary, replace the example contact address with your own,
@@ -74,7 +75,7 @@ a detail status nor a one-candidate result is an identity-validation decision.
 
 Run `./examples/fixed_web_search/run_detail_fixture.sh` for a fully local
 acceptance check. It uses its own server on port 8215 and refuses to overwrite
-existing `runs_detail/` or `output_detail/`. The runner checks three search
+existing files in `runs_detail/` or `output_detail/`. The runner checks three search
 requests, three detail requests, the three output classes, and the token-parent
 chain from each output back to one of the three source rows. It then replays
 all six calls without a server and verifies all six against the restarted

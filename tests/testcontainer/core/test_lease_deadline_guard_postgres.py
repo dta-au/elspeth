@@ -21,15 +21,16 @@ from elspeth.core.landscape.lease_deadlines import (
     install_deadline_guard,
     record_issued_deadline,
 )
-from elspeth.core.landscape.schema import sidecar_journal_outbox_table
+from elspeth.core.landscape.schema import sidecar_journal_outbox_table, sidecar_journal_receipts_table
 
 pytestmark = pytest.mark.testcontainer
 _PROBE = Table("deadline_guard_probe", MetaData(), Column("id", Integer, primary_key=True))
 _KEY = DeadlineKey(DeadlineKind.SINK_EFFECT, ("effect",))
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def postgres_url() -> Iterator[str]:
+    """Give each test a new database: a recorded journal position names one file and refuses deletion."""
     with postgres_test_target(driver="psycopg") as url:
         yield url
 
@@ -37,11 +38,9 @@ def postgres_url() -> Iterator[str]:
 @pytest.fixture
 def engine(postgres_url: str) -> Iterator[Engine]:
     engine = create_engine(postgres_url, pool_size=1, max_overflow=0)
-    _PROBE.create(engine, checkfirst=True)
-    sidecar_journal_outbox_table.create(engine, checkfirst=True)
-    with engine.begin() as conn:
-        conn.execute(_PROBE.delete())
-        conn.execute(sidecar_journal_outbox_table.delete())
+    _PROBE.create(engine)
+    sidecar_journal_outbox_table.create(engine)
+    sidecar_journal_receipts_table.create(engine)
     try:
         yield engine
     finally:

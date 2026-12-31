@@ -29727,7 +29727,7 @@
       "id": "RM-05",
       "family": "read_model",
       "title": "Continuation relinquishment",
-      "contract": "Relinquishes only when pending IDs have no READY or FAILED work and a peer owns continuation authority.",
+      "contract": "Relinquishes only when every pending ID was claimed by another worker, which still holds it, disposed of it or failed it. A row that another worker failed without an outcome stays FAILED until the leader takes it back at the end of its input, or a resume does. READY work and an own failure without an outcome are not relinquished.",
       "required_cases": [
         {
           "case_id": "leg-contract",
@@ -32655,7 +32655,7 @@
       "id": "F-07",
       "family": "forbidden",
       "title": "Ineligible lease cannot be recovered",
-      "contract": "Own live fresh or not-yet-expired work is excluded from strict recovery.",
+      "contract": "Excluded from strict recovery are the caller's own lease; a lease that has not run out, unless its holder has left the run; and a lease that ran out within the stall budget and whose holder is active with a live heartbeat. A holder that has left can no longer write to the Landscape. A holder without a registration counts as not known to have left.",
       "required_cases": [
         {
           "case_id": "leg-contract",

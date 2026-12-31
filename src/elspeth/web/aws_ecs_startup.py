@@ -5,8 +5,9 @@ from __future__ import annotations
 import time
 from collections.abc import Callable
 
-from sqlalchemy import Connection, Engine, create_engine
+from sqlalchemy import Connection, Engine
 
+from elspeth.contracts.database_url import DatabaseURLRejection
 from elspeth.web import aws_rds_trust, external_state_startup
 from elspeth.web.config import WebSettings
 from elspeth.web.deployment_contract import ResolvedDeploymentStateMode, validate_aws_ecs_settings
@@ -28,8 +29,10 @@ def _contract_error(detail: str) -> AwsEcsStartupContractError:
     return AwsEcsStartupContractError(f"{detail} {_DOCTOR_GUIDANCE}")
 
 
-def _schema_error(label: str) -> AwsEcsSchemaNotReadyError:
-    return AwsEcsSchemaNotReadyError(f"AWS ECS {label} is not ready and startup repair is disabled. {_DOCTOR_GUIDANCE}")
+def _schema_error(label: external_state_startup.SchemaLabel, *, reason: DatabaseURLRejection | None = None) -> AwsEcsSchemaNotReadyError:
+    return AwsEcsSchemaNotReadyError(
+        f"AWS ECS {label} is not ready and startup repair is disabled. {_DOCTOR_GUIDANCE}", label=label, reason=reason
+    )
 
 
 def _aws_detail(exc: RuntimeError) -> str:
@@ -78,7 +81,7 @@ def _probe_with_connection_budget(
     engine: Engine,
     probe: Callable[[Engine | Connection], SchemaState],
     *,
-    label: str,
+    label: external_state_startup.SchemaLabel,
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> SchemaState:
@@ -91,8 +94,8 @@ def _probe_with_connection_budget(
             sleep=sleep,
             monotonic=monotonic,
         )
-    except external_state_startup.ExternalStateSchemaNotReadyError:
-        raise _schema_error(label) from None
+    except external_state_startup.ExternalStateSchemaNotReadyError as exc:
+        raise _schema_error(label, reason=exc.reason) from None
 
 
 def validate_only_schema_or_raise(settings: WebSettings, session_engine: Engine) -> None:
@@ -102,11 +105,8 @@ def validate_only_schema_or_raise(settings: WebSettings, session_engine: Engine)
             settings,
             session_engine,
             _probe=_probe_with_connection_budget,
-            _engine_factory=create_engine,
         )
     except AwsEcsSchemaNotReadyError:
         raise
     except external_state_startup.ExternalStateSchemaNotReadyError as exc:
-        detail = _aws_detail(exc)
-        label = "landscape_schema" if "landscape_schema" in detail else "session_schema"
-        raise _schema_error(label) from None
+        raise _schema_error(exc.label, reason=exc.reason) from None

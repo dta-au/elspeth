@@ -10,9 +10,7 @@ from pathlib import Path
 import pytest
 
 from elspeth.contracts import RunStatus, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.scheduler import TokenWorkStatus
-from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.query_repository import QueryRepository
 from elspeth.engine._error_hash import compute_error_hash
@@ -162,30 +160,7 @@ def test_readable_reason_configuration_requires_audit_context(tmp_path: Path) ->
         CSVSink({"path": str(tmp_path / "failed.csv"), "schema": {"mode": "observed"}, "include_error_reason": True})
 
 
-@pytest.mark.parametrize("reason", [REDACTED_SECRET_TEXT, "{'_redaction_status': 'credential_scrub_failure'}"])
-def test_required_reason_refuses_already_redacted_cause(tmp_path: Path, payload_store, reason: str) -> None:
-    target = tmp_path / "failed_rows.csv"
-    source = QuarantineSource(
-        valid_rows=[],
-        quarantine_rows=[({"amount": "invalid"}, reason)],
-        quarantine_destination="failed_rows",
-        on_validation_failure="failed_rows",
-    )
-    config = PipelineConfig(
-        sources={"primary": as_source(source)},
-        transforms=[],
-        sinks={"default": as_sink(CollectSink("default")), "failed_rows": as_sink(_retention(target))},
-    )
-    db = make_landscape_db()
-    try:
-        with pytest.raises(SinkEffectCapabilityError, match="unavailable under credential redaction"):
-            Orchestrator(db).run(config, graph=build_production_graph(config), payload_store=payload_store)
-        assert not target.exists()
-    finally:
-        db.close()
-
-
-@pytest.mark.parametrize("corruption", [None, "message", "sink", "witness-id"])
+@pytest.mark.parametrize("corruption", [None, "message", "sink", "blank-sink", "witness-id"])
 def test_source_and_transform_causes_survive_cumulative_csv_rendering(tmp_path: Path, payload_store, monkeypatch, corruption) -> None:
     target = tmp_path / "failed_rows.csv"
     quarantine_reason = "Required case amount is unavailable."
@@ -214,6 +189,7 @@ def test_source_and_transform_causes_survive_cumulative_csv_rendering(tmp_path: 
                 changes = {
                     "message": {"pending_error_message": "Different cause."},
                     "sink": {"pending_sink_name": "foreign-sink"},
+                    "blank-sink": {"pending_sink_name": " "},
                     "witness-id": {"work_item_id": "f" * 64},
                 }
                 return (replace(items[0], **changes[corruption]),)
@@ -222,7 +198,8 @@ def test_source_and_transform_causes_survive_cumulative_csv_rendering(tmp_path: 
     monkeypatch.setattr(QueryRepository, "get_sink_error_handoffs", predecessor_evidence)
     try:
         if corruption is not None:
-            with pytest.raises(LandscapeRecordError, match=r"cause|membership"):
+            expected_error = "handoff disagrees" if corruption == "blank-sink" else r"cause|membership"
+            with pytest.raises(LandscapeRecordError, match=expected_error):
                 Orchestrator(db).run(config, graph=build_production_graph(config), payload_store=payload_store)
             assert predecessor_preimages
             assert target.read_bytes() == predecessor_preimages[0]

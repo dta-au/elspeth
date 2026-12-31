@@ -8,6 +8,7 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.contracts.errors import AuditIntegrityError, ComposerOwnedSettlementFailure
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.audit import BufferingRecorder
@@ -79,7 +80,7 @@ async def test_actual_settlement_writer_failure_only_wraps_required_scope(tmp_pa
     failure = failure_type("actual settlement writer fault")
     physical = []
     writes = []
-    messages = [{"role": "user", "content": "Build the requested pipeline."}]
+    user = UserMessage("Build the requested pipeline.", user_authored=True)
     recorder = BufferingRecorder()
     write_cohort = service._write_audit_cohort_on_connection
 
@@ -109,6 +110,7 @@ async def test_actual_settlement_writer_failure_only_wraps_required_scope(tmp_pa
     async def legacy_settlement() -> None:
         # The legacy span is still supported below the guarded SDK boundary.
         # This callback is synthetic; it makes no physical-provider claim.
+        messages = lower_for_provider([user]).messages
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
         await admit_provider_attempt(model="test/model")
@@ -148,7 +150,7 @@ async def test_actual_settlement_writer_failure_only_wraps_required_scope(tmp_pa
                     # no inspect/enforcer/parser/decision function is replaced.
                     monkeypatch.setattr(gateway, "_prompt_guard_mount", turn.mount)
                     custody = turn.owner.mint(ProviderInvocationFamily.PRIMARY)
-                    await gateway._call_llm_with_audit(messages, [], timeout=5, recorder=recorder, provider_custody=custody)
+                    await gateway._call_llm_with_audit([user], [], timeout=5, recorder=recorder, provider_custody=custody)
                 else:
                     await legacy_settlement()
             assert len(physical) == 1 and writes == [True]

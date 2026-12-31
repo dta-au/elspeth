@@ -3,16 +3,46 @@
 from __future__ import annotations
 
 from datetime import timedelta
+from typing import Any
 from uuid import uuid4
 
 import pytest
 import structlog
+from sqlalchemy import event, func, select
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import OperationalError
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.postgres_target import postgres_test_target
 from tests.testcontainer.web.test_session_operation_fence_postgres import _register_instance
 from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_damaged_operation_refuses_its_session_with_its_own_reason as test_a_damaged_operation_refuses_its_session_with_its_own_reason,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_failed_read_is_not_taken_for_a_damaged_operation as test_a_failed_read_is_not_taken_for_a_damaged_operation,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_repaired_operation_is_found_again as test_a_repaired_operation_is_found_again,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_row_deleted_before_it_is_read_alone_does_not_end_the_scan as test_a_row_deleted_before_it_is_read_alone_does_not_end_the_scan,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_row_deleted_between_pages_does_not_end_the_scan as test_a_row_deleted_between_pages_does_not_end_the_scan,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_running_operation_holds_capacity_unless_it_is_damaged as test_a_running_operation_holds_capacity_unless_it_is_damaged,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_scan_that_starts_over_counts_no_row_twice as test_a_scan_that_starts_over_counts_no_row_twice,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_a_stored_time_the_driver_cannot_load_is_damage_to_its_own_row as test_a_stored_time_the_driver_cannot_load_is_damage_to_its_own_row,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
     test_admission_binding_conflict_precedes_missing_base_membership as test_admission_binding_conflict_precedes_missing_base_membership,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_admission_counts_the_sound_operations_behind_damaged_ones as test_admission_counts_the_sound_operations_behind_damaged_ones,
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
     test_admission_replay_conflict_active_owner_and_provider as test_admission_replay_conflict_active_owner_and_provider,
@@ -31,6 +61,9 @@ from tests.unit.web.coordination.test_composer_operation_authority import (
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
     test_concurrent_same_id_is_one_immutable_admission as test_concurrent_same_id_is_one_immutable_admission,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_damaged_operations_hold_no_admission_capacity_and_block_only_their_own_session as test_damaged_operations_hold_no_admission_capacity_and_block_only_their_own_session,
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
     test_direct_sql_child_cancel_waits_for_actual_thread_completion as test_direct_sql_child_cancel_waits_for_actual_thread_completion,
@@ -108,6 +141,12 @@ from tests.unit.web.coordination.test_composer_operation_authority import (
     test_running_bundle_rejects_nullability_and_fence_holes as test_running_bundle_rejects_nullability_and_fence_holes,
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_scans_and_admission_pass_more_damaged_rows_than_a_page_and_the_skip_list_hold as test_scans_and_admission_pass_more_damaged_rows_than_a_page_and_the_skip_list_hold,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
+    test_sound_operations_still_fill_admission_capacity as test_sound_operations_still_fill_admission_capacity,
+)
+from tests.unit.web.coordination.test_composer_operation_authority import (
     test_stale_claim_cannot_release_or_renew_reclaimed_work as test_stale_claim_cannot_release_or_renew_reclaimed_work,
 )
 from tests.unit.web.coordination.test_composer_operation_authority import (
@@ -141,13 +180,13 @@ from tests.unit.web.coordination.test_graph_recovery_persistence import (
     test_foreign_intermediate_checkpoint_refuses_recovery as test_foreign_intermediate_checkpoint_refuses_recovery,
 )
 from tests.unit.web.coordination.test_graph_recovery_persistence import (
-    test_malformed_gate_metadata_is_quarantined as test_malformed_gate_metadata_is_quarantined,
+    test_malformed_gate_metadata_stops_admission_without_rewriting_the_checkpoint as test_malformed_gate_metadata_stops_admission_without_rewriting_the_checkpoint,
 )
 from tests.unit.web.coordination.test_graph_recovery_persistence import (
     test_park_preserves_current_unpersisted_candidate as test_park_preserves_current_unpersisted_candidate,
 )
 from tests.unit.web.coordination.test_graph_recovery_persistence import (
-    test_safe_checkpoint_skips_lossy_unknown_graph_fields as test_safe_checkpoint_skips_lossy_unknown_graph_fields,
+    test_safe_checkpoint_skips_unreadable_draft_without_rewriting_it as test_safe_checkpoint_skips_unreadable_draft_without_rewriting_it,
 )
 from tests.unit.web.coordination.test_graph_recovery_persistence import (
     test_safe_reset_empty_fallback_and_terminal_are_atomic as test_safe_reset_empty_fallback_and_terminal_are_atomic,
@@ -196,6 +235,7 @@ from tests.unit.web.sessions.test_composer_recovery_security import (
 )
 
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
+from elspeth.web.coordination.lifecycle import store_gave_no_answer
 from elspeth.web.coordination.repository import PostgresSessionOperationRepository
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -245,3 +285,34 @@ def operation_store(operation_postgres_target, tmp_path):
         with admin.connect() as conn:
             conn.exec_driver_sql(f'DROP DATABASE "{database}" WITH (FORCE)')
         admin.dispose()
+
+
+@pytest.mark.parametrize(
+    "scan",
+    [
+        ComposerAsyncOperationAuthority.claim_next,
+        ComposerAsyncOperationAuthority.list_expired_queued,
+        ComposerAsyncOperationAuthority.list_expired_running,
+    ],
+)
+def test_a_scan_whose_connection_ends_before_its_rows_are_read_got_no_answer(operation_store, scan):
+    """The database's own error reaches the caller, who waits for the database; no second read hides it."""
+    engine, _repository, authority, _service, _sid = operation_store
+    other = create_session_engine(engine.url.render_as_string(hide_password=False))
+    ended: list[int] = []
+
+    def end_the_connection(conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if "composer_async_operations" in statement and not ended:
+            ended.append(conn.connection.driver_connection.info.backend_pid)
+            with other.connect() as administrator:
+                assert administrator.scalar(select(func.pg_terminate_backend(ended[0], 5_000)))
+
+    event.listen(engine, "before_cursor_execute", end_the_connection)
+    try:
+        with pytest.raises(OperationalError) as raised:
+            scan(authority, limit=1)
+        assert len(ended) == 1 and store_gave_no_answer(raised.value, engine)
+        assert scan(authority, limit=1) == ()
+    finally:
+        event.remove(engine, "before_cursor_execute", end_the_connection)
+        other.dispose()

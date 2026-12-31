@@ -456,11 +456,20 @@ def test_inspect_source_encoding_argument_is_preserved(encoding_options: dict[st
     assert result == arguments
 
 
+@pytest.mark.parametrize("tool_name", ["list_blobs", "list_composer_blobs"])
+@pytest.mark.parametrize("offset", [None, False, True, -1, 2**53, 1.0, "50", ["raw"], {"value": "raw"}])
+def test_blob_listing_masks_malformed_offsets_even_for_failed_calls(tool_name: str, offset: object) -> None:
+    result = redact_tool_call_arguments(tool_name, {"offset": offset}, telemetry=NoopRedactionTelemetry())
+    assert result == {REDACTED_UNKNOWN_ARGUMENTS_FIELD: REDACTED_UNKNOWN_ARGUMENT_KEY}
+
+
 @pytest.mark.parametrize(
     ("tool_name", "arguments"),
     [
         ("list_blobs", {}),
         ("list_composer_blobs", {}),
+        ("list_blobs", {"offset": 0}),
+        ("list_composer_blobs", {"offset": 2**53 - 1}),
         ("get_blob_metadata", {"blob_id": "11111111-1111-4111-8111-111111111111"}),
         ("inspect_source", {"blob_id": "11111111-1111-4111-8111-111111111111"}),
         ("inspect_source", {"blob_id": "11111111-1111-4111-8111-111111111111", "encoding": "utf-8-sig"}),
@@ -592,6 +601,8 @@ def test_wire_secret_ref_unknown_argument_keys_are_sentinelised() -> None:
                 "on_success",
                 "on_error",
                 "condition",
+                "routes",
+                "trigger",
                 "fork_to",
                 "branches",
                 "policy",
@@ -599,7 +610,7 @@ def test_wire_secret_ref_unknown_argument_keys_are_sentinelised() -> None:
                 "output_mode",
                 "expected_output_count",
             ),
-            ("options", "routes", "trigger"),
+            ("options",),
         ),
         ("set_metadata", {"patch": {"name": "pipeline", "description": "INNER_MUTATION_VALUE"}}, (), ("patch",)),
         (
@@ -640,6 +651,57 @@ def test_mutation_declarative_unknown_argument_keys_are_sentinelised(
     for key in summarized_keys:
         assert key in result
         assert result[key] != arguments[key]
+
+
+_WIRED_NODES: tuple[dict[str, Any], ...] = (
+    {"id": "g", "node_type": "gate", "input": "rows", "routes": {"true": "main", "false": "discard"}},
+    {"id": "g", "node_type": "gate", "input": "rows", "routes": {"true": "discard", "false": "main"}},
+    {"id": "b", "node_type": "aggregation", "input": "rows", "trigger": {"count": 10}},
+    {"id": "b", "node_type": "aggregation", "input": "rows", "trigger": {"timeout_seconds": 5, "condition": "row['batch_count'] > 3"}},
+    {"id": "t", "node_type": "transform", "input": "rows", "routes": None, "trigger": None},
+)
+
+
+@pytest.mark.parametrize("node", _WIRED_NODES)
+def test_one_node_reads_the_same_alone_and_in_a_pipeline(node: dict[str, Any]) -> None:
+    node = {**node, "options": {"path": "OPTION_CANARY"}, "fork_to": ["a", "b"], "on_error": "discard"}
+    pipeline = {
+        "source": {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard"},
+        "nodes": [node],
+        "edges": [],
+        "outputs": [],
+    }
+
+    alone = redact_tool_call_arguments("upsert_node", node, telemetry=NoopRedactionTelemetry())
+    [within] = redact_tool_call_arguments("set_pipeline", pipeline, telemetry=NoopRedactionTelemetry())["nodes"]
+
+    assert alone == within
+    assert "OPTION_CANARY" not in str(alone)
+    for key in ("routes", "trigger"):
+        if key in node:
+            assert alone[key] == node[key]
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [
+        ("routes", {"true": {"nested": "UNTYPED_CANARY"}}),
+        ("routes", {"true": 42, "UNTYPED_CANARY": "main"}),
+        ("routes", ["UNTYPED_CANARY"]),
+        ("trigger", {"count": 10, "UNTYPED_CANARY": 1}),
+        ("trigger", {"count": "UNTYPED_CANARY"}),
+        ("trigger", "UNTYPED_CANARY"),
+    ],
+)
+def test_node_wiring_of_another_shape_is_summarized(key: str, value: object) -> None:
+    node = {"id": "g", "node_type": "gate", "input": "rows", "routes": {"true": "main"}, "trigger": {"count": 10}, key: value}
+
+    result = redact_tool_call_arguments("upsert_node", node, telemetry=NoopRedactionTelemetry())
+
+    assert type(result[key]) is str
+    assert "UNTYPED_CANARY" not in str(result)
+    other = "trigger" if key == "routes" else "routes"
+    assert result[other] == node[other]
 
 
 def test_set_metadata_patch_summary_redacts_unknown_patch_key_names() -> None:

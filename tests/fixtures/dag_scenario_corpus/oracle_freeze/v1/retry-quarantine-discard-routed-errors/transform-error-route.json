@@ -18,7 +18,7 @@
  "status": "completed_with_failures",
  "terminal_dispositions": [
   {
-   "error_hash": "a2f3ed6052168a71",
+   "error_hash": "68c8ab0b70e7a101",
    "key": "primary:0#0",
    "outcome": "failure",
    "path": "on_error_routed",

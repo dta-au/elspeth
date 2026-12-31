@@ -26,17 +26,23 @@ from elspeth.contracts.coordination import (
     WorkerMembershipToken,
     mint_worker_id,
 )
-from elspeth.contracts.enums import NodeType
+from elspeth.contracts.enums import NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError
+from elspeth.contracts.payload_policy import RunPayloadPolicy
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import resolve_config
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
+from elspeth.core.landscape.held_locks import RunLockWaits
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
 from elspeth.core.landscape.schema import RunSourceLifecycleState
+from elspeth.core.payload_ledger.arbitration import repeat_while_held
 from elspeth.engine.orchestrator.implementation_compatibility import check_implementation_compatibility
+from elspeth.engine.orchestrator.run_mode_policy import configured_run_mode
 
 if TYPE_CHECKING:
     from elspeth.contracts.audit import Run
+    from elspeth.contracts.payload_identity import PayloadBinding
+    from elspeth.contracts.rate_limit import RateLimitPolicy
     from elspeth.core.config import ElspethSettings
     from elspeth.core.dag import ExecutionGraph
     from elspeth.core.landscape import LandscapeDB
@@ -60,8 +66,9 @@ def _departure_summary(error: Exception) -> str:
 class JoinAdmissionService:
     """Owns the cooperative follower attach path (NOT a ``resume()`` variant)."""
 
-    def __init__(self, *, db: LandscapeDB) -> None:
+    def __init__(self, *, db: LandscapeDB, rate_limit_policy: RateLimitPolicy) -> None:
         self._db = db
+        self._rate_limit_policy = rate_limit_policy
 
     def _check_join_compatibility(
         self,
@@ -73,6 +80,8 @@ class JoinAdmissionService:
         *,
         defer_to_admission_on_dead_leader: bool = True,
     ) -> None:
+        if run.run_mode is not RunMode.LIVE:
+            raise JoinRefusedError(run_id, f"{run.run_mode.value} runs require a single worker")
         if run.canonical_version != hashing.CANONICAL_VERSION:
             raise JoinRefusedError(
                 run_id,
@@ -137,11 +146,11 @@ class JoinAdmissionService:
             # Postgres / other backends: no filesystem sidecars to check.
             return
 
-        # Use SQLAlchemy's make_url to reliably extract the database path
+        # Extract the SQLite database path
         # (handles sqlite:///path, sqlite:////abs/path, and :memory: forms).
-        from sqlalchemy.engine.url import make_url as _make_url
+        from elspeth.contracts.database_url import parse_database_url
 
-        parsed_url = _make_url(url)
+        parsed_url = parse_database_url(url)
         db_file = parsed_url.database
         if db_file is None or db_file in ("", ":memory:"):
             return  # in-memory: no filesystem checks needed
@@ -177,6 +186,7 @@ class JoinAdmissionService:
         config: PipelineConfig,
         graph: ExecutionGraph,
         window_seconds: float | None = None,
+        payload_binding: PayloadBinding | None = None,
     ) -> WorkerMembershipToken:
         """§B.1: atomic follower admission — new public entry point (ADR-030).
 
@@ -207,11 +217,12 @@ class JoinAdmissionService:
         3. Atomic admission (one ``BEGIN IMMEDIATE`` transaction via
            :meth:`RunCoordinationRepository.admit_follower`):
 
-           - ``SELECT runs.status, runs.config_hash`` — status must be
+           - read the run header — status must be
              ``RUNNING``, else :class:`JoinRefusedError`;
            - joiner's resolved settings hash must equal ``config_hash``,
              else refused (different pipeline ⇒ different graph + barrier
              keys);
+           - the injected rate limit policy must match the run header;
            - ``run_coordination`` seat must be live against the Landscape
              database clock (``leader_heartbeat_expires_at >= database_now``,
              ADR-047), else refused ("no live leader — use ``elspeth resume``");
@@ -245,6 +256,10 @@ class JoinAdmissionService:
             JoinNotReadyError: The leader is live but has not finished registering the graph.
         """
 
+        runtime_mode = configured_run_mode(config, settings)
+        if runtime_mode.mode is not RunMode.LIVE:
+            raise JoinRefusedError(run_id, f"{runtime_mode.mode.value} runs require a single worker")
+
         _window = window_seconds if window_seconds is not None else DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
 
         # Step 0: filesystem preflight BEFORE touching the registry.
@@ -266,12 +281,24 @@ class JoinAdmissionService:
             self._check_join_compatibility(read_factory, run, run_id, config, graph)
 
         factory = RecorderFactory(self._db, payload_store=None)
-        token = factory.run_coordination.admit_follower(
-            run_id=run_id,
-            worker_id=worker_id,
-            config_hash=joiner_config_hash,
-            window_seconds=_window,
-        )
+        # A joiner waits for a held lock as a run does. Ctrl-C ends the command, and nobody is admitted.
+        lock_waits = RunLockWaits(self._db.engine, run_id=run_id, stop=None)
+        lock_waits.start()
+        try:
+            token = repeat_while_held(
+                self._db,
+                lambda: factory.run_coordination.admit_follower(
+                    run_id=run_id,
+                    worker_id=worker_id,
+                    config_hash=joiner_config_hash,
+                    rate_limit_policy=self._rate_limit_policy,
+                    window_seconds=_window,
+                    payload_binding=payload_binding,
+                ),
+                policy=RunPayloadPolicy(),
+            )
+        finally:
+            lock_waits.end()
         try:
             current_factory = RecorderFactory.read_only(self._db)
             current_run = current_factory.run_lifecycle.get_run(run_id)

@@ -8,7 +8,7 @@ import {
   useState,
   type SetStateAction,
 } from "react";
-import { Button } from "@/components/ui";
+import { AlertBanner, Button, Icon } from "@/components/ui";
 import {
   createInterpretationResolutionHandler,
   useSessionStore,
@@ -52,10 +52,11 @@ import { ApprovalReadinessRow } from "@/components/workflow/ApprovalReadinessRow
 import { DecisionPanel, DecisionPanelLiveRegion } from "./DecisionPanel";
 import { projectDecisionRows } from "./decisionPanelRows";
 import { useExecutionStore } from "@/stores/executionStore";
-import { applySuggestionPrompt, askAboutBlockerDraft, repairGraphPrompt } from "@/lib/suggestionPrompts";
+import { applySuggestionPrompt, askAboutBlockerDraft, editInlineSourcePrompt, repairGraphPrompt } from "@/lib/suggestionPrompts";
 import { dispatchArtifactViewIntent } from "@/lib/composer-events";
 import {
   COMPOSE_LOADING_SESSION_MESSAGE,
+  COMPOSE_RECOVERY_REQUIRED,
 } from "@/config/composer";
 import { InlineSourceCreatedTurn } from "./InlineSourceCreatedTurn";
 import { sortedSourceEntries } from "@/utils/compositionState";
@@ -67,6 +68,15 @@ import type {
   InlineSourceSummary,
   ToolCall,
 } from "@/types/api";
+
+const FOLLOW_THRESHOLD_PX = 40;
+
+function transcriptPosition(container: HTMLElement) {
+  return {
+    top: container.scrollTop,
+    end: container.scrollHeight - container.clientHeight,
+  };
+}
 
 function isTerminalComposerPhase(
   phase: string | null | undefined,
@@ -153,9 +163,7 @@ function InterpretationConfirmation({
       role="status"
     >
       <div className="interpretation-approval-note">
-        <span className="interpretation-approval-check" aria-hidden="true">
-          ✓
-        </span>{" "}
+        <Icon className="interpretation-approval-check" name="status-ready" width="1em" height="1em" />{" "}
         {approvalLabel ?? <>
           Got it — using your interpretation of{" "}
           <em className="interpretation-review-confirmation-user-term">
@@ -274,6 +282,7 @@ export function ChatPanelContent({
   const allFailureOutcomes = useSessionStore((s) => s.composerFailureOutcomes);
   const failureNextCursor = useSessionStore((s) => s.composerFailureNextCursor);
   const failureHistoryLoading = useSessionStore((s) => s.composerFailureHistoryLoading);
+  const failureHistoryRefreshing = useSessionStore((s) => s.composerFailureHistoryRefreshing);
   const failureHistoryError = useSessionStore((s) => s.composerFailureHistoryError);
   const loadFailureOutcomes = useSessionStore((s) => s.loadComposerFailureOutcomes);
   const failureOutcomes = useMemo(() => allFailureOutcomes.filter((item) => item.session_id === activeSessionId), [allFailureOutcomes, activeSessionId]);
@@ -299,7 +308,8 @@ export function ChatPanelContent({
     lastComposeChangedPipeline ?? true,
   );
   // Bootstrap-race gate shared with composer sends.
-  const composeTimeoutReady = useSessionStore((s) => s.compositionStateLoaded);
+  const needsRecovery = useSessionStore((s) => s.unavailableCompositionHead !== null);
+  const composeTimeoutReady = useSessionStore((s) => s.compositionStateLoaded) && !needsRecovery;
   // The same pending cards rendered by AcknowledgementStack feed the decision panel.
   const pendingAcknowledgementEvents = usePendingAcknowledgements(
     activeSessionId ?? "",
@@ -309,6 +319,10 @@ export function ChatPanelContent({
   const reviewEventsLoaded = useInterpretationEventsStore((state) =>
     activeSessionId !== null && state.pendingBySession[activeSessionId] !== undefined,
   );
+  const decisionsFailed = useInterpretationEventsStore((state) =>
+    activeSessionId !== null && state.refreshFailedBySession[activeSessionId],
+  );
+  const retryDecisions = useInterpretationEventsStore((state) => state.refreshInBackground);
   const pendingReviewCreatedAt = useMemo(
     () => reviewEventsLoaded
       ? pendingAcknowledgementEvents.map((event) => event.created_at)
@@ -334,6 +348,9 @@ export function ChatPanelContent({
   } = composer;
 
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const lastFollowPositionRef = useRef<ReturnType<typeof transcriptPosition> | null>(null);
+  const previousScrollSessionIdRef = useRef(activeSessionId);
+  const instantFollowPendingRef = useRef(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   // The docked chrome's scroll container (.chat-panel-dock) — named so the
   // proposal-arrival reveal can scroll IT, and only it. Mutable (| null)
@@ -423,28 +440,29 @@ export function ChatPanelContent({
       : [];
   }, [chatTurns, isComposing]);
 
-  const scrollTranscriptToEnd = useCallback(() => {
+  const scrollTranscriptToEnd = useCallback((behavior: ScrollBehavior) => {
     const container = scrollContainerRef.current;
     if (container === null) return;
     container.scrollTo({
       top: container.scrollHeight,
-      behavior: preferredScrollBehavior(),
+      behavior,
     });
-  }, []);
+    // A smooth scroll can still be at its starting position.
+    lastFollowPositionRef.current = messages.length > 0 ? transcriptPosition(container) : null;
+  }, [messages.length]);
 
   function scrollToBottom() {
-    scrollTranscriptToEnd();
+    scrollTranscriptToEnd(preferredScrollBehavior());
     setShowScrollButton(false);
   }
 
   // Track whether the user has scrolled up from the bottom
   function handleScroll() {
     const container = scrollContainerRef.current;
-    if (!container) return;
-    const threshold = 40; // pixels from bottom
-    const atBottom =
-      container.scrollHeight - container.scrollTop - container.clientHeight <
-      threshold;
+    if (!container || messages.length === 0) return;
+    const position = transcriptPosition(container);
+    const atBottom = position.end - position.top < FOLLOW_THRESHOLD_PX;
+    if (atBottom) lastFollowPositionRef.current = position;
     setShowScrollButton(!atBottom);
   }
 
@@ -532,15 +550,54 @@ export function ChatPanelContent({
     return rejection;
   }, [activeSessionId, composerProgress, messages, terminalComposerProgressRetired]);
 
-  // Auto-scroll to bottom when new messages arrive (unless user scrolled up).
-  // Empty sessions render template cards above the sentinel; scrolling to the
-  // bottom on first paint clips the top row of cards under the header.
+  // Reset the reused scroll container before following the new transcript.
+  useEffect(() => {
+    if (previousScrollSessionIdRef.current !== activeSessionId) {
+      previousScrollSessionIdRef.current = activeSessionId;
+      instantFollowPendingRef.current = true;
+    }
+    const container = scrollContainerRef.current;
+    if (container) container.scrollTop = 0;
+    lastFollowPositionRef.current = null;
+    setShowScrollButton(false);
+  }, [activeSessionId]);
+
+  // A refresh can clear the transcript without changing the active session.
+  // The reloaded one is jumped to: the in-between offsets of a smooth scroll
+  // read as "scrolled up" and would show the button meanwhile.
+  useEffect(() => {
+    if (messages.length === 0) {
+      instantFollowPendingRef.current = true;
+      lastFollowPositionRef.current = null;
+      setShowScrollButton(false);
+    }
+  }, [messages.length]);
+
+  // Follow messages unless the user scrolled up. Empty sessions render
+  // template cards above the sentinel; scrolling to the bottom on first paint
+  // clips the top row of cards under the header, so an idle empty transcript
+  // stays at the top. A turn in progress is still followed.
   useEffect(() => {
     if (messages.length === 0 && !isComposing) return;
-    if (!showScrollButton) {
-      scrollTranscriptToEnd();
+    if (showScrollButton) return;
+    // The viewport can move before the browser delivers its scroll event.
+    // Check for upward movement outside the old and current follow zones so
+    // extra content or a smaller viewport alone cannot interrupt following.
+    const container = scrollContainerRef.current;
+    const previous = lastFollowPositionRef.current;
+    if (container && previous) {
+      const { top, end } = transcriptPosition(container);
+      if (top < previous.top && Math.min(previous.end, end) - top >= FOLLOW_THRESHOLD_PX) {
+        setShowScrollButton(true);
+        return;
+      }
     }
-  }, [messages, isComposing, showScrollButton, scrollTranscriptToEnd]);
+    // Jump on the first follow so scroll events never see an in-between offset.
+    // A switch to a session with a turn in progress publishes an empty transcript
+    // before its messages load, so only a follow with messages ends the jump.
+    scrollTranscriptToEnd(instantFollowPendingRef.current ? "auto" : preferredScrollBehavior());
+    if (messages.length > 0) instantFollowPendingRef.current = false;
+  }, [activeSessionId, messages, isComposing, showScrollButton, scrollTranscriptToEnd]);
 
   // Return focus to input when composing ends only if focus stayed in the
   // composer. Do not steal focus from proposal buttons, recovery actions, or
@@ -555,11 +612,6 @@ export function ChatPanelContent({
       inputRef.current?.focus();
     }
   }, [isComposing]);
-
-  // Reset scroll state when switching sessions
-  useEffect(() => {
-    setShowScrollButton(false);
-  }, [activeSessionId]);
 
 
 
@@ -862,7 +914,7 @@ export function ChatPanelContent({
     [compositionState],
   );
   const decisionApplyDisabled = isComposing || !composeTimeoutReady;
-  const decisionApplyDisabledReason = COMPOSE_LOADING_SESSION_MESSAGE;
+  const decisionApplyDisabledReason = needsRecovery ? COMPOSE_RECOVERY_REQUIRED : COMPOSE_LOADING_SESSION_MESSAGE;
   const handleApplySuggestion = useCallback(
     (suggestion: ValidationEntryDTO) => {
       void sendMessage(applySuggestionPrompt(suggestion));
@@ -895,7 +947,9 @@ export function ChatPanelContent({
    * "Edit the list" handler (Phase 5a Task 3 v1).
    *
    * v1 emits a conversational instruction to the composer LLM, pre-loaded
-   * with the current preview so the user can amend in the chat textarea.
+   * with the current preview so the user can amend in the chat textarea. The
+   * LLM writes the whole file anew, so the message says when the preview is
+   * only a part and asks for the file to be read to its end first.
    * This is the minimal viable path: the composer's `set_pipeline` tool
    * accepts an `inline_blob.content` re-write, so an LLM-mediated edit goes
    * through the existing proposal-approval pipeline (same audit-event
@@ -915,12 +969,7 @@ export function ChatPanelContent({
         .filter(([, source]) => readSourceBlobRef(source) === summary.blobId)
         .map(([name]) => name);
       if (sourceNames.length === 0) return;
-      const prompt =
-        `I'd like to edit the inline source "${summary.filename}". ` +
-        `Pipeline source names: ${sourceNames.join(", ")}. Blob ID: ${summary.blobId}. ` +
-        `Current contents:\n\n${summary.contentPreview}\n\n` +
-        `Please update it per the changes I describe in my next message.`;
-      sendMessage(prompt);
+      sendMessage(editInlineSourcePrompt(summary, sourceNames));
     },
     [sendMessage, compositionState],
   );
@@ -934,7 +983,7 @@ export function ChatPanelContent({
       // Explicit send means user has returned to live conversation —
       // force-scroll to bottom and resume auto-scroll.
       setShowScrollButton(false);
-      scrollTranscriptToEnd();
+      scrollTranscriptToEnd(preferredScrollBehavior());
     },
     [sendMessage, scrollTranscriptToEnd],
   );
@@ -994,6 +1043,13 @@ export function ChatPanelContent({
     ) : null;
   const decisionPanel = (
     <>
+      {decisionsFailed && (
+        <AlertBanner action={
+          <Button onClick={() => retryDecisions(activeSessionId)}>Retry loading decisions</Button>
+        }>
+          We couldn't load your open decisions.
+        </AlertBanner>
+      )}
       <DecisionPanel
         rows={decisionRows.rows}
         blockedVerbs={decisionRows.blockedVerbs}
@@ -1166,6 +1222,7 @@ export function ChatPanelContent({
                     <MessageBubble
                       message={repr}
                       isComposing={isComposing}
+                      retryDisabled={!composeTimeoutReady}
                       onRetry={turn.kind === "user" ? retryMessage : undefined}
                       onFork={!scriptMode && allowFork && turn.kind === "user" ? handleFork : undefined}
                       proposalsByToolCallId={proposalsByToolCallId}
@@ -1204,7 +1261,7 @@ export function ChatPanelContent({
             <div className="chat-panel-history-controls">
               {failureHistoryLoading && <p role="status">Loading saved operation outcomes…</p>}
               {failureHistoryError !== null && <div role="status"><p>{failureHistoryError}</p><Button onClick={() => void loadFailureOutcomes()}>Retry outcomes</Button></div>}
-              {failureNextCursor !== null && <Button disabled={failureHistoryLoading} onClick={() => void loadFailureOutcomes(true)}>Load earlier outcomes</Button>}
+              {failureNextCursor !== null && <Button disabled={failureHistoryLoading || failureHistoryRefreshing} onClick={() => void loadFailureOutcomes(true)}>Load earlier outcomes</Button>}
             </div>
           )}
           {/* Standalone fallback for the inline-source summary: only painted

@@ -1075,18 +1075,17 @@ class TestComposerRuntimeAgreement:
         tmp_path: Path,
     ) -> None:
         """Source schema_config aliases must drive the same contract in preview and runtime."""
-        text_path = tmp_path / "input.txt"
-        text_path.write_text("hello\n", encoding="utf-8")
+        csv_path = tmp_path / "input.csv"
+        csv_path.write_text("text\nhello\n", encoding="utf-8")
         output_path = tmp_path / "out.csv"
 
         state = self._empty_state()
         state = state.with_source(
             SourceSpec(
-                plugin="text",
+                plugin="csv",
                 on_success="t1",
                 options={
-                    "path": str(text_path),
-                    "column": "line",
+                    "path": str(csv_path),
                     "schema_config": {"mode": "observed", "guaranteed_fields": ["text"]},
                 },
                 on_validation_failure="discard",
@@ -1146,10 +1145,9 @@ class TestComposerRuntimeAgreement:
         assert source_contract.satisfied is True
 
         graph = self._build_runtime_graph(
-            source_plugin="text",
+            source_plugin="csv",
             source_options={
-                "path": str(text_path),
-                "column": "line",
+                "path": str(csv_path),
                 "schema_config": {"mode": "observed", "guaranteed_fields": ["text"]},
             },
             transform_options={
@@ -1575,7 +1573,7 @@ class TestComposerRuntimeAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork"},
@@ -1643,6 +1641,7 @@ class TestComposerRuntimeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["main"],
                 )
@@ -1692,7 +1691,7 @@ class TestComposerRuntimeAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},
@@ -1815,6 +1814,7 @@ class TestComposerRuntimeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["path_a", "path_b"],
                 )
@@ -1871,7 +1871,7 @@ class TestComposerRuntimeAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},
@@ -2027,6 +2027,7 @@ class TestComposerRuntimeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["path_a", "path_b"],
                 )
@@ -2916,7 +2917,7 @@ class TestComposerRuntimeRouteTargetAgreement:
                     plugin=None,
                     input="g1",
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="row['value'] != ''",
                     routes={"true": "main", "false": "missing_route_sink"},
@@ -2964,6 +2965,7 @@ class TestComposerRuntimeRouteTargetAgreement:
                     name="g1",
                     input="g1",
                     condition="row['value'] != ''",
+                    on_error="discard",
                     routes={"true": "main", "false": "missing_route_sink"},
                 ),
             ],
@@ -3514,6 +3516,7 @@ class TestComposerRuntimeRunStatusAgreement:
             name="tier_gate",
             input="source_out",
             condition="row['tier'] == 'high'",
+            on_error="discard",
             routes={"true": "high_priority", "false": "low_priority"},
         )
         high_sink = CollectSink(name="high_priority")
@@ -3728,32 +3731,11 @@ class TestComposerRuntimeRunCompletionAgreement:
         aggregate_transform = _BatchAggregateTransform()
         sink = CollectSink(name="output")
 
-        # Build the graph with the batch-aware transform wired through
-        # source_out → aggregate → output.  ``aggregations={}`` because the
-        # batch transform is in the transforms list; PipelineConfig binds
-        # it as an aggregation via ``aggregation_settings``.
+        # Trigger fires at count=6 (matching the source row count) so all 6
+        # input rows flush as one batch and emit a single aggregated output row.
+        from elspeth.contracts.types import AggregationName
         from elspeth.core.dag import ExecutionGraph as _ExecutionGraph
-        from tests.fixtures.factories import wire_transforms as _wire_transforms
 
-        graph = _ExecutionGraph.from_plugin_instances(
-            sources={"primary": as_source(source)},
-            source_settings_map={"primary": SourceSettings(plugin=source.name, on_success="source_out", options={})},
-            transforms=_wire_transforms(
-                [as_transform(aggregate_transform)],
-                source_connection="source_out",
-                final_sink="output",
-            ),
-            sinks={"output": as_sink(sink)},
-            aggregations={},
-            gates=[],
-            coalesce_settings=None,
-        )
-
-        # Bind the transform as an aggregation: trigger fires at count=6
-        # (matching the source row count) so all 6 input rows flush as one
-        # batch and emit a single aggregated output row.
-        transform_id_map = graph.get_transform_id_map()
-        transform_node_id = transform_id_map[0]
         agg_settings = AggregationSettings(
             name="agreement_aggregate",
             plugin="agreement_batch_aggregate",
@@ -3763,6 +3745,19 @@ class TestComposerRuntimeRunCompletionAgreement:
             trigger=TriggerConfig(count=6, timeout_seconds=3600),
             output_mode="transform",
         )
+        graph = _ExecutionGraph.from_plugin_instances(
+            sources={"primary": as_source(source)},
+            source_settings_map={"primary": SourceSettings(plugin=source.name, on_success="source_out", options={})},
+            transforms=[],
+            sinks={"output": as_sink(sink)},
+            aggregations={"agreement_aggregate": (as_transform(aggregate_transform), agg_settings)},
+            gates=[],
+            coalesce_settings=None,
+        )
+        transform_node_id = graph.get_aggregation_id_map()[AggregationName("agreement_aggregate")]
+        aggregate_transform.node_id = transform_node_id
+        aggregate_transform.on_error = "discard"
+        aggregate_transform.on_success = "output"
 
         config = PipelineConfig(
             sources={"primary": as_source(source)},
@@ -3975,10 +3970,14 @@ class _RuntimeSettingsFake:
     data_dir: str
     payload_store_path: Path
     deployment_target: str = "local"
+    deployment_state_mode: str = "sqlite-single"
     landscape_passphrase: str | None = None
     # Secret wiring is deny-by-default (elspeth-f3c1aafd25); these tests
     # exercise blob custody, not wired secrets.
     secret_wiring_allowlist: tuple[Any, ...] = ()
+
+    def get_session_db_url(self) -> str:
+        return "sqlite:///:memory:"
 
     def get_landscape_url(self) -> str:
         return "sqlite:///:memory:"
@@ -4436,7 +4435,7 @@ sinks:
     @patch("elspeth.web.execution.service.Orchestrator")
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_runtime_fails_closed_on_hash_mismatch_before_settings_load(
         self,
         mock_payload_cls: Any,
@@ -4478,7 +4477,7 @@ sinks:
 
     @patch("elspeth.web.execution.service.load_settings_from_config_dict")
     @patch("elspeth.web.execution.service.open_landscape_db")
-    @patch("elspeth.web.execution.service.FilesystemPayloadStore")
+    @patch("elspeth.web.execution.service._stage_web_payloads")
     def test_runtime_records_audit_hash_and_delivers_uploaded_prompt_to_provider_stub(
         self, mock_payload_cls: Any, mock_landscape_cls: Any, mock_load: Any, tmp_path: Path, execution_fixture: ExecutionTestCustody
     ) -> None:
@@ -5103,7 +5102,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
                 plugin=None,
                 input="g1",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition=condition,
                 routes=routes,
@@ -5137,6 +5136,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
                 name="g1",
                 input="g1",
                 condition='row["x"] > 0',
+                on_error="discard",
                 routes={"high": "main", "low": "main"},
             )
 
@@ -5153,6 +5153,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
                 name="g1",
                 input="g1",
                 condition='row["x"] + 1',
+                on_error="discard",
                 routes={"a": "main"},
             )
 
@@ -5171,6 +5172,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
             name="g1",
             input="g1",
             condition='"high" if row["x"] > 0 else "low"',
+            on_error="discard",
             routes={"high": "main", "low": "main"},
         )
 
@@ -5188,6 +5190,7 @@ class TestComposerRuntimeGateRouteParityAgreement:
             name="g1",
             input="g1",
             condition='row["x"] > 0',
+            on_error="discard",
             routes={"true": "main", "false": "main"},
         )
 
@@ -5341,6 +5344,7 @@ class TestComposerRuntimeQueueAgreement:
                     "name": "fork_rows",
                     "input": "fork_input",
                     "condition": "True",
+                    "on_error": "discard",
                     "routes": {"true": "fork", "false": "discard"},
                     "fork_to": fork_to,
                 }
@@ -5503,6 +5507,7 @@ gates:
   - name: fork_rows
     input: fork_input
     condition: "True"
+    on_error: discard
     routes: {'true': fork, 'false': discard}
     fork_to: [queued_path, other_path]
 coalesce:
@@ -5737,6 +5742,7 @@ class TestComposerRuntimeRowUnionAgreement:
                 "name": "nested_fork",
                 "input": "control_staged",
                 "condition": "True",
+                "on_error": "discard",
                 "routes": {"true": "fork", "false": "control_scored"},
                 "fork_to": ["inner_left", "inner_right"],
             }
@@ -5861,7 +5867,7 @@ class TestComposerRuntimeCoalesceUnionTypeAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},
@@ -5985,6 +5991,7 @@ class TestComposerRuntimeCoalesceUnionTypeAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["branch_label", "branch_price"],
                 )
@@ -6256,7 +6263,7 @@ class TestComposerRuntimeCoalescePolicyDefaultAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},
@@ -6646,7 +6653,7 @@ class TestComposerRuntimeCoalesceGuaranteedExtrasAgreement:
                 plugin=None,
                 input="gate_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "fork"},
@@ -6759,6 +6766,7 @@ class TestComposerRuntimeCoalesceGuaranteedExtrasAgreement:
                     name="fork_gate",
                     input="gate_in",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["branch_a", "branch_b"],
                 )
@@ -7084,6 +7092,7 @@ class TestComposerRuntimeAbstainingCoalesceBranchAgreement:
                     "name": "fork_gate",
                     "input": "gate_in",
                     "condition": "True",
+                    "on_error": "discard",
                     "routes": {"true": "fork", "false": "fork"},
                     "fork_to": ["branch_a", "branch_b"],
                 }
@@ -7246,7 +7255,7 @@ class TestComposerRuntimeCensusAgreement:
             plugin=None,
             input=input_name,
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="True",
             routes={"true": "fork", "false": "discard"},
@@ -7494,7 +7503,7 @@ class TestComposerRuntimeCensusAgreement:
             plugin=None,
             input="g_in",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="row['value'] == 'x'",
             routes={"true": "main", "false": "discard"},
@@ -7687,7 +7696,6 @@ class TestCsvBindGuaranteeRuntimeAgreement:
         from elspeth.web.catalog.policy_view import PolicyCatalogView
         from elspeth.web.catalog.protocol import CatalogService as _CatalogService
         from elspeth.web.catalog.schemas import PluginSummary
-        from elspeth.web.composer.tools import _execute_create_blob, _execute_set_source_from_blob
         from elspeth.web.composer.tools._common import ToolContext
         from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
         from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -7695,6 +7703,7 @@ class TestCsvBindGuaranteeRuntimeAgreement:
         from elspeth.web.sessions.models import chat_messages_table, sessions_table
         from elspeth.web.sessions.schema import initialize_session_schema
         from tests.fixtures.identities import ensure_test_identity
+        from tests.helpers.composer_tool_calls import call_declared_tool
         from tests.helpers.session_fences import fenced_operation_context
 
         engine = create_session_engine(
@@ -7767,13 +7776,15 @@ class TestCsvBindGuaranteeRuntimeAgreement:
                 session_operation_context=operation_context,
                 session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
             )
-            create_result = _execute_create_blob(
+            create_result = call_declared_tool(
+                "create_blob",
                 {"filename": "colours.csv", "mime_type": "text/csv", "content": content},
                 empty,
                 ctx,
             )
             assert create_result.success is True, create_result.data
-            bind_result = _execute_set_source_from_blob(
+            bind_result = call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": create_result.data["blob_id"],
                     "on_success": "classify",
@@ -9575,6 +9586,7 @@ class TestComposerRuntimeCertainUnionTypeConflictAgreement:
                     "name": "fork_gate",
                     "input": "raw",
                     "condition": "True",
+                    "on_error": "discard",
                     "routes": {"true": "fork", "false": "out"},
                     "fork_to": ["path_a", "path_b"],
                 }

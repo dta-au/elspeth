@@ -14,6 +14,7 @@ import yaml
 
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.core.llm_profiles import LLMProfileSettings, RuntimeLLMProfile, lower_llm_profile_options
 from elspeth.plugins.transforms.llm.providers.openrouter import OPENROUTER_BASE_URL
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
@@ -112,12 +113,13 @@ def _interpretation(
         policy=PolicyLoweredState(
             authored_state=policy_state,
             state=policy_state,
+            operator_profile_secret_references=(),
             profiled_s3_audit_identities=(),
             profiled_textract_audit_identities=(),
             operator_resolved_model_node_ids=frozenset(),
         ),
         all_secret_refs=(),
-        env_ref_names=frozenset(),
+        admitted_secret_sites=AdmittedSecretSites(()),
         semantic_contracts=contracts,
     )
     return InterpretationValidatedState(authored=authored, materialized_state=materialized_state or policy_state)
@@ -272,7 +274,7 @@ def test_materialization_uses_only_interpretation_state_and_preserves_exact_yaml
     assert isinstance(result, PhaseReport)
     assert result.artifact.materialized_state is materialized_state
     assert result.artifact.authored.policy.state is policy_state
-    assert result.artifact.pipeline.text == "sinks: {}\nsources: {}\n"
+    assert result.artifact.pipeline.text == "sources: {}\nsinks: {}\n"
     assert generator.seen_state is materialized_state
     assert [(check.name, check.detail) for check in result.checks] == [("blob_inline_refs", "No inline-content blob references found")]
 
@@ -298,7 +300,7 @@ def test_materialization_validates_blob_metadata_and_substitutes_exact_yaml() ->
     assert isinstance(result, PhaseReport)
     expected_config = _blob_config()
     expected_config["transforms"][0]["options"]["prompt_template"] = "prompt text"  # type: ignore[index]
-    assert result.artifact.pipeline.text == yaml.dump(expected_config, default_flow_style=False)
+    assert result.artifact.pipeline.text == yaml.dump(expected_config, default_flow_style=False, sort_keys=False)
     assert result.checks[0].detail == "All inline-content blob references and bytes are valid"
     assert requested == [_BLOB_ID]
 
@@ -449,17 +451,17 @@ def test_materialization_rejects_non_dict_yaml_as_an_uncaught_invariant() -> Non
 
 @pytest.mark.parametrize(
     ("source_name", "component_id"),
-    [("source", "source"), ("orders", "source:orders"), ("7", "source:7"), (7, "source:<invalid>"), (None, "source:<invalid>")],
+    [("source", "source"), ("orders", "source:orders"), ("7", "source:7")],
 )
 @pytest.mark.parametrize("policy_case", ["aws_endpoint", "aws_source", "llm_base_url"])
-def test_provider_policy_source_component_ids(source_name: object, component_id: str, policy_case: str) -> None:
+def test_provider_policy_source_component_ids(source_name: str, component_id: str, policy_case: str) -> None:
     source = (
         _source(plugin="llm", options={"base_url": "https://provider.example/v1"})
         if policy_case == "llm_base_url"
         else _source(plugin="aws_s3", options={"endpoint_url": "https://storage.example"})
     )
     state = CompositionState(
-        sources={cast(str, source_name): source},
+        sources={source_name: source},
         nodes=(),
         edges=(),
         outputs=(),

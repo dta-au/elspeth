@@ -104,6 +104,10 @@ class _ScopedResolver(ScopedSecretResolver):
             return None
         return ResolvedSecret(name=name, value=self._secrets[name], scope="server", fingerprint="a" * 64)
 
+    def has_ref_scoped(self, user_id: str, name: str, scope: SecretScope) -> bool:
+        del user_id, scope
+        return name in self._secrets
+
     def resolve_scoped(self, user_id: str, name: str, scope: SecretScope) -> ResolvedSecret | None:
         resolved = self.resolve(user_id, name)
         if resolved is None:

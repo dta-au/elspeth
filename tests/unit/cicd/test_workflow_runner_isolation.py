@@ -1,4 +1,4 @@
-"""Repository runner routing, separate from externally enforced runner access."""
+"""Which events may start a workflow, and what the CI jobs need before their first step."""
 
 from __future__ import annotations
 
@@ -16,9 +16,6 @@ import yaml
 from tests.unit.cicd.workflow_sources import WORKFLOW_NAMES, all_workflow_paths
 
 ROOT = Path(__file__).resolve().parents[3]
-LOCAL = ["self-hosted", "Linux", "X64", "nyx-ci", "trusted"]
-LIVE = ["self-hosted", "Linux", "X64", "ephemeral", "aws-ecs", "postgresql-16-rds", "state-engine-live-provider"]
-HOSTED = ["ubuntu-24.04"]
 
 
 def _workflows() -> dict[str, dict[str, Any]]:
@@ -32,14 +29,29 @@ def _events(workflow: dict[str, Any]) -> dict[str, Any]:
     return events
 
 
-def _context(event: str, *, ref: str = "refs/heads/main", protected: bool = True, fork: bool = False) -> dict[str, Any]:
+def _context(
+    event: str,
+    *,
+    ref: str = "refs/heads/main",
+    protected: bool = True,
+    fork: bool = False,
+    head: str = "",
+    base: str = "",
+    action: str = "",
+    label: str = "",
+) -> dict[str, Any]:
     return {
         "github": {
             "event_name": event,
             "repository": "dta-au/elspeth",
+            "workflow": "CI",
             "ref": ref,
             "ref_protected": protected,
+            "head_ref": head,
+            "base_ref": base,
             "event": {
+                "action": action,
+                "label": {"name": label},
                 "repository": {"default_branch": "main"},
                 "pull_request": {"head": {"repo": {"full_name": "fork/elspeth" if fork else "dta-au/elspeth"}}},
                 "workflow_run": {
@@ -60,13 +72,17 @@ def _expression(expression: str, context: dict[str, Any]) -> Any:
     This evaluates actual condition/selector operands rather than searching for
     label strings. It is a test instrument, not a production authorization gate.
     """
-    expression = expression.strip().removeprefix("${{").removesuffix("}}").strip()
+    expression = expression.strip()
+    if expression.startswith("${{"):
+        assert expression.endswith("}}"), f"unresolved workflow expression: {expression!r}"
+        expression = expression[3:-2].strip()
+    assert "${{" not in expression, f"unresolved workflow expression: {expression!r}"
     expression = re.sub(
         r"'[^']*'|&&|\|\||!(?!=)",
         lambda match: {"&&": " and ", "||": " or ", "!": " not "}.get(match.group(), match.group()),
         expression,
     )
-    expression = expression.replace("needs.build-push", "needs['build-push']")
+    expression = re.sub(r"\b(needs|strategy)\.([a-z0-9]+(?:-[a-z0-9]+)+)\b", r"\1['\2']", expression)
 
     def visit(node: ast.AST) -> Any:
         if isinstance(node, ast.Constant):
@@ -95,6 +111,10 @@ def _expression(expression: str, context: dict[str, Any]) -> Any:
         if isinstance(node, ast.Compare):
             assert len(node.ops) == len(node.comparators) == 1
             left, right = visit(node.left), visit(node.comparators[0])
+            if isinstance(left, str) and isinstance(right, str):
+                left, right = left.casefold(), right.casefold()
+            else:
+                assert type(left) is type(right), f"unsupported mixed-type comparison in {expression!r}"
             if isinstance(node.ops[0], ast.Eq):
                 return left == right
             assert isinstance(node.ops[0], ast.NotEq)
@@ -108,22 +128,59 @@ def _expression(expression: str, context: dict[str, Any]) -> Any:
             if node.func.id in {"always", "success"}:
                 assert not arguments
                 return True
+            if node.func.id == "cancelled":
+                assert not arguments
+                return context.get("cancelled", False)
             if node.func.id == "fromJSON":
                 return json.loads(*arguments)
             if node.func.id == "startsWith":
-                return arguments[0].startswith(arguments[1])
+                value, prefix = arguments
+                assert isinstance(value, str) and isinstance(prefix, str), f"unsupported mixed-type comparison in {expression!r}"
+                return value.casefold().startswith(prefix.casefold())
             assert node.func.id == "format", f"unresolved function: {node.func.id}"
             return arguments[0].format(*arguments[1:])
         raise AssertionError(f"unresolved syntax: {ast.dump(node)}")
 
-    return visit(ast.parse(f"({expression})", mode="eval").body)
+    value = visit(ast.parse(f"({expression})", mode="eval").body)
+    assert not isinstance(value, str) or "${{" not in value, f"unresolved workflow expression: {value!r}"
+    return value
 
 
-def _runner(job: dict[str, Any], context: dict[str, Any]) -> list[str]:
-    assert "uses" not in job, "reusable workflow runner policy must be resolved before admission"
-    requested = job["runs-on"]
-    value = _expression(requested, context) if isinstance(requested, str) and requested.startswith("${{") else requested
-    return [value] if isinstance(value, str) else value
+def _interpolate(template: str, context: dict[str, Any]) -> str:
+    rendered = re.sub(r"\$\{\{.*?\}\}", lambda match: str(_expression(match[0], context)), template, flags=re.DOTALL)
+    assert "${{" not in rendered, f"unresolved workflow expression: {rendered!r}"
+    return rendered
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("'MAIN' == 'main'", True),
+        ("'MAIN' != 'main'", False),
+        ("startsWith('Release/x', 'release/')", True),
+        ("startsWith('feature/x', 'release/')", False),
+        ("2 == 2", True),
+        ("2 != 3", True),
+    ],
+)
+def test_workflow_expression_compares_strings_case_insensitively(expression: str, expected: bool) -> None:
+    assert _expression(expression, {}) is expected
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        pytest.param("2 == '2'", id="equality"),
+        pytest.param("2 != '2'", id="inequality"),
+        pytest.param("true == 1", id="boolean-and-integer"),
+        pytest.param("startsWith(2, '2')", id="non-string-value"),
+        pytest.param("startsWith('2', 2)", id="non-string-prefix"),
+        pytest.param("startsWith(2, 2)", id="both-non-string"),
+    ],
+)
+def test_workflow_expression_rejects_unsupported_comparisons(expression: str) -> None:
+    with pytest.raises(AssertionError, match="unsupported mixed-type comparison"):
+        _expression(expression, {})
 
 
 def _admitted(jobs: dict[str, Any], name: str, context: dict[str, Any]) -> bool:
@@ -140,8 +197,7 @@ def _admitted(jobs: dict[str, Any], name: str, context: dict[str, Any]) -> bool:
     return admitted
 
 
-def _assert_routing(workflows: dict[str, dict[str, Any]]) -> None:
-    assert workflows, "runner inventory is empty"
+def _assert_triggers(workflows: dict[str, dict[str, Any]]) -> None:
     for filename, workflow in workflows.items():
         events = _events(workflow)
         assert set(events) <= {"push", "pull_request", "schedule", "workflow_dispatch", "workflow_run", "workflow_call"}, (
@@ -149,19 +205,13 @@ def _assert_routing(workflows: dict[str, dict[str, Any]]) -> None:
         )
         if "workflow_call" in events:
             assert filename == "landscape-long-run.yml" and set(events) == {"workflow_call"}, "unreviewed reusable workflow"
-        for event in events:
-            context = _context(event)
-            for name, job in workflow["jobs"].items():
-                if "uses" in job:
-                    assert filename == "ci.yaml" and name == "landscape-proof", "unreviewed reusable workflow"
-                    assert job["uses"] == "./.github/workflows/landscape-long-run.yml", "unreviewed reusable workflow"
-                    assert set(job) == {"name", "if", "uses"}, "unreviewed reusable workflow overrides"
-                    target = workflows["landscape-long-run.yml"]
-                    assert set(target["jobs"]) == {"proof"} and "uses" not in target["jobs"]["proof"]
-                    assert _runner(target["jobs"]["proof"], context) == LOCAL, "reusable workflow runner isolation failed"
-                    continue
-                expected = LIVE if filename == "state-engine-live-provider.yml" else LOCAL
-                assert _runner(job, context) == expected, f"{filename}:{name}:{event}: runner isolation failed"
+        for name, job in workflow["jobs"].items():
+            if "uses" in job:
+                assert filename == "ci.yaml" and name == "landscape-proof", "unreviewed reusable workflow"
+                assert job["uses"] == "./.github/workflows/landscape-long-run.yml", "unreviewed reusable workflow"
+                assert set(job) == {"name", "if", "needs", "uses"}, "unreviewed reusable workflow overrides"
+                target = workflows["landscape-long-run.yml"]["jobs"]
+                assert set(target) == {"proof"} and "uses" not in target["proof"]
 
 
 def _assert_active_inventory(workflows: dict[str, dict[str, Any]]) -> None:
@@ -170,9 +220,7 @@ def _assert_active_inventory(workflows: dict[str, dict[str, Any]]) -> None:
     expected_pr_sources = {
         "ci.yaml",
         "codeql.yaml",
-        "composer-redaction-gate.yml",
         "enforce-allowlist-judge-gates.yaml",
-        "enforce-telemetry-backfill-trailer.yaml",
     }
     assert {filename for filename, workflow in workflows.items() if "pull_request" in _events(workflow)} == expected_pr_sources, (
         "active PR producer inventory differs from reviewed package"
@@ -180,8 +228,6 @@ def _assert_active_inventory(workflows: dict[str, dict[str, Any]]) -> None:
     required_contexts = {
         "CI Success": [("ci.yaml", "ci-success")],
         "CodeQL": [("codeql.yaml", None)],
-        "Check cohort-attribution trailers on PR commits": [("enforce-telemetry-backfill-trailer.yaml", "check")],
-        "redaction-gate": [("composer-redaction-gate.yml", "redaction-gate")],
     }
     measured: dict[str, list[tuple[str, str | None]]] = {name: [] for name in required_contexts}
     for filename, workflow in workflows.items():
@@ -212,8 +258,46 @@ def _assert_manual_admission(workflows: dict[str, dict[str, Any]]) -> None:
                 assert not _admitted(jobs, name, context), f"{filename}:{name}: untrusted manual ref reached runner"
 
 
-def test_all_declared_event_paths_resolve_to_their_isolated_runner_pool() -> None:
-    _assert_routing(_workflows())
+def test_only_reviewed_events_and_reusable_workflows_start_jobs() -> None:
+    _assert_triggers(_workflows())
+
+
+def test_at_most_twelve_long_jobs_can_overlap_in_ci() -> None:
+    workflows = _workflows()
+    jobs = {**workflows["ci.yaml"]["jobs"], "landscape-proof": workflows["landscape-long-run.yml"]["jobs"]["proof"]}
+    slots = {
+        name: job["strategy"]["max-parallel"] if "strategy" in job else 1 for name, job in jobs.items() if job["timeout-minutes"] >= 60
+    }
+    assert "test" in jobs["integration-shard"]["needs"] and "test" in jobs["timing-sensitive"]["needs"]
+    assert "static-analysis" in jobs["gateway"]["needs"]
+    tests = max(slots.pop("test"), slots.pop("integration-shard") + slots.pop("timing-sensitive"))
+    analysis = max(slots.pop("static-analysis"), slots.pop("gateway"))
+    assert tests + analysis + sum(slots.values()) <= 12
+
+
+def test_ci_job_order_names_and_time_limits() -> None:
+    jobs = _workflows()["ci.yaml"]["jobs"]
+    assert [(key, job["name"], job.get("timeout-minutes")) for key, job in jobs.items()] == [
+        ("release-gate", "Release CI gate", 10),
+        ("static-analysis", "Static analysis", 60),
+        ("supply-chain-audit", "Dependency and License Audit", 40),
+        ("test", "Test (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})", 350),
+        ("timing-sensitive", "Timing-sensitive tests (Python ${{ matrix.python-version }})", 350),
+        ("landscape-proof", "Landscape long-run proofs", None),
+        ("coverage", "Combined coverage", 40),
+        ("integration-shard", "Integration (shard ${{ matrix.part }})", 350),
+        ("integration", "Integration Tests", 10),
+        ("testcontainer-shard", "PostgreSQL (shard ${{ matrix.shard }})", 350),
+        ("testcontainer", "Testcontainer (PostgreSQL contention proofs)", 40),
+        ("host-runner-unit", "Host-runner unit (docker CLI, non-root filesystem)", 30),
+        ("state-engine-validation", "State-engine catalog and selector validation", 30),
+        ("azure-container-apps-bicep", "Azure Container Apps Bicep bundle", 30),
+        ("gateway", "Gateway (locked tests and image)", 60),
+        ("e2e-frontend", "Frontend E2E (Playwright)", 90),
+        ("frontend-unit", "Frontend unit (vitest + typecheck)", 40),
+        ("lean-install", "Isolated lean profile install", 40),
+        ("ci-success", "CI Success", 10),
+    ]
 
 
 def test_all_manual_paths_reject_nondefault_or_unprotected_refs_before_runner_allocation() -> None:
@@ -308,25 +392,16 @@ def test_active_source_paths_refuse_duplicates_or_incomplete_inventories(tmp_pat
         all_workflow_paths(active)
 
 
-@pytest.mark.parametrize("mutation", ["checkout", "aggregate", "reversed", "new-trigger", "reusable"])
-def test_runner_policy_detects_privileged_pr_routes_and_unresolved_reusable_paths(mutation: str) -> None:
-    workflows = copy.deepcopy(_workflows())
-    _assert_routing(workflows)
+@pytest.mark.parametrize("mutation", ["new-trigger", "reusable"])
+def test_unreviewed_events_and_reusable_workflows_are_refused(mutation: str) -> None:
+    workflows = _workflows()
+    _assert_triggers(workflows)
     if mutation == "new-trigger":
         workflows["pages.yaml"][True]["pull_request_target"] = {}
-    elif mutation == "reusable":
-        workflows["ci.yaml"]["jobs"]["delegated"] = {"uses": "./.github/workflows/pages.yaml"}
     else:
-        name = "ci-success" if mutation == "aggregate" else "test"
-        job = workflows["ci.yaml"]["jobs"][name]
-        if mutation == "reversed":
-            job["runs-on"] = (
-                '${{ fromJSON(github.event_name != \'pull_request\' && \'["self-hosted","Linux","X64","nyx-ci","trusted"]\' || \'["ubuntu-24.04"]\') }}'
-            )
-        else:
-            job["runs-on"] = HOSTED
-    with pytest.raises(AssertionError, match=r"runner isolation|reusable workflow|unresolved trigger"):
-        _assert_routing(workflows)
+        workflows["ci.yaml"]["jobs"]["delegated"] = {"uses": "./.github/workflows/pages.yaml"}
+    with pytest.raises(AssertionError, match=r"reusable workflow|unresolved trigger"):
+        _assert_triggers(workflows)
 
 
 @pytest.mark.parametrize("filename", ["build-push.yaml", "pages.yaml", "mutation-testing.yaml", "state-engine-live-provider.yml"])
@@ -367,7 +442,7 @@ def test_ci_uv_interpreter_matches_the_job_lane() -> None:
 
 
 def test_ci_uv_jobs_use_their_own_interpreter_never_a_managed_download() -> None:
-    # uv 0.10.2's managed CPython 3.13.12 and 3.14.3 builds lack os.pidfd_open,
+    # Some uv-managed CPython builds (3.13.12 and 3.14.3 among them) lack os.pidfd_open,
     # which the web process watchdog calls at startup, and uv prefers a cached
     # managed build over the job's own interpreter unless told otherwise.
     workflow = _workflows()["ci.yaml"]
@@ -384,37 +459,37 @@ def test_ci_uv_jobs_use_their_own_interpreter_never_a_managed_download() -> None
             assert setup and setup[0] < first_uv, f"{name} runs uv on the host without setting up Python first"
             assert steps[setup[0]]["with"]["python-version"] == "${{ env.PYTHON_VERSION }}", name
         checked.append(name)
-    assert {"testcontainer", "host-runner-unit", "state-engine-validation", "azure-container-apps-bicep", "e2e-frontend"} <= set(checked)
+    assert {"testcontainer-shard", "testcontainer"} <= set(checked)
+    assert {"host-runner-unit", "state-engine-validation", "azure-container-apps-bicep", "e2e-frontend"} <= set(checked)
 
 
-def test_nyx_prerequisites_are_explicit_without_a_hosted_fallback() -> None:
+def test_host_jobs_install_prerequisites() -> None:
     jobs = _workflows()["ci.yaml"]["jobs"]
-    for name in ("testcontainer", "host-runner-unit", "state-engine-validation", "azure-container-apps-bicep", "e2e-frontend"):
-        step = next(step for step in jobs[name]["steps"] if step.get("name") == "Install system dependencies")
-        assert "github-hosted" not in step["run"]
-        assert "dpkg-query -W libsqlcipher-dev" in step["run"]
+    hosts = ("host-runner-unit", "state-engine-validation", "azure-container-apps-bicep", "e2e-frontend")
+    for name in ("testcontainer-shard", "testcontainer", *hosts):
+        steps = jobs[name]["steps"]
+        installs = [step for step in steps if "apt-get" in step.get("run", "")]
+        assert len(installs) == 1
+        install = installs[0]
+        assert "if" not in install
+        assert install["run"].splitlines() == ["sudo apt-get update -q", "sudo apt-get install -y -q libsqlcipher-dev ripgrep sqlite3"]
+        assert steps.index(install) < next(i for i, step in enumerate(steps) if "uv sync" in step.get("run", ""))
+    deps = next(step for step in jobs["e2e-frontend"]["steps"] if step.get("name") == "Install GitHub runner browser dependencies")
+    assert "if" not in deps
+    assert deps["run"] == "npx playwright install-deps chromium"
     browser = next(step for step in jobs["e2e-frontend"]["steps"] if step.get("name") == "Install Playwright browser")
     assert browser["run"] == "npx playwright install chromium"
     package = json.loads((ROOT / "src/elspeth/web/frontend/package.json").read_text())
     assert package["scripts"]["test:e2e:install"] == "playwright install --with-deps chromium"
 
 
-@pytest.mark.parametrize(
-    "environment,name,probe_status,expected_status,port",
-    [
-        ("github-hosted", "Hosted Agent", 0, 1, None),
-        ("self-hosted", "nyx-elspeth-1", 0, 0, 20002),
-        ("self-hosted", "nyx-elspeth-4", 0, 0, 20008),
-        ("self-hosted", "unexpected", 0, 1, None),
-        ("self-hosted", "nyx-elspeth-22768", 0, 1, None),
-        ("github-hosted", "Hosted Agent", 1, 1, None),
-    ],
-)
-def test_playwright_port_allocation_uses_nyx_service_identity_and_refuses_probe_failure(
-    tmp_path: Path, environment: str, name: str, probe_status: int, expected_status: int, port: int | None
+@pytest.mark.parametrize("probe_status,expected_status,port", [(0, 0, 20002), (1, 1, None)])
+def test_playwright_port_allocation_refuses_probe_failure(
+    tmp_path: Path, probe_status: int, expected_status: int, port: int | None
 ) -> None:
     job = _workflows()["ci.yaml"]["jobs"]["e2e-frontend"]
-    run = next(step for step in job["steps"] if step.get("name") == "Assign isolated Playwright ports")["run"]
+    step = next(step for step in job["steps"] if step.get("name") == "Assign isolated Playwright ports")
+    run = step["run"]
     # Execute the actual shell branch, substituting only the socket-probe
     # subprocess so the test never reserves a shared host's fixed CI ports.
     probe = tmp_path / "python"
@@ -425,13 +500,11 @@ def test_playwright_port_allocation_uses_nyx_service_identity_and_refuses_probe_
     env = {
         **os.environ,
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
-        "RUNNER_ENVIRONMENT": environment,
-        "RUNNER_NAME": name,
         "GITHUB_ENV": str(output),
         "PROBE_STATUS": str(probe_status),
         "PROBE_PORT": str(probe_port),
     }
-    completed = subprocess.run(["bash", "-euo", "pipefail", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=5)
+    completed = subprocess.run(["bash", "-euo", "pipefail", "-c", run], env=env, capture_output=True, text=True, check=False, timeout=60)
     assert completed.returncode == expected_status, completed.stdout + completed.stderr
     if port is None:
         assert not output.exists(), "failed allocation must not publish ports"

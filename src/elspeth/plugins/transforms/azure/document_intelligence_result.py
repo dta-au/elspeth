@@ -12,6 +12,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from typing import Any
 
+from elspeth.contracts.malformed_response import MalformedResponseReason
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.plugins.transforms.azure.analyze_result import facet_list, flatten_fields
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
@@ -32,7 +33,9 @@ def extract_content(analyze_result: Mapping[str, Any]) -> str:
     if content is None:
         return ""
     if not isinstance(content, str):
-        raise MalformedResponseError(f"analyzeResult.content must be str, got {type(content).__name__}")
+        raise MalformedResponseError(
+            f"analyzeResult.content must be str, got {type(content).__name__}", reason=MalformedResponseReason.ANALYZE_RESULT
+        )
     return content
 
 
@@ -67,5 +70,7 @@ def first_document_fields(analyze_result: Mapping[str, Any]) -> dict[str, Any]:
         return {}
     first = documents[0]
     if not isinstance(first, Mapping):
-        raise MalformedResponseError(f"analyzeResult.documents entries must be objects, got {type(first).__name__}")
+        raise MalformedResponseError(
+            f"analyzeResult.documents entries must be objects, got {type(first).__name__}", reason=MalformedResponseReason.ANALYZE_RESULT
+        )
     return flatten_fields(first.get("fields"))

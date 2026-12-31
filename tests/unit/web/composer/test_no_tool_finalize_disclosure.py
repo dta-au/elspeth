@@ -91,13 +91,13 @@ async def _finalize(user_message: str) -> str:
     return result.message
 
 
-def _successful_receipt(tool_name: str, result: dict[str, object]) -> ComposerToolInvocation:
+def _completed_receipt(tool_name: str, result: dict[str, object]) -> ComposerToolInvocation:
     canonical = json.dumps(result, sort_keys=True, separators=(",", ":"))
     return replace(
         _failed_set_pipeline_invocation(),
         tool_call_id=f"call_{tool_name}",
         tool_name=tool_name,
-        status=ComposerToolStatus.SUCCESS,
+        status=ComposerToolStatus.SUCCESS if result["success"] is True else ComposerToolStatus.FAILED,
         result_canonical=canonical,
         result_hash=hashlib.sha256(canonical.encode()).hexdigest(),
         error_class=None,
@@ -269,7 +269,7 @@ async def test_non_mutation_receipt_does_not_become_a_graph_failure(tool_name: s
 @pytest.mark.asyncio
 async def test_successful_blob_only_work_does_not_become_a_failed_graph_mutation() -> None:
     assert is_mutation_tool("create_blob") and is_blob_store_only_mutation_tool("create_blob")
-    receipt = _successful_receipt("create_blob", {"success": True, "data": {"blob_id": "example-blob"}})
+    receipt = _completed_receipt("create_blob", {"success": True, "data": {"blob_id": "example-blob"}})
     result = await _finalize_result("Make example CSV data.", tool_invocations=(receipt,))
 
     assert result.message == _MODEL_PROSE
@@ -294,10 +294,10 @@ async def test_cancellation_receipt_is_not_relabelled_as_a_recoverable_build_fai
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trailing_tool", [None, "get_pipeline_state", "request_advisor_hint", "create_blob"])
 async def test_pending_proposal_is_not_a_failed_build_even_with_non_composition_receipts(trailing_tool: str | None) -> None:
-    proposal = _successful_receipt("set_pipeline", {"success": True, "data": {"status": "APPROVAL_REQUIRED"}})
+    proposal = _completed_receipt("set_pipeline", {"success": True, "data": {"status": "APPROVAL_REQUIRED"}})
     receipts = (proposal,)
     if trailing_tool is not None:
-        receipts += (_successful_receipt(trailing_tool, {"success": True, "data": {}}),)
+        receipts += (_completed_receipt(trailing_tool, {"success": True, "data": {}}),)
     result = await _finalize_result("Build me a pipeline.", tool_invocations=receipts)
 
     assert result.message == _MODEL_PROSE
@@ -306,7 +306,7 @@ async def test_pending_proposal_is_not_a_failed_build_even_with_non_composition_
 
 @pytest.mark.asyncio
 async def test_later_actual_composition_failure_supersedes_a_pending_proposal() -> None:
-    proposal = _successful_receipt("set_pipeline", {"success": True, "data": {"status": "APPROVAL_REQUIRED"}})
+    proposal = _completed_receipt("set_pipeline", {"success": True, "data": {"status": "APPROVAL_REQUIRED"}})
     failed = _failed_set_pipeline_invocation()
     result = await _finalize_result("Build me a pipeline.", tool_invocations=(proposal, failed))
 
@@ -320,16 +320,20 @@ async def test_later_actual_composition_failure_supersedes_a_pending_proposal() 
     [
         (ComposerToolStatus.ARG_ERROR, None, "set_pipeline failed before mutation"),
         (ComposerToolStatus.PLUGIN_CRASH, None, "set_pipeline crashed before a safe mutation completed"),
-        (ComposerToolStatus.SUCCESS, {"success": False, "error": "source is missing"}, "set_pipeline returned success=false"),
+        (
+            ComposerToolStatus.FAILED,
+            {"success": False, "validation": {"errors": [{"message": "source is missing"}]}},
+            "set_pipeline returned success=false",
+        ),
         (ComposerToolStatus.SUCCESS, {"success": True, "data": {}}, "set_pipeline succeeded without mutating CompositionState"),
     ],
 )
 async def test_actual_failure_or_noop_survives_later_non_composition_receipts(
     status: ComposerToolStatus, payload: dict[str, object] | None, detail: str
 ) -> None:
-    if status is ComposerToolStatus.SUCCESS:
+    if status in (ComposerToolStatus.SUCCESS, ComposerToolStatus.FAILED):
         assert payload is not None
-        attempt = _successful_receipt("set_pipeline", payload)
+        attempt = _completed_receipt("set_pipeline", payload)
     else:
         attempt = replace(
             _failed_set_pipeline_invocation(),
@@ -340,7 +344,7 @@ async def test_actual_failure_or_noop_survives_later_non_composition_receipts(
     trailing = (
         replace(_failed_set_pipeline_invocation(), tool_call_id="discovery", tool_name="get_pipeline_state"),
         replace(_failed_set_pipeline_invocation(), tool_call_id="advisor", tool_name="request_advisor_hint"),
-        _successful_receipt("create_blob", {"success": True, "data": {}}),
+        _completed_receipt("create_blob", {"success": True, "data": {}}),
     )
     result = await _finalize_result("Explain CSV parsing without building.", tool_invocations=(attempt, *trailing))
 

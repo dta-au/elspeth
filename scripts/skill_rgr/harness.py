@@ -36,7 +36,6 @@ verification before any skill edit lands.
 from __future__ import annotations
 
 import json
-import os
 import sys
 import time
 from collections.abc import Callable
@@ -48,39 +47,14 @@ from typing import Any
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path.insert(0, str(_REPO_ROOT / "src"))
 
-
-def _load_dotenv() -> None:
-    """Load OPENROUTER_API_KEY (and friends) from the project .env.
-
-    The composer service uses the same key; loading it here means the
-    harness routes through OpenRouter exactly as production does.  We
-    avoid a hard dep on python-dotenv — a 20-line parser is enough for
-    KEY=value lines and matches what scripts/deploy-vm.sh expects.
-    """
-
-    env_path = _REPO_ROOT / ".env"
-    if not env_path.exists():
-        return
-    for raw in env_path.read_text(encoding="utf-8").splitlines():
-        line = raw.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        key = key.strip()
-        value = value.strip().strip('"').strip("'")
-        if key and key not in os.environ:
-            os.environ[key] = value
-
-
-_load_dotenv()
-
-import litellm  # noqa: E402
-
+from elspeth.contracts.composer_state import CompositionMetadataPayload  # noqa: E402
 from elspeth.web.composer import skills as composer_skills  # noqa: E402
+from elspeth.web.composer.state import PipelineMetadata  # noqa: E402
 from elspeth.web.composer.tools import get_tool_definitions  # noqa: E402
 
 TRANSCRIPTS_DIR = Path(__file__).resolve().parent / "transcripts"
 SCENARIOS_DIR = Path(__file__).resolve().parent / "scenarios"
+_DEFAULT_STATE_METADATA = PipelineMetadata()
 _SAMPLING_TEMPERATURE = 0
 _SAMPLING_SEED = 0
 
@@ -210,8 +184,8 @@ def get_pipeline_state_result(
     nodes: list[dict[str, Any]] | None = None,
     outputs: list[dict[str, Any]] | None = None,
     edges: list[dict[str, Any]] | None = None,
-    name: str | None = None,
-    description: str | None = None,
+    name: str = _DEFAULT_STATE_METADATA.name,
+    description: str = _DEFAULT_STATE_METADATA.description,
     requested_component: Any = None,
     version: int = 1,
 ) -> dict[str, Any]:
@@ -237,8 +211,12 @@ def get_pipeline_state_result(
     with ``{"node": ...}`` / ``{"output": ...}`` or, when nothing matches, a
     not-found failure result.  A stub pipeline holds no components, so the
     default stub does not model that last request; a scenario that needs it
-    supplies its own stub.
+    supplies its own stub. The metadata defaults to the domain's empty
+    pipeline text, not nulls.
     """
+
+    metadata = PipelineMetadata(name=name, description=description)
+    metadata_payload: CompositionMetadataPayload = {"name": metadata.name, "description": metadata.description}
 
     return {
         "success": True,
@@ -257,7 +235,7 @@ def get_pipeline_state_result(
             "nodes": list(nodes or []),
             "outputs": list(outputs or []),
             "edges": list(edges or []),
-            "metadata": {"name": name, "description": description},
+            "metadata": metadata_payload,
             "inspection": {
                 "requested_component": requested_component,
                 "resolved_component": "full",
@@ -333,6 +311,8 @@ def run_scenario(
         The transcript as an ordered list of message + tool-result
         dicts.  Persisted to disk under ``transcripts/<scenario>/``.
     """
+
+    import litellm
 
     tools = _tools_for_litellm(get_tool_definitions())
     messages: list[dict[str, Any]] = [

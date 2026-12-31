@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
+from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
@@ -15,10 +15,13 @@ from sqlalchemy import Engine
 
 from elspeth.contracts.blobs import InlineCustodyRequest
 from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
-from elspeth.core.canonical import stable_hash
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer import pipeline_commit
@@ -31,7 +34,7 @@ from elspeth.web.composer.pipeline_commit import (
     prepare_pipeline_proposal_commit,
 )
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
-from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal
+from elspeth.web.composer.pipeline_proposal import AbsentBase, PipelineProposal, PresentBase, composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
@@ -41,10 +44,13 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.plugin_policy.validation import ProfileAwareValidationResult
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.protocol import AuthoritativePipelineProposal
+from elspeth.web.sessions.protocol import AuthoritativePipelineProposal, PipelineDispatchRecovery
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
+from tests.helpers.composer_effect_origins import composer_origin
+from tests.helpers.proposal_admission import staged_admission
+from tests.helpers.stage_entry import require_stage_entry
 
 
 @dataclass(frozen=True)
@@ -100,6 +106,8 @@ async def proposal(tmp_path: Path) -> AsyncIterator[_Proposal]:
                     creating_composer_skill_hash=stable_hash("test-skill"),
                     creating_arguments_hash=stable_hash("example-arguments"),
                 ),
+                origin=composer_origin(engine, create_context, "set_pipeline", str(message.id)),
+                effect_arguments=EffectArgumentsDigest(stable_hash({"source": {"filename": "input.csv"}})),
                 session_operation_context=create_context,
             )
         finally:
@@ -141,6 +149,7 @@ async def proposal(tmp_path: Path) -> AsyncIterator[_Proposal]:
             model_identifier="test-model",
             model_version="v1",
             provider="test",
+            admission=staged_admission("set_pipeline", arguments, session_id=session.id),
         )
         compose_context = operations.acquire(
             session_id=session.id,
@@ -178,15 +187,15 @@ async def _prepare(
     *,
     recorder: BufferingRecorder | None = None,
     current_state: CompositionState | None = None,
-    recovery_dispatch: pipeline_commit.PipelineDispatchAuditBinding | None = None,
-    recovery_executor_content_hash: str | None = None,
+    current_state_id: UUID | None = None,
+    recovery: PipelineDispatchRecovery | None = None,
 ) -> PreparedPipelineCommit:
     result = await prepare_pipeline_proposal_commit(
         authority=proposal.authority,
         current_state=current_state
         if current_state is not None
         else CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1),
-        current_state_id=None,
+        current_state_id=current_state_id,
         policy_catalog=proposal.policy,
         plugin_snapshot=proposal.snapshot,
         config=PipelineCommitConfig(
@@ -203,8 +212,7 @@ async def _prepare(
         ),
         recorder=recorder if recorder is not None else BufferingRecorder(),
         actor="user:alice",
-        recovery_dispatch=recovery_dispatch,
-        recovery_executor_content_hash=recovery_executor_content_hash,
+        recovery=recovery,
     )
     assert isinstance(result, PreparedPipelineCommit)
     return result
@@ -213,19 +221,19 @@ async def _prepare(
 @pytest.mark.asyncio
 async def test_commit_contexts_report_request_start_diff(proposal: _Proposal, monkeypatch: pytest.MonkeyPatch) -> None:
     from elspeth.web.composer.tools._common import ToolContext
-    from elspeth.web.composer.tools._dispatch import execute_discovery_tool_with_context
+    from tests.helpers.tool_calls import execute_discovery_tool_with_context, execute_tool
 
     build_candidate = pipeline_commit.build_set_pipeline_candidate
     dispatch = pipeline_commit.execute_tool
     labels: list[str] = []
 
-    def inspect_candidate(arguments: Any, state: CompositionState, context: ToolContext) -> Any:
+    def inspect_candidate(arguments: Any, state: CompositionState, context: ToolContext, *, admission: Any) -> Any:
         diff = execute_discovery_tool_with_context("diff_pipeline", {}, state, context)
         labels.append(diff.data["baseline_kind"])
-        return build_candidate(arguments, state, context)
+        return build_candidate(arguments, state, context, admission=admission)
 
     def inspect_dispatch(name: str, arguments: Any, state: CompositionState, catalog: Any, **kwargs: Any) -> Any:
-        diff = dispatch("diff_pipeline", {}, state, catalog, **kwargs)
+        diff = execute_tool("diff_pipeline", {}, state, catalog, **{key: value for key, value in kwargs.items() if key != "admission"})
         labels.append(diff.data["baseline_kind"])
         return dispatch(name, arguments, state, catalog, **kwargs)
 
@@ -246,7 +254,7 @@ async def test_commit_contexts_report_request_start_diff(proposal: _Proposal, mo
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery", ["fresh", "matching", "mismatch", "missing_pair"])
+@pytest.mark.parametrize("recovery", ["fresh", "matching", "mismatch"])
 async def test_equal_candidate_only_rejects_after_recovery_integrity(proposal: _Proposal, recovery: str) -> None:
     operations = proposal.service.session_operation_authority
     context = operations.acquire(
@@ -259,24 +267,102 @@ async def test_equal_candidate_only_rejects_after_recovery_integrity(proposal: _
         prepared = await _prepare(proposal, context)
         current = replace(prepared.result.updated_state, version=19)
         recorder = BufferingRecorder()
-        binding = prepared.dispatch if recovery != "fresh" else None
-        executor_hash = prepared.executor_content_hash if recovery == "matching" else "0" * 64 if recovery == "mismatch" else None
-        expected_error = AuditIntegrityError if recovery == "missing_pair" else PipelineCommitError
-        with pytest.raises(expected_error) as caught:
+        recorded = None
+        if recovery != "fresh":
+            assert prepared.dispatch is not None
+            executor_hash = prepared.executor_content_hash if recovery == "matching" else "0" * 64
+            recorded = PipelineDispatchRecovery(prepared.dispatch, executor_hash, current.version)
+        with pytest.raises(PipelineCommitError) as caught:
             await _prepare(
                 proposal,
                 context,
                 recorder=recorder,
                 current_state=current,
-                recovery_dispatch=binding,
-                recovery_executor_content_hash=executor_hash,
+                recovery=recorded,
             )
-        if isinstance(caught.value, PipelineCommitError):
-            assert caught.value.code == ("CANDIDATE_EXECUTOR_MISMATCH" if recovery == "mismatch" else "NO_CHANGE")
-            assert caught.value.dispatch is binding
-            assert caught.value.invocation is None
+        assert caught.value.code == ("CANDIDATE_EXECUTOR_MISMATCH" if recovery == "mismatch" else "NO_CHANGE")
+        assert caught.value.dispatch is (prepared.dispatch if recorded is not None else None)
+        assert caught.value.invocation is None
         assert recorder.invocations == ()
         assert current.version == 19
+    finally:
+        operations.release(context)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["same", "different"])
+async def test_a_present_base_must_keep_its_content(proposal: _Proposal, content: str) -> None:
+    base = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(name="Reviewed"), version=1)
+    current = base if content == "same" else replace(base, metadata=PipelineMetadata(name="Changed"))
+    state_id = uuid4()
+    reviewed = PipelineProposal.create(
+        pipeline=deep_thaw(proposal.authority.proposal.pipeline),
+        base=PresentBase(state_id=state_id, composition_content_hash=composition_content_hash(base)),
+        repair_count=0,
+        skill_hash=proposal.authority.proposal.skill_hash,
+    )
+    staged = replace(proposal, authority=replace(proposal.authority, proposal=reviewed))
+    operations = proposal.service.session_operation_authority
+    context = operations.acquire(
+        session_id=proposal.authority.row.session_id,
+        operation_kind=SessionOperationKind.PROPOSAL,
+        owner_instance_id=proposal.service.session_operation_owner_instance_id,
+        lease_seconds=300,
+    )
+    recorder = BufferingRecorder()
+    try:
+        if content == "same":
+            await _prepare(staged, context, recorder=recorder, current_state=current, current_state_id=state_id)
+            assert len(recorder.invocations) == 1
+        else:
+            with pytest.raises(PipelineCommitError) as caught:
+                await _prepare(staged, context, recorder=recorder, current_state=current, current_state_id=state_id)
+            assert caught.value.code == "BASE_CONFLICT"
+            assert recorder.invocations == ()
+    finally:
+        operations.release(context)
+
+
+@pytest.mark.asyncio
+async def test_required_control_gap_is_refused_before_dispatch(proposal: _Proposal, monkeypatch: pytest.MonkeyPatch) -> None:
+    # The candidate is checked against the current composition for an LLM step
+    # it would leave without a required control, and that refusal is decided
+    # before any dispatch, carrying the bounded message that names the
+    # controls. The check is replaced only to say "this edit opens a gap"; the
+    # whole-graph accept test drives the same arm with a real required-control
+    # policy. Imported here so the module still collects on a release without the typed refusal.
+    from elspeth.web.composer.required_controls import RequiredControlRefusal
+    from elspeth.web.composer.state import MissingRequiredControl
+
+    operations = proposal.service.session_operation_authority
+    context = operations.acquire(
+        session_id=proposal.authority.row.session_id,
+        operation_kind=SessionOperationKind.PROPOSAL,
+        owner_instance_id=proposal.service.session_operation_owner_instance_id,
+        lease_seconds=300,
+    )
+    try:
+        checked: list[tuple[CompositionState | None, CompositionState]] = []
+        missing = (MissingRequiredControl(PluginCapability.CONTENT_SAFETY, ControlRole.OUTPUT, "aws_bedrock_content_safety", 1),)
+
+        def candidate_opens_a_gap(before: CompositionState | None, after: CompositionState, snapshot: Any, catalog: Any) -> Any:
+            checked.append((before, after))
+            return RequiredControlRefusal("Nothing was changed. Named control gap.", missing)
+
+        monkeypatch.setattr(pipeline_commit, "required_control_refusal", candidate_opens_a_gap)
+        recorder = BufferingRecorder()
+        with pytest.raises(PipelineCommitError) as caught:
+            await _prepare(proposal, context, recorder=recorder)
+        assert caught.value.code == "REQUIRED_CONTROLS_CHANGED"
+        assert str(caught.value) == "Nothing was changed. Named control gap."
+        # The typed entries travel to the route's 422 unchanged.
+        assert caught.value.missing_controls is missing
+        assert caught.value.invocation is None
+        ((before, after),) = checked
+        # Before is the empty current composition; after is the proposal's candidate (source to sink "rows").
+        assert before is not None and (dict(before.sources), before.outputs) == ({}, ())
+        assert len(after.sources) == 1 and [output.name for output in after.outputs] == ["rows"]
+        assert recorder.invocations == ()
     finally:
         operations.release(context)
 
@@ -408,23 +494,19 @@ async def test_preparation_rejects_proposal_whose_coalesce_order_differs_from_th
 
 
 @pytest.mark.asyncio
-async def test_executor_argument_error_persists_its_category_as_the_error_code(
+async def test_executor_argument_error_records_public_code_and_private_category(
     proposal: _Proposal,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The commit dispatch's ARG_ERROR payload carries the closed category.
-
-    ``error_code`` is the ``ToolArgumentErrorCategory`` value (a registered
-    code), not the exception's own ``code`` (``SCHEMA_VALIDATION``) or a
-    generic ``argument_error``; ``error_class`` is the class raised.
-    """
+    """The invocation retains the private category alongside the public refusal."""
 
     def reject_schema(*_args: Any, **_kwargs: Any) -> Any:
+        entered()
         raise ToolArgumentError(
             argument="set_pipeline arguments",
             expected="object conforming to SetPipelineArgumentsModel (arguments contains unsupported properties)",
             actual_type="invalid_schema",
-            code="SCHEMA_VALIDATION",
+            code="schema_validation",
             category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
         )
 
@@ -438,7 +520,7 @@ async def test_executor_argument_error_persists_its_category_as_the_error_code(
     )
     recorder = BufferingRecorder()
     try:
-        with pytest.raises(PipelineCommitError) as caught:
+        with require_stage_entry() as entered, pytest.raises(PipelineCommitError) as caught:
             await _prepare(proposal, context, recorder=recorder)
         assert caught.value.code == "ARGUMENT_ERROR"
         assert caught.value.invocation is None
@@ -451,8 +533,14 @@ async def test_executor_argument_error_persists_its_category_as_the_error_code(
     invocation = recorder.invocations[0]
     assert invocation.status is ComposerToolStatus.ARG_ERROR
     assert (invocation.error_class, invocation.error_category) == ("ToolArgumentError", ToolArgumentErrorCategory.SCHEMA_SHAPE)
-    assert invocation.result_canonical is not None
-    assert json.loads(invocation.result_canonical) == {"error_class": "ToolArgumentError", "error_code": "schema_shape"}
+    assert invocation.version_after is None
+    expected = {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": "Tool 'set_pipeline' arguments do not match the declared schema.",
+    }
+    assert invocation.result_canonical == canonical_json(expected)
+    assert invocation.result_hash == stable_hash(expected)
 
 
 def reject_schema_error_message() -> str:
@@ -460,16 +548,17 @@ def reject_schema_error_message() -> str:
         argument="set_pipeline arguments",
         expected="object conforming to SetPipelineArgumentsModel (arguments contains unsupported properties)",
         actual_type="invalid_schema",
-        code="SCHEMA_VALIDATION",
+        code="schema_validation",
         category=ToolArgumentErrorCategory.SCHEMA_SHAPE,
     ).safe_message
 
 
 @pytest.mark.asyncio
 async def test_candidate_argument_error_has_no_executor_or_success_binding(proposal: _Proposal, monkeypatch: pytest.MonkeyPatch) -> None:
-    original = ToolArgumentError(argument="source", expected="an object", actual_type="str")
+    original = ToolArgumentError(argument="source", expected="an object", actual_type="str", code="semantic_rule")
 
     def invalid_candidate(*_args: Any, **_kwargs: Any) -> Any:
+        entered()
         raise original
 
     monkeypatch.setattr(pipeline_commit, "build_set_pipeline_candidate", invalid_candidate)
@@ -482,7 +571,7 @@ async def test_candidate_argument_error_has_no_executor_or_success_binding(propo
     )
     recorder = BufferingRecorder()
     try:
-        with pytest.raises(PipelineCommitError) as caught:
+        with require_stage_entry() as entered, pytest.raises(PipelineCommitError) as caught:
             await _prepare(proposal, context, recorder=recorder)
         assert caught.value.code == "ARGUMENT_ERROR"
         assert str(caught.value) == original.safe_message
@@ -541,6 +630,7 @@ async def test_commit_refuses_candidate_with_unsettled_prompt_file(proposal: _Pr
     original = pipeline_commit.build_set_pipeline_candidate
 
     def unsettled(*args: Any, **kwargs: Any) -> Any:
+        entered()
         candidate = original(*args, **kwargs)
         return replace(candidate, prepared_prompt_blobs=(("node:classify.options.prompt_template", object()),))
 
@@ -553,7 +643,7 @@ async def test_commit_refuses_candidate_with_unsettled_prompt_file(proposal: _Pr
         lease_seconds=300,
     )
     try:
-        with pytest.raises(PipelineCommitError) as caught:
+        with require_stage_entry() as entered, pytest.raises(PipelineCommitError) as caught:
             await _prepare(proposal, context)
         assert caught.value.code == "VALIDATION_FAILED"
     finally:
@@ -562,8 +652,6 @@ async def test_commit_refuses_candidate_with_unsettled_prompt_file(proposal: _Pr
 
 @pytest.mark.asyncio
 async def test_real_candidate_malformed_arguments_are_safe_argument_failure(proposal: _Proposal) -> None:
-    from elspeth.contracts.freeze import deep_thaw
-
     arguments = deep_thaw(proposal.authority.proposal.pipeline)
     arguments["source"] = "PRIVATE-INVALID-SOURCE"
     authority = replace(

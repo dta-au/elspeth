@@ -7,6 +7,21 @@ import inspect
 
 from elspeth.web.sessions.routes.composer import state as state_routes
 
+_CANONICAL_LEASE_FINALLIES = {
+    ast.dump(ast.parse(source))
+    for source in (
+        "await lease.close()\n",
+        "close_error: BaseExceptionGroup[BaseException] | None = None\n"
+        "try:\n"
+        "    await lease.close()\n"
+        "except BaseExceptionGroup as error:\n"
+        "    close_error = error\n"
+        "if close_error is not None:\n"
+        "    with preserve_http_exception_context(close_error):\n"
+        "        raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))\n",
+    )
+}
+
 
 def _function(tree: ast.Module, name: str) -> ast.AsyncFunctionDef:
     matches = [node for node in tree.body if isinstance(node, ast.AsyncFunctionDef) and node.name == name]
@@ -52,19 +67,15 @@ def _assert_exact_route_lease(
     assert len(helper_calls) == 1
     assert ast.unparse(_keyword(helper_calls[0], "session_operation_context")) == "lease.context"
 
-    finally_closes = [
-        statement
+    lease_finallies = [
+        try_node.finalbody
         for try_node in ast.walk(function)
         if isinstance(try_node, ast.Try)
-        for statement in try_node.finalbody
-        if isinstance(statement, ast.Expr)
-        and isinstance(statement.value, ast.Await)
-        and isinstance(statement.value.value, ast.Call)
-        and ast.unparse(statement.value.value.func) == "lease.close"
-        and not statement.value.value.args
-        and not statement.value.value.keywords
+        and any(ast.unparse(node) == "await lease.close()" for statement in try_node.finalbody for node in ast.walk(statement))
     ]
-    assert len(finally_closes) == 1
+    assert len(lease_finallies) == 1
+    # The finally is either the bare close or the canonical close that reduces any group it raises.
+    assert ast.dump(ast.Module(body=lease_finallies[0], type_ignores=[])) in _CANONICAL_LEASE_FINALLIES
 
 
 def test_state_import_owns_one_compose_lease_and_threads_its_context() -> None:

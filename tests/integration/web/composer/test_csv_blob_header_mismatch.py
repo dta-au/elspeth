@@ -18,7 +18,6 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.service import CatalogServiceImpl
 from elspeth.web.composer.source_inspection import SourceInspectionFacts, inspect_csv_source_content
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.schemas import ValidationCheck, ValidationReadiness, ValidationResult
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -27,6 +26,7 @@ from elspeth.web.sessions.models import blobs_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool
 
 _HEADER_MISMATCH_CODE = "csv_source_blob_header_mismatch"
 _HEADER_RESOLUTION_ERROR_CODE = "csv_source_field_resolution_error"
@@ -469,13 +469,7 @@ def test_text_source_with_csv_named_blob_does_not_require_csv_header_normalizati
 
         diagnostics = data["proof_diagnostics"]
         assert _HEADER_RESOLUTION_ERROR_CODE not in [item["code"] for item in diagnostics]
-        advisory = [
-            item
-            for item in diagnostics
-            if item["code"] == "source_inspection_warning" and item["message"].startswith("csv_field_normalization_failed:")
-        ]
-        assert len(advisory) == 1
-        assert advisory[0]["severity"] == "info"
+        assert [item for item in diagnostics if item["code"] == "source_inspection_warning"] == []
         assert data["preview_is_valid"] is True
     finally:
         engine.dispose()

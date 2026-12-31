@@ -12,15 +12,17 @@ the plan's illustrative "g-1" literals, not a behavioural change).
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
 from pydantic import ConfigDict
+from sqlalchemy import update
 
 from elspeth.contracts import PluginSchema, TokenInfo
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, TokenRef
 from elspeth.contracts.enums import FrameKind, GroupSettlementReason, NodeStateStatus, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
@@ -35,10 +37,11 @@ from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import CollectorSettings, ScopeSettings
+from elspeth.core.landscape.scheduler import BarrierRestoreReadModel
 from elspeth.core.landscape.scheduler.group_losses import record_group_loss
 from elspeth.core.landscape.scheduler.work_items import collector_barrier_key
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
-from elspeth.core.landscape.schema import group_records_table, node_states_table, token_parents_table
+from elspeth.core.landscape.schema import group_records_table, node_states_table, token_lineage_frames_table, token_parents_table
 from elspeth.engine.executors.collector import CollectorExecutor, CollectorOutcome
 from elspeth.engine.tokens import TokenManager
 from elspeth.testing import make_field
@@ -167,7 +170,7 @@ class _FakeCollectorTransform:
             # I-2 (fix round 2): a real "transform returned status=error"
             # failure — distinct from raise_on_process, which propagates
             # past NodeStateGuard entirely and never reaches _fail_group.
-            return TransformResult.error(reason={"reason": "collector_plugin_declared_failure"}, context_after=self.context_after)
+            return TransformResult.error(reason={"reason": "batch_failed"}, context_after=self.context_after)
 
         success_reason: dict[str, Any] = {"action": "collected"}
         metadata: dict[str, Any] = {}
@@ -253,6 +256,7 @@ class _CollectorEnv:
         self.factory = self.setup.factory
         self.run_id = self.setup.run_id
         self.node_id = NodeID(register_test_node(self.factory.data_flow, self.run_id, "stitch", plugin_name="recording_stitch"))
+        self.opener_id = NodeID(register_test_node(self.factory.data_flow, self.run_id, "expand_node"))
         self.contract = _make_observed_contract("item")
         self.transform = _FakeCollectorTransform()
         self.ctx = PluginContext(
@@ -275,7 +279,7 @@ class _CollectorEnv:
         )
         settings = CollectorSettings(name="stitch", plugin="recording_stitch", input="pages_in", on_success="assembled_out")
         scope = ScopeSettings(name="scope1", opener="expand_node", closer="stitch", policy=policy)
-        self._raw_executor.register_collector(settings, scope, self.node_id, self.transform)
+        self._raw_executor.register_collector(settings, scope, self.node_id, self.transform, opener_node_id=self.opener_id)
         self.executor = _EnvExecutor(self._raw_executor, self.ctx)
         self._all_members: list[TokenInfo] = []
         self._row_counter = 0
@@ -288,6 +292,15 @@ class _CollectorEnv:
             {"seed": self._row_counter},
             source_row_index=self._row_counter,
             ingest_sequence=self._row_counter,
+            coordination_token=self.setup.coordination_token,
+        )
+        self.factory.execution.record_completed_node_state(
+            token_id=token.token_id,
+            node_id=self.opener_id,
+            step_index=0,
+            input_data={"seed": self._row_counter},
+            output_data={},
+            duration_ms=1.0,
             coordination_token=self.setup.coordination_token,
         )
         return token
@@ -390,13 +403,14 @@ class _CollectorEnv:
         )
         settings = CollectorSettings(name="stitch", plugin="recording_stitch", input="pages_in", on_success="assembled_out")
         scope = ScopeSettings(name="scope1", opener="expand_node", closer="stitch", policy=self.policy)
-        raw.register_collector(settings, scope, self.node_id, transform)
+        raw.register_collector(settings, scope, self.node_id, transform, opener_node_id=self.opener_id)
         if second_collector_node_id is not None:
             raw.register_collector(
                 CollectorSettings(name="other_stitch", plugin="recording_stitch", input="pages_in", on_success="assembled_out"),
                 ScopeSettings(name="scope2", opener="other_expand_node", closer="other_stitch", policy=self.policy),
                 second_collector_node_id,
                 _FakeCollectorTransform(),  # type: ignore[arg-type]  # same fake the primary registration uses
+                opener_node_id=NodeID("other_expand_node"),
             )
         wrapped = _EnvExecutor(raw, self.ctx)
         wrapped.transform = transform  # type: ignore[attr-defined]  # test-only convenience handle
@@ -574,6 +588,12 @@ def best_effort_env() -> _CollectorEnv:
 
 
 class TestArrivals:
+    def test_a_member_that_was_taken_up_again_begins_its_claim_above_the_recorded_attempts(self, collector_env: _CollectorEnv) -> None:
+        (member, *_others), _group_id = collector_env.seed_group(count=2)
+        collector_env.executor.accept(replace(member, resume_attempt_offset=2, resume_checkpoint_id="cp-0"), "stitch")
+        (state,) = _member_hold_states(collector_env, [member])
+        assert (state["attempt"], state["claim_first_attempt"]) == (2, 2)
+
     def test_members_are_held_until_roster_closes(self, collector_env: _CollectorEnv) -> None:
         env = collector_env
         members, _group_id = env.seed_group(count=3)
@@ -628,6 +648,44 @@ class TestArrivals:
         impostor = env.reissue_with_new_token_id(members[0])
         with pytest.raises(AuditIntegrityError, match="not among the members"):
             env.executor.accept(impostor, "stitch")
+
+    @pytest.mark.parametrize("lost", [0, 2])
+    @pytest.mark.parametrize("count", [4, 16])
+    def test_an_open_group_is_looked_up_once_whatever_its_size(
+        self, best_effort_env: _CollectorEnv, monkeypatch: pytest.MonkeyPatch, count: int, lost: int
+    ) -> None:
+        # The lookup visits every member of an open group, so one per arrival
+        # or loss would cost the square of the group's size.
+        env = best_effort_env
+        members, group_id = env.seed_group(count=count)
+        lookup = BarrierRestoreReadModel.has_completed_group_for_node
+        asked: list[str] = []
+
+        def counted(self: BarrierRestoreReadModel, *, run_id: str, node_id: str, group_id: str) -> bool:
+            asked.append(group_id)
+            return lookup(self, run_id=run_id, node_id=node_id, group_id=group_id)
+
+        monkeypatch.setattr(BarrierRestoreReadModel, "has_completed_group_for_node", counted)
+        for member in members[lost:]:
+            env.executor.accept(member, "stitch")
+        for member in members[:lost]:
+            closed = env.executor.notify_member_lost("stitch", group_id, member.lineage_path[-1].member_key, "lost")
+        assert env.transform.call_count == 1
+        assert lost == 0 or (closed is not None and not closed.held)
+        assert asked == [group_id]
+
+    def test_a_group_closed_by_an_earlier_process_is_found_in_the_audit_record(self, collector_env: _CollectorEnv) -> None:
+        # The second executor holds nothing in memory, neither open nor
+        # closed, so only the lookup can tell it that the group is over.
+        env = collector_env
+        members, group_id = env.seed_group(count=2)
+        for member in members:
+            env.executor.accept(member, "stitch")
+        fresh = env.fresh_executor()
+        assert fresh.notify_member_lost("stitch", group_id, members[0].lineage_path[-1].member_key, "lost") is None
+        with pytest.raises(AuditIntegrityError, match=r"after group .* closed"):
+            env.fresh_executor().accept(members[0], "stitch")
+        assert fresh.transform.call_count == 0
 
     def test_arriving_token_whose_innermost_frame_is_not_expand_crashes(self, collector_env: _CollectorEnv) -> None:
         env = collector_env
@@ -802,6 +860,37 @@ class TestLosses:
         assert env.executor.has_recorded_member_loss("stitch", group_id, members[0].token_id) is True
         assert env.executor.has_recorded_member_loss("stitch", group_id, members[1].token_id) is False
 
+    def test_durable_loss_fallback_refuses_a_fork_frame(self, collector_env: _CollectorEnv) -> None:
+        env = collector_env
+        members, group_id = env.seed_group(count=2)
+        member_key = members[0].token_id
+        with env.db.write_connection() as conn:
+            record_group_loss(
+                conn,
+                run_id=env.run_id,
+                spec=GroupLossSpec(
+                    closer_name="stitch", group_id=group_id, member_key=member_key, token_id=member_key, reason="quarantined"
+                ),
+                recorded_by="test-worker",
+                now=datetime.now(UTC),
+            )
+        before = env.factory.scheduler.list_group_losses(run_id=env.run_id)
+        assert len(before) == 1 and before[0].adopted_epoch is None
+        assert env.executor.has_recorded_member_loss("stitch", group_id, member_key)
+        with env.db.engine.begin() as conn:
+            conn.execute(
+                update(token_lineage_frames_table)
+                .where(token_lineage_frames_table.c.token_id == member_key, token_lineage_frames_table.c.group_id == group_id)
+                .values(kind=FrameKind.FORK.value)
+            )
+
+        with pytest.raises(AuditIntegrityError, match=rf"stitch.*{group_id}.*{member_key}"):
+            env.executor.has_recorded_member_loss("stitch", group_id, member_key)
+
+        assert env.factory.scheduler.list_group_losses(run_id=env.run_id) == before
+        assert env.executor._executor._pending == {}
+        assert not env.executor.has_replayed_member_loss("stitch", group_id, member_key)
+
     def test_takeover_loss_replay_restages_once_then_dedups_in_memory(self, collector_env: _CollectorEnv) -> None:
         # WS4 fix round 2 (b): the journal-first loss replay reads the durable
         # ledger, so every loss it replays is in that ledger BY CONSTRUCTION.
@@ -877,6 +966,40 @@ class TestLosses:
 
 
 class TestFlush:
+    @pytest.mark.parametrize(("outer_state", "outer_operation"), [("outer_state", None), (None, "source_load")])
+    def test_flush_scopes_member_ids_and_state_to_plugin_call(
+        self, collector_env: _CollectorEnv, monkeypatch: pytest.MonkeyPatch, outer_state: str | None, outer_operation: str | None
+    ) -> None:
+        env = collector_env
+        members, _ = env.seed_group(count=2)
+        env.ctx.node_id = "outer_node"
+        env.ctx.state_id = outer_state
+        env.ctx.operation_id = outer_operation
+        env.ctx.token = members[0]
+        env.ctx.contract = members[0].row_data.contract
+        env.ctx.batch_token_ids = ("outer_token",)
+        process = env.transform.process
+
+        def check_context(rows: list[PipelineRow], ctx: PluginContext) -> Any:
+            assert ctx.node_id == env.node_id
+            assert ctx.batch_token_ids == tuple(member.token_id for member in members)
+            assert ctx.state_id is not None and ctx.state_id != outer_state
+            assert ctx.operation_id is None
+            assert ctx.token is None
+            assert ctx.contract is None
+            assert env.factory.execution.get_node_state(ctx.state_id).node_id == env.node_id
+            return process(rows, ctx)
+
+        monkeypatch.setattr(env.transform, "process", check_context)
+        env.executor.accept(members[1], "stitch", ctx=env.ctx)
+        env.executor.accept(members[0], "stitch", ctx=env.ctx)
+        assert env.ctx.node_id == "outer_node"
+        assert env.ctx.state_id == outer_state
+        assert env.ctx.operation_id == outer_operation
+        assert env.ctx.token is members[0]
+        assert env.ctx.contract is members[0].row_data.contract
+        assert env.ctx.batch_token_ids == ("outer_token",)
+
     def test_flush_orders_members_by_opener_ordinal_not_arrival_order(self, collector_env: _CollectorEnv) -> None:
         env = collector_env
         members, _group_id = env.seed_group(count=3)  # ordinals 0,1,2
@@ -978,6 +1101,15 @@ class TestFlush:
         exception_text = env.node_state_error_exception_for_token(node="stitch", token_id=members[0].token_id)
         assert "under require_all" not in exception_text
         assert "collector_transform_error" in exception_text
+
+    def test_empty_group_cannot_fail_at_another_collector(self, collector_env: _CollectorEnv) -> None:
+        env = collector_env
+        group_id = env.seed_empty_group()
+        second_id = NodeID(register_test_node(env.factory.data_flow, env.run_id, "other_stitch"))
+        fresh = env.fresh_executor(second_collector_node_id=second_id)
+        with pytest.raises(AuditIntegrityError, match=r"other_stitch.*opener.*stitch"):
+            fresh.notify_empty_group("other_stitch", group_id)
+        assert env.factory.barrier_restore.collector_group_failure_node(run_id=env.run_id, group_id=group_id) is None
 
     def test_empty_group_close_never_invokes_plugin(self, collector_env: _CollectorEnv, best_effort_env: _CollectorEnv) -> None:
         for env, expect_failure in ((collector_env, True), (best_effort_env, False)):
@@ -1203,7 +1335,7 @@ class TestFlushAudit:
             member_token=env.setup.coordination_token.membership,
             step_index=1,
             input_data=members[1].row_data.to_dict(),
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         items = [env.blocked_item_for(member, collector_name="stitch") for member in members]
@@ -1549,16 +1681,17 @@ class TestFlushContractPreflight:
         assert {error["context"]["failure_reason"] for error in member_errors} == {"collector_contract_violation"}
         assert str(_NON_CANONICAL_INT) not in repr([flush_error, *member_errors])
 
-    def test_a_contract_violation_raised_by_the_plugin_fails_the_group(self, collector_env: _CollectorEnv) -> None:
+    @pytest.mark.parametrize("message", ["plugin rejected row 0", ""])
+    def test_a_contract_violation_raised_by_the_plugin_fails_the_group(self, collector_env: _CollectorEnv, message: str) -> None:
         env = collector_env
-        env.transform.raise_on_process = PluginContractViolation("plugin rejected row 0")
+        env.transform.raise_on_process = PluginContractViolation(message)
         members, _group_id = env.seed_group(count=1)
 
         outcome = env.executor.accept(members[0], "stitch", ctx=env.ctx)
 
         assert outcome.failure_reason == "collector_contract_violation"
         [flush_error] = env.failed_flush_state_errors(node="stitch", member_token_ids={members[0].token_id})
-        assert flush_error["exception"] == "plugin rejected row 0"
+        assert flush_error["exception"] == (message or "PluginContractViolation")
 
     def test_a_tier_1_contract_violation_still_aborts(self, collector_env: _CollectorEnv) -> None:
         """``SinkTransactionalInvariantError`` is a PluginContractViolation AND Tier 1;
@@ -1781,7 +1914,7 @@ class TestRestore:
             member_token=env.setup.coordination_token.membership,
             step_index=1,
             input_data=members[1].row_data.to_dict(),
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         items = [env.blocked_item_for(m, collector_name="stitch") for m in reversed(members)]
@@ -1888,9 +2021,7 @@ class TestRestore:
         assert env.open_hold_token_ids(node="stitch") == []
 
     def test_restore_rejects_a_ledger_loss_for_a_member_outside_the_roster(self, collector_env: _CollectorEnv) -> None:
-        # 805121a58 review Minor: the outside-the-roster cross-check in the
-        # ledger rebuild had no test (mutant "delete the raise" stayed
-        # green). Mirrors the journaled-arrival sibling below.
+        # Restore validates the loss against minted lineage before installing pending state.
         env = collector_env
         members, group_id = env.seed_group(count=2)
         env.executor.accept(members[0], "stitch")
@@ -1912,7 +2043,7 @@ class TestRestore:
             )
         items = [env.blocked_item_for(members[0], collector_name="stitch")]
         fresh = env.fresh_executor()
-        with pytest.raises(AuditIntegrityError, match="outside the durable roster"):
+        with pytest.raises(AuditIntegrityError, match="carries no matching minted lineage frame"):
             fresh.restore_from_journal(
                 items=items, state_ids=env.state_ids_for(items), attempt_offsets={members[0].token_id: 0}, resume_checkpoint_id="ckpt-1"
             )
@@ -1944,7 +2075,7 @@ class TestRestore:
                 member_token=env.setup.coordination_token.membership,
                 step_index=1,
                 input_data=member.row_data.to_dict(),
-                attempt=0,
+                attempt=FIRST_NODE_ATTEMPT,
                 resume_checkpoint_id=None,
             )
         return members, group_id
@@ -2080,7 +2211,7 @@ class TestRestore:
             member_token=env.setup.coordination_token.membership,
             step_index=1,
             input_data=members[1].row_data.to_dict(),
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         items = [env.blocked_item_for(m, collector_name="stitch") for m in members]
@@ -2120,7 +2251,7 @@ class TestRestore:
             member_token=env.setup.coordination_token.membership,
             step_index=1,
             input_data={"batch_rows": []},
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         items = [env.blocked_item_for(m, collector_name="stitch") for m in (members[1], members[2])]
@@ -2140,9 +2271,9 @@ class TestRestore:
 
         with env.db.connection() as conn:
             attempts = sorted(
-                row.attempt
+                (row.attempt, row.claim_first_attempt)
                 for row in conn.execute(
-                    select(node_states_table.c.attempt)
+                    select(node_states_table.c.attempt, node_states_table.c.claim_first_attempt)
                     .where(node_states_table.c.run_id == env.run_id)
                     .where(node_states_table.c.node_id == str(env.node_id))
                     .where(node_states_table.c.token_id == record.opener_token_id)
@@ -2153,7 +2284,8 @@ class TestRestore:
         # if silently overwritten, leave only ONE row. Two DISTINCT
         # attempts (the orphaned 0, and the real re-flush's 1) proves both
         # that no collision occurred AND that attempt genuinely advanced.
-        assert attempts == [0, 1]
+        # The re-flush is the first attempt of a later claim.
+        assert attempts == [(0, 0), (1, 1)]
         # Mutant 15 (I-5): the re-flushed members' duration_ms must not be a
         # boot-relative garbage number from a 0.0-seeded arrival_time —
         # restore-time monotonic keeps it small and truthful (post-restore
@@ -2248,7 +2380,7 @@ class TestRestore:
             member_token=env.setup.coordination_token.membership,
             step_index=step_index,
             input_data=member.row_data.to_dict(),
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         env.factory.execution.complete_node_state(

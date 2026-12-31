@@ -5,11 +5,13 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs import service as service_module
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.sessions.models import blobs_table
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.blobs import test_service as fixtures
 
 blob_service = fixtures.blob_service
@@ -27,14 +29,20 @@ async def test_abandoned_creation_preserves_exact_obligation_on_recovery_refusal
     original_write = service_module._atomic_write_blob
 
     def release_after_write(*args, **kwargs):
+        entered()
         original_write(*args, **kwargs)
         authority.release(compose_context)
 
     with monkeypatch.context() as injection:
         injection.setattr(service_module, "_atomic_write_blob", release_after_write)
-        with pytest.raises(SessionOperationFenceLost):
+        with require_stage_entry() as entered, pytest.raises(SessionOperationFenceLost):
             await blob_service.create_blob(
-                session_id, "abandoned.txt", b"retained evidence", "text/plain", session_operation_context=compose_context
+                session_id,
+                "abandoned.txt",
+                b"retained evidence",
+                "text/plain",
+                session_operation_context=compose_context,
+                origin=UserRequest(),
             )
     with db_engine.connect() as conn:
         pending = conn.execute(select(blobs_table)).one()
@@ -46,6 +54,7 @@ async def test_abandoned_creation_preserves_exact_obligation_on_recovery_refusal
     successor = authority.acquire(
         session_id=session_id, operation_kind=SessionOperationKind.COMPOSE, owner_instance_id="recovery-successor", lease_seconds=60
     )
+    released = False
     try:
         if fault == "symlink_temp":
             outside = tmp_path / "outside.txt"
@@ -57,15 +66,19 @@ async def test_abandoned_creation_preserves_exact_obligation_on_recovery_refusal
             original_hash = service_module._content_hash_from_file
 
             def release_after_hash(path, **kwargs):
+                nonlocal released
                 result = original_hash(path, **kwargs)
                 if path == storage:
                     authority.release(successor)
+                    released = True
                 return result
 
             monkeypatch.setattr(service_module, "_content_hash_from_file", release_after_hash)
             expected_error = SessionOperationFenceLost
         with pytest.raises(expected_error):
-            await blob_service.create_blob(session_id, "successor.txt", b"new bytes", "text/plain", session_operation_context=successor)
+            await blob_service.create_blob(
+                session_id, "successor.txt", b"new bytes", "text/plain", session_operation_context=successor, origin=UserRequest()
+            )
         assert storage.read_bytes() == b"retained evidence"
         assert neighbor.read_bytes() == b"unrelated neighbor"
         if fault == "symlink_temp":
@@ -79,3 +92,5 @@ async def test_abandoned_creation_preserves_exact_obligation_on_recovery_refusal
     finally:
         if fault == "symlink_temp":
             authority.release(successor)
+        else:
+            assert released

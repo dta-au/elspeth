@@ -35,7 +35,9 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
+from elspeth.contracts.http_header_values import is_admissible_http_header_value
 from elspeth.core.url_validation import validate_credential_safe_https_url
+from elspeth.plugins.infrastructure.config_base import HEADER_CONFIG_MESSAGE, PluginConfigError
 
 SUPPORTED_TRACING_PROVIDERS = frozenset({"none", "azure_ai", "langfuse"})
 
@@ -157,6 +159,9 @@ class LangfuseTracingConfig(TracingConfig):
         if self.host is None:
             raise ValueError("LangfuseTracingConfig requires host (e.g. 'https://cloud.langfuse.com' or your on-prem URL).")
         _require_credential("LangfuseTracingConfig", "public_key", self.public_key)
+        if not is_admissible_http_header_value(self.public_key):
+            message = f"tracing.public_key: {HEADER_CONFIG_MESSAGE}"
+            raise PluginConfigError(message, field="tracing.public_key", cause=message)
         _require_credential("LangfuseTracingConfig", "secret_key", self.secret_key)
         _require_bool("LangfuseTracingConfig", "tracing_enabled", self.tracing_enabled)
         # ``parse_tracing_config`` splats untrusted YAML into this dataclass, so

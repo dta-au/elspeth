@@ -2,10 +2,10 @@
 # =============================================================================
 # multi_worker — elspeth join: independent processes share one RUNNING run
 #
-# Backgrounds a LEADER (elspeth run), polls the audit DB read-only until the run
-# is RUNNING with >=1 claimed work item, then launches WORKERS (default 1)
+# Backgrounds a LEADER (elspeth run), polls the audit DB read-only for a
+# RUNNING run with >=1 leased work item, then launches WORKERS (default 1)
 # FOLLOWERS via `elspeth join <run_id>`. After all processes exit it queries
-# token_work_items grouped by lease_owner and asserts >=2 distinct workers each
+# scheduler_events grouped by from_lease_owner and asserts >=2 distinct workers each
 # completed >=1 row.  ADR-030 "One-Host WAL Pack".
 #
 # Usage:   ./examples/multi_worker/run.sh        # leader + 1 follower (2-way)
@@ -90,6 +90,7 @@ trap 'exit 143' TERM
 
 # Clean previous run artifacts
 rm -f examples/multi_worker/runs/audit.db examples/multi_worker/runs/audit.db-wal examples/multi_worker/runs/audit.db-shm
+rm -rf examples/multi_worker/runs/payloads  # belongs to the database
 rm -f examples/multi_worker/output/results.json examples/multi_worker/output/quarantined.json
 mkdir -p examples/multi_worker/runs examples/multi_worker/output
 BARRIER_DIR="$(mktemp -d "$PROJECT_ROOT/examples/multi_worker/runs/start-barrier.XXXXXX")"
@@ -100,7 +101,7 @@ export ELSPETH_DEMO_BARRIER_DB="$PROJECT_ROOT/$DB"
 echo "=== multi_worker (elspeth join) — leader + $WORKERS follower(s) ==="
 echo ""
 
-# --- Start ChaosLLM (errorworks bug: must use --workers 1) ---
+# --- Start ChaosLLM (single process for this example) ---
 if { true >"/dev/tcp/127.0.0.1/$CHAOS_PORT"; } 2>/dev/null; then
     echo "ERROR: port $CHAOS_PORT is already in use; refusing to attach to an unowned service." >&2
     exit 1

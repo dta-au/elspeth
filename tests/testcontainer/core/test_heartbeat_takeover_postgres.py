@@ -22,6 +22,7 @@ from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository, _bound_heartbeat_statement_waits
 from elspeth.core.landscape.schema import run_coordination_events_table, run_coordination_table, run_workers_table
+from elspeth.engine.answered_beats import AnsweredBeats
 
 pytestmark = pytest.mark.testcontainer
 
@@ -171,7 +172,9 @@ def test_postgresql_blocked_heartbeat_returns_and_stop_completes(postgres_url: s
             beat_pid.append(conn.exec_driver_sql("SELECT pg_backend_pid()").scalar_one())
 
     event.listen(db.engine, "before_cursor_execute", capture_pid)
-    heartbeat = RunHeartbeatThread(repo, member_token=token.membership, heartbeat_seconds=0.01, degraded_threshold=1)
+    heartbeat = RunHeartbeatThread(
+        repo, member_token=token.membership, heartbeat_seconds=0.01, degraded_threshold=1, answered_beats=AnsweredBeats()
+    )
     stopped = threading.Event()
     errors: list[BaseException] = []
 
@@ -296,12 +299,12 @@ def test_takeover_wins_before_old_heartbeat_and_refuses_the_evicted_member(postg
 
 
 @pytest.mark.timeout(20)
-def test_heartbeat_statement_timeout_without_lock_contention_remains_fatal(postgres_url: str) -> None:
-    """The earlier lock budget must not turn arbitrary statement delays into BUSY."""
+def test_the_heartbeats_own_statement_limit_is_an_unanswered_beat(postgres_url: str) -> None:
+    """A slow statement ends at the limit that the beat set, and is named as that, not as a lock wait."""
     from psycopg.errors import QueryCanceled as PsycopgQueryCanceled
     from psycopg2.errors import QueryCanceled as Psycopg2QueryCanceled
 
-    from elspeth.engine.orchestrator.heartbeat import _is_lock_contention
+    from elspeth.core.payload_ledger.arbitration import transient_reason
 
     with LandscapeDB.from_url(postgres_url) as db:
         with pytest.raises(OperationalError) as raised, db.engine.begin() as conn:
@@ -314,4 +317,4 @@ def test_heartbeat_statement_timeout_without_lock_contention_remains_fatal(postg
             )
             conn.exec_driver_sql("SELECT pg_sleep(10)")
         assert isinstance(raised.value.orig, (PsycopgQueryCanceled, Psycopg2QueryCanceled))
-        assert not _is_lock_contention(raised.value)
+        assert transient_reason(raised.value, db.engine) == "statement_timeout"

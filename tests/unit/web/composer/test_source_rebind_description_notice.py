@@ -24,7 +24,7 @@ _NOTICE_MARK = "kept its stored description"
 
 
 def _notices(result: Any) -> list[str]:
-    return [hint for hint in result.post_call_hints if _NOTICE_MARK in hint]
+    return [hint.text for hint in result.post_call_hints if _NOTICE_MARK in hint.text]
 
 
 @pytest.mark.parametrize("tool", ["set_source_from_blob", "set_source_from_blobs"])

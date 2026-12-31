@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { fetchAuthConfig, fetchCurrentUser } from "./client";
 import { fetchMailboxSummary } from "./workflow";
-import { useAuthStore } from "@/stores/authStore";
+import { selectIsAuthenticated, useAuthStore } from "@/stores/authStore";
 import { useBlobStore } from "@/stores/blobStore";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { resetStore } from "@/test/store-helpers";
@@ -144,10 +144,10 @@ describe("credential ownership of delayed responses", () => {
     vi.mocked(fetch).mockResolvedValueOnce(response(200)).mockResolvedValueOnce(response(503));
     await useAuthStore.getState().loginWithToken("new-token");
     expect(fetch).toHaveBeenNthCalledWith(2, "/api/auth/config", expect.objectContaining({ cache: "no-store" }));
-    expect(useAuthStore.getState().token).toBeNull();
-    expect(useAuthStore.getState().user).toBeNull();
-    expect(localStorage.getItem("auth_token")).toBeNull();
-    expect(useAuthStore.getState().loginError).toBe("Authentication failed. Please try signing in again.");
+    // A 503 does not reject the token, so it is kept; nobody is signed in with it.
+    expect(useAuthStore.getState()).toMatchObject({ token: "new-token", user: null, signInUnconfirmed: true });
+    expect(selectIsAuthenticated(useAuthStore.getState())).toBe(false);
+    expect(localStorage.getItem("auth_token")).toBe("new-token");
   });
 
   it.each(["password", "storage"])("ignores superseded %s login failure", async (kind) => {

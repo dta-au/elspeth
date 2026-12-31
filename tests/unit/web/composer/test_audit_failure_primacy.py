@@ -32,6 +32,7 @@ import sqlite3
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 import pytest
 import structlog
@@ -349,6 +350,9 @@ async def test_compose_loop_rejects_unwind_audit_failure_without_plugin_crash(
 
         async def get_messages(self, *_args: Any, **_kwargs: Any) -> list[Any]:
             return []
+
+        async def durable_composer_tool_call_ids(self, session_id: UUID) -> frozenset[str]:
+            return frozenset()
 
         async def list_composition_proposals(self, *_args: Any, **_kwargs: Any) -> list[Any]:
             return []

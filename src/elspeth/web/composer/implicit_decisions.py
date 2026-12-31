@@ -16,11 +16,13 @@ from uuid import UUID
 from elspeth.contracts.blobs import BLOB_REF_PATH_PREFIX
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.literal_values import literal_values
+from elspeth.contracts.sink import FILE_SINK_PLUGINS
 from elspeth.contracts.trust_boundary import observation_boundary
+from elspeth.plugins.infrastructure.config_base import OutputCollisionPolicy
 from elspeth.web.composer.redaction import REDACTED_BLOB_SOURCE_PATH
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
 from elspeth.web.interpretation_state import (
-    REQUIRED_CONTROL_AUTO_WIRED_USER_TERM,
     SOURCE_AUTHORING_KEY,
     parse_interpretation_requirements,
     resolved_source_data_contract_fields,
@@ -65,7 +67,7 @@ class ImplicitDecisionsReport(TypedDict):
 
 _FORMAT_ALTERNATIVES = ["html", "markdown", "text"]
 _ALLOWED_HOSTS_ALTERNATIVES = ["public_only", "same_site", "explicit_allowlist"]
-_COLLISION_POLICY_ALTERNATIVES = ["fail", "overwrite", "auto_increment"]
+_COLLISION_POLICY_ALTERNATIVES = literal_values(OutputCollisionPolicy)
 _ROUTING_ALTERNATIVES = ["discard", "named_sink"]
 _MODEL_PROVIDER_ALTERNATIVES = ["openrouter", "azure_openai"]
 
@@ -158,43 +160,23 @@ def _node_entries(node: NodeSpec) -> list[ImplicitDecisionEntry]:
                 candidate_alternatives=_ROUTING_ALTERNATIVES,
             )
         )
-    if _is_auto_wired_control(node):
-        # Server-inserted required control (R2-F10): the whole NODE is a
-        # decision made on the operator's behalf by deployment policy, so it
-        # gets one dedicated entry over and above its per-option rows. The
-        # detection is state-derived — the staged required_control_auto_wired
-        # disclosure row — never a node-id naming convention.
-        entries.append(
-            _entry(
-                f"node.{node_id}.auto_wired_control",
-                node.plugin,
-                category="policy_control",
-                provenance="policy_required",
-                note=(
-                    "Control node inserted automatically because deployment policy REQUIRES "
-                    "this control; acknowledged through the required_control_auto_wired "
-                    "pipeline_decision review."
-                ),
-            )
-        )
     return entries
-
-
-def _is_auto_wired_control(node: NodeSpec) -> bool:
-    """Detect a server-inserted required control by its staged disclosure row."""
-    requirements = parse_interpretation_requirements(node.options)
-    return requirements is not None and any(row["user_term"] == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM for row in requirements)
 
 
 def _output_entries(output: OutputSpec) -> list[ImplicitDecisionEntry]:
     output_name = output.name
+    is_file_sink = output.plugin in FILE_SINK_PLUGINS
     entries = [
         _entry(
             f"output.{output_name}.options.{field_path}",
             value,
             category="output",
             provenance=_provenance_for_path(f"output.{output_name}.options.{field_path}", value),
-            candidate_alternatives=_candidate_alternatives(field_path),
+            candidate_alternatives=(
+                list(_COLLISION_POLICY_ALTERNATIVES)
+                if is_file_sink and field_path == "collision_policy"
+                else _candidate_alternatives(field_path)
+            ),
         )
         for field_path, value in _flatten_options(output.options)
     ]
@@ -491,8 +473,6 @@ def _candidate_alternatives(field_path: str) -> list[object] | None:
         return list(_FORMAT_ALTERNATIVES)
     if field_path.endswith("allowed_hosts"):
         return list(_ALLOWED_HOSTS_ALTERNATIVES)
-    if field_path == "collision_policy":
-        return list(_COLLISION_POLICY_ALTERNATIVES)
     if field_path == "provider":
         return list(_MODEL_PROVIDER_ALTERNATIVES)
     return None

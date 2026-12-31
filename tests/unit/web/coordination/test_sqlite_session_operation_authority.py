@@ -7,12 +7,15 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import delete, event, func, insert, select, text, update
 from sqlalchemy.engine import Connection, Engine, Transaction
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.stage_entry import require_stage_entry
+from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
 
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.errors import AuditIntegrityError
@@ -27,7 +30,11 @@ from elspeth.web.coordination.contracts import (
     SessionOperationKind,
 )
 from elspeth.web.coordination.database_clock import database_now
-from elspeth.web.coordination.repository import PostgresSessionOperationRepository, SessionOperationConflictError
+from elspeth.web.coordination.repository import (
+    PostgresSessionOperationRepository,
+    SessionOperationConflictError,
+    SessionOperationRecordDamagedError,
+)
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.sessions.models import (
     blob_deletion_cleanups_table,
@@ -1204,6 +1211,7 @@ def test_interpretation_facet_is_thread_confined_and_closes_after_callback(engin
         with ThreadPoolExecutor(max_workers=1) as pool:
             future = pool.submit(
                 facet.record_auto_interpreted_no_surfaces_event,
+                tool_call_id="call_thread_confined",
                 event_id=uuid4(),
                 actor="composer-llm",
                 kind=InterpretationKind.VAGUE_TERM,
@@ -1220,6 +1228,7 @@ def test_interpretation_facet_is_thread_confined_and_closes_after_callback(engin
     facet = captured["facet"]
     with pytest.raises(RuntimeError, match="closed"):
         facet.record_auto_interpreted_no_surfaces_event(
+            tool_call_id="call_rate_capped",
             event_id=uuid4(),
             actor="composer-llm",
             kind=InterpretationKind.VAGUE_TERM,
@@ -1796,10 +1805,11 @@ def test_fork_active_lock_scope_registry_cleans_up(engine, monkeypatch, outcome:
     if outcome == "constructor_failure":
 
         def fail_constructor(*_args, **_kwargs):
+            entered()
             raise ConstructorFailure
 
         monkeypatch.setattr(coordination_repository, "_ForkChildSessionMutations", fail_constructor)
-        with pytest.raises(ConstructorFailure):
+        with require_stage_entry() as entered, pytest.raises(ConstructorFailure):
             _mutate_fork(
                 authority,
                 engine,
@@ -2768,3 +2778,73 @@ def test_sqlite_archive_delete_cascades_the_read_admissions(engine) -> None:
         with pytest.raises(SessionOperationFenceLost) as lost:
             proof()
         assert lost.value.reason is FenceLossReason.MISSING
+
+
+def _execute_request(session_id: UUID) -> dict[str, Any]:
+    return {
+        "session_id": session_id,
+        "operation_kind": SessionOperationKind.EXECUTE,
+        "owner_instance_id": "sqlite-owner",
+        "lease_seconds": 30,
+    }
+
+
+def test_sqlite_identified_acquire_sent_again_returns_the_row_its_first_try_wrote(engine) -> None:
+    authority = SQLiteLocalSessionOperationAuthority(engine)
+    created = _created(authority)
+    request = _execute_request(created.id)
+    identity = coordination_repository.new_operation_identity(owner_instance_id="sqlite-owner")
+
+    first = authority.acquire_identified(**request, identity=identity)
+    again = authority.acquire_identified(**request, identity=identity)
+
+    assert again == first
+    assert (first.fence.operation_id, first.fence.lease_token) == (identity.operation_id, identity.lease_token)
+    # Any other acquisition finds the session held: with an identity of its own, or without one.
+    other = coordination_repository.new_operation_identity(owner_instance_id="sqlite-owner")
+    with pytest.raises(SessionOperationConflictError):
+        authority.acquire_identified(**request, identity=other)
+    with pytest.raises(SessionOperationConflictError):
+        authority.acquire(**request)
+    authority.release(first)
+    # Released, the row is no longer that acquisition's: the same identity is not accepted for it again.
+    assert authority.acquire_identified(**request, identity=identity).fence.operation_epoch == first.fence.operation_epoch + 1
+
+
+def test_sqlite_identified_acquire_needs_its_identity_and_the_plain_acquire_takes_none(engine) -> None:
+    authority = SQLiteLocalSessionOperationAuthority(engine)
+    created = _created(authority)
+    request = _execute_request(created.id)
+    identity = coordination_repository.new_operation_identity(owner_instance_id="sqlite-owner")
+
+    with pytest.raises(TypeError):
+        authority.acquire_identified(**request)
+    with pytest.raises(TypeError):
+        authority.acquire(**request, identity=identity)
+    with pytest.raises(ValueError, match="identity must be an OperationIdentity"):
+        authority.acquire_identified(**request, identity=(identity.operation_id, identity.lease_token))
+    with pytest.raises(ValueError, match="identity must be an OperationIdentity"):
+        authority.acquire_identified(**{**request, "operation_kind": SessionOperationKind.BLOB_READ}, identity=identity)
+    assert authority.unreleased_holder(created.id) is None
+
+
+@pytest.mark.parametrize("reader", ["look at the holder", "reason of a lost lease", "bound child of a chat branch"])
+@pytest.mark.parametrize("damage", ["a text that is no time", "an owner that is no UTF-8"])
+def test_every_full_read_of_a_damaged_lease_record_names_that_record(engine, reader: str, damage: str) -> None:
+    authority = SQLiteLocalSessionOperationAuthority(engine)
+    created = _created(authority)
+    context = authority.acquire(**_execute_request(created.id))
+    damage_the_record(engine, str(created.id), damage)
+
+    with pytest.raises(SessionOperationRecordDamagedError) as refusal:
+        if reader == "look at the holder":
+            authority.unreleased_holder(created.id)
+        else:
+            with engine.begin() as conn:
+                now = database_now(conn)
+                if reader == "reason of a lost lease":
+                    authority._raise_fence_lost(conn, context, database_now=now)
+                authority._resume_or_take_over_fork_child(
+                    conn, child_session_id=str(created.id), owner_instance_id="fork-owner", lease_expires_at=now, database_now=now
+                )
+    assert refusal.value.session_id == str(created.id)

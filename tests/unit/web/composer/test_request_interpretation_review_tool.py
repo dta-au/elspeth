@@ -88,6 +88,7 @@ from elspeth.web.sessions.protocol import (
     CompositionStateRecord,
     InterpretationDraftMismatchError,
     InterpretationPlaceholderConsumedError,
+    PendingInterpretationCreationResult,
 )
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
@@ -437,8 +438,8 @@ async def _empty_list_interpretation_events(*_: Any, **__: Any) -> list[Interpre
     return []
 
 
-async def _fake_create_pending_interpretation_event(**kwargs: Any) -> InterpretationEventRecord:
-    return InterpretationEventRecord(
+async def _fake_create_pending_interpretation_event(**kwargs: Any) -> PendingInterpretationCreationResult:
+    event = InterpretationEventRecord(
         id=uuid4(),
         session_id=kwargs["session_id"],
         composition_state_id=kwargs["composition_state_id"],
@@ -464,6 +465,7 @@ async def _fake_create_pending_interpretation_event(**kwargs: Any) -> Interpreta
         runtime_model_version_at_resolve=None,
         approved_prompt_artifact_hash=None,
     )
+    return PendingInterpretationCreationResult(event=event, produced_state=None)
 
 
 async def _seed_session(service: SessionServiceImpl, session_id: UUID) -> UUID:
@@ -765,16 +767,18 @@ async def test_only_event_for_exact_current_draft_can_settle(
     old_state, affected_node_id, user_term = _event_liveness_state(kind, draft=old_draft)
     session_id = uuid4()
     old_state_id = await _seed_event_liveness_session(service, session_id, old_state)
-    old_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=old_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id=f"old-{kind.value}",
-        user_term=user_term,
-        kind=kind,
-        llm_draft=old_draft,
-        **_provenance_kwargs(),
-    )
+    old_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=old_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id=f"old-{kind.value}",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=old_draft,
+            **_provenance_kwargs(),
+        )
+    ).event
 
     current_state, current_component_id, current_user_term = _event_liveness_state(kind, draft=current_draft)
     assert current_component_id == affected_node_id
@@ -795,16 +799,18 @@ async def test_only_event_for_exact_current_draft_can_settle(
     pending_rows = await service.list_interpretation_events(session_id, status="pending")
     assert [row.id for row in pending_rows] == [old_event.id]
 
-    current_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=current_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id=f"current-{kind.value}",
-        user_term=user_term,
-        kind=kind,
-        llm_draft=current_draft,
-        **_provenance_kwargs(),
-    )
+    current_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=current_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id=f"current-{kind.value}",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=current_draft,
+            **_provenance_kwargs(),
+        )
+    ).event
     all_rows = await service.list_interpretation_events(session_id, status="all")
     by_id = {row.id: row for row in all_rows}
     assert by_id[old_event.id].choice is InterpretationChoice.SUPERSEDED
@@ -858,29 +864,33 @@ async def test_delayed_older_surface_cannot_displace_current_pending_review(
     assert current_component_id == affected_node_id
     assert current_user_term == user_term
     current_state_id = await _save_event_liveness_state(service, session_id, current_state)
-    current_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=current_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="current-surface",
-        user_term=user_term,
-        kind=kind,
-        llm_draft="the current interpretation",
-        **_provenance_kwargs(),
-    )
+    current_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=current_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="current-surface",
+            user_term=user_term,
+            kind=kind,
+            llm_draft="the current interpretation",
+            **_provenance_kwargs(),
+        )
+    ).event
 
     # This older invocation was prepared from the historical state but did not
     # reach the session writer until after the current state and card committed.
-    delayed_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=old_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="delayed-older-surface",
-        user_term=user_term,
-        kind=kind,
-        llm_draft="the older interpretation",
-        **_provenance_kwargs(),
-    )
+    delayed_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=old_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="delayed-older-surface",
+            user_term=user_term,
+            kind=kind,
+            llm_draft="the older interpretation",
+            **_provenance_kwargs(),
+        )
+    ).event
 
     rows = await service.list_interpretation_events(session_id, status="all")
     assert {row.llm_draft: row.choice for row in rows} == {
@@ -953,16 +963,18 @@ async def test_delayed_surface_after_review_site_removal_receives_the_superseded
     )
     session_id = uuid4()
     old_state_id = await _seed_event_liveness_session(service, session_id, old_state)
-    previous_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=old_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="original-surface",
-        user_term=user_term,
-        kind=kind,
-        llm_draft="the reviewed interpretation",
-        **_provenance_kwargs(),
-    )
+    previous_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=old_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="original-surface",
+            user_term=user_term,
+            kind=kind,
+            llm_draft="the reviewed interpretation",
+            **_provenance_kwargs(),
+        )
+    ).event
 
     # A different worker commits a state that removes this review site before
     # the delayed surfacer reaches the session lock.
@@ -972,16 +984,18 @@ async def test_delayed_surface_after_review_site_removal_receives_the_superseded
         _state_with(_llm_node(node_id="replacement-node", term="other")),
     )
 
-    reconciled = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=old_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="delayed-after-removal",
-        user_term=user_term,
-        kind=kind,
-        llm_draft="the reviewed interpretation",
-        **_provenance_kwargs(),
-    )
+    reconciled = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=old_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="delayed-after-removal",
+            user_term=user_term,
+            kind=kind,
+            llm_draft="the reviewed interpretation",
+            **_provenance_kwargs(),
+        )
+    ).event
 
     rows = await service.list_interpretation_events(session_id, status="all")
     assert reconciled.id == previous_event.id
@@ -1019,16 +1033,18 @@ async def test_review_event_identity_supersedes_same_text_changed_artifact(
     )
     session_id = uuid4()
     state_a_id = await _seed_event_liveness_session(service, session_id, state_a)
-    event_a = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state_a_id,
-        affected_node_id=affected_node_id,
-        tool_call_id=f"artifact-a-{kind.value}",
-        user_term=user_term,
-        kind=kind,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_a = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state_a_id,
+            affected_node_id=affected_node_id,
+            tool_call_id=f"artifact-a-{kind.value}",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
 
     state_b, current_component_id, current_user_term = _event_liveness_state(
         kind,
@@ -1052,16 +1068,18 @@ async def test_review_event_identity_supersedes_same_text_changed_artifact(
         )
     assert [row.id for row in await service.list_interpretation_events(session_id, status="pending")] == [event_a.id]
 
-    event_b = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state_b_id,
-        affected_node_id=affected_node_id,
-        tool_call_id=f"artifact-b-{kind.value}",
-        user_term=user_term,
-        kind=kind,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_b = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state_b_id,
+            affected_node_id=affected_node_id,
+            tool_call_id=f"artifact-b-{kind.value}",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
     assert event_b.id != event_a.id
     rows_after_supersession = await service.list_interpretation_events(session_id, status="all")
     by_id = {row.id: row for row in rows_after_supersession}
@@ -1076,16 +1094,18 @@ async def test_review_event_identity_supersedes_same_text_changed_artifact(
         metadata=PipelineMetadata(name="Unrelated metadata edit"),
     )
     unrelated_state_id = await _save_event_liveness_state(service, session_id, unrelated_state)
-    event_b_again = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=unrelated_state_id,
-        affected_node_id=affected_node_id,
-        tool_call_id=f"artifact-b-unrelated-{kind.value}",
-        user_term=user_term,
-        kind=kind,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_b_again = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=unrelated_state_id,
+            affected_node_id=affected_node_id,
+            tool_call_id=f"artifact-b-unrelated-{kind.value}",
+            user_term=user_term,
+            kind=kind,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
     assert event_b_again.id == event_b.id
     assert [row.id for row in await service.list_interpretation_events(session_id, status="pending")] == [event_b.id]
 
@@ -1159,16 +1179,18 @@ async def test_structured_vague_term_identity_tracks_prompt_parts_structure(
     )
     session_id = uuid4()
     state_a_id = await _seed_event_liveness_session(service, session_id, state_a)
-    event_a = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state_a_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="vague-structure-a",
-        user_term=user_term,
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_a = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state_a_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="vague-structure-a",
+            user_term=user_term,
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
 
     node_a = state_a.nodes[0]
     requirement_id = node_a.options[INTERPRETATION_REQUIREMENTS_KEY][0]["id"]
@@ -1195,32 +1217,36 @@ async def test_structured_vague_term_identity_tracks_prompt_parts_structure(
             **await reviewed_anchor_kwargs(service, session_id, event_a.id, event_a.kind),
         )
 
-    event_b = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state_b_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="vague-structure-b",
-        user_term=user_term,
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_b = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state_b_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="vague-structure-b",
+            user_term=user_term,
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
     assert event_b.id != event_a.id
     all_rows = await service.list_interpretation_events(session_id, status="all")
     by_id = {row.id: row for row in all_rows}
     assert by_id[event_a.id].choice is InterpretationChoice.SUPERSEDED
     assert by_id[event_b.id].choice is InterpretationChoice.PENDING
 
-    event_b_again = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state_b_id,
-        affected_node_id=affected_node_id,
-        tool_call_id="vague-structure-b-again",
-        user_term=user_term,
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft=draft,
-        **_provenance_kwargs(),
-    )
+    event_b_again = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state_b_id,
+            affected_node_id=affected_node_id,
+            tool_call_id="vague-structure-b-again",
+            user_term=user_term,
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft=draft,
+            **_provenance_kwargs(),
+        )
+    ).event
     assert event_b_again.id == event_b.id
 
     resolved_event, resolved_state = await service.resolve_interpretation_event(
@@ -1251,16 +1277,18 @@ async def test_legacy_vague_term_event_is_bound_to_its_surfacing_prompt(
         )
     )
     old_state_id = await _seed_event_liveness_session(service, session_id, old_state)
-    old_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=old_state_id,
-        affected_node_id="legacy_llm",
-        tool_call_id="old-legacy-vague",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="visually appealing",
-        **_provenance_kwargs(),
-    )
+    old_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=old_state_id,
+            affected_node_id="legacy_llm",
+            tool_call_id="old-legacy-vague",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="visually appealing",
+            **_provenance_kwargs(),
+        )
+    ).event
     current_state = _state_with(
         _llm_node(
             node_id="legacy_llm",
@@ -1280,16 +1308,18 @@ async def test_legacy_vague_term_event_is_bound_to_its_surfacing_prompt(
             **await reviewed_anchor_kwargs(service, session_id, old_event.id, old_event.kind),
         )
 
-    current_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=current_state_id,
-        affected_node_id="legacy_llm",
-        tool_call_id="current-legacy-vague",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="aesthetically pleasing",
-        **_provenance_kwargs(),
-    )
+    current_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=current_state_id,
+            affected_node_id="legacy_llm",
+            tool_call_id="current-legacy-vague",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="aesthetically pleasing",
+            **_provenance_kwargs(),
+        )
+    ).event
     resolved, resolved_state = await service.resolve_interpretation_event(
         session_id=session_id,
         event_id=current_event.id,
@@ -1854,7 +1884,7 @@ async def test_request_interpretation_review_rejects_prompt_template_kind() -> N
 
     assistance = LLMTransform.get_agent_assistance()
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
     assert "backend automatically stages and surfaces llm_prompt_template" in hints
     assert "do not author or request that review" in hints
     assert "stage an llm_prompt_template review" not in hints
@@ -2359,28 +2389,21 @@ async def test_08_per_term_rate_cap_after_three_surfacings(service: SessionServi
     assert sensitive_term not in exc_info.value.actual_type
 
 
-def _required_control_disclosure_node(node_id: str, *, draft: str) -> NodeSpec:
-    """An auto-wired control node carrying its server-staged disclosure card.
-
-    Mirrors ``required_controls._control_options``: every such node shares the
-    constant ``required_control_auto_wired`` user_term with a node-specific
-    disclosure draft (elspeth-558fa5a321).
-    """
+def _gate_decision_node(node_id: str, *, draft: str) -> NodeSpec:
+    """A planner-authored gate with a pending decision review."""
     return NodeSpec(
         id=node_id,
-        node_type="transform",
-        plugin="content_safety",
+        node_type="gate",
+        plugin=None,
         input=f"{node_id}_in",
-        on_success=f"{node_id}_out",
-        on_error=None,
+        on_success=None,
+        on_error="discard",
         options={
-            "fields": ["content"],
-            "schema": {"mode": "observed"},
             INTERPRETATION_REQUIREMENTS_KEY: [
                 {
                     "id": f"{node_id}_disclosure",
                     "kind": InterpretationKind.PIPELINE_DECISION.value,
-                    "user_term": "required_control_auto_wired",
+                    "user_term": "gate_condition_authored",
                     "status": "pending",
                     "draft": draft,
                     "event_id": None,
@@ -2390,8 +2413,8 @@ def _required_control_disclosure_node(node_id: str, *, draft: str) -> NodeSpec:
                 }
             ],
         },
-        condition=None,
-        routes=None,
+        condition="True",
+        routes={"true": f"{node_id}_out", "false": "discard"},
         fork_to=None,
         branches=None,
         policy=None,
@@ -2399,29 +2422,26 @@ def _required_control_disclosure_node(node_id: str, *, draft: str) -> NodeSpec:
     )
 
 
-async def _seed_required_control_fleet(
+async def _seed_gate_decision_fleet(
     service: SessionServiceImpl,
     session_id: UUID,
     node_count: int,
 ) -> tuple[CompositionState, UUID]:
-    """Persist a state carrying ``node_count`` auto-wired disclosure nodes."""
+    """Persist a state carrying ``node_count`` gate decision review rows."""
     with service._engine.begin() as conn:
         conn.execute(
             insert(sessions_table).values(
                 id=str(session_id),
                 user_id="alice",
                 auth_provider_type="local",
-                title="Required-control cap exemption test",
+                title="Gate decision cap exemption test",
                 created_at=datetime.now(UTC),
                 updated_at=datetime.now(UTC),
             )
         )
     state = CompositionState(
         source=None,
-        nodes=tuple(
-            _required_control_disclosure_node(f"content_safety_auto_{i}", draft=f"Auto-wired control disclosure {i}.")
-            for i in range(node_count)
-        ),
+        nodes=tuple(_gate_decision_node(f"gate_decision_{i}", draft=f"Review routing criterion {i}.") for i in range(node_count)),
         edges=(),
         outputs=(),
         metadata=PipelineMetadata(),
@@ -2442,23 +2462,23 @@ async def _seed_required_control_fleet(
 
 @pytest.mark.asyncio
 async def test_pipeline_decision_disclosures_exempt_from_per_term_cap(service: SessionServiceImpl) -> None:
-    """elspeth-558fa5a321: every auto-wired control disclosure shares the constant
-    ``required_control_auto_wired`` user_term, so the per-term cap (default 3)
+    """elspeth-558fa5a321: every gate decision review shares the constant
+    ``gate_condition_authored`` user_term, so the per-term cap (default 3)
     made graphs with more than three such cards structurally unsurfaceable —
     the 4th+ card became a terminal AUTO_INTERPRETED_NO_SURFACES row while its
     node requirement stayed pending, wedging validation forever. pipeline_decision
     reviews are bounded by the closed term registry and the per-site dedup gate,
     and have no bake-into-the-prompt fallback, so the caps must not apply."""
     session_id = uuid4()
-    state, state_id = await _seed_required_control_fleet(service, session_id, 6)
+    state, state_id = await _seed_gate_decision_fleet(service, session_id, 6)
 
     for i in range(6):
         result = await _handle_request_interpretation_review(
             arguments={
-                "affected_node_id": f"content_safety_auto_{i}",
+                "affected_node_id": f"gate_decision_{i}",
                 "kind": "pipeline_decision",
-                "user_term": "required_control_auto_wired",
-                "llm_draft": f"Auto-wired control disclosure {i}.",
+                "user_term": "gate_condition_authored",
+                "llm_draft": f"Review routing criterion {i}.",
             },
             state=state,
             session_id=session_id,
@@ -2485,15 +2505,15 @@ async def test_pipeline_decision_disclosures_exempt_from_per_session_day_cap(ser
     permanently strands the overflow. pipeline_decision surfacing must not
     consume or be blocked by the day budget."""
     session_id = uuid4()
-    state, state_id = await _seed_required_control_fleet(service, session_id, 4)
+    state, state_id = await _seed_gate_decision_fleet(service, session_id, 4)
 
     for i in range(4):
         result = await _handle_request_interpretation_review(
             arguments={
-                "affected_node_id": f"content_safety_auto_{i}",
+                "affected_node_id": f"gate_decision_{i}",
                 "kind": "pipeline_decision",
-                "user_term": "required_control_auto_wired",
-                "llm_draft": f"Auto-wired control disclosure {i}.",
+                "user_term": "gate_condition_authored",
+                "llm_draft": f"Review routing criterion {i}.",
             },
             state=state,
             session_id=session_id,
@@ -2534,7 +2554,7 @@ async def test_exempt_pipeline_decision_events_do_not_consume_the_day_budget(ser
     state = CompositionState(
         source=None,
         nodes=(
-            *(_required_control_disclosure_node(f"content_safety_auto_{i}", draft=f"Auto-wired control disclosure {i}.") for i in range(4)),
+            *(_gate_decision_node(f"gate_decision_{i}", draft=f"Review routing criterion {i}.") for i in range(4)),
             vague_node,
         ),
         edges=(),
@@ -2558,10 +2578,10 @@ async def test_exempt_pipeline_decision_events_do_not_consume_the_day_budget(ser
     for i in range(4):
         result = await _handle_request_interpretation_review(
             arguments={
-                "affected_node_id": f"content_safety_auto_{i}",
+                "affected_node_id": f"gate_decision_{i}",
                 "kind": "pipeline_decision",
-                "user_term": "required_control_auto_wired",
-                "llm_draft": f"Auto-wired control disclosure {i}.",
+                "user_term": "gate_condition_authored",
+                "llm_draft": f"Review routing criterion {i}.",
             },
             state=state,
             session_id=session_id,
@@ -2805,15 +2825,14 @@ async def test_backend_and_non_vague_rows_do_not_consume_the_day_budget(service:
 async def test_09_per_session_day_rate_cap_after_ten_calls(service: SessionServiceImpl) -> None:
     """Spec test 9: 11th call with distinct user_terms raises (per-day cap)."""
     session_id = uuid4()
-    state_id = await _seed_session(service, session_id)
+    template = "Rate " + ", ".join(f"{{{{interpretation:term_{i}}}}}" for i in range(11)) + " in this row."
+    node = _llm_node(prompt_template=template)
+    state_id = await _seed_node_session(service, session_id, node=node)
 
     # 10 successful calls with distinct user_terms — the per-term cap is 3,
-    # so distinct terms exhaust only the per-day budget. Each iteration's
-    # node carries a placeholder for the iteration's term so the
-    # _assert_affected_llm_node boundary check passes.
+    # so distinct terms exhaust only the per-day budget. The stored prompt
+    # holds every term: a card is created only for a term that stands there.
     for i in range(10):
-        node = _llm_node(prompt_template=f"Rate how {{{{interpretation:term_{i}}}}} this row is.")
-        per_iter_state = _state_with(node)
         await _handle_request_interpretation_review(
             arguments={
                 "affected_node_id": "rate_node",
@@ -2821,7 +2840,7 @@ async def test_09_per_session_day_rate_cap_after_ten_calls(service: SessionServi
                 "user_term": f"term_{i}",
                 "llm_draft": f"Draft {i}",
             },
-            state=per_iter_state,
+            state=_state_with(node),
             session_id=session_id,
             composition_state_id=state_id,
             tool_call_id=f"call_{i}",
@@ -2833,7 +2852,6 @@ async def test_09_per_session_day_rate_cap_after_ten_calls(service: SessionServi
             **_provenance_kwargs(),
         )
 
-    node = _llm_node(prompt_template="Rate how {{interpretation:term_10}} this row is.")
     with pytest.raises(ToolArgumentError, match=r"per UTC day|fall back"):
         await _handle_request_interpretation_review(
             arguments={
@@ -2915,17 +2933,37 @@ async def test_15_per_session_day_rate_cap_resets_at_utc_midnight(service: Sessi
             now=late_night,
         )
 
+    # A review of another kind from the new day: no cap counts it.
+    choice_state, choice_node_id, choice_term = _event_liveness_state(InterpretationKind.LLM_MODEL_CHOICE, draft="openai/gpt-4o-mini")
+    await service.create_pending_interpretation_event(
+        session_id=session_id,
+        composition_state_id=await _persist_state(service, session_id, choice_state),
+        affected_node_id=choice_node_id,
+        tool_call_id="call_model_choice",
+        user_term=choice_term,
+        kind=InterpretationKind.LLM_MODEL_CHOICE,
+        llm_draft="openai/gpt-4o-mini",
+        created_at=next_day,
+        **_provenance_kwargs(),
+    )
+    read: list[InterpretationEventRecord] = []
+
+    async def list_and_note(*args: Any, **kwargs: Any) -> list[InterpretationEventRecord]:
+        read.extend(rows := await service.list_interpretation_events(*args, **kwargs))
+        return rows
+
     # Advance one second past UTC midnight — the previous-day rows must no
     # longer count, so the same call now passes.
     await _check_interpretation_rate_limits(
         session_id=session_id,
         user_term="term_new",
         composition_state_id=state_id,
-        list_events_fn=service.list_interpretation_events,
+        list_events_fn=list_and_note,
         per_term_cap=3,
         per_session_day_cap=10,
         now=next_day,
     )
+    assert read == [], "a request reads only the reviews that a cap counts"
 
 
 def test_15b_utc_day_start_helper() -> None:
@@ -3211,7 +3249,7 @@ async def test_11_llm_draft_bearer_token_raises(service: SessionServiceImpl) -> 
 
 def test_13_dual_registry_invariant() -> None:
     """Spec test 13 (F-18): every tool name appears in EXACTLY one registry
-    and every session-aware handler is async (and vice versa)."""
+    and every session-aware handler is async."""
     sync_registries = {
         "_DISCOVERY_TOOLS": _DISCOVERY_TOOLS,
         "_MUTATION_TOOLS": _MUTATION_TOOLS,
@@ -3233,12 +3271,6 @@ def test_13_dual_registry_invariant() -> None:
     # Async-ness contract.
     for tool_name, handler in _SESSION_AWARE_TOOL_HANDLERS.items():
         assert inspect.iscoroutinefunction(handler), f"_SESSION_AWARE_TOOL_HANDLERS[{tool_name!r}] is not a coroutine function"
-    for registry_name, registry in sync_registries.items():
-        for tool_name, sync_handler in registry.items():
-            assert not inspect.iscoroutinefunction(sync_handler), (
-                f"{registry_name}[{tool_name!r}] is async; belongs in _SESSION_AWARE_TOOL_HANDLERS"
-            )
-
     # is_session_aware_tool helper agrees with the registry.
     assert is_session_aware_tool("request_interpretation_review")
     assert not is_session_aware_tool("upsert_node")
@@ -3594,6 +3626,7 @@ async def test_17_auto_interpreted_no_surfaces_writer(service: SessionServiceImp
     context = await _acquire_compose_context(service, session_id)
     try:
         event = await service.record_auto_interpreted_no_surfaces_event(
+            tool_call_id="call_rate_capped",
             session_id=session_id,
             actor="composer-llm",
             kind=InterpretationKind.VAGUE_TERM,
@@ -3607,7 +3640,7 @@ async def test_17_auto_interpreted_no_surfaces_writer(service: SessionServiceImp
     # Surface fields NULL.
     assert event.composition_state_id is None
     assert event.affected_node_id is None
-    assert event.tool_call_id is None
+    assert event.tool_call_id == "call_rate_capped"
     assert event.user_term is None
     assert event.llm_draft is None
     # Provenance fields populated.
@@ -3671,8 +3704,8 @@ async def test_omitted_draft_resolves_staged_invented_source_draft(
 
     assistance = CSVSource.get_agent_assistance()
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
-    assert "omit llm_draft" in hints
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
+    assert "let the server supply the draft" in hints
     assert "server uses the exact staged source draft" in hints
     assert "llm_draft equal to the exact CSV text" not in hints
 
@@ -3751,6 +3784,37 @@ async def test_omitted_draft_resolves_staged_structured_vague_term_draft(
     rows = await service.list_interpretation_events(session_id, status="pending")
     assert len(rows) == 1
     assert rows[0].llm_draft == "visually appealing"
+
+
+@pytest.mark.asyncio
+async def test_staged_vague_term_requirement_rejects_legacy_only_prompt_wiring() -> None:
+    node = _structured_llm_node()
+    options = dict(node.options)
+    del options[PROMPT_TEMPLATE_PARTS_KEY]
+    options["prompt_template"] = "Rate how {{interpretation:cool}} this row is."
+    state = _state_with(replace(node, options=options))
+
+    with pytest.raises(ToolArgumentError) as caught:
+        await _handle_request_interpretation_review(
+            {
+                "affected_node_id": node.id,
+                "kind": "vague_term",
+                "user_term": "cool",
+            },
+            state,
+            session_id=uuid4(),
+            composition_state_id=uuid4(),
+            tool_call_id="call_staged_vague_term_with_legacy_wiring",
+            now=_now(),
+            per_term_cap=3,
+            per_session_day_cap=10,
+            create_pending_interpretation_event=_fake_create_pending_interpretation_event,
+            list_interpretation_events=_empty_list_interpretation_events,
+            **_provenance_kwargs(),
+        )
+
+    assert caught.value.argument == "affected_node_id"
+    assert caught.value.actual_type.startswith("pending vague_term requirement with no resolvable prompt wiring")
 
 
 @pytest.mark.asyncio

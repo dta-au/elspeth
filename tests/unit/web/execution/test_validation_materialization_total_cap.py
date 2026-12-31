@@ -17,6 +17,7 @@ import pytest
 
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.secrets import AdmittedSecretSites
 from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.execution._validation_materialization import materialize_validation_yaml
@@ -59,12 +60,13 @@ def _interpretation() -> InterpretationValidatedState:
         policy=PolicyLoweredState(
             authored_state=state,
             state=state,
+            operator_profile_secret_references=(),
             profiled_s3_audit_identities=(),
             profiled_textract_audit_identities=(),
             operator_resolved_model_node_ids=frozenset(),
         ),
         all_secret_refs=(),
-        env_ref_names=frozenset(),
+        admitted_secret_sites=AdmittedSecretSites(()),
         semantic_contracts=(),
     )
     return InterpretationValidatedState(authored=authored, materialized_state=state)

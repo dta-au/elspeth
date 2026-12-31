@@ -87,6 +87,24 @@ class TestCLIBasics:
         assert "plugins" in result.stdout
         assert "resume" in result.stdout
         assert "purge" in result.stdout
+        assert "reconcile-payloads" in result.stdout
+
+    def test_maintenance_refuses_before_settings(self) -> None:
+        from tests.fixtures.public_purge import assert_refused
+
+        with patch("elspeth.cli.load_settings", side_effect=AssertionError("settings")):
+            for command in ("purge", "reconcile-payloads"):
+                assert_refused([command, "--settings", "missing.yaml"])
+
+    def test_console_text_has_no_colour_codes_on_any_host(self) -> None:
+        """A colour code inside an option name hides it from every test that looks for it."""
+        from typer import rich_utils
+
+        from elspeth.cli import app
+
+        assert rich_utils.FORCE_TERMINAL is False
+        for arguments in (["--managed", "run", "--help"], ["run", "--no-such-option"]):
+            assert "\x1b" not in runner.invoke(app, arguments, color=True).output
 
 
 class TestTildeExpansion:
@@ -1204,9 +1222,12 @@ sinks:
         from elspeth.cli import app
         from elspeth.contracts.checkpoint import ResumeCheck, ResumePoint
         from elspeth.contracts.errors import IncompleteSourceResumeError
+        from elspeth.core.landscape import LandscapeDB
+        from elspeth.core.payload_ledger.provisioning import provision_payload_root
 
-        settings_file, _db_path = self._make_settings_with_landscape_db(tmp_path)
-        (tmp_path / "payloads").mkdir(mode=0o700)
+        settings_file, db_path = self._make_settings_with_landscape_db(tmp_path)
+        with LandscapeDB.from_url(f"sqlite:///{db_path}", create_tables=False) as db:
+            provision_payload_root(db, tmp_path / "payloads")
 
         run_id = "run-source-not-exhausted-50cec0a02a"
         mock_resume_point = MagicMock(spec=ResumePoint)
@@ -1225,7 +1246,7 @@ sinks:
         ):
             MockRecovery.return_value.can_resume.return_value = ResumeCheck(can_resume=True)
             MockRecovery.return_value.get_resume_point.return_value = mock_resume_point
-            MockRecovery.return_value.count_active_scheduler_work.return_value = 0
+            MockRecovery.return_value.count_work_awaiting_resume.return_value = (0, 0)
 
             result = runner.invoke(app, ["resume", run_id, "-s", str(settings_file), "--execute", "--format", "json"])
 
@@ -1267,7 +1288,7 @@ sinks:
         with patch("elspeth.core.checkpoint.RecoveryManager") as MockRecovery:
             MockRecovery.return_value.can_resume.return_value = mock_check
             MockRecovery.return_value.get_resume_point.return_value = mock_resume_point
-            MockRecovery.return_value.count_active_scheduler_work.return_value = 1
+            MockRecovery.return_value.count_work_awaiting_resume.return_value = (1, 1)
             result = runner.invoke(app, ["resume", "test-run-123", "-s", str(settings_file), "--execute"])
 
         assert result.exit_code == 1
@@ -1334,7 +1355,7 @@ payload_store:
         with patch("elspeth.core.checkpoint.RecoveryManager") as MockRecovery:
             MockRecovery.return_value.can_resume.return_value = mock_check
             MockRecovery.return_value.get_resume_point.return_value = mock_resume_point
-            MockRecovery.return_value.count_active_scheduler_work.return_value = 1
+            MockRecovery.return_value.count_work_awaiting_resume.return_value = (1, 1)
             result = runner.invoke(app, ["resume", "test-run-123", "-s", str(settings_file), "--execute"])
 
         assert result.exit_code == 1

@@ -2,21 +2,32 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import pytest
 from fastapi import FastAPI
+from pydantic import SecretBytes
 
+from elspeth.contracts.enums import Determinism
+from elspeth.plugins.infrastructure.discovery import create_dynamic_hookimpl
 from elspeth.plugins.infrastructure.manager import PluginManager, get_shared_plugin_manager
 from elspeth.plugins.sinks.database_sink import DatabaseSink
 from elspeth.plugins.sources.csv_source import CSVSource
+from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.plugins.transforms.report_assemble import ReportAssemble
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.catalog.routes import catalog_router
 from elspeth.web.catalog.service import CatalogServiceImpl
+from elspeth.web.composer.tools import _common as tool_common
+from elspeth.web.composer.tools._common import ToolContext, _validate_plugin_name
 from elspeth.web.config import WebSettings
 from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
+from elspeth.web.plugin_policy.models import PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 
@@ -29,15 +40,25 @@ def catalog(plugin_manager: PluginManager) -> CatalogServiceImpl:
 @pytest.fixture
 def client(catalog: CatalogServiceImpl) -> TestClient:
     """TestClient with catalog router mounted."""
+    return _build_client(catalog)
+
+
+def _build_client(
+    catalog: CatalogServiceImpl,
+    *,
+    snapshot_catalog: CatalogServiceImpl | None = None,
+    raise_server_exceptions: bool = True,
+) -> TestClient:
     app = FastAPI()
     app.state.catalog_service = catalog
     settings = WebSettings(
         composer_max_composition_turns=4,
         composer_context_max_prompt_tokens=200_000,
+        composer_planner_max_request_bytes=1_600_000,
         composer_max_discovery_turns=4,
         composer_timeout_seconds=60,
         composer_rate_limit_per_minute=20,
-        shareable_link_signing_key=b"0123456789abcdef0123456789abcdef",
+        shareable_link_signing_key=SecretBytes(b"0123456789abcdef0123456789abcdef"),
         llm_profiles={
             "task-role": {
                 "provider": "bedrock",
@@ -75,7 +96,7 @@ def client(catalog: CatalogServiceImpl) -> TestClient:
     app.state.operator_profile_registry = profiles
     app.state.plugin_snapshot_factory = lambda user: build_plugin_snapshot(
         policy=policy,
-        catalog=catalog,
+        catalog=snapshot_catalog if snapshot_catalog is not None else catalog,
         profiles=profiles,
         principal_scope=f"local:{user.user_id}",
         secret_inventory=_Inventory(),
@@ -83,7 +104,20 @@ def client(catalog: CatalogServiceImpl) -> TestClient:
     )
     app.dependency_overrides[get_current_user] = lambda: UserIdentity(user_id="alice", username="alice")
     app.include_router(catalog_router, prefix="/api/catalog")
-    return TestClient(app)
+    return TestClient(app, raise_server_exceptions=raise_server_exceptions)
+
+
+def _catalog_with_malformed_profile_schema() -> CatalogServiceImpl:
+    class _MalformedLLM(LLMTransform):
+        determinism = Determinism.NON_DETERMINISTIC
+
+        @classmethod
+        def get_config_schema(cls) -> dict[str, Any]:
+            return {**super().get_config_schema(), "discriminator": []}
+
+    manager = PluginManager()
+    manager.register(create_dynamic_hookimpl([_MalformedLLM], "elspeth_get_transforms"))
+    return CatalogServiceImpl(manager)
 
 
 class TestListSources:
@@ -245,6 +279,18 @@ class TestGetSchema:
         assert resp.headers["vary"] == "Authorization, Cookie"
         assert resp.headers["x-elspeth-plugin-snapshot"]
 
+    def test_snapshot_listed_unknown_plugin_is_server_error(self, catalog: CatalogServiceImpl) -> None:
+        missing_catalog = CatalogServiceImpl(PluginManager())
+        with _build_client(missing_catalog, snapshot_catalog=catalog, raise_server_exceptions=False) as client:
+            response = client.get("/api/catalog/sources/csv/schema")
+        assert response.status_code == 500
+
+    def test_malformed_profile_schema_is_server_error(self, catalog: CatalogServiceImpl) -> None:
+        malformed_catalog = _catalog_with_malformed_profile_schema()
+        with _build_client(malformed_catalog, snapshot_catalog=catalog, raise_server_exceptions=False) as client:
+            response = client.get("/api/catalog/transforms/llm/schema")
+        assert response.status_code == 500
+
     def test_unknown_type_returns_404(self, client: TestClient) -> None:
         resp = client.get("/api/catalog/widgets/csv/schema")
         assert resp.status_code == 404
@@ -255,6 +301,13 @@ class TestGetSchema:
         assert resp.status_code == 404
         assert resp.json()["detail"] == "plugin_not_enabled"
 
+    def test_malformed_name_returns_private_404(self, client: TestClient) -> None:
+        resp = client.get("/api/catalog/sources/bad%20name/schema")
+        assert resp.status_code == 404
+        assert resp.json() == {"detail": "plugin_not_enabled"}
+        assert resp.headers["cache-control"] == "private, no-store"
+        assert resp.headers["vary"] == "Authorization, Cookie"
+
     def test_unknown_name_includes_available_list(self, client: TestClient) -> None:
         resp = client.get("/api/catalog/sources/nonexistent_xyz/schema")
         assert "Available:" not in resp.json()["detail"]
@@ -263,6 +316,68 @@ class TestGetSchema:
         response = client.get("/api/catalog/transforms/azure_prompt_shield/schema")
         assert response.status_code == 404
         assert "azure_prompt_shield" not in response.json()["detail"]
+
+
+@pytest.mark.parametrize(
+    ("kind", "path", "name"),
+    [("source", "sources", "csv"), ("transform", "transforms", "field_mapper"), ("sink", "sinks", "csv")],
+)
+def test_catalog_http_projects_all_hint_texts_in_order(
+    client: TestClient, catalog: CatalogServiceImpl, kind: PluginKind, path: str, name: str
+) -> None:
+    owned = catalog.get_schema(kind, name)
+    assert owned.composer_hints
+    expected = [hint.text for hint in owned.composer_hints]
+
+    listing = client.get(f"/api/catalog/{path}")
+    detail = client.get(f"/api/catalog/{path}/{name}/schema")
+    assert listing.status_code == detail.status_code == 200
+    summary = next(item for item in listing.json() if item["name"] == name)
+    assert summary["composer_hints"] == detail.json()["composer_hints"] == expected
+    if kind == "source":
+        assert any(hint.requires_tools == frozenset({"inspect_source"}) for hint in owned.composer_hints)
+    assert owned.model_dump()["composer_hints"] == [hint.to_wire() for hint in owned.composer_hints]
+
+
+def test_composer_plugin_name_keeps_not_enabled_code(client: TestClient) -> None:
+    user = UserIdentity(user_id="alice", username="alice")
+    snapshot = client.app.state.plugin_snapshot_factory(user)
+    view = PolicyCatalogView(client.app.state.catalog_service, snapshot, client.app.state.operator_profile_registry)
+    violation = _validate_plugin_name(ToolContext(catalog=view, plugin_snapshot=snapshot), "source", "null")
+    assert violation is not None
+    assert violation.error_code is PluginUnavailableReason.NOT_AUTHORIZED
+
+
+def _composer_catalog_fault(context: ToolContext, plugin_type: PluginKind, name: str) -> BaseException:
+    """Run the composer's plugin-name check and return the fault it raised.
+
+    The owned fault type is looked up only once an exception is in flight, so a
+    tree where the check answers a catalog fault with a policy verdict fails on
+    that verdict, not on the lookup.
+    """
+    verdict = None
+    try:
+        verdict = _validate_plugin_name(context, plugin_type, name)
+    except tool_common.ComposerCatalogInternalError as fault:
+        return fault
+    pytest.fail(f"a catalog fault was answered with the policy verdict {verdict!r}; it must fail closed")
+
+
+def test_composer_plugin_name_refuses_catalog_inconsistency(client: TestClient) -> None:
+    user = UserIdentity(user_id="alice", username="alice")
+    snapshot = client.app.state.plugin_snapshot_factory(user)
+    view = PolicyCatalogView(CatalogServiceImpl(PluginManager()), snapshot, client.app.state.operator_profile_registry)
+    fault = _composer_catalog_fault(ToolContext(catalog=view, plugin_snapshot=snapshot), "source", "csv")
+    assert type(fault.__cause__) is ValueError
+
+
+def test_composer_plugin_name_refuses_malformed_profile_schema(client: TestClient) -> None:
+    malformed_catalog = _catalog_with_malformed_profile_schema()
+    user = UserIdentity(user_id="alice", username="alice")
+    snapshot = client.app.state.plugin_snapshot_factory(user)
+    view = PolicyCatalogView(malformed_catalog, snapshot, client.app.state.operator_profile_registry)
+    fault = _composer_catalog_fault(ToolContext(catalog=view, plugin_snapshot=snapshot), "transform", "llm")
+    assert type(fault.__cause__) is ValueError
 
 
 def test_policy_and_catalog_responses_are_private_and_fingerprinted(client: TestClient) -> None:

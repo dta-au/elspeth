@@ -3,7 +3,7 @@
 ## Project Status
 
 ELSPETH is an open-source, MIT-licensed pipeline platform on the
-0.8.3 candidate release line. The repository is maintained as a public
+0.8.21 release line. The repository is maintained as a public
 project for evaluation and pilot-adoption planning. It does not
 claim a completed whole-platform independent assurance assessment.
 
@@ -64,8 +64,8 @@ accidental waiver of review discipline:
   routinely available; self-review cannot satisfy an approval requirement;
 - default-branch and release-critical merges are protected by mandatory
   automated gates;
-- required evidence comes from CI, policy lints, CodeQL, redaction governance,
-  artifact provenance, signatures, and smoke tests;
+- required evidence comes from CI, policy lints, artifact provenance,
+  signatures, and smoke tests;
 - release images are tied to commits that have passed the required CI gate;
 - advisory quality signals (for example mutation testing) are labelled
   advisory and must not be presented as enforced thresholds.

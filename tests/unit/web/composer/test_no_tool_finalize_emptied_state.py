@@ -15,9 +15,10 @@ from unittest.mock import patch
 import pytest
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ToolArgumentErrorCategory
-from elspeth.web.composer.audit import begin_dispatch, finish_arg_error, finish_success
+from elspeth.contracts.composer_messages import AssistantMessage
+from elspeth.web.composer.audit import finish_arg_error, finish_success
 from elspeth.web.composer.no_tool_policy import AssistantTextSegment, TrustedSystemNoticeSegment, visible_message_segments
-from elspeth.web.composer.protocol import ComposerResult
+from elspeth.web.composer.protocol import ComposerHistoryMessage, ComposerResult
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, OutputSpec, SourceSpec
 from elspeth.web.composer.tools import ToolResult
@@ -31,6 +32,7 @@ from elspeth.web.execution.schemas import (
 )
 from elspeth.web.sessions.protocol import ChatMessageRecord
 from elspeth.web.sessions.routes import _composer_chat_history
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.composer._helpers import _empty_state, _make_settings, _mock_catalog
 
 _PROSE = "Done. I removed the source and the output battery_out, so the pipeline is empty again."
@@ -44,9 +46,8 @@ _FAILED_BUILD_NOTICE = _FAILED_BUILD_HEADER + " " + _FAILED_BUILD_NEXT_STEP
 _SEPARATOR = "\n\n---\n\n[ELSPETH-SYSTEM] "
 _FAILED_BUILD_WITH_BLOCKER = _SEPARATOR + _FAILED_BUILD_HEADER + "\n\nCause: {blocker}\n\n" + _FAILED_BUILD_NEXT_STEP
 _VALIDATION_REFUSAL = (
-    "Source 'source': on_validation_failure requires an explicit non-empty failure choice for a new component. "
-    "Supply 'discard' or an eligible named route; null and empty values are not choices. "
-    "Omit the field only to preserve an existing component's choice."
+    "Source 'source': on_validation_failure requires an explicit non-empty failure choice. "
+    "Supply 'discard' or an eligible named route; null and empty values are not choices."
 )
 _REFUSAL_BLOCKER = "set_pipeline returned success=false: " + _VALIDATION_REFUSAL
 _ARG_ERROR_BLOCKER = "set_pipeline failed before mutation (ToolArgumentError: missing: outputs)."
@@ -184,7 +185,7 @@ async def _finalize(
     return result
 
 
-def _history(result: ComposerResult) -> list[dict[str, str]]:
+def _history(result: ComposerResult) -> list[ComposerHistoryMessage]:
     record = ChatMessageRecord(
         id=uuid.uuid4(),
         session_id=uuid.uuid4(),
@@ -232,7 +233,7 @@ async def test_emptied_state_notice_stays_out_of_the_composer_history() -> None:
     initial = _empty_state()
     result = await _finalize(content=_PROSE, turn_start_state=initial, state=replace(initial, version=3), mutation_success_seen=True)
 
-    assert _history(result) == [{"role": "assistant", "content": _PROSE}]
+    assert _history(result) == [AssistantMessage(_PROSE)]
 
 
 @pytest.mark.asyncio
@@ -385,4 +386,4 @@ async def test_turn_without_a_successful_change_keeps_the_failed_build_notice() 
         AssistantTextSegment(_PROSE),
         TrustedSystemNoticeSegment(_FAILED_BUILD_NOTICE),
     )
-    assert _history(result) == [{"role": "assistant", "content": _PROSE}]
+    assert _history(result) == [AssistantMessage(_PROSE)]

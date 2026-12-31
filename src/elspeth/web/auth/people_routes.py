@@ -43,7 +43,7 @@ from __future__ import annotations
 import sqlite3
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, HTTPException, Query, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import Field
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -52,7 +52,7 @@ from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.admin_routes import can_manage_local_accounts
 from elspeth.web.auth.identity_admin_routes import IdentityView, _authority, _hidden, _identity_view, _StrictModel, _uncacheable
 from elspeth.web.auth.local import LocalAuthProvider, LocalUserAccount
-from elspeth.web.auth.middleware import get_current_user
+from elspeth.web.auth.middleware import get_current_user, user_bearer
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.identity_authority import (
@@ -375,7 +375,7 @@ _KIND_OF_TYPE: dict[PeopleTypeFilter, Literal["human", "service"] | None] = {"pe
 
 def create_people_router() -> APIRouter:
     """Create the people directory router; mounted for every provider."""
-    router = APIRouter(prefix="/api/auth/admin/people", tags=["people"])
+    router = APIRouter(prefix="/api/auth/admin/people", tags=["people"], dependencies=[Depends(user_bearer)])
 
     @router.get("/capabilities", response_model=PeopleCapabilities)
     async def read_capabilities(request: Request, response: Response) -> PeopleCapabilities:

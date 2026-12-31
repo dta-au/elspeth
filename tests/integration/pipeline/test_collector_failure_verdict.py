@@ -38,7 +38,9 @@ from sqlalchemy import func, select
 
 from elspeth.contracts import Determinism, PipelineRow
 from elspeth.contracts.enums import NodeStateStatus, RunStatus, TerminalPath
+from elspeth.contracts.errors import RejectedAttempt, TransformErrorReason
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.execution.node_states import NodeStateRepository
 from elspeth.core.landscape.execution_repository import ExecutionRepository
@@ -50,6 +52,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.batch_stats import BatchStats
 from elspeth.plugins.transforms.json_explode import JSONExplode
 from elspeth.web.execution.accounting import load_run_accounting_from_db
+from tests.helpers.group_loss_facts import group_loss_facts
 from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, resume_pipeline, run_pipeline, terminal_counts
 
 _COLLECTOR_PIPELINE = """
@@ -333,6 +336,82 @@ def _collector_group_failure_count(env: dict[str, Any]) -> int:
         return int(conn.execute(select(func.count()).select_from(collector_group_failures_table)).scalar_one())
 
 
+def _failed_collector_errors(env: dict[str, Any]) -> list[dict[str, Any]]:
+    with env["db"].connection() as conn:
+        texts = conn.execute(
+            select(node_states_table.c.error_json).where(
+                node_states_table.c.node_id.like("collector_%"), node_states_table.c.status == NodeStateStatus.FAILED.value
+            )
+        ).scalars()
+        return [json.loads(text) for text in texts]
+
+
+@pytest.mark.parametrize("resume", [False, True], ids=["settle", "resume"])
+def test_collector_nonfinite_reason_preserves_group_verdict(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: bool) -> None:
+    """The flush records plugin evidence. Member holds retain their distinct group verdict."""
+    env = build_pipeline(tmp_path, _COLLECTOR_PIPELINE, _DOCS)
+    calls = 0
+    reason: TransformErrorReason = {"reason": "batch_failed", "message": "row detail", "response": {"score": float("nan")}}
+
+    def fail(self: BatchStats, rows: list[PipelineRow], ctx: PluginContext) -> TransformResult:
+        nonlocal calls
+        calls += 1
+        return TransformResult.error(reason, retryable=False)
+
+    monkeypatch.setattr(BatchStats, "process", fail)
+    if resume:
+        with monkeypatch.context() as crash_patch:
+            fired = _inject(crash_patch, "after_verdict")
+            with pytest.raises(_Crash, match="after the verdict committed"):
+                run_pipeline(env)
+        assert fired == ["after_verdict"]
+        assert ("blocked", 3) in _journal_statuses(env)
+        assert _collector_hold_statuses(env) == [NodeStateStatus.FAILED.value] * 3
+        result = resume_pipeline(env)
+    else:
+        result = run_pipeline(env)
+
+    assert calls == 1
+    assert result.status is RunStatus.FAILED
+    assert result.collector_groups_failed == 1
+    assert ("failure", TerminalPath.UNROUTED.value, 3) in terminal_counts(env["db"])
+    assert _journal_statuses(env) == [("terminal", 5)]
+    with env["db"].connection() as conn:
+        group_id, cause = conn.execute(
+            select(collector_group_failures_table.c.group_id, collector_group_failures_table.c.failure_reason)
+        ).one()
+    assert cause == "collector_transform_error"
+    errors = _failed_collector_errors(env)
+    assert len(errors) == 4
+    (flush,) = [error for error in errors if error["type"] == "TransformError"]
+    assert flush["phase"] == "collector_flush"
+    context = flush["context"]
+    assert context["reason"] == "batch_failed"
+    assert context["__non_canonical__"] is True
+    assert context["representation"] == "unavailable"
+    assert set(context) == {"reason", "__non_canonical__", "representation", "serialization_error"}
+    assert context == json.loads(record_transform_reason(reason).text)
+    holds = [error["context"] for error in errors if error["type"] == "CollectorGroupFailure"]
+    expected_hold = {"group_id": group_id, "failure_reason": cause, "lost_members": [], "member_disposition": "scope_group_failed"}
+    assert holds == [expected_hold] * 3
+
+
+def test_collector_flush_preserves_every_rejected_attempt(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fixed-shape call evidence has its own bounds beyond the generic audit scrubber's width."""
+    env = build_pipeline(tmp_path, _COLLECTOR_PIPELINE, _DOCS)
+    attempts: list[RejectedAttempt] = [{"call_id": f"call-{index}", "reason": "json_parse_failed"} for index in range(513)]
+
+    def fail(self: BatchStats, rows: list[PipelineRow], ctx: PluginContext) -> TransformResult:
+        return TransformResult.error({"reason": "batch_failed", "rejected_attempts": attempts}, retryable=False)
+
+    monkeypatch.setattr(BatchStats, "process", fail)
+    result = run_pipeline(env)
+    assert result.status is RunStatus.FAILED
+    assert result.collector_groups_failed == 1
+    (flush,) = [error for error in _failed_collector_errors(env) if error["type"] == "TransformError"]
+    assert flush["context"] == {"reason": "batch_failed", "rejected_attempts": attempts}
+
+
 @pytest.mark.parametrize("mode", ["returned_error", "noncanonical"])
 @pytest.mark.parametrize("window", ["after_verdict", "after_first_terminal", "before_release"])
 def test_a_recorded_collector_verdict_is_completed_on_resume_without_the_plugin(
@@ -365,6 +444,10 @@ def test_a_recorded_collector_verdict_is_completed_on_resume_without_the_plugin(
     assert resumed.collector_groups_failed == 1
     assert load_run_accounting_from_db(env["db"], landscape_run_id=resumed.run_id).collector_groups_failed == 1
     assert terminal_counts(env["db"]) == terminal_counts(control_env["db"])
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
     assert _journal_statuses(env) == _journal_statuses(control_env)
     assert not env["output_path"].exists()
 
@@ -425,6 +508,10 @@ def test_the_shipped_overflow_failure_survives_two_crashed_resumes(tmp_path: Pat
     assert resumed.status is RunStatus.FAILED
     assert resumed.collector_groups_failed == 1
     assert terminal_counts(env["db"]) == terminal_counts(control_env["db"])
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
     assert _journal_statuses(env) == _journal_statuses(control_env)
 
 
@@ -562,4 +649,8 @@ def test_a_recorded_lost_members_verdict_is_completed_once_on_resume(tmp_path: P
     assert calls == []
     assert resumed.status is control.status
     assert terminal_counts(env["db"]) == terminal_counts(control_env["db"])
+    with env["db"].connection() as resumed_conn, control_env["db"].connection() as control_conn:
+        resumed_losses = group_loss_facts(resumed_conn)
+        control_losses = group_loss_facts(control_conn)
+    assert resumed_losses == control_losses
     assert _journal_statuses(env) == _journal_statuses(control_env)

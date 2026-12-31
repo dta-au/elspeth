@@ -182,6 +182,9 @@ class _GroupBindingsMockSink:
         # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
         return frozenset(self.declared_required_fields)
 
+    def write_target(self) -> None:
+        return None
+
     input_schema = None
     config: ClassVar[dict[str, Any]] = {}
     _on_write_failure = "discard"
@@ -198,6 +201,9 @@ class _GroupBindingsNamedMockSink:
     def declared_read_fields(self) -> frozenset[str]:
         # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
         return frozenset(self.declared_required_fields)
+
+    def write_target(self) -> None:
+        return None
 
     input_schema = None
     config: ClassVar[dict[str, Any]] = {}
@@ -286,6 +292,7 @@ def _build_fork_coalesce_graph() -> ExecutionGraph:
                 name="splitter",
                 input="source_out",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "output"},
                 fork_to=["fast_branch", "slow_branch"],
             )
@@ -340,6 +347,7 @@ def _build_mixed_coalesce_sink_branch_graph() -> ExecutionGraph:
                 name="splitter",
                 input="source_out",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "output"},
                 fork_to=["fast_branch", "slow_branch", "direct_branch"],
             )
@@ -396,6 +404,7 @@ def _build_mixed_coalesce_row_union_graph() -> ExecutionGraph:
                 name="splitter",
                 input="source_out",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "output"},
                 fork_to=["fast_branch", "slow_branch", "ru_a", "ru_b"],
             ),
@@ -403,6 +412,7 @@ def _build_mixed_coalesce_row_union_graph() -> ExecutionGraph:
                 name="route_union_out",
                 input="ru_out",
                 condition="True",
+                on_error="discard",
                 routes={"true": "output", "false": "output"},
             ),
         ],
@@ -458,6 +468,7 @@ def _build_fork_row_union_graph() -> ExecutionGraph:
                 name="splitter",
                 input="source_out",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "output"},
                 fork_to=["ru_a", "ru_b"],
             ),
@@ -465,6 +476,7 @@ def _build_fork_row_union_graph() -> ExecutionGraph:
                 name="route_union_out",
                 input="ru_out",
                 condition="True",
+                on_error="discard",
                 routes={"true": "output", "false": "output"},
             ),
         ],

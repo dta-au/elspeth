@@ -11,26 +11,22 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, Final
 
+import httpcore
+import httpx
+from aiohttp.http_writer import StreamWriter, _py_serialize_headers
 from openai import OpenAIError
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCallStatus, ToolContractDialect
+from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
+from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.prompt_guard import (
-    PromptGuardContentPart,
-    PromptGuardMode,
-    PromptGuardRole,
-    PromptGuardTextMessage,
-    PromptGuardThinkingParts,
-    PromptGuardToolArgumentParts,
-    detach_prompt_guard_evidence,
-    validate_prompt_guard_content_parts,
-    validate_prompt_guard_thinking_parts,
-    validate_prompt_guard_tool_argument_parts,
-)
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token, require_provider_headers
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence, PromptGuardMode, PromptGuardRole
 from elspeth.contracts.provider_rejection import ReasonSource
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.plugins.transforms.llm.model_catalog import OPENROUTER_LITELLM_PREFIX
 from elspeth.web.composer._compose_loop_carriers import (
+    UnusableModelResponse,
     _AdmittedAssistantMessage,
     _AdmittedLLMCompletion,
     _AdmittedLLMProviderMetadata,
@@ -45,11 +41,14 @@ from elspeth.web.composer.llm_response_parsing import (
     build_llm_call_record,
     supports_anthropic_prompt_cache_markers,
 )
-from elspeth.web.composer.private_diagnostic_facts import bind_received_response, capture_received_response
+from elspeth.web.composer.private_diagnostic_facts import bind_received_response, capture_failure_facts, capture_received_response
 from elspeth.web.composer.prompt_guard import PromptGuardMount, PromptGuardRefused, build_prompt_guard_mount, enforce_prompt_guard
 from elspeth.web.composer.protocol import ComposerServiceError, ComposerSettings
+from elspeth.web.composer.provider_config import ProviderCredentialConflict, ProviderRouteMismatch, require_provider_environment
 from elspeth.web.composer.provider_context import capture_provider_context
 from elspeth.web.composer.provider_errors import (
+    PROVIDER_REQUEST_FAILURES,
+    ProviderTransportEncodingFailure,
     chained_provider_status,
     classify_provider_failure,
     request_size_rejection,
@@ -63,6 +62,7 @@ from elspeth.web.composer.provider_quota import (
 )
 from elspeth.web.composer.reasoning import apply_reasoning_kwargs
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools.wire_projection import wire_tool_definitions
 from elspeth.web.credential_guard import (
     CredentialMaterialRefused,
@@ -86,6 +86,7 @@ class _MalformedLLMResponseError(ComposerServiceError):
         provider_metadata: _AdmittedLLMProviderMetadata,
         text_received: bool = False,
         credential_surface: CredentialScanSurface = "composer_provider_response",
+        rerequest_reason: str | None = None,
     ) -> None:
         provider_metadata = _require_no_credential_material_in_completion_fields(
             content=None,
@@ -96,6 +97,9 @@ class _MalformedLLMResponseError(ComposerServiceError):
         super().__init__(message)
         self.provider_metadata = provider_metadata
         self.text_received = text_received
+        # Set when asking the model again can repair the response. It never
+        # repeats a submitted value, so the compose loop may show it to the model.
+        self.rerequest_reason = rerequest_reason
 
 
 def advisor_provider_failure_types() -> tuple[type[Exception], ...]:
@@ -103,23 +107,23 @@ def advisor_provider_failure_types() -> tuple[type[Exception], ...]:
 
     Single authority for the callers that degrade an advisor outage into
     structured tool feedback instead of failing the composer turn. It names
-    the provider SDK, transport and malformed-response families only.
+    header admission, provider SDK, transport and malformed-response failures.
 
     Deliberately absent: ``TimeoutError`` and ``asyncio.CancelledError``,
     which callers route through their own deadline and lifecycle arms, and
-    every first-party error. An ``AuditIntegrityError`` out of the recorder,
+    internal failures. An ``AuditIntegrityError`` out of the recorder,
     a plugin crash, or an ordinary defect in controlled code is not a
     provider fault and must keep unwinding rather than be reported to the
     composer LLM as an advisor outage.
     """
 
-    import httpx
     from litellm.exceptions import APIError as LiteLLMAPIError
     from litellm.exceptions import AuthenticationError as LiteLLMAuthError
     from litellm.exceptions import BadRequestError as LiteLLMBadRequestError
     from openai import OpenAIError as OpenAIProviderError
 
     return (
+        *PROVIDER_REQUEST_FAILURES,
         LiteLLMAPIError,
         LiteLLMAuthError,
         LiteLLMBadRequestError,
@@ -208,7 +212,6 @@ def _capture_composer_llm_completion_fields(
 def _admit_composer_llm_completion(
     response: Any,
     *,
-    wrap_tool_batch_error: bool = True,
     pricing_model: str | None = None,
 ) -> _AdmittedLLMCompletion:
     """Read one LiteLLM completion once and discard the provider objects."""
@@ -218,7 +221,6 @@ def _admit_composer_llm_completion(
         message,
         tool_calls,
         provider_metadata,
-        wrap_tool_batch_error=wrap_tool_batch_error,
     )
 
 
@@ -226,8 +228,6 @@ def _admit_captured_composer_llm_completion(
     message: _AdmittedAssistantMessage,
     tool_calls: tuple[Any, ...],
     provider_metadata: _AdmittedLLMProviderMetadata,
-    *,
-    wrap_tool_batch_error: bool,
 ) -> _AdmittedLLMCompletion:
     """Validate captured calls and finish the fully owned completion."""
 
@@ -235,12 +235,11 @@ def _admit_captured_composer_llm_completion(
 
     try:
         admitted_batch = _admit_tool_batch(tool_calls)
-    except AuditIntegrityError as exc:
-        if not wrap_tool_batch_error:
-            raise
+    except UnusableModelResponse as exc:
         raise _MalformedLLMResponseError(
             f"LLM tool batch failed admission: {exc}",
             provider_metadata=provider_metadata,
+            rerequest_reason=str(exc),
         ) from exc
     return _AdmittedLLMCompletion(
         message=message,
@@ -416,11 +415,14 @@ def composer_loop_tool_definitions(dialect: ToolContractDialect) -> list[dict[st
     affected; advisor is web-composer only by design (the tool is not
     registered in the CLI dispatch tables).
     """
+    from elspeth.web.composer.intercepted_tools import require_owned_tools
     from elspeth.web.composer.recovery_controls import recovery_tool_definitions
 
     tools = wire_tool_definitions(dialect)
     # Preserve the established trailing cache anchor.
-    return [*tools[:-1], *recovery_tool_definitions(dialect), tools[-1]]
+    sent = [*tools[:-1], *recovery_tool_definitions(dialect), tools[-1]]
+    require_owned_tools("freeform", (tool["function"]["name"] for tool in sent))
+    return sent
 
 
 def build_composer_loop_request_kwargs(
@@ -460,22 +462,68 @@ def build_composer_loop_request_kwargs(
     return kwargs
 
 
+def _provider_header_failure(error: Exception) -> bool:
+    """Recognise transport errors and SDK translations before recording provider evidence."""
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if issubclass(type(current), (InvalidHTTPHeaderValue, UnicodeEncodeError, httpx.LocalProtocolError, httpcore.LocalProtocolError)):
+            return True
+        if type(current) is ValueError:
+            # aiohttp uses plain ValueError. Distinguish serialization from
+            # callbacks awaited by the same writer before serialization.
+            frame = current.__traceback__
+            while frame is not None and frame.tb_next is not None:
+                if frame.tb_frame.f_code is StreamWriter.write_headers.__code__:
+                    serializer = frame.tb_next.tb_frame.f_code
+                    if serializer is _py_serialize_headers.__code__ or serializer.co_name == "aiohttp._http_writer._serialize_headers":
+                        return True
+                frame = frame.tb_next
+        # Use builtin exception storage, as in capture_failure_facts.
+        if issubclass(type(current), BaseExceptionGroup):
+            pending.extend(BaseExceptionGroup.__dict__["exceptions"].__get__(current))
+        for relation in ("__cause__", "__context__"):
+            related = BaseException.__dict__[relation].__get__(current)
+            if related is not None:
+                pending.append(related)
+        # SDK wrappers raise inside their handlers, keeping the transport error on the chain.
+        for argument in BaseException.__dict__["args"].__get__(current):
+            if issubclass(type(argument), BaseException):
+                pending.append(argument)
+    return False
+
+
+async def _cancel_before_dispatch(custody: ProviderCallCustody, model: str, failure: BaseException) -> None:
+    """Keep the original refusal alongside any independent disposition failure or cancellation."""
+    try:
+        cancellations = await custody.cancel_before_sdk(model=model)
+    except BaseException as disposition_failure:
+        raise BaseExceptionGroup("Provider pre-dispatch and required disposition outcomes", [failure, disposition_failure]) from None
+    if cancellations:
+        raise BaseExceptionGroup("Provider pre-dispatch and original cancellations", [failure, *cancellations]) from None
+
+
 async def _litellm_acompletion(
     *,
     prompt_guard_mount: PromptGuardMount | None,
     prompt_guard_mode: PromptGuardMode,
     prompt_guard_role: PromptGuardRole,
     prompt_guard_user_prompt: str | None = None,
-    prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-    prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-    prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-    prompt_guard_thinking_parts: tuple[PromptGuardThinkingParts | None, ...] | None = None,
+    prompt_guard_evidence: DetachedPromptGuardEvidence,
     prepared_advisor_content: tuple[PreparedAdvisorContent, ...] | None = None,
     provider_custody: ProviderCallCustody | None = None,
     on_provider_dispatch: Callable[[], None] | None = None,
     **kwargs: Any,
 ) -> Any:
-    """Call LiteLLM lazily so app startup never imports provider machinery.
+    """Dispatch through LiteLLM after rechecking the configured route.
+
+    LiteLLM is first imported when settings that configure an LLM route are
+    validated (the boot route check in provider_config). Importing the web
+    modules, or validating settings with no LLM route, does not import it.
 
     Brands OpenRouter-routed calls with ELSPETH's app-attribution headers (see
     :func:`_apply_openrouter_app_identity`) so the OpenRouter dashboard credits
@@ -492,44 +540,7 @@ async def _litellm_acompletion(
     # intentionally excluded.  The dynamic messages are the Web/Composer
     # control content that crosses the provider boundary.
     kwargs = deepcopy(kwargs)
-    evidence = detach_prompt_guard_evidence(kwargs["messages"])
-    kwargs["messages"] = evidence.messages
-    content_parts = evidence.content_parts
-    argument_parts = evidence.tool_argument_parts
-    thinking_parts = evidence.thinking_parts
-    if prompt_guard_content_parts is not None:
-        validate_prompt_guard_content_parts(evidence.messages, prompt_guard_content_parts)
-        if any(
-            current is not None and forwarded is not None and current != forwarded
-            for current, forwarded in zip(content_parts, prompt_guard_content_parts, strict=True)
-        ):
-            raise AuditIntegrityError("Prompt guard content provenance changed before physical dispatch")
-        content_parts = tuple(
-            current if current is not None else forwarded
-            for current, forwarded in zip(content_parts, prompt_guard_content_parts, strict=True)
-        )
-    if prompt_guard_tool_argument_parts is not None:
-        validate_prompt_guard_tool_argument_parts(evidence.messages, prompt_guard_tool_argument_parts)
-        if any(
-            current is not None and forwarded is not None and current != forwarded
-            for current, forwarded in zip(argument_parts, prompt_guard_tool_argument_parts, strict=True)
-        ):
-            raise AuditIntegrityError("Prompt guard tool argument provenance changed before physical dispatch")
-        argument_parts = tuple(
-            current if current is not None else forwarded
-            for current, forwarded in zip(argument_parts, prompt_guard_tool_argument_parts, strict=True)
-        )
-    if prompt_guard_thinking_parts is not None:
-        validate_prompt_guard_thinking_parts(evidence.messages, prompt_guard_thinking_parts)
-        if any(
-            current is not None and forwarded is not None and current != forwarded
-            for current, forwarded in zip(thinking_parts, prompt_guard_thinking_parts, strict=True)
-        ):
-            raise AuditIntegrityError("Provider thinking provenance changed before physical dispatch")
-        thinking_parts = tuple(
-            current if current is not None else forwarded
-            for current, forwarded in zip(thinking_parts, prompt_guard_thinking_parts, strict=True)
-        )
+    kwargs["messages"] = prompt_guard_evidence.for_transport(kwargs["messages"])
     credential_messages: list[Mapping[str, Any]] = []
     for message in kwargs["messages"]:
         if "thinking_blocks" in message:
@@ -566,31 +577,49 @@ async def _litellm_acompletion(
         messages=kwargs["messages"],
         tools=kwargs["tools"] if "tools" in kwargs else (),
         user_prompt=prompt_guard_user_prompt,
-        trusted_message_indexes=evidence.trusted_message_indexes | prompt_guard_trusted_message_indexes,
-        content_parts=content_parts,
-        tool_argument_parts=argument_parts,
-        thinking_parts=thinking_parts,
+        trusted_message_indexes=prompt_guard_evidence.trusted_message_indexes,
+        content_parts=prompt_guard_evidence.content_parts,
+        tool_argument_parts=prompt_guard_evidence.tool_argument_parts,
+        thinking_parts=prompt_guard_evidence.thinking_parts,
     )
     _apply_openrouter_app_identity(kwargs)
     _apply_openrouter_usage_accounting(kwargs)
     await provider_custody.admit(model=kwargs["model"])
+    try:
+        require_provider_environment(
+            kwargs["model"],
+            api_base=kwargs["api_base"] if "api_base" in kwargs else None,
+            explicit_key_role=prompt_guard_role if "api_key" in kwargs and kwargs["api_key"] else None,
+        )
+        if "api_key" in kwargs and kwargs["api_key"] is not None:
+            require_bearer_token(kwargs["api_key"])
+        for header_field in ("headers", "extra_headers"):
+            if header_field in kwargs:
+                require_provider_headers(kwargs[header_field])
+    except (ProviderRouteMismatch, ProviderCredentialConflict) as refusal:
+        await _cancel_before_dispatch(provider_custody, kwargs["model"], refusal)
+        raise
+    except InvalidHTTPHeaderValue:
+        provider_custody.mark_header_refused()
+        raise
     if on_provider_dispatch is not None:
         try:
             on_provider_dispatch()
         except BaseException as callback_failure:
-            try:
-                cancellations = await provider_custody.cancel_before_sdk(model=kwargs["model"])
-            except BaseException as disposition_failure:
-                raise BaseExceptionGroup(
-                    "Provider pre-dispatch callback and required disposition outcomes", [callback_failure, disposition_failure]
-                ) from None
-            if cancellations:
-                raise BaseExceptionGroup(
-                    "Provider pre-dispatch callback and original cancellations", [callback_failure, *cancellations]
-                ) from None
+            await _cancel_before_dispatch(provider_custody, kwargs["model"], callback_failure)
             raise
     provider_custody.mark_sdk_entered()
-    return await litellm.acompletion(**kwargs)
+    try:
+        return await litellm.acompletion(**kwargs)
+    except Exception as exc:
+        if not _provider_header_failure(exc):
+            raise
+        facts = capture_failure_facts(exc, types_only=True)
+    try:
+        raise ProviderTransportEncodingFailure(facts) from None
+    except ProviderTransportEncodingFailure as failure:
+        failure.__context__ = None
+        raise
 
 
 class ProviderGateway:
@@ -627,10 +656,7 @@ class ProviderGateway:
         *,
         provider_custody: ProviderCallCustody | None = None,
         credential_state: CompositionState | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
-        prompt_guard_thinking_parts: tuple[PromptGuardThinkingParts | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         """Call LiteLLM and return only the admitted, owned completion."""
         from litellm.exceptions import APIError as LiteLLMAPIError
@@ -651,10 +677,7 @@ class ProviderGateway:
                 prompt_guard_mount=self.prompt_guard_mount,
                 prompt_guard_mode=self._prompt_guard_mode,
                 prompt_guard_role="composer",
-                prompt_guard_trusted_message_indexes=prompt_guard_trusted_message_indexes,
-                prompt_guard_content_parts=prompt_guard_content_parts,
-                prompt_guard_tool_argument_parts=prompt_guard_tool_argument_parts,
-                prompt_guard_thinking_parts=prompt_guard_thinking_parts,
+                prompt_guard_evidence=prompt_guard_evidence,
                 **kwargs,
             )
         except LiteLLMBadRequestError as exc:
@@ -706,11 +729,10 @@ class ProviderGateway:
 
     async def _call_text_llm(
         self,
-        messages: list[PromptGuardTextMessage],
+        messages: list[dict[str, object]],
         *,
         provider_custody: ProviderCallCustody | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         """Call the LLM for non-tool text generation."""
         from litellm.exceptions import APIError as LiteLLMAPIError
@@ -732,8 +754,7 @@ class ProviderGateway:
                 prompt_guard_mode=self._prompt_guard_mode,
                 prompt_guard_role="composer",
                 prompt_guard_user_prompt="",
-                prompt_guard_trusted_message_indexes=prompt_guard_trusted_message_indexes,
-                prompt_guard_content_parts=prompt_guard_content_parts,
+                prompt_guard_evidence=prompt_guard_evidence,
                 **kwargs,
             )
         except LiteLLMBadRequestError as exc:
@@ -816,7 +837,7 @@ class ProviderGateway:
 
     async def _call_llm_with_audit_body(
         self,
-        messages: Sequence[Mapping[str, Any]],
+        messages: Sequence[ComposerMessage],
         tools: Sequence[Mapping[str, Any]],
         *,
         timeout: float,
@@ -830,14 +851,15 @@ class ProviderGateway:
         ``context_budget`` is the compose loop's decision for this request;
         it is ``None`` for every other caller.
         """
-        evidence = detach_prompt_guard_evidence(messages)
-        wire_messages, trusted_indexes = evidence.messages, evidence.trusted_message_indexes
         wire_tools = [dict(tool) for tool in tools]
         if supports_anthropic_prompt_cache_markers(self._model):
-            wire_messages, tools_or_none = apply_anthropic_cache_markers(wire_messages, wire_tools, mark_history_tail=True)
+            messages, tools_or_none = apply_anthropic_cache_markers(messages, wire_tools, mark_history_tail=True)
             wire_tools = tools_or_none if tools_or_none is not None else wire_tools
 
-        private_request = capture_provider_context(messages=wire_messages, tools=wire_tools or None)
+        projection = lower_for_provider(messages)
+        wire_messages, evidence = projection.messages, projection.evidence
+        private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=wire_tools or None)
+        transport_messages = evidence.for_transport(wire_messages)
 
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
@@ -849,72 +871,58 @@ class ProviderGateway:
         failure_to_capture: Exception | None = None
         recovery_batch: _AdmittedToolBatch | None = None
         try:
-            if any(parts is not None for parts in evidence.thinking_parts):
-                completion_call = self._call_llm(
-                    wire_messages,
-                    wire_tools,
-                    provider_custody=provider_custody,
-                    credential_state=credential_state,
-                    prompt_guard_trusted_message_indexes=trusted_indexes,
-                    prompt_guard_content_parts=evidence.content_parts,
-                    prompt_guard_tool_argument_parts=evidence.tool_argument_parts,
-                    prompt_guard_thinking_parts=evidence.thinking_parts,
-                )
-            elif any(parts is not None for parts in evidence.tool_argument_parts):
-                completion_call = self._call_llm(
-                    wire_messages,
-                    wire_tools,
-                    provider_custody=provider_custody,
-                    credential_state=credential_state,
-                    prompt_guard_trusted_message_indexes=trusted_indexes,
-                    prompt_guard_content_parts=evidence.content_parts,
-                    prompt_guard_tool_argument_parts=evidence.tool_argument_parts,
-                )
-            elif any(parts is not None for parts in evidence.content_parts):
-                completion_call = self._call_llm(
-                    wire_messages,
-                    wire_tools,
-                    provider_custody=provider_custody,
-                    credential_state=credential_state,
-                    prompt_guard_trusted_message_indexes=trusted_indexes,
-                    prompt_guard_content_parts=evidence.content_parts,
-                )
-            elif provider_custody is not None or credential_state is not None or trusted_indexes:
-                completion_call = self._call_llm(
-                    wire_messages,
-                    wire_tools,
-                    provider_custody=provider_custody,
-                    credential_state=credential_state,
-                    prompt_guard_trusted_message_indexes=trusted_indexes,
-                )
-            else:
-                completion_call = self._call_llm(wire_messages, wire_tools)
+            completion_call = self._call_llm(
+                transport_messages,
+                wire_tools,
+                provider_custody=provider_custody,
+                credential_state=credential_state,
+                prompt_guard_evidence=evidence,
+            )
             completion = await asyncio.wait_for(completion_call, timeout=timeout)
             completion = _require_no_credential_material_in_completion(
                 completion,
                 surface="composer_provider_response",
             )
+            # The offer is read from the list this request carried, the same
+            # list the call record below hashes. No dispatcher has another.
+            offer = ToolOffer.from_sent_tools(wire_tools)
+            completion = replace(completion, offer=offer)
             response_metadata = completion.provider_metadata
-            from elspeth.web.composer.recovery_controls import RECOVERY_TOOL_NAMES
+            from elspeth.web.composer.recovery_controls import RECOVERY_TOOL_NAMES, parse_recovery_tool_batch
 
-            if any(tool.function.name in RECOVERY_TOOL_NAMES for tool in completion.tool_batch.calls):
+            # A recovery control is one only when this request offered it.
+            if any(tool.function.name in RECOVERY_TOOL_NAMES and offer.admits(tool.function.name) for tool in completion.tool_batch.calls):
                 recovery_batch = completion.tool_batch
-            recovery_only = bool(wire_tools) and all(tool["function"]["name"] in RECOVERY_TOOL_NAMES for tool in wire_tools)
+                try:
+                    completion = replace(completion, recovery_intent=parse_recovery_tool_batch(completion.tool_batch))
+                except UnusableModelResponse as exc:
+                    raise _MalformedLLMResponseError(
+                        f"LLM recovery control was refused: {exc}",
+                        provider_metadata=completion.provider_metadata,
+                        rerequest_reason=str(exc),
+                    ) from exc
+            recovery_only = bool(offer.names) and all(name in RECOVERY_TOOL_NAMES for name in offer.names)
             if recovery_only and (
-                any(call.function.name not in RECOVERY_TOOL_NAMES for call in completion.tool_batch.calls)
+                any(not offer.admits(call.function.name) for call in completion.tool_batch.calls)
                 or (not completion.tool_batch.calls and not (completion.message.content or "").strip())
             ):
                 raise _MalformedLLMResponseError(
                     "Reply stage requires text or a terminal recovery control",
                     provider_metadata=completion.provider_metadata,
                 )
-            if not wire_tools and (completion.tool_batch.calls or not (completion.message.content or "").strip()):
+            if not offer.names and (completion.tool_batch.calls or not (completion.message.content or "").strip()):
                 raise _MalformedLLMResponseError(
                     "Reply-only completion must contain text and no tool calls",
                     provider_metadata=completion.provider_metadata,
                 )
             status = ComposerLLMCallStatus.SUCCESS
             return completion
+        except InvalidHTTPHeaderValue:
+            status = ComposerLLMCallStatus.API_ERROR
+            error_class = InvalidHTTPHeaderValue.__name__
+            error_message = InvalidHTTPHeaderValue.message
+            private_request = None
+            raise
         except PromptGuardRefused:
             raise
         except TimeoutError as exc:
@@ -968,7 +976,7 @@ class ProviderGateway:
             failure_to_capture = exc
             status = ComposerLLMCallStatus.API_ERROR
             error_class = type(exc).__name__
-            error_message = type(exc).__name__
+            error_message = ProviderTransportEncodingFailure.message if isinstance(exc, ProviderTransportEncodingFailure) else error_class
             attach_llm_calls(exc, recorder)
             raise
         finally:
@@ -1045,16 +1053,16 @@ class ProviderGateway:
 
     async def _call_text_llm_with_audit_body(
         self,
-        messages: list[PromptGuardTextMessage],
+        messages: Sequence[ComposerMessage],
         *,
         timeout: float,
         recorder: BufferingRecorder | None,
         provider_custody: ProviderCallCustody | None = None,
     ) -> str:
         """Call the diagnostics text model and record one redacted audit row."""
-        evidence = detach_prompt_guard_evidence(messages)
-        messages, trusted_indexes = evidence.messages, evidence.trusted_message_indexes
-        private_request = capture_provider_context(messages=messages, tools=None)
+        projection = lower_for_provider(messages)
+        wire_messages, evidence = projection.messages, projection.evidence
+        private_request: PrivateProviderContext | None = capture_provider_context(messages=wire_messages, tools=None)
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
         status: ComposerLLMCallStatus | None = None
@@ -1064,19 +1072,11 @@ class ProviderGateway:
         rejection_reason_source: ReasonSource | None = None
         failure_to_capture: Exception | None = None
         try:
-            if any(parts is not None for parts in evidence.content_parts):
-                response_call = self._call_text_llm(
-                    messages,
-                    provider_custody=provider_custody,
-                    prompt_guard_trusted_message_indexes=trusted_indexes,
-                    prompt_guard_content_parts=evidence.content_parts,
-                )
-            elif provider_custody is not None or trusted_indexes:
-                response_call = self._call_text_llm(
-                    messages, provider_custody=provider_custody, prompt_guard_trusted_message_indexes=trusted_indexes
-                )
-            else:
-                response_call = self._call_text_llm(messages)
+            response_call = self._call_text_llm(
+                evidence.for_transport(wire_messages),
+                provider_custody=provider_custody,
+                prompt_guard_evidence=evidence,
+            )
             provider_response = await asyncio.wait_for(response_call, timeout=timeout)
             choice = provider_response.choices[0] if provider_response.choices else None
             message = choice.message if choice is not None else None
@@ -1107,6 +1107,12 @@ class ProviderGateway:
             response_metadata = admitted_metadata
             status = ComposerLLMCallStatus.SUCCESS
             return content.strip()
+        except InvalidHTTPHeaderValue:
+            status = ComposerLLMCallStatus.API_ERROR
+            error_class = InvalidHTTPHeaderValue.__name__
+            error_message = InvalidHTTPHeaderValue.message
+            private_request = None
+            raise
         except PromptGuardRefused:
             raise
         except TimeoutError as exc:
@@ -1160,7 +1166,7 @@ class ProviderGateway:
             failure_to_capture = exc
             status = ComposerLLMCallStatus.API_ERROR
             error_class = type(exc).__name__
-            error_message = type(exc).__name__
+            error_message = ProviderTransportEncodingFailure.message if isinstance(exc, ProviderTransportEncodingFailure) else error_class
             attach_llm_calls(exc, recorder)
             raise
         finally:
@@ -1174,7 +1180,7 @@ class ProviderGateway:
                         call = build_llm_call_record(
                             model_requested=self._model,
                             pricing_model=self._settings.composer_pricing_model,
-                            messages=messages,
+                            messages=wire_messages,
                             tools=None,
                             status=status,
                             started_at=started_at,
@@ -1200,7 +1206,7 @@ class ProviderGateway:
     @quota_provider_calls
     async def _call_llm_with_audit_legacy(
         self,
-        messages: Sequence[Mapping[str, Any]],
+        messages: Sequence[ComposerMessage],
         tools: Sequence[Mapping[str, Any]],
         *,
         timeout: float,
@@ -1214,7 +1220,7 @@ class ProviderGateway:
 
     async def _call_llm_with_audit(
         self,
-        messages: list[dict[str, Any]],
+        messages: Sequence[ComposerMessage],
         tools: list[dict[str, Any]],
         *,
         timeout: float,
@@ -1240,13 +1246,13 @@ class ProviderGateway:
 
     @quota_provider_calls
     async def _call_text_llm_with_audit_legacy(
-        self, messages: list[PromptGuardTextMessage], *, timeout: float, recorder: BufferingRecorder | None
+        self, messages: Sequence[ComposerMessage], *, timeout: float, recorder: BufferingRecorder | None
     ) -> str:
         return await self._call_text_llm_with_audit_body(messages, timeout=timeout, recorder=recorder)
 
     async def _call_text_llm_with_audit(
         self,
-        messages: list[PromptGuardTextMessage],
+        messages: Sequence[ComposerMessage],
         *,
         timeout: float,
         recorder: BufferingRecorder | None,

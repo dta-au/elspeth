@@ -3,11 +3,51 @@
 from __future__ import annotations
 
 import json
+from datetime import UTC, datetime
 from unittest.mock import patch
 
-from elspeth.cli_formatters import create_console_formatters, create_json_formatters
+import pytest
+
+from elspeth.cli_formatters import create_console_formatters, create_json_formatters, subscribe_formatters
 from elspeth.contracts.cli import ProgressEvent
-from elspeth.contracts.events import RunCompletionStatus, RunSummary
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
+from elspeth.contracts.events import RateLimitSummary, RunCompletionStatus, RunStarted, RunSummary
+from elspeth.contracts.source_end import SourceCutShort
+from elspeth.core.config import RateLimitSettings, ServiceRateLimit
+from elspeth.core.events import EventBus, NullEventBus
+from elspeth.core.rate_limit import RateLimitRegistry
+
+
+@pytest.mark.parametrize(
+    ("settings", "line"),
+    [
+        (RateLimitSettings(), "Rate limits: 60/min default, no wait cap; 0 services configured"),
+        (RateLimitSettings(enabled=False), "Rate limits: disabled"),
+        (
+            RateLimitSettings(default_requests_per_minute=81, default_limiter_wait_seconds=2.5, services={"api": ServiceRateLimit()}),
+            "Rate limits: 81/min default, 2.5s wait cap; 1 service configured",
+        ),
+    ],
+)
+def test_run_started_output_modes(settings: RateLimitSettings, line: str, capsys: pytest.CaptureFixture[str]) -> None:
+    policy = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings)).policy()
+    event = RunStarted(datetime.now(UTC), "run", "hash", "csv", RateLimitSummary.from_policy(policy))
+    console = EventBus()
+    subscribe_formatters(console, create_console_formatters())
+    console.emit(event)
+    assert capsys.readouterr().out.splitlines() == [line]
+    structured = EventBus()
+    subscribe_formatters(structured, create_json_formatters())
+    structured.emit(event)
+    output = json.loads(capsys.readouterr().out)
+    assert output["event"] == "run_started"
+    assert output["run_id"] == "run"
+    assert output["rate_limit_policy"]["enabled"] is policy.enabled
+    assert output["rate_limit_policy"]["default_limiter_wait_seconds"] == policy.default_limiter_wait_seconds
+    assert output["rate_limit_policy"]["service_count"] == len(policy.services)
+    assert output["rate_limit_policy"]["truncated"] is False
+    NullEventBus().emit(event)
+    assert capsys.readouterr() == ("", "")
 
 
 class TestConsoleFormatters:
@@ -128,6 +168,75 @@ class TestConsoleFormatters:
             with patch("elspeth.cli_formatters.typer.echo"):
                 summary_handler(event)  # Should not raise
 
+    @pytest.mark.parametrize(("succeeded", "note"), [(3, " | rows were split or combined: the counts are results"), (12, "")])
+    def test_the_line_says_when_the_counts_are_results_and_not_rows(self, succeeded: int, note: str) -> None:
+        """A batch of rows can give one result; the outcome counts then differ from the rows processed."""
+        event = RunSummary(
+            run_id="run-batch",
+            status=RunCompletionStatus.COMPLETED,
+            total_rows=12,
+            succeeded=succeeded,
+            failed=0,
+            quarantined=0,
+            duration_seconds=1.0,
+            exit_code=0,
+            rows_split_or_combined=True,
+        )
+
+        with patch("elspeth.cli_formatters.typer.echo") as mock_echo:
+            create_console_formatters(prefix="Run")[RunSummary](event)
+
+        assert mock_echo.call_args.args[0] == (
+            f"\n✓ Run COMPLETED: 12 rows processed | ✓{succeeded} succeeded | ✗0 failed | ⚠0 quarantined{note} | 1.00s total"
+        )
+
+    @pytest.mark.parametrize(
+        ("discarded", "line"),
+        [
+            (2, "⚠ Run EMPTY: 0 rows processed, no row was taken | 2 discarded by the source | 1.00s total"),
+            (0, "✓ Run EMPTY: 0 rows processed, the source gave none | 1.00s total"),
+        ],
+    )
+    def test_the_line_of_a_run_that_took_no_row_says_so_and_why(self, discarded: int, line: str) -> None:
+        """The audit record calls such a run empty; "completed, 0 succeeded, 0 failed" hides that nothing was read."""
+        event = RunSummary(
+            run_id="run-empty",
+            status=RunCompletionStatus.COMPLETED,
+            total_rows=0,
+            succeeded=0,
+            failed=0,
+            quarantined=0,
+            duration_seconds=1.0,
+            exit_code=0,
+            discarded_by_source=discarded,
+        )
+
+        with patch("elspeth.cli_formatters.typer.echo") as mock_echo:
+            create_console_formatters(prefix="Run")[RunSummary](event)
+
+        assert mock_echo.call_args.args[0] == "\n" + line
+
+    def test_a_source_that_was_not_read_to_its_end_has_its_own_line_after_the_counts(self) -> None:
+        cut = SourceCutShort(source_name="orders", reason="a quote is open")
+        event = RunSummary(
+            run_id="run-cut",
+            status=RunCompletionStatus.PARTIAL,
+            total_rows=3,
+            succeeded=3,
+            failed=0,
+            quarantined=0,
+            duration_seconds=1.0,
+            exit_code=1,
+            sources_cut_short=(cut,),
+        )
+
+        with patch("elspeth.cli_formatters.typer.echo") as mock_echo:
+            create_console_formatters(prefix="Run")[RunSummary](event)
+
+        counts, line = (call.args[0] for call in mock_echo.call_args_list)
+        assert "Run PARTIAL: 3 rows processed" in counts
+        assert line == f"  {cut.sentence}"
+
     def test_unknown_outcome_counts_render_as_unknown_not_zero(self) -> None:
         summary_handler = create_console_formatters(prefix="Run")[RunSummary]
         event = RunSummary(
@@ -179,6 +288,7 @@ class TestConsoleFormatters:
             rows_succeeded=20,
             rows_failed=3,
             rows_quarantined=2,
+            rows_sent_to_fallback=0,
             rows_routed_success=0,
             rows_routed_failure=0,
             elapsed_seconds=0.0,
@@ -209,6 +319,7 @@ class TestJsonFormatters:
             rows_succeeded=40,
             rows_failed=3,
             rows_quarantined=2,
+            rows_sent_to_fallback=0,
             rows_routed_success=4,
             rows_routed_failure=1,
             elapsed_seconds=0.0,
@@ -254,6 +365,10 @@ class TestJsonFormatters:
             "succeeded": 0,
             "failed": 1,
             "quarantined": 0,
+            "sent_to_fallback": 0,
+            "discarded_by_source": 0,
+            "sources_cut_short": [],
+            "rows_split_or_combined": False,
             "collector_groups_failed": 0,
             "routed_success": 1,
             "routed_failure": 0,
@@ -310,6 +425,10 @@ class TestJsonFormatters:
             "succeeded": None,
             "failed": None,
             "quarantined": None,
+            "sent_to_fallback": None,
+            "discarded_by_source": None,
+            "sources_cut_short": None,
+            "rows_split_or_combined": None,
             "collector_groups_failed": None,
             "routed_success": None,
             "routed_failure": None,

@@ -24,7 +24,7 @@ from pydantic import (
 )
 
 from elspeth.contracts.errors import FrameworkBugError
-from elspeth.contracts.plugin_assistance import PluginAssistanceExample
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistanceExample, admit_composer_hint
 from elspeth.web.composer._response_json import encode_response_json, parse_frozen_response_json, parse_response_json
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.state import NodeType
@@ -48,6 +48,9 @@ def _mapping(value: object) -> dict[str, object]:
 
 
 type Strings = Annotated[tuple[str, ...], BeforeValidator(_sequence)]
+type ComposerHints = Annotated[
+    tuple[ComposerHint, ...], BeforeValidator(lambda value, info: tuple(admit_composer_hint(item) for item in _sequence(value, info)))
+]
 type Integers = Annotated[tuple[int, ...], BeforeValidator(_sequence)]
 
 
@@ -95,6 +98,7 @@ class DiffResponse(_ResponseRecord):
     edges: ChangeSet
     outputs: ChangeSet
     sources: ChangeSet | None = None
+    order_changed: Annotated[tuple[Literal["sources", "nodes", "edges", "outputs"], ...], BeforeValidator(_sequence)] | None = None
     warnings_introduced: Strings
     warnings_resolved: Strings
     total_changes: int
@@ -103,6 +107,9 @@ class DiffResponse(_ResponseRecord):
     def _sources_presence(self) -> Self:
         if ("sources" in self.model_fields_set) != self.sources_changed or ("sources" in self.model_fields_set and self.sources is None):
             raise FrameworkBugError("Invalid source diff presence")
+        order = self.order_changed or ()
+        if ("order_changed" in self.model_fields_set and not order) or len(set(order)) != len(order) or self.total_changes < len(order):
+            raise FrameworkBugError("Invalid order diff presence")
         return self
 
 
@@ -125,8 +132,8 @@ def _example(value: object, info: ValidationInfo) -> PluginAssistanceExample:
     after: object
     if type(value) is PluginAssistanceExample:
         title, before, after = value.title, value.before, value.after
-        parse_frozen_response_json(before)
-        parse_frozen_response_json(after)
+        parse_frozen_response_json(before, label="Cached assistance example before")
+        parse_frozen_response_json(after, label="Cached assistance example after")
     else:
         if info.context == "owned-response":
             raise FrameworkBugError("Corrupt owned assistance example")
@@ -136,16 +143,24 @@ def _example(value: object, info: ValidationInfo) -> PluginAssistanceExample:
         title, before, after = raw["title"], raw["before"], raw["after"]
     if type(title) is not str:
         raise FrameworkBugError("Malformed assistance title")
-    parsed_before = None if before is None else {key: parse_response_json(item) for key, item in _mapping(before).items()}
-    parsed_after = None if after is None else {key: parse_response_json(item) for key, item in _mapping(after).items()}
+    parsed_before = (
+        None
+        if before is None
+        else {key: parse_response_json(item, label="Assistance example before") for key, item in _mapping(before).items()}
+    )
+    parsed_after = (
+        None
+        if after is None
+        else {key: parse_response_json(item, label="Assistance example after") for key, item in _mapping(after).items()}
+    )
     return PluginAssistanceExample(title=title, before=parsed_before, after=parsed_after)
 
 
 def _encode_example(value: PluginAssistanceExample) -> JsonValue:
     return {
         "title": value.title,
-        "before": encode_response_json(parse_frozen_response_json(value.before)),
-        "after": encode_response_json(parse_frozen_response_json(value.after)),
+        "before": encode_response_json(parse_frozen_response_json(value.before, label="Cached assistance example before")),
+        "after": encode_response_json(parse_frozen_response_json(value.after, label="Cached assistance example after")),
     }
 
 
@@ -159,7 +174,7 @@ class AssistanceResponse(_ResponseRecord):
     summary: str | None
     suggested_fixes: Strings
     examples: Annotated[tuple[AssistanceExample, ...], BeforeValidator(_sequence)]
-    composer_hints: Strings
+    composer_hints: ComposerHints
 
 
 class ModelListResponse(_ResponseRecord):
@@ -222,7 +237,6 @@ class ProofEvidence(_ResponseRecord):
     blob_source_count: int | None = None
     max_blob_sources: int | None = None
     max_declared_input_type_checks: int | None = None
-    max_declared_input_type_diagnostics: int | None = None
     selected_record_count: int | None = Field(default=None, ge=0)
     sample_extra_record_count: int | None = Field(default=None, ge=0)
     all_rows_inspected: bool | None = None
@@ -232,7 +246,7 @@ class ProofEvidence(_ResponseRecord):
         if self.source == "pipeline":
             pipeline_evidence_shapes = (
                 {"source", "blob_source_count", "max_blob_sources"},
-                {"source", "max_declared_input_type_checks", "max_declared_input_type_diagnostics"},
+                {"source", "max_declared_input_type_checks"},
             )
             if self.model_fields_set not in pipeline_evidence_shapes:
                 raise FrameworkBugError("Invalid pipeline proof evidence")

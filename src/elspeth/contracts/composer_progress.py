@@ -108,6 +108,8 @@ type ComposerProgressPhase = Literal[
 # in-flight enumeration endpoint filters on this set so an operator polling
 # /_active sees the live composer requests for their own sessions even if
 # the SPA tab that posted them is no longer connected.
+# Keep this classification explicit so new phases require an active or
+# inactive disposition.
 NON_TERMINAL_PROGRESS_PHASES: frozenset[ComposerProgressPhase] = frozenset(
     {
         "starting",

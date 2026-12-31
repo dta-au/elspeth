@@ -6,25 +6,50 @@ import json
 from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from contextlib import AbstractAsyncContextManager
-from copy import deepcopy
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Literal
+from types import MappingProxyType
+from typing import Any, Final, Literal
 
+from elspeth.contracts.composer_result_origin import ToolResultOrigin
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.freeze import deep_freeze
 from elspeth.contracts.hashing import is_lower_sha256_hex
+from elspeth.contracts.literal_values import literal_values
 
 PromptGuardRole = Literal["composer", "advisor"]
 PromptGuardMode = Literal["required", "debug-when-unconfigured"]
 PromptGuardDisposition = Literal["allow", "blocked", "unavailable", "cancelled", "debug_bypass"]
 PromptGuardReason = Literal[
-    "clean", "policy_blocked", "service_error", "timeout", "invalid_response", "unsupported_input", "cancelled", "guard_not_configured"
+    "clean",
+    "policy_blocked",
+    "service_error",
+    "timeout",
+    "invalid_response",
+    "unsupported_input",
+    "cancelled",
+    "guard_not_configured",
+    "invalid_http_header_value",
 ]
 
-PROMPT_GUARD_TRUST_KEY = "_elspeth_prompt_guard_trust"
-PROMPT_GUARD_CONTENT_PARTS_KEY = "_elspeth_prompt_guard_content_parts"
-PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY = "_elspeth_prompt_guard_tool_argument_parts"
-PROMPT_GUARD_THINKING_PARTS_KEY = "_elspeth_prompt_guard_thinking_parts"
+_PROMPT_GUARD_ROLES: Final = literal_values(PromptGuardRole)
+_PROMPT_GUARD_REASONS_BY_DISPOSITION: Final[Mapping[PromptGuardDisposition, tuple[PromptGuardReason, ...]]] = MappingProxyType(
+    {
+        "allow": ("clean",),
+        "blocked": ("policy_blocked",),
+        "unavailable": (
+            "service_error",
+            "timeout",
+            "invalid_response",
+            "unsupported_input",
+            "guard_not_configured",
+            "invalid_http_header_value",
+        ),
+        "cancelled": ("cancelled",),
+        "debug_bypass": ("guard_not_configured",),
+    }
+)
+
 # Azure Prompt Shields limits each physical call, not the complete authoring
 # history. Longer inspection runs are sent in as many calls as required.
 # https://learn.microsoft.com/en-us/azure/ai-services/content-safety/region-availability#service-limits
@@ -89,23 +114,69 @@ class PromptGuardThinkingParts:
             raise AuditIntegrityError("Provider thinking partitions require owned untrusted units")
 
 
-type PromptGuardTextMessage = dict[str, str | PromptGuardTrust | tuple[PromptGuardContentPart, ...]]
+@dataclass(frozen=True, slots=True)
+class _ToolTransportBinding:
+    call_id: str
+    content: str = field(repr=False)
+    origin: ToolResultOrigin
+    content_parts: tuple[PromptGuardContentPart, ...] | None = field(repr=False)
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class DetachedPromptGuardEvidence:
-    """Mutable detached wire values and separate, immutable producer evidence.
+    """Immutable inspection evidence bound to the exact projected message values."""
 
-    SDK preparation needs ordinary lists and dictionaries. The transport
-    envelope therefore stays mutable; only its producer provenance values
-    promise immutability, and coverage is revalidated before dispatch.
-    """
-
-    messages: list[dict[str, Any]] = field(repr=False)
     trusted_message_indexes: frozenset[int]
     content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] = field(repr=False)
     tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] = field(repr=False)
-    thinking_parts: tuple[PromptGuardThinkingParts | None, ...] = field(default=(), repr=False)
+    thinking_parts: tuple[PromptGuardThinkingParts | None, ...] = field(repr=False)
+    _tool_bindings: tuple[_ToolTransportBinding | None, ...] = field(repr=False)
+    _bound_messages: tuple[Mapping[str, object], ...] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        # A caller may retain aliases to the detached SDK containers. Capture
+        # the complete subject of trust before any of those containers escape.
+        object.__setattr__(self, "_bound_messages", deep_freeze(self._bound_messages))
+
+    def for_transport(self, messages: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+        """Check the prepared wire against producer evidence without serializing it.
+
+        The intermediate wire copy can acquire cache markers or pass through
+        canonical JSON while being audited. Keep origins bound to their
+        message positions, call IDs and content through those operations.
+        """
+        if len(messages) != len(self._tool_bindings):
+            raise AuditIntegrityError("Message positions changed before physical dispatch")
+        for message, binding in zip(messages, self._tool_bindings, strict=True):
+            is_tool = "role" in message and message["role"] == "tool"
+            if binding is None:
+                if is_tool:
+                    raise AuditIntegrityError("Tool result changed before physical dispatch")
+                continue
+            if (
+                type(message) is not dict
+                or not is_tool
+                or "tool_call_id" not in message
+                or type(call_id := message["tool_call_id"]) is not str
+                or "content" not in message
+                or type(content := message["content"]) is not str
+                or call_id != binding.call_id
+                or content != binding.content
+            ):
+                raise AuditIntegrityError("Tool result changed before physical dispatch")
+        validate_prompt_guard_content_parts(messages, self.content_parts)
+        validate_prompt_guard_tool_argument_parts(messages, self.tool_argument_parts)
+        validate_prompt_guard_thinking_parts(messages, self.thinking_parts)
+        for message, original in zip(messages, self._bound_messages, strict=True):
+            if type(message) is not dict:
+                raise AuditIntegrityError("Expected an exact wire message before physical dispatch")
+            if "cache_control" not in original and "cache_control" in message and message["cache_control"] == {"type": "ephemeral"}:
+                # A cache breakpoint may be added between inspection and send.
+                message = message.copy()
+                del message["cache_control"]
+            if deep_freeze(message) != original:
+                raise AuditIntegrityError("Message changed before physical dispatch")
+        return list(messages)
 
 
 def validate_prompt_guard_content_parts(
@@ -121,58 +192,6 @@ def validate_prompt_guard_content_parts(
             raise AuditIntegrityError("Prompt guard content partition is not an owned producer identity")
         if "content" not in message or type(message["content"]) is not str or "".join(part.text for part in parts) != message["content"]:
             raise AuditIntegrityError("Prompt guard content partition does not cover the complete wire content")
-
-
-def detach_prompt_guard_evidence(messages: Sequence[Mapping[str, Any]]) -> DetachedPromptGuardEvidence:
-    """Separate nominal producer provenance from detached, marker-free wire input.
-
-    Call this before wire hashing, provider-context capture or dispatch. A
-    string decoded from user/model JSON cannot mint trusted provenance.
-    """
-    wire: list[dict[str, Any]] = []
-    trusted: set[int] = set()
-    content_parts: list[tuple[PromptGuardContentPart, ...] | None] = []
-    tool_argument_parts: list[tuple[PromptGuardToolArgumentParts, ...] | None] = []
-    thinking_parts: list[PromptGuardThinkingParts | None] = []
-    for index, message in enumerate(messages):
-        if PROMPT_GUARD_TRUST_KEY in message:
-            marker = message[PROMPT_GUARD_TRUST_KEY]
-            if type(marker) is not PromptGuardTrust:
-                raise AuditIntegrityError("Prompt guard trust marker is not an owned producer identity")
-            trusted.add(index)
-        parts = message[PROMPT_GUARD_CONTENT_PARTS_KEY] if PROMPT_GUARD_CONTENT_PARTS_KEY in message else None
-        if PROMPT_GUARD_CONTENT_PARTS_KEY in message and (parts is None or PROMPT_GUARD_TRUST_KEY in message):
-            raise AuditIntegrityError("Prompt guard content partition conflicts with whole-message provenance")
-        content_parts.append(parts)
-        arguments = message[PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY] if PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY in message else None
-        if PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY in message and (arguments is None or PROMPT_GUARD_TRUST_KEY in message):
-            raise AuditIntegrityError("Prompt guard tool argument partition conflicts with whole-message provenance")
-        tool_argument_parts.append(arguments)
-        thinking = message[PROMPT_GUARD_THINKING_PARTS_KEY] if PROMPT_GUARD_THINKING_PARTS_KEY in message else None
-        if PROMPT_GUARD_THINKING_PARTS_KEY in message and (thinking is None or PROMPT_GUARD_TRUST_KEY in message):
-            raise AuditIntegrityError("Provider thinking partitions conflict with whole-message provenance")
-        thinking_parts.append(thinking)
-        wire.append(
-            {
-                key: value
-                for key, value in message.items()
-                if key
-                not in (
-                    PROMPT_GUARD_TRUST_KEY,
-                    PROMPT_GUARD_CONTENT_PARTS_KEY,
-                    PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
-                    PROMPT_GUARD_THINKING_PARTS_KEY,
-                )
-            }
-        )
-    detached = deepcopy(wire)
-    admitted_parts = tuple(content_parts)
-    validate_prompt_guard_content_parts(detached, admitted_parts)
-    admitted_arguments = tuple(tool_argument_parts)
-    validate_prompt_guard_tool_argument_parts(detached, admitted_arguments)
-    admitted_thinking = tuple(thinking_parts)
-    validate_prompt_guard_thinking_parts(detached, admitted_thinking)
-    return DetachedPromptGuardEvidence(detached, frozenset(trusted), admitted_parts, admitted_arguments, admitted_thinking)
 
 
 def validate_prompt_guard_thinking_parts(
@@ -225,12 +244,6 @@ def validate_prompt_guard_tool_argument_parts(
                 raise AuditIntegrityError("Prompt guard tool argument partition does not cover the complete wire arguments")
 
 
-def detach_prompt_guard_messages(messages: Sequence[Mapping[str, Any]]) -> tuple[list[dict[str, Any]], frozenset[int]]:
-    """Preserve the existing two-value wire projection while stripping both markers."""
-    evidence = detach_prompt_guard_evidence(messages)
-    return evidence.messages, evidence.trusted_message_indexes
-
-
 @dataclass(frozen=True, slots=True)
 class PromptGuardRequest:
     """Exact request evidence, with genuine user input separate from documents."""
@@ -241,7 +254,7 @@ class PromptGuardRequest:
     request_hash: str
 
     def __post_init__(self) -> None:
-        if self.role not in ("composer", "advisor"):
+        if self.role not in _PROMPT_GUARD_ROLES:
             raise AuditIntegrityError("Prompt guard target is outside its closed vocabulary")
         if type(self.user_prompt) is not str or type(self.documents) is not tuple or any(type(item) is not str for item in self.documents):
             raise AuditIntegrityError("Prompt guard content lacks immutable text provenance")
@@ -257,13 +270,7 @@ class PromptGuardDecision:
     reason: PromptGuardReason
 
     def __post_init__(self) -> None:
-        pairs = {
-            "allow": ("clean",),
-            "blocked": ("policy_blocked",),
-            "unavailable": ("service_error", "timeout", "invalid_response", "unsupported_input", "guard_not_configured"),
-            "cancelled": ("cancelled",),
-            "debug_bypass": ("guard_not_configured",),
-        }
+        pairs = _PROMPT_GUARD_REASONS_BY_DISPOSITION
         if self.disposition not in pairs or self.reason not in pairs[self.disposition]:
             raise AuditIntegrityError("Prompt guard decision is outside its closed coherent vocabulary")
 

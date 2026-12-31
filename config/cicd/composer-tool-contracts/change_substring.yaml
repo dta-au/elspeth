@@ -1,0 +1,6 @@
+schema_version: 1
+namespace: change_substring
+claims:
+  - id: qualification.complete
+    kind: inventory
+    ruling: Initial reviewed inventory obligation.

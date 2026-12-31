@@ -12,15 +12,16 @@ while the repo is tested directly.
 from __future__ import annotations
 
 import inspect
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, ClassVar
 
 import pytest
 from _pytest.mark import ParameterSet
 from sqlalchemy import select
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.sql import Select, Update
 
@@ -40,12 +41,14 @@ from elspeth.contracts import (
     RoutingSpec,
     TriggerType,
 )
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import AuditIntegrityError, ConfigGateReason, ExecutionError, TransformSuccessReason
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.canonical import stable_hash
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB, run_coordination_repository
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.errors import LandscapeRecordError
@@ -68,15 +71,27 @@ from elspeth.core.landscape.run_coordination_repository import fenced_leader_tra
 from elspeth.core.landscape.scheduler.work_items import item_from_mapping
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
+    batch_members_table,
     node_states_table,
+    payload_uses_table,
     routing_events_table,
     rows_table,
     token_work_items_table,
     tokens_table,
 )
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
+from elspeth.testing import make_pipeline_row
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import leader_coordination_token, leader_token_for, make_factory, make_landscape_db, make_recorder_with_run
+from tests.fixtures.landscape import (
+    leader_coordination_token,
+    leader_token_for,
+    make_factory,
+    make_landscape_db,
+    make_recorder_with_run,
+    register_test_node,
+)
+from tests.fixtures.run_payload_admission import active_run_payload
 from tests.fixtures.stores import MockPayloadStore
 
 _DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
@@ -168,6 +183,14 @@ def _complete_many(repo: ExecutionRepository, completions: Any, *, conn: Connect
 
 
 @dataclass(frozen=True)
+class _ReturnedRows:
+    rows: list[Any]
+
+    def all(self) -> list[Any]:
+        return self.rows
+
+
+@dataclass(frozen=True)
 class _RowcountResult:
     rowcount: int
 
@@ -175,7 +198,7 @@ class _RowcountResult:
 def _make_repo(
     *,
     run_id: str = "run-1",
-    payload_store: FilesystemPayloadStore | None = None,
+    payload_store: MockPayloadStore | None = None,
 ) -> tuple[LandscapeDB, ExecutionRepository, RecorderFactory]:
     """Create an ExecutionRepository with supporting infrastructure.
 
@@ -242,7 +265,7 @@ def _make_repo(
 def _make_repo_with_token(
     *,
     run_id: str = "run-1",
-    payload_store: FilesystemPayloadStore | None = None,
+    payload_store: MockPayloadStore | None = None,
 ) -> tuple[LandscapeDB, ExecutionRepository, RecorderFactory, str]:
     """Create repo with a token ready for processing."""
     db, repo, factory = _make_repo(run_id=run_id, payload_store=payload_store)
@@ -257,6 +280,47 @@ def _make_repo_with_token(
         coordination_token=leader_coordination_token(factory, run_id),
     )
     return db, repo, factory, "tok-1"
+
+
+def _bound_execution(tmp_path: Path) -> tuple[ExecutionRepository, RunPayloadStore]:
+    """Create the operation and call parents on a promoted RUN."""
+    db = make_landscape_db()
+    graph = ExecutionGraph()
+    nodes = (
+        ("source-0", NodeType.SOURCE, "csv"),
+        ("transform-1", NodeType.TRANSFORM, "transform"),
+        ("sink-0", NodeType.SINK, "csv_sink"),
+    )
+    for name, kind, plugin in nodes:
+        graph.add_node(name, node_type=kind, plugin_name=plugin)
+    graph.add_edge("source-0", "transform-1", label="continue")
+    graph.add_edge("transform-1", "sink-0", label="continue")
+    store = replace(active_run_payload(db, tmp_path / "payloads", "run-1"), dependencies=PayloadDependencyPlan.from_graph(graph))
+    factory = RecorderFactory(db, payload_store=store)
+    for name, kind, plugin in nodes:
+        register_test_node(factory.data_flow, "run-1", name, node_type=kind, plugin_name=plugin)
+    leader = _leader_token(factory.execution)
+    row, token = factory.data_flow.create_row_with_token(
+        "source-0",
+        0,
+        {"name": "test"},
+        source_row_index=0,
+        ingest_sequence=0,
+        token_id="tok-1",
+        coordination_token=leader,
+    )
+    factory.scheduler.enqueue_ready_claimed(
+        member_token=leader.membership,
+        token_id=token.token_id,
+        row_id=row.row_id,
+        node_id="transform-1",
+        step_index=1,
+        ingest_sequence=0,
+        row_payload_json=TokenSchedulerRepository.serialize_row_payload(make_pipeline_row({"name": "test"})),
+        lease_owner=leader.worker_id,
+        lease_seconds=300,
+    )
+    return factory.execution, store
 
 
 class _TrackingPayloadStore(MockPayloadStore):
@@ -436,8 +500,6 @@ class TestCompleteNodeStateCrashPaths:
         original_connection = repo._db.write_connection
         observed_select_sizes: list[int] = []
 
-        from contextlib import contextmanager
-
         @contextmanager
         def bounded_state_select_connection():
             with original_connection() as conn:
@@ -520,8 +582,6 @@ class TestCompleteNodeStateCrashPaths:
         else:
             original_connection = repo._db.write_connection
 
-            from contextlib import contextmanager
-
             @contextmanager
             def observed_write_connection():
                 with original_connection() as conn:
@@ -546,7 +606,7 @@ class TestCompleteNodeStateCrashPaths:
         ]
 
     def test_batch_begin_rowcount_mismatch_rolls_back_inserted_open_states(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """Rowcount mismatches must abort inside the write transaction."""
+        """A row that the database does not return must abort inside the write transaction."""
         db, repo, fac, tok = _make_repo_with_token()
         fac.data_flow.create_row_with_token(
             "source-0",
@@ -560,23 +620,21 @@ class TestCompleteNodeStateCrashPaths:
         )
         original_connection = run_coordination_repository.begin_write
 
-        from contextlib import contextmanager
-
         @contextmanager
-        def rowcount_mismatch_connection(engine):
+        def one_row_missing_connection(engine):
             with original_connection(engine) as conn:
                 original_execute = conn.execute
 
                 def patched_execute(stmt, *args: Any, **kwargs: Any):
                     result = original_execute(stmt, *args, **kwargs)
                     if stmt.is_insert and stmt.table is node_states_table:
-                        return _RowcountResult(rowcount=1)
+                        return _ReturnedRows(result.all()[:1])
                     return result
 
                 conn.execute = patched_execute
                 yield conn
 
-        monkeypatch.setattr(run_coordination_repository, "begin_write", rowcount_mismatch_connection)
+        monkeypatch.setattr(run_coordination_repository, "begin_write", one_row_missing_connection)
 
         with pytest.raises(LandscapeRecordError, match="affected 1 rows for 2 states"):
             repo.begin_node_states_many(
@@ -626,7 +684,13 @@ class TestCompleteNodeStateCrashPaths:
         """
         _db, repo, _fac, tok = _make_repo_with_token()
         repo.begin_node_state(
-            tok, "transform-1", 1, {"a": 1}, state_id="state-term-c", attempt=0, member_token=_leader_token(repo).membership
+            tok,
+            "transform-1",
+            1,
+            {"a": 1},
+            state_id="state-term-c",
+            attempt=FIRST_NODE_ATTEMPT,
+            member_token=_leader_token(repo).membership,
         )
         repo.complete_node_state(
             "state-term-c", NodeStateStatus.COMPLETED, output_data={"b": 2}, duration_ms=5.0, member_token=_leader_token(repo).membership
@@ -653,7 +717,13 @@ class TestCompleteNodeStateCrashPaths:
 
         _db, repo, _fac, tok = _make_repo_with_token()
         repo.begin_node_state(
-            tok, "transform-1", 1, {"a": 1}, state_id="state-term-f", attempt=0, member_token=_leader_token(repo).membership
+            tok,
+            "transform-1",
+            1,
+            {"a": 1},
+            state_id="state-term-f",
+            attempt=FIRST_NODE_ATTEMPT,
+            member_token=_leader_token(repo).membership,
         )
         error = ExecutionError(exception="first failure", exception_type="ValueError")
         repo.complete_node_state(
@@ -673,7 +743,7 @@ class TestCompleteNodeStateCrashPaths:
         """PENDING is non-terminal — completing a PENDING state to COMPLETED must succeed."""
         _db, repo, _fac, tok = _make_repo_with_token()
         repo.begin_node_state(
-            tok, "transform-1", 1, {"a": 1}, state_id="state-pend", attempt=0, member_token=_leader_token(repo).membership
+            tok, "transform-1", 1, {"a": 1}, state_id="state-pend", attempt=FIRST_NODE_ATTEMPT, member_token=_leader_token(repo).membership
         )
         repo.complete_node_state("state-pend", NodeStateStatus.PENDING, duration_ms=3.0, member_token=_leader_token(repo).membership)
         result = repo.complete_node_state(
@@ -686,14 +756,24 @@ class TestCompleteNodeStateCrashPaths:
         _db, repo, _fac, tok = _make_repo_with_token()
 
         # COMPLETED (attempt=0)
-        repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, state_id="state-c", attempt=0, member_token=_leader_token(repo).membership)
+        repo.begin_node_state(
+            tok, "transform-1", 1, {"a": 1}, state_id="state-c", attempt=FIRST_NODE_ATTEMPT, member_token=_leader_token(repo).membership
+        )
         result_c = repo.complete_node_state(
             "state-c", NodeStateStatus.COMPLETED, output_data={"b": 2}, duration_ms=5.0, member_token=_leader_token(repo).membership
         )
         assert isinstance(result_c, NodeStateCompleted)
 
         # PENDING (attempt=1 to avoid UNIQUE constraint)
-        repo.begin_node_state(tok, "transform-1", 2, {"a": 1}, state_id="state-p", attempt=1, member_token=_leader_token(repo).membership)
+        repo.begin_node_state(
+            tok,
+            "transform-1",
+            2,
+            {"a": 1},
+            state_id="state-p",
+            attempt=NodeAttempt(number=1, claim_first=0),
+            member_token=_leader_token(repo).membership,
+        )
         result_p = repo.complete_node_state(
             "state-p", NodeStateStatus.PENDING, duration_ms=3.0, member_token=_leader_token(repo).membership
         )
@@ -702,7 +782,15 @@ class TestCompleteNodeStateCrashPaths:
         # FAILED (attempt=2 to avoid UNIQUE constraint)
         from elspeth.contracts.errors import ExecutionError
 
-        repo.begin_node_state(tok, "transform-1", 3, {"a": 1}, state_id="state-f", attempt=2, member_token=_leader_token(repo).membership)
+        repo.begin_node_state(
+            tok,
+            "transform-1",
+            3,
+            {"a": 1},
+            state_id="state-f",
+            attempt=NodeAttempt(number=2, claim_first=0),
+            member_token=_leader_token(repo).membership,
+        )
         error = ExecutionError(exception="test failure", exception_type="ValueError")
         result_f = repo.complete_node_state(
             "state-f", NodeStateStatus.FAILED, error=error, duration_ms=1.0, member_token=_leader_token(repo).membership
@@ -728,7 +816,12 @@ class TestReleasedTokenLookup:
 
         member = repo.begin_node_state(tok, "transform-1", 1, {"name": "test"}, member_token=_leader_token(repo).membership)
         residual = repo.begin_node_state(
-            "tok-late", "transform-1", 1, {"name": "test"}, attempt=1, member_token=_leader_token(repo).membership
+            "tok-late",
+            "transform-1",
+            1,
+            {"name": "test"},
+            attempt=NodeAttempt(number=1, claim_first=0),
+            member_token=_leader_token(repo).membership,
         )
         repo.complete_node_state(
             member.state_id,
@@ -856,11 +949,9 @@ class TestRecordRoutingEventsRowcount:
         # Fake the connection's execute to return rowcount=0 for INSERTs
         original_connection = run_coordination_repository.begin_write
 
-        from contextlib import contextmanager
-
         @contextmanager
-        def mock_connection(engine):
-            with original_connection(engine) as conn:
+        def mock_connection(engine, **options: Any):
+            with original_connection(engine, **options) as conn:
                 original_execute = conn.execute
 
                 def patched_execute(stmt, *args: Any, **kwargs: Any):
@@ -974,10 +1065,10 @@ class TestBatchLifecycle:
 
 
 class TestCompleteOperationRowcount:
-    """Test that complete_operation checks rowcount on the output_data_ref UPDATE (H1)."""
+    """Test completion through the single guarded operation UPDATE."""
 
     def test_complete_operation_basic(self) -> None:
-        """complete_operation without payload_store skips the second UPDATE."""
+        """A storeless operation can still complete."""
         _db, repo, _fac, _tok = _make_repo_with_token()
         op = repo.begin_operation("source-0", "source_load", coordination_token=_leader_token(repo))
         repo.complete_operation(op.operation_id, "completed", duration_ms=10.0, coordination_token=_leader_token(repo))
@@ -1010,8 +1101,7 @@ class TestCompleteOperationWithPayloadStore:
 
     def test_complete_operation_with_payload_store(self, tmp_path: Path) -> None:
         """complete_operation with payload_store persists output_data to store."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, _fac, _tok = _make_repo_with_token(payload_store=store)
+        repo, store = _bound_execution(tmp_path)
         op = repo.begin_operation("source-0", "source_load", coordination_token=_leader_token(repo))
         repo.complete_operation(
             op.operation_id, "completed", output_data={"rows_loaded": 42}, duration_ms=15.0, coordination_token=_leader_token(repo)
@@ -1075,13 +1165,13 @@ class TestCompleteOperationWithPayloadStore:
 
     def test_begin_operation_with_input_data_and_payload_store(self, tmp_path: Path) -> None:
         """begin_operation with input_data and payload_store persists input."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, _fac, _tok = _make_repo_with_token(payload_store=store)
+        repo, store = _bound_execution(tmp_path)
         op = repo.begin_operation(
             "source-0", "source_load", input_data={"source_path": "/data/input.csv"}, coordination_token=_leader_token(repo)
         )
         assert op.input_data_hash is not None
         assert op.input_data_ref is not None
+        assert store.retrieve(op.input_data_ref) == b'{"source_path":"/data/input.csv"}'
 
     def test_begin_operation_with_input_data_no_payload_store(self) -> None:
         """begin_operation with input_data but no payload_store stores hash only."""
@@ -1262,6 +1352,40 @@ class TestRetryBatch:
         assert members[1].token_id == "tok-2"
         assert members[1].ordinal == 1
 
+    def test_retry_batch_that_lacks_a_member_leaves_no_batch(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """A member that the database does not return ends the retry inside its transaction."""
+        db, repo, fac, tok = _make_repo_with_token()
+        fac.data_flow.create_token("row-1", token_id="tok-2", coordination_token=leader_coordination_token(fac, "run-1"))
+        batch = repo.create_batch("agg-1", coordination_token=_leader_token(repo))
+        _add_batch_member(repo, batch.batch_id, tok, 0)
+        _add_batch_member(repo, batch.batch_id, "tok-2", 1)
+        repo.complete_batch(
+            batch.batch_id, BatchStatus.FAILED, trigger_type=TriggerType.COUNT, trigger_reason="err", coordination_token=_leader_token(repo)
+        )
+        begin_write = run_coordination_repository.begin_write
+
+        @contextmanager
+        def one_member_missing(engine: Engine) -> Iterator[Connection]:
+            with begin_write(engine) as conn:
+                execute = conn.execute
+
+                def patched_execute(stmt: Any, *args: Any, **kwargs: Any) -> Any:
+                    result = execute(stmt, *args, **kwargs)
+                    if stmt.is_insert and stmt.table is batch_members_table:
+                        return _ReturnedRows(result.all()[:1])
+                    return result
+
+                monkeypatch.setattr(conn, "execute", patched_execute)
+                yield conn
+
+        monkeypatch.setattr(run_coordination_repository, "begin_write", one_member_missing)
+
+        with pytest.raises(AuditIntegrityError, match="member INSERT affected 1 rows for 2 members"):
+            repo.retry_batch(batch.batch_id, coordination_token=_leader_token(repo))
+
+        with db.read_only_connection() as conn:
+            assert conn.execute(select(batch_members_table.c.batch_id).distinct()).scalars().all() == [batch.batch_id]
+
     def test_retry_batch_idempotent(self) -> None:
         """Calling retry_batch twice returns the same retry batch (no duplicates)."""
         _db, repo, _fac, tok = _make_repo_with_token()
@@ -1429,8 +1553,7 @@ class TestRecordOperationCall:
 
     def test_record_operation_call_with_payload_store(self, tmp_path: Path) -> None:
         """Operation calls auto-persist request/response to payload store."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, _fac, _tok = _make_repo_with_token(payload_store=store)
+        repo, store = _bound_execution(tmp_path)
         op = repo.begin_operation("source-0", "source_load", coordination_token=_leader_token(repo))
 
         call = repo.record_operation_call(
@@ -1444,6 +1567,8 @@ class TestRecordOperationCall:
         # Both refs should be set when payload store is available
         assert call.request_ref is not None
         assert call.response_ref is not None
+        assert store.retrieve(call.request_ref) == b'{"url":"https://example.com"}'
+        assert store.retrieve(call.response_ref) == b'{"body":"response data"}'
 
 
 # ---------------------------------------------------------------------------
@@ -1708,9 +1833,9 @@ class TestRecordRoutingEvent:
 
     def test_record_routing_event_with_payload_store(self, tmp_path: Path) -> None:
         """Routing event with payload store persists reason to store."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, fac, tok = _make_repo_with_token(payload_store=store)
-        state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
+        repo, store = _bound_execution(tmp_path)
+        fac = RecorderFactory(store.db, payload_store=store)
+        state = repo.begin_node_state("tok-1", "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
             to_node_id="sink-0",
@@ -1725,14 +1850,17 @@ class TestRecordRoutingEvent:
             state.state_id, "edge-1", RoutingMode.MOVE, reason=reason, member_token=_leader_token(repo).membership
         )
         assert event.reason_ref is not None
-        # Verify the payload was stored
+        with store.db.read_only_connection() as conn:
+            u = payload_uses_table.c
+            site = stable_hash((store.run_id, "routing_events", event.event_id)) + stable_hash("reason_ref")
+            assert conn.execute(select(u.digest).where(u.site == site)).scalar_one() == event.reason_ref
         payload_bytes = store.retrieve(event.reason_ref)
         assert b"row['x'] > 0" in payload_bytes
 
     def test_supplied_reason_ref_must_resolve_to_exact_reason(self) -> None:
         """A caller cannot attach a missing or mismatched blob to an event."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
@@ -1743,7 +1871,7 @@ class TestRecordRoutingEvent:
             coordination_token=leader_coordination_token(fac, "run-1"),
         )
 
-        with pytest.raises(AuditIntegrityError, match="does not match its canonical SHA-256 hash"):
+        with pytest.raises(AuditIntegrityError, match="does not match the SHA-256 hash of the recorded bytes"):
             repo.record_routing_event(
                 state.state_id,
                 "edge-1",
@@ -1798,7 +1926,7 @@ class TestRecordRoutingEvent:
     def test_supplied_reason_ref_requires_reason_bytes(self) -> None:
         """An unhashable opaque ref is not authoritative routing evidence."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
@@ -1809,7 +1937,7 @@ class TestRecordRoutingEvent:
             coordination_token=leader_coordination_token(fac, "run-1"),
         )
 
-        with pytest.raises(AuditIntegrityError, match="requires canonical reason bytes"):
+        with pytest.raises(AuditIntegrityError, match="requires recorded reason bytes"):
             repo.record_routing_event(
                 state.state_id, "edge-1", RoutingMode.MOVE, reason_ref="0" * 64, member_token=_leader_token(repo).membership
             )
@@ -1820,7 +1948,7 @@ class TestRecordRoutingEvent:
     def test_reason_store_failure_creates_no_routing_event(self) -> None:
         """A reason must be durable before its authoritative event can exist."""
         store = _FailingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
@@ -1846,7 +1974,7 @@ class TestRecordRoutingEvent:
     def test_event_insert_failure_leaves_reusable_deduplicated_reason(self) -> None:
         """Store-first may orphan a blob, but retry must reuse its exact ref."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
@@ -1911,7 +2039,7 @@ class TestRecordRoutingEvent:
     def test_response_loss_retry_returns_one_identical_routing_event(self) -> None:
         """Repeating one decision must read back the durable event, not append."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         fac.data_flow.register_edge(
             from_node_id="transform-1",
@@ -1939,7 +2067,7 @@ class TestRecordRoutingEvent:
     def test_divergent_retry_fails_closed_and_preserves_first_decision(self) -> None:
         """The stable retry identity must never alias two routing decisions."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         for edge_id in ("edge-a", "edge-b"):
             fac.data_flow.register_edge(
@@ -2005,7 +2133,7 @@ class TestRecordRoutingEvent:
     def test_response_loss_retry_returns_one_identical_routing_group(self) -> None:
         """A retried fork must converge on the original ordered event set."""
         store = _TrackingPayloadStore()
-        db, repo, fac, tok = _make_repo_with_token(payload_store=store)  # type: ignore[arg-type]
+        db, repo, fac, tok = _make_repo_with_token(payload_store=store)
         state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         for edge_id in ("edge-a", "edge-b"):
             fac.data_flow.register_edge(
@@ -2302,7 +2430,13 @@ class TestRegisterArtifact:
 
         state0 = repo.begin_node_state(tok, "sink-0", 2, {"x": 1}, member_token=_leader_token(repo).membership)
         state1 = repo.begin_node_state(
-            tok, "sink-1", 3, {"x": 1}, state_id="state-s1", attempt=1, member_token=_leader_token(repo).membership
+            tok,
+            "sink-1",
+            3,
+            {"x": 1},
+            state_id="state-s1",
+            attempt=NodeAttempt(number=1, claim_first=0),
+            member_token=_leader_token(repo).membership,
         )
 
         _register_artifact(
@@ -2573,9 +2707,8 @@ class TestCallRecordingWithPayloadStore:
 
     def test_record_call_auto_persists_to_payload_store(self, tmp_path: Path) -> None:
         """record_call auto-persists request and response to payload store."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, _fac, tok = _make_repo_with_token(payload_store=store)
-        state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
+        repo, store = _bound_execution(tmp_path)
+        state = repo.begin_node_state("tok-1", "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         idx = repo.allocate_call_index(
             state.state_id, member_token=_leader_token(repo).membership, work_item=_work_item_for_state(repo, state.state_id)
         )
@@ -2594,6 +2727,8 @@ class TestCallRecordingWithPayloadStore:
         assert call.response_ref is not None
 
         # Verify stored data is retrievable
+        assert repo.get_call_request_data(call.call_id).data == {"prompt": "test"}
+        assert repo.get_call_response_data(call.call_id).data == {"response": "classified"}
         req_bytes = store.retrieve(call.request_ref)
         assert b"prompt" in req_bytes
         resp_bytes = store.retrieve(call.response_ref)
@@ -2601,9 +2736,10 @@ class TestCallRecordingWithPayloadStore:
 
     def test_record_call_explicit_refs_skip_auto_persist(self, tmp_path: Path) -> None:
         """record_call with explicit request_ref/response_ref skips auto-persist."""
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-        _db, repo, _fac, tok = _make_repo_with_token(payload_store=store)
-        state = repo.begin_node_state(tok, "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
+        repo, store = _bound_execution(tmp_path)
+        request_ref = store.store(b'{"prompt":"test"}')
+        response_ref = store.store(b'{"response":"result"}')
+        state = repo.begin_node_state("tok-1", "transform-1", 1, {"a": 1}, member_token=_leader_token(repo).membership)
         idx = repo.allocate_call_index(
             state.state_id, member_token=_leader_token(repo).membership, work_item=_work_item_for_state(repo, state.state_id)
         )
@@ -2615,14 +2751,24 @@ class TestCallRecordingWithPayloadStore:
             CallStatus.SUCCESS,
             RawCallPayload({"prompt": "test"}),
             RawCallPayload({"response": "result"}),
-            request_ref="existing-ref-123",
-            response_ref="existing-ref-456",
+            request_ref=request_ref,
+            response_ref=response_ref,
             member_token=_leader_token(repo).membership,
             work_item=_work_item_for_state(repo, state.state_id),
         )
-        # Should use the provided refs, not auto-generate
-        assert call.request_ref == "existing-ref-123"
-        assert call.response_ref == "existing-ref-456"
+        assert call.request_ref == request_ref
+        assert call.response_ref == response_ref
+        u = payload_uses_table.c
+        prefix = stable_hash((store.run_id, "calls", call.call_id))
+        with store.db.read_only_connection() as conn:
+            members = conn.execute(
+                select(u.purpose, u.site, u.digest).where(u.owner_id == store.run_id, u.digest.in_((request_ref, response_ref)))
+            )
+            assert set(members) == {
+                ("CONTENT", site, digest)
+                for field, digest in (("request_ref", request_ref), ("response_ref", response_ref))
+                for site in ("", prefix + stable_hash(field))
+            }
 
     def test_record_call_error_without_response(self) -> None:
         """record_call with error status and no response data."""
@@ -2938,6 +3084,12 @@ class TestDelegationSignatureAlignment:
         ),
         pytest.param("get_node_state", lambda execution: execution.get_node_state, ExecutionRepository.get_node_state, id="get_node_state"),
         pytest.param(
+            "source_state_id_for_current_state",
+            lambda execution: execution.source_state_id_for_current_state,
+            ExecutionRepository.source_state_id_for_current_state,
+            id="source_state_id_for_current_state",
+        ),
+        pytest.param(
             "record_routing_event",
             lambda execution: execution.record_routing_event,
             ExecutionRepository.record_routing_event,
@@ -3111,6 +3263,12 @@ class TestDelegationSignatureAlignment:
             id="complete_aggregation_failure",
         ),
         pytest.param(
+            "complete_coalesce_failure",
+            lambda execution: execution.complete_coalesce_failure,
+            ExecutionRepository.complete_coalesce_failure,
+            id="complete_coalesce_failure",
+        ),
+        pytest.param(
             "complete_collector_failure",
             lambda execution: execution.complete_collector_failure,
             ExecutionRepository.complete_collector_failure,
@@ -3181,6 +3339,12 @@ class TestDelegationSignatureAlignment:
             lambda execution: execution.member_keys_for_group,
             ExecutionRepository.member_keys_for_group,
             id="member_keys_for_group",
+        ),
+        pytest.param(
+            "superseded_call_ids",
+            lambda execution: execution.superseded_call_ids,
+            ExecutionRepository.superseded_call_ids,
+            id="superseded_call_ids",
         ),
     )
 
@@ -3340,8 +3504,6 @@ class TestAggregationReceiptProbeOutcome:
 
     @staticmethod
     def _stub_db(execute_result: object = None, raise_on_execute: Exception | None = None) -> object:
-        from contextlib import contextmanager
-
         class _StubResult:
             def one_or_none(self) -> object:
                 return execute_result

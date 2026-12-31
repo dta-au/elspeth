@@ -10,6 +10,7 @@ import { useAuthStore } from "./authStore";
 import { usePreferencesStore } from "./preferencesStore";
 import { useInterpretationEventsStore } from "./interpretationEventsStore";
 import * as api from "@/api/client";
+import { makeComposition } from "@/test/composerFixtures";
 import type { Session } from "../types/api";
 import type { InterpretationEvent, InterpretationKind } from "../types/interpretation";
 import {
@@ -201,8 +202,8 @@ describe("subscriptions — validation result side effects", () => {
    * events arrive on a separate fetch.
    */
   function pendingReviewNote(
-    kinds: readonly (InterpretationKind | null)[],
-    blockerCount: number = Math.max(1, kinds.length),
+    kinds: readonly (InterpretationKind | null)[] | undefined,
+    blockerCount: number = Math.max(1, kinds?.length ?? 0),
   ): string {
     const injectSystemMessage = vi.fn();
     useSessionStore.setState({
@@ -210,7 +211,7 @@ describe("subscriptions — validation result side effects", () => {
       injectSystemMessage,
     } as never);
     useExecutionStore.setState({ validationResult: null } as never);
-    seedPendingKinds("sess-1", kinds);
+    if (kinds !== undefined) seedPendingKinds("sess-1", kinds);
     initStoreSubscriptions();
 
     useExecutionStore.setState({
@@ -560,12 +561,76 @@ describe("subscriptions — validation result side effects", () => {
     expect(message).toContain("ready to run");
   });
 
+  it("names the missing query in chat from a reloaded draft with no card", () => {
+    const draft = makeComposition(4, {
+      is_valid: false,
+      validation_errors: [{ component: "node:rate_node", error_code: "llm_user_prompt_missing", message: "Planner guidance" }],
+      nodes: [{
+        id: "rate_node", node_type: "transform", plugin: "llm", input: "reviews", on_success: "main", on_error: "discard",
+        options: { queries: [{ name: "q01", template: "Rate it" }, { name: "q02", template: "  " }] },
+      }],
+    });
+    useSessionStore.setState({ compositionState: draft });
+    const message = pendingReviewNote([]);
+    seedPendingKinds("sess-1", ["llm_model_choice"]);
+    const updated = vi.mocked(useSessionStore.getState().injectSystemMessage).mock.lastCall![0];
+    useSessionStore.setState({ compositionState: null });
+    expect(message).toContain("The Rate Node step has no prompt for query “q02 (position 2)”. Provide the missing prompt in chat.");
+    expect(message).not.toMatch(/card|q01|Planner guidance/i);
+    expect(updated).toContain(message);
+    expect(updated).toContain("one choice");
+    expect(updated).not.toContain("ready to run");
+  });
+
+  it("points to the single visible card without assuming its position or the result of later checks", () => {
+    const message = pendingReviewNote(["llm_prompt_template"]);
+    expect(message).toContain("one choice");
+    expect(message).toContain("the card");
+    expect(message).not.toMatch(/above|your pipeline's ready/i);
+  });
+
+  it("does not send the user to chat while the cards are still loading", () => {
+    useInterpretationEventsStore.setState({ pendingBySession: {} });
+    const message = pendingReviewNote(undefined);
+    expect(message).toBe("This pipeline needs your sign-off before it can run.");
+    seedPendingKinds("sess-1", []);
+    expect(vi.mocked(useSessionStore.getState().injectSystemMessage).mock.lastCall![0]).toContain("Ask in chat");
+  });
+
+  it("updates the sign-off note when the cards arrive after validation", () => {
+    pendingReviewNote([]);
+    seedPendingKinds("sess-1", ["vague_term", "vague_term"]);
+    const last = vi.mocked(useSessionStore.getState().injectSystemMessage).mock.lastCall;
+    expect(last?.[0]).toContain("2 choices");
+    expect(last?.[1]).toBe("system-validation-current");
+  });
+
+  it("counts visible cards even when one blocker covers two choices, then updates as cards change", () => {
+    const message = pendingReviewNote(["llm_prompt_template", "llm_prompt_template"], 1);
+    expect(message).toContain("2 choices");
+    expect(message).not.toContain("above");
+    const inject = vi.mocked(useSessionStore.getState().injectSystemMessage);
+    const visible = makePendingEvent("a", "llm_prompt_template");
+    const hidden = makePendingEvent("b", "vague_term");
+    hidden.interpretation_source = "auto_interpreted_opt_out";
+    useInterpretationEventsStore.setState({ pendingBySession: { "sess-1": { a: visible, b: hidden } } });
+    const [single, id] = inject.mock.lastCall!;
+    expect(id).toBe("system-validation-current");
+    expect(single).toContain("one choice");
+    expect(single).not.toContain("above");
+    expectNamesOnly(single, [ACKNOWLEDGEMENT_VIEW_PROMPT_LABEL, ACKNOWLEDGEMENT_APPROVE_LABEL]);
+    const calls = inject.mock.calls.length;
+    seedPendingKinds("sess-1", []);
+    expect(inject.mock.calls.length, "the next validation speaks after the last sign-off").toBe(calls);
+  });
+
   it("names no control when the pending events have not arrived yet", () => {
     // The events stream in on a separate fetch that can lag validation; with
     // no kinds known the note must not guess a button vocabulary.
     const message = pendingReviewNote([]);
     expectNamesOnly(message, []);
-    expect(message).toContain("buttons on the card");
+    expect(message).not.toMatch(/card|choice|above/i);
+    expect(message).toContain("Ask in chat what needs your sign-off");
   });
 
   it("uses ONE attestation vocabulary across every pending-note variant", () => {

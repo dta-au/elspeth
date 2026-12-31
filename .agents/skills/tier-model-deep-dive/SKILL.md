@@ -22,24 +22,27 @@ Transforms that make external calls (LLM APIs, HTTP requests, database queries) 
 def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
     # row enters as Tier 2 (pipeline data - trust the schema)
 
-    # 1. External call creates Tier 3 boundary — wrap it
-    try:
-        llm_response = self._llm_client.query(prompt)  # EXTERNAL DATA - zero trust
-    except Exception as e:
-        return TransformResult.error({"reason": "llm_call_failed", "error": str(e)}, retryable=True)
+    # The client checks declared refusals and filters first. Both are terminal.
+    llm_response = self._llm_client.chat_completion(model=model, messages=messages)
 
-    # 2. IMMEDIATELY validate at the boundary — retryable=False (bad data, not transient)
+    # Validate Tier 3 replies immediately. The retry loop bounds requests
+    # by retry.max_attempts and records rejected_attempts on the row outcome,
+    # including eventual success. Malformation warrants no capacity backoff.
     try:
         parsed = json.loads(llm_response.content)
     except json.JSONDecodeError:
-        return TransformResult.error({"reason": "invalid_json", "raw": llm_response.content[:200]}, retryable=False)
-
+        raise MalformedGenerationError("json_parse_failed", call_id=llm_response.call_id) from None
     if not isinstance(parsed, dict):
-        return TransformResult.error({"reason": "invalid_json_type", "expected": "dict", "actual": type(parsed).__name__}, retryable=False)
+        raise MalformedGenerationError("invalid_json_type", call_id=llm_response.call_id)
+    if "category" not in parsed:
+        raise MalformedGenerationError("missing_output_field", call_id=llm_response.call_id)
+    if not isinstance(parsed["category"], str):
+        raise MalformedGenerationError("field_type_mismatch", call_id=llm_response.call_id)
 
     # 3. NOW it's our data (Tier 2) — validated, trust it
     output = {**row.to_dict(), "llm_classification": parsed["category"]}
-    return TransformResult.success(output, success_reason={"action": "llm_classified"})
+    contract = propagate_contract(input_contract=row.contract, output_row=output, transform_adds_fields=True)
+    return TransformResult.success(PipelineRow(output, contract), success_reason={"action": "llm_classified"})
 ```
 
 **The rule: Minimize the distance external data travels before you validate it.**
@@ -66,9 +69,9 @@ def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
 | Plugin Type | Coercion Allowed? | Rationale |
 |-------------|-------------------|-----------|
 | **Source** | Yes | Normalizes external data at ingestion boundary |
-| **Transform (on row)** | No | Receives validated data; wrong types = upstream bug. Rejected by a RETURNED `TransformResult.error(...)` routed via `on_error`, never raised |
+| **Transform (on row)** | No | Wrong types can be row data. Rejected by a RETURNED `TransformResult.error(...)` routed via `on_error`, never raised |
 | **Transform (on external call)** | Yes | External response is Tier 3 - validate/coerce immediately |
-| **Sink** | No | Receives validated data; wrong types = upstream bug |
+| **Sink** | No | Wrongly typed values follow `on_write_failure` |
 
 **Wrongly-typed row value at a transform.** Under an `observed` schema (or a
 field typed `any`) the type is row data. Do not coerce it and do not raise on
@@ -90,8 +93,8 @@ transform cannot abort.
 |----------------------|---------------------|-----|
 | `self._config.field` | No | Our code, our config - crash on bug |
 | `self._internal_state` | No | Our code - crash on bug |
-| `landscape.get_row_state(token_id)` | No | Our data - crash on corruption |
-| `checkpoint_data["tokens"]` | No | Our data - we wrote this JSON |
+| `queries.get_node_states_for_token(token_id)` | No | Our data - crash on corruption |
+| `checkpoint.sequence_number` | No | Our data - we wrote this record |
 | `row["field"]` arithmetic/parsing | Yes | Their data values can fail operations |
 | `external_api.call(row["id"])` | Yes | External system, anything can happen |
 | `json.loads(external_response)` | Yes | External data - validate immediately |
@@ -101,12 +104,12 @@ transform cannot abort.
 
 - **Reading from Landscape tables?** Crash on any anomaly - it's our data.
 - **Reading checkpoints or deserialized audit JSON?** Crash on any anomaly - it's our data.
-- **Operating on row field values?** Wrap operations, return error result, quarantine row.
+- **Operating on row field values?** Wrap operations, return an error result and route via `on_error`.
 - **Calling external systems?** Wrap call AND validate response immediately at boundary.
 - **Using already-validated external data?** Trust it - no defensive `.get()` needed.
 - **Accessing internal state?** Let it crash - that's a bug to fix.
 
-**Serialization does not change trust tier.** Data we wrote to our own database or checkpoint file is still Tier 1 when we read it back, even though it passes through `json.loads()` or SQLAlchemy deserialization. The trust boundary is about *who authored the data*, not the transport format. Checkpoints, audit records, and Landscape tables are all our data — we defined the schema, we wrote the values, we own the invariants. If a deserialized checkpoint is missing a `"tokens"` key or a `"row_id"` field, that is corruption in our system, not a data quality issue to handle gracefully. Crash immediately.
+**Serialization does not change trust tier.** Data we wrote to our own database or checkpoint file is still Tier 1 when we read it back, even though it passes through `json.loads()` or SQLAlchemy deserialization. The trust boundary is about *who authored the data*, not the transport format. Checkpoints, audit records, and Landscape tables are all our data — we defined the schema, we wrote the values, we own the invariants. If a deserialized checkpoint is missing a `checkpoint_id` or `sequence_number`, that is corruption in our system, not a data quality issue to handle gracefully. Crash immediately.
 
 ## Pipeline Templates as Tier 2 Data
 
@@ -115,16 +118,16 @@ Pipeline templates (Jinja2 prompt templates in YAML config) are **Tier 2 — use
 | Failure Type | When | Effect | Example |
 |-------------|------|--------|---------|
 | **Structural** (parse) | Init time | Stop run — no row will ever succeed | `{% if unclosed` (syntax error) |
-| **Operational** (render) | Per-row | Quarantine row, continue pipeline | `{{ row.missing_field }}` (undefined variable) |
+| **Operational** (render) | Per-row | Route via `on_error`, continue pipeline | `{{ row.missing_field }}` (undefined variable) |
 
 **Rules:**
 
-- Templates are parsed **once** at plugin construction (`__init__` / `__post_init__`), never re-parsed per-row
+- Templates are parsed at plugin construction (`__init__` / `__post_init__`); the render worker compiles the source again for each request
 - `TemplateSyntaxError` during parse -> `TemplateError` propagates up -> run fails at setup
-- `UndefinedError` / `SecurityError` during render -> `TemplateError` caught by transform -> `TransformResult.error()` -> row quarantined
+- `UndefinedError` / `SecurityError` during render -> `TemplateError` caught by transform -> `TransformResult.error()` -> row follows `on_error`
 - Per-query template overrides (multi-query LLM transforms) are pre-compiled in `MultiQueryStrategy.__post_init__`, not deferred to first row
 
-**Why this matters:** A broken template can never produce valid results for any row. Deferring the parse error to render time would misclassify a config error (structural) as a data error (operational), quarantining the first row instead of stopping the run.
+**Why this matters:** A broken template can never produce valid results for any row. Deferring the parse error to render time would misclassify a config error (structural) as a data error (operational), rejecting the first row instead of stopping the run.
 
 ## Tier 2 Nuance: Type-Safe != Operation-Safe
 

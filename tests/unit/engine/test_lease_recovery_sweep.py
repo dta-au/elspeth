@@ -46,6 +46,8 @@ from elspeth.contracts.coordination import (
     CoordinationToken,
     WorkerMembershipToken,
 )
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
@@ -90,8 +92,10 @@ def _insert_run_and_nodes(engine: Tier1Engine, *, now: datetime, leader_worker_i
                 started_at=now,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",
             )
@@ -212,33 +216,34 @@ def _recovery_events(engine: Tier1Engine) -> list[dict[str, object]]:
 
 
 def test_sweep_recovers_every_expired_lease_exactly_once_and_never_live_leases() -> None:
-    """A fresh-owner sweep over 3 expired + 2 live leases recovers exactly the
-    3 expired items in one call — each exactly once with attempt bump and
-    work_item_id rotation — leaves the live leases untouched, and is
-    idempotent across repeated calls."""
+    """A sweep over 3 expired leases of a departed worker and 2 live leases of a
+    living one recovers exactly the 3 expired items in one call — each exactly
+    once with attempt bump and work_item_id rotation — leaves the live leases
+    untouched, and is idempotent across repeated calls."""
     engine = _make_scheduler_engine()
     repo = TokenSchedulerRepository(engine)
     now = landscape_database_now(engine)
     leader = _insert_run_and_nodes(engine, now=now)
-    worker = _admit_worker(engine, worker_id="worker-a")
+    departed = _admit_worker(engine, worker_id="worker-a")
+    living = _admit_worker(engine, worker_id="worker-b")
 
     token_ids = ("token-0", "token-1", "token-2", "token-3", "token-4")
     originals = _enqueue_single_token_rows(repo, engine, token_ids, member_token=leader.membership, now=now)
 
     # claim_ready admits in ingest_sequence order, so the Nth claim leases
-    # token-N. Tokens 0/2/4 get a 30s lease (expired at sweep time); tokens
-    # 1/3 get a 3600s lease (still live at sweep time).
+    # token-N. Worker a takes tokens 0/2/4 (expired at sweep time) and then
+    # departs; worker b takes tokens 1/3 and stays.
     expired_tokens = ("token-0", "token-2", "token-4")
     live_tokens = ("token-1", "token-3")
-    lease_seconds_by_token = {"token-0": 30, "token-1": 3600, "token-2": 30, "token-3": 3600, "token-4": 30}
     for token_id in token_ids:
-        claimed = repo.claim_ready(member_token=worker, lease_owner="worker-a", lease_seconds=lease_seconds_by_token[token_id])
+        worker = departed if token_id in expired_tokens else living
+        claimed = repo.claim_ready(member_token=worker, lease_owner=worker.worker_id, lease_seconds=300)
         assert claimed is not None
         assert claimed.token_id == token_id
         if token_id in expired_tokens:
             expire_lease(engine, claimed.work_item_id)
 
-    RunCoordinationRepository(engine).depart_worker(member_token=worker)
+    RunCoordinationRepository(engine).depart_worker(member_token=departed)
     assert repo.recover_expired_leases(coordination_token=leader) == 3
 
     states = _work_item_states(engine)
@@ -250,7 +255,7 @@ def test_sweep_recovers_every_expired_lease_exactly_once_and_never_live_leases()
     for token_id in live_tokens:
         assert states[token_id]["status"] == TokenWorkStatus.LEASED.value
         assert states[token_id]["attempt"] == 1
-        assert states[token_id]["lease_owner"] == "worker-a"
+        assert states[token_id]["lease_owner"] == "worker-b"
         assert states[token_id]["work_item_id"] == originals[token_id].work_item_id
 
     # Exactly one recovery event per expired item, each bumping 1 -> 2.

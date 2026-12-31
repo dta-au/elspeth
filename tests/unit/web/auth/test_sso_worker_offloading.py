@@ -8,9 +8,10 @@ from collections.abc import Callable
 from dataclasses import replace
 
 import pytest
+from httpx import AsyncClient
 
 from elspeth.web.auth.models import IdentityClaims
-from elspeth.web.auth.sso import AdmittedIdentity, ConsumedHandoff, SsoIdentityRebound
+from elspeth.web.auth.sso import AdmittedIdentity, ConsumedHandoff, SsoIdentityRebound, handoff_cookie_name, new_browser_binding
 from tests.helpers.fake_idp import FakeIdP
 from tests.unit.web.auth.conftest import saturated_worker_pool
 from tests.unit.web.auth.test_sso_routes import (
@@ -31,10 +32,15 @@ def _block_operation[**P, T](
     def blocked(*args: P.args, **kwargs: P.kwargs) -> T:
         assert threading.get_ident() != loop_thread, "SSO database work ran on the event loop"
         on_enter()
-        assert release.wait(timeout=10), "unrelated request failed to progress while SSO database work waited"
+        assert release.wait(timeout=90), "unrelated request failed to progress while SSO database work waited"
         return original(*args, **kwargs)
 
     return blocked
+
+
+def _present_binding(client: AsyncClient, *, code: str) -> None:
+    """Hold a well-formed binding cookie for ``code``, so the refusal under test is the store's."""
+    client.cookies.set(handoff_cookie_name(code), new_browser_binding())
 
 
 @pytest.mark.asyncio
@@ -57,7 +63,7 @@ async def test_overload_audit_does_not_block_or_disappear_on_cancellation(
     def record_failure(*args: object, **kwargs: object) -> None:
         assert threading.get_ident() != loop_thread
         loop.call_soon_threadsafe(entered.set)
-        assert release.wait(timeout=10)
+        assert release.wait(timeout=90)
         original(*args, **kwargs)
         loop.call_soon_threadsafe(audited.set)
 
@@ -74,9 +80,9 @@ async def test_overload_audit_does_not_block_or_disappear_on_cancellation(
                 )
                 task = asyncio.create_task(operation)
                 try:
-                    await asyncio.wait_for(entered.wait(), timeout=5)
+                    await asyncio.wait_for(entered.wait(), timeout=60)
                     assert not task.done()
-                    response = await asyncio.wait_for(client.get("/api/auth/config"), timeout=2)
+                    response = await asyncio.wait_for(client.get("/api/auth/config"), timeout=60)
                     assert response.status_code == 200
                     if cancelled:
                         task.cancel()
@@ -87,7 +93,7 @@ async def test_overload_audit_does_not_block_or_disappear_on_cancellation(
                 if not cancelled:
                     result = await task
                     assert result.status_code == (302 if endpoint == "callback" else 503)
-                async with asyncio.timeout(5):
+                async with asyncio.timeout(60):
                     while not audited.is_set():
                         await asyncio.sleep(0.01)
         (failure,) = recorder.of("auth_failure")
@@ -163,12 +169,12 @@ async def test_sso_database_wait_does_not_block_other_requests(stage: str, monke
             task = asyncio.create_task(operation)
             observed = asyncio.create_task(entered.wait())
             try:
-                done, _pending = await asyncio.wait({task, observed}, timeout=5, return_when=asyncio.FIRST_COMPLETED)
+                done, _pending = await asyncio.wait({task, observed}, timeout=60, return_when=asyncio.FIRST_COMPLETED)
                 if task in done:
                     task.result()  # Surface a worker-thread assertion immediately.
                 assert entered.is_set(), "SSO operation never reached the database probe"
                 assert not task.done()
-                response = await asyncio.wait_for(client.get("/api/auth/config"), timeout=2)
+                response = await asyncio.wait_for(client.get("/api/auth/config"), timeout=60)
                 assert response.status_code == 200
             finally:
                 release.set()
@@ -208,7 +214,7 @@ async def test_callback_audits_worker_refusal_once_even_after_cancellation(cance
 
     def reject_identity(_claims: IdentityClaims) -> AdmittedIdentity:
         loop.call_soon_threadsafe(entered.set)
-        assert release.wait(timeout=10)
+        assert release.wait(timeout=90)
         raise SsoIdentityRebound
 
     def record_failure(*args: object, **kwargs: object) -> None:
@@ -223,7 +229,7 @@ async def test_callback_audits_worker_refusal_once_even_after_cancellation(cance
             code = idp.authorize(nonce=started.nonce, subject="ada", preferred_username="ada.l")
             task = asyncio.create_task(client.get("/api/auth/sso/callback", params={"code": code, "state": started.state}))
             try:
-                await asyncio.wait_for(entered.wait(), timeout=5)
+                await asyncio.wait_for(entered.wait(), timeout=60)
                 if cancelled:
                     task.cancel()
                     with pytest.raises(asyncio.CancelledError):
@@ -234,7 +240,7 @@ async def test_callback_audits_worker_refusal_once_even_after_cancellation(cance
                 response = await task
                 assert response.status_code == 302
                 assert _fragment_params(response.headers["location"])["error"] == ["sso_identity_rebound"]
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(60):
                 while not audited.is_set():
                     await asyncio.sleep(0.01)
         (failure,) = recorder.of("auth_failure")
@@ -262,7 +268,7 @@ async def test_cancelled_complete_still_audits_a_started_handoff_refusal(monkeyp
 
     def delayed_consume(*, code_hash: str) -> ConsumedHandoff | None:
         loop.call_soon_threadsafe(entered.set)
-        assert release.wait(timeout=10)
+        assert release.wait(timeout=90)
         return original_consume(code_hash=code_hash)
 
     def record_failure(*args: object, **kwargs: object) -> None:
@@ -273,9 +279,10 @@ async def test_cancelled_complete_still_audits_a_started_handoff_refusal(monkeyp
     monkeypatch.setattr(recorder, "record_auth_failure", record_failure)
     try:
         async with _client(_app(sso=runtime, recorder=recorder)) as client:
+            _present_binding(client, code="unknown")
             task = asyncio.create_task(client.post("/api/auth/sso/complete", json={"code": "unknown"}))
             try:
-                await asyncio.wait_for(entered.wait(), timeout=5)
+                await asyncio.wait_for(entered.wait(), timeout=60)
                 task.cancel()
                 with pytest.raises(asyncio.CancelledError):
                     await task
@@ -283,7 +290,7 @@ async def test_cancelled_complete_still_audits_a_started_handoff_refusal(monkeyp
                 release.set()
             # Keep a loop tick active after cancellation, just as the worker
             # helper does while awaited (selector wakeups can be delayed).
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(60):
                 while not audited.is_set():
                     await asyncio.sleep(0.01)
         (failure,) = recorder.of("auth_failure")

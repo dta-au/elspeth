@@ -10,20 +10,24 @@ write-failure choice, which lives beside ``options``.
 
 from __future__ import annotations
 
+import json
 from typing import Literal
 
 import pytest
 
+from elspeth.contracts.composer_result_origin import ToolResultVariant
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.sources.json_source import JSONSource
 from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.composer.hint_projection import project_wire_result
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools import ToolContext, ToolResult, execute_tool
-from elspeth.web.composer.tools.outputs import _handle_patch_output_options
-from elspeth.web.composer.tools.sources import _handle_patch_source_options
+from elspeth.web.composer.tools import ToolContext, ToolResult
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 
 Surface = Literal["handler", "dispatch"]
 _FIXED_SCHEMA = {"mode": "fixed", "fields": ["text: str"]}
@@ -72,18 +76,19 @@ def _state(*, source_plugin: str = "csv", output_format: str = "jsonl") -> Compo
 def _call(surface: Surface, tool: str, arguments: dict[str, object], state: CompositionState) -> ToolResult:
     context = _context()
     if surface == "handler":
-        handler = _handle_patch_source_options if tool == "patch_source_options" else _handle_patch_output_options
-        return handler(arguments, state, context)
+        return call_declared_tool(tool, arguments, state, context)
     return execute_tool(tool, arguments, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
 
 
-def _fixed_schema_hints(plugin_cls: type[CSVSource] | type[JSONSource]) -> tuple[str, ...]:
+def _fixed_schema_hints(plugin_cls: type[CSVSource] | type[JSONSource]) -> tuple[ComposerHint, ...]:
     hints = plugin_cls.get_post_call_hints(tool_name="patch_source_options", config_snapshot={"schema": _FIXED_SCHEMA})
-    assert len(hints) == 1
+    assert len(hints) == 2
+    assert hints[0].requires_tools == frozenset({"inspect_source"})
+    assert hints[1].requires_tools == frozenset()
     return hints
 
 
-def _json_array_hints() -> tuple[str, ...]:
+def _json_array_hints() -> tuple[ComposerHint, ...]:
     hints = JSONSink.get_post_call_hints(
         tool_name="patch_output_options", config_snapshot={"format": "json", "on_write_failure": "discard"}
     )
@@ -130,6 +135,15 @@ def test_source_patch_that_sets_a_fixed_schema_still_gets_the_hint(
 
     assert result.success
     assert result.post_call_hints == _fixed_schema_hints(plugin_cls)
+    inspection, routing = result.post_call_hints
+    assert "inspect_source" in inspection.text
+    assert "on_validation_failure" in routing.text and "quarantine" in routing.text and "discard" in routing.text
+    assert "drops every row" not in inspection.text + routing.text
+    payload = json.loads(json.dumps(result.to_dict()))
+    offered = project_wire_result(payload, frozenset({"inspect_source"}), "patch_source_options", ToolResultVariant.COMPLETED)
+    unavailable = project_wire_result(payload, frozenset(), "patch_source_options", ToolResultVariant.COMPLETED)
+    assert offered["post_call_hints"] == [inspection.text, routing.text]
+    assert unavailable["post_call_hints"] == [routing.text]
 
 
 # -- patch_output_options ---------------------------------------------------

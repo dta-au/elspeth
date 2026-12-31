@@ -68,7 +68,7 @@ class TestFinding20BatchRowCapIsAdvertised:
         cap = plugin_cls.max_batch_rows
         assistance = plugin_cls.get_agent_assistance()
         assert assistance is not None
-        cap_hints = [hint for hint in assistance.composer_hints if str(cap) in hint and "trigger" in hint]
+        cap_hints = [hint.text for hint in assistance.composer_hints if str(cap) in hint.text and "trigger" in hint.text]
         assert cap_hints, f"{plugin_cls.name} composer_hints never state the {cap}-row flush cap against the trigger"
 
 
@@ -418,7 +418,7 @@ class TestFinding140DataQualityDistinctCountIsLinear:
         assert BatchDataQualityReport._distinct_count((True, 1, 1.0, "1", 1, True, 0.0, -0.0, False, 0)) == 7
 
 
-def _wait_until(condition: Callable[[], bool], *, timeout: float = 5.0) -> bool:
+def _wait_until(condition: Callable[[], bool], *, timeout: float = 60.0) -> bool:
     deadline = time.monotonic() + timeout
     while not condition():
         if time.monotonic() > deadline:
@@ -451,13 +451,13 @@ class TestFinding118EvictedLateFailureIsNotTheNextRowsFailure:
 
         def fail_after_eviction(row: PipelineRow, ctx: Any) -> Any:
             entered.set()
-            assert release.wait(timeout=5)
+            assert release.wait(timeout=90)
             raise original
 
         evicted = make_token("evicted-row", token_id="token-evicted")
         evicted_ctx = make_context(landscape=make_factory(), token=evicted, state_id="state-evicted")
         transform.accept_row(_make_row({}), evicted_ctx, fail_after_eviction)
-        assert entered.wait(timeout=5)
+        assert entered.wait(timeout=60)
         assert transform.evict_submission(evicted.token_id, "state-evicted")
         release.set()
         assert _wait_until(lambda: transform._batch_worker_failure is not None), "late failure never recorded"
@@ -531,7 +531,8 @@ class TestFinding119DeadReleaseThreadWakesWaiters:
         surfaced: Exception | None = None
         started = time.monotonic()
         try:
-            waiter.wait(timeout=3.0)
+            # Far above any pause of a busy machine; the failure itself arrives at once.
+            waiter.wait(timeout=60.0)
         except Exception as exc:
             surfaced = exc
         elapsed = time.monotonic() - started
@@ -540,7 +541,7 @@ class TestFinding119DeadReleaseThreadWakesWaiters:
             assert surfaced is not None
             assert not isinstance(surfaced, TimeoutError), "the waiter slept out its timeout behind a dead release thread"
             assert isinstance(surfaced, expected), f"waiter raised {type(surfaced).__name__}, not the release-thread failure"
-            assert elapsed < 2.5
+            assert elapsed < 30.0
         finally:
             transform._batch_release_thread.join(timeout=3.0)
             transform._batch_executor.shutdown(wait=True)

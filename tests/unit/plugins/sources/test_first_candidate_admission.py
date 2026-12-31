@@ -63,13 +63,13 @@ def test_rejected_first_candidate_not_authority(tmp_path: Path, kind: str) -> No
             iterator.close()
             source.close()
     else:
-        source = LLMSource(
+        llm = LLMSource(
             {
                 "provider": "openrouter",
                 "model": "openai/gpt-4o-mini",
                 "api_key": "test-api-key",
                 "prompt_template": "Return a score.",
-                "output_fields": [{"suffix": "score", "type": "integer"}],
+                "output_fields": [{"suffix": "score", "type": "integer", "nullable": True}],
                 "schema": {"mode": "observed"},
                 "on_validation_failure": "quarantine",
             }
@@ -84,18 +84,23 @@ def test_rejected_first_candidate_not_authority(tmp_path: Path, kind: str) -> No
             )
         )
         try:
-            with patch.object(source, "_create_provider", return_value=provider):
-                source.on_start(ctx)
-                builder = source._contract_builder
+            with patch.object(llm, "_create_provider", return_value=provider):
+                llm.on_start(ctx)
+                builder = llm._contract_builder
                 assert builder is not None
                 initial = builder.contract
-                rows = list(source.load(ctx))
-            assert len(rows) == 1 and rows[0].is_quarantined
+                iterator = llm.load(ctx)
+                assert next(iterator).is_quarantined
+                assert llm.get_schema_contract() is None
+                assert list(iterator) == []
             assert provider.calls == 1
-            assert source.get_schema_contract() is None
+            assert llm._contract_builder is builder
             assert builder.contract is initial
             assert not initial.locked
             assert all(field.source == "declared" for field in initial.fields)
-            assert source.get_field_resolution() is None
+            contract = llm.require_schema_contract()
+            assert contract.locked and contract == initial.with_locked()
+            assert [(field.normalized_name, field.python_type, field.source) for field in contract.fields] == [("score", int, "declared")]
+            assert llm.get_field_resolution() is None
         finally:
-            source.close()
+            llm.close()

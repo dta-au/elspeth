@@ -21,6 +21,7 @@ is a short architectural orientation.
 | `expand_group_id` | Groups children created by expansion/deaggregation. |
 | `branch_name` | Producer-declared branch name for forked paths. |
 
+Fork, expansion and branch identifiers are derived from `token_lineage_frames`.
 The authoritative schema is `src/elspeth/core/landscape/schema.py`.
 
 ## Outcome Model
@@ -31,10 +32,10 @@ ADR-019 replaced the old single-axis token outcome model with three fields in
 | Field | Purpose |
 |-------|---------|
 | `completed` | Whether this row is terminal for the token. |
-| `outcome` | Lifecycle answer: `success`, `failure`, `transient`, or `NULL` for buffered rows. |
+| `outcome` | Lifecycle answer: `success`, `failure`, `transient`, or `NULL` for buffered or abandoned rows. |
 | `path` | Producer-declared path explaining how the token got there. |
 
-`path='buffered'` is the only non-terminal path and must pair with
+`buffered` and `abandoned` are the non-terminal paths. Both require
 `completed=0` and `outcome=NULL`. Terminal rows use `completed=1` and exactly
 one legal `(outcome, path)` pair from `src/elspeth/contracts/enums.py`.
 
@@ -57,7 +58,7 @@ The current legal terminal path set includes:
 - `expand_parent`
 - `batch_consumed`
 
-`buffered` is non-terminal.
+`abandoned` records an undecided token when a failed or interrupted run cannot resume.
 
 ## Lifecycle Shape
 
@@ -67,12 +68,12 @@ Common token paths:
 - A transform may continue the same token, drop/filter it, fail it, or produce
   child tokens.
 - A gate may continue default flow, route to a sink, intentionally discard, or
-  fork. A row-scoped expression-evaluation failure may instead divert to a
-  configured error sink or terminate as `gate_error_discarded`; omission of the
-  gate's `on_error` policy preserves fail-fast execution.
-- A batch/coalesce path may mark a token transient while creating or waiting for
-  downstream tokens.
-- A sink records success or failure through a producer-declared terminal path.
+  fork. If the condition fails or yields no matching route, the required
+  `on_error` sends just that row to a sink or ends it as `gate_error_discarded`.
+- Batch adoption records `(NULL, buffered)`. A successful non-empty transform
+  flush consumes contributing inputs as `(transient, batch_consumed)`.
+  A successful coalesce consumes its siblings as `(success, coalesced)`.
+- Sink delivery records a terminal pair, including `(transient, sink_fallback_to_failsink)` for a successful diversion.
 
 Parent and child tokens are separate audit records. Parent terminal paths such
 as `fork_parent`, `expand_parent`, and `batch_consumed` explain delegation; child

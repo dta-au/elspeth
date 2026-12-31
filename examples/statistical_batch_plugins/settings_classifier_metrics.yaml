@@ -41,3 +41,5 @@ sinks:
       format: jsonl
 landscape:
   url: sqlite:///examples/statistical_batch_plugins/runs/classifier_metrics.db
+payload_store:
+  base_path: examples/statistical_batch_plugins/runs/payloads/classifier_metrics

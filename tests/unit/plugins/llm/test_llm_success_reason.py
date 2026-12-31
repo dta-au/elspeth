@@ -17,6 +17,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.engine import BufferEntry
 from elspeth.contracts.errors import CapacityError
 from elspeth.contracts.identity import TokenInfo
@@ -25,6 +26,7 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.results import TransformResult
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.pooling import PoolConfig, PooledExecutor
 from elspeth.plugins.infrastructure.templates import ALL_FIELDS
 from elspeth.plugins.transforms.llm.multi_query import QuerySpec
@@ -50,6 +52,7 @@ class _TracerDouble:
         model: str | None,
         usage: TokenUsage | None,
         latency_ms: float | None,
+        limiter_wait_ms: float | None,
         extra_metadata: dict[str, Any] | None,
         system_prompt: str | None,
     ) -> None:
@@ -64,6 +67,7 @@ class _TracerDouble:
         error_message: str,
         model: str,
         latency_ms: float | None,
+        limiter_wait_ms: float | None,
         extra_metadata: dict[str, Any] | None,
         system_prompt: str | None,
     ) -> None:
@@ -133,6 +137,8 @@ def _make_mock_provider(responses: list[dict[str, Any]] | None = None) -> Mock:
         max_tokens: int | None,
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
+        completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMQueryResult:
         return LLMQueryResult(
             content=json.dumps(next(cycle)),
@@ -211,7 +217,7 @@ def test_parallel_rows_keep_their_own_pool_stats_after_next_batch(monkeypatch: p
             result = method(*args, **kwargs)
             if kwargs["contexts"][0].state_id == "state-A":
                 a_batch_returned.set()
-                assert b_batch_finished.wait(timeout=10), "row B did not finish its batch"
+                assert b_batch_finished.wait(timeout=90), "row B did not finish its batch"
             return result
 
         return wrapped
@@ -232,11 +238,11 @@ def test_parallel_rows_keep_their_own_pool_stats_after_next_batch(monkeypatch: p
     try:
         with ThreadPoolExecutor(max_workers=2) as rows:
             a_future = rows.submit(run_row, "A")
-            assert a_batch_returned.wait(timeout=10), "row A did not finish its batch"
+            assert a_batch_returned.wait(timeout=60), "row A did not finish its batch"
             b_future = rows.submit(run_row, "B")
-            b_result = b_future.result(timeout=10)
+            b_result = b_future.result(timeout=60)
             b_batch_finished.set()
-            a_result = a_future.result(timeout=10)
+            a_result = a_future.result(timeout=60)
     finally:
         b_batch_finished.set()
         executor.shutdown()

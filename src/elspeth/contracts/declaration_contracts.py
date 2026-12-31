@@ -82,6 +82,7 @@ from typing import (
 
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
 from elspeth.contracts.freeze import deep_freeze, freeze_fields
+from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.registry_primitive import FrozenRegistry
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
 from elspeth.contracts.tier_registry import FrameworkBugError, tier_1_error
@@ -630,6 +631,44 @@ def resolve_payload_schema_key_sets(schema: type) -> tuple[frozenset[str], froze
 # =============================================================================
 
 
+class _UnavailableDeclarationDetails(TypedDict):
+    payload: None
+    payload_unavailable: Literal["unencodable_text"]
+    message: str
+
+
+_UNENCODABLE_MESSAGE = "Declaration violation details contain unencodable text."
+
+
+def _has_unencodable_text(value: object) -> bool:
+    """Inspect the scrubber's bounded dict/list tree, including nested keys.
+
+    Visit every sibling even after finding a surrogate. A separate malformed
+    scalar must still fail the evidence contract.
+    """
+    found = False
+    match value:
+        case str():
+            try:
+                str.encode(value, "utf-8")
+            except UnicodeEncodeError:
+                return True
+        case dict():
+            for key, child in value.items():
+                if type(key) is not str:
+                    raise TypeError("Declaration audit payload keys must be strings")
+                found |= _has_unencodable_text(key)
+                found |= _has_unencodable_text(child)
+        case list():
+            for child in value:
+                found |= _has_unencodable_text(child)
+        case None | bool():
+            return False
+        case _:
+            canonical_json(value)
+    return found
+
+
 class DeclarationContractViolation(AuditEvidenceBase, RuntimeError):
     """Generic audit-evidence-bearing violation for declaration contracts.
 
@@ -645,6 +684,7 @@ class DeclarationContractViolation(AuditEvidenceBase, RuntimeError):
 
     __slots__ = (
         "_contract_name",
+        "_payload_unavailable",
         "node_id",
         "payload",
         "plugin",
@@ -667,7 +707,6 @@ class DeclarationContractViolation(AuditEvidenceBase, RuntimeError):
         payload: Mapping[str, Any],
         message: str,
     ) -> None:
-        super().__init__(message)
         # H5 Layer 1: validate BEFORE deep-freeze. Cheap offensive guard.
         self._validate_payload_against_schema(payload)
         self._contract_name: str | None = None
@@ -677,6 +716,14 @@ class DeclarationContractViolation(AuditEvidenceBase, RuntimeError):
         self.row_id = row_id
         self.token_id = token_id
         self.payload: Mapping[str, Any] = deep_freeze(dict(payload))
+        # ExecutionError reads the exception text independently of the two
+        # terminal writers. Keep the frozen payload for the raised violation.
+        self._payload_unavailable = _has_unencodable_text(self._audit_details()) or _has_unencodable_text(message)
+        super().__init__(_UNENCODABLE_MESSAGE if self._payload_unavailable else message)
+
+    def _audit_details(self) -> object:
+        """The detail tree this violation will publish as audit evidence."""
+        return scrub_payload_for_audit(self.payload)
 
     @classmethod
     def _validate_payload_against_schema(cls, payload: Mapping[str, Any]) -> None:
@@ -750,7 +797,7 @@ class DeclarationContractViolation(AuditEvidenceBase, RuntimeError):
         self._contract_name = name
 
     def to_audit_dict(self) -> Mapping[str, Any]:
-        return {
+        identity = {
             "exception_type": type(self).__name__,
             "contract_name": self.contract_name,
             "plugin": self.plugin,
@@ -758,7 +805,17 @@ class DeclarationContractViolation(AuditEvidenceBase, RuntimeError):
             "run_id": self.run_id,
             "row_id": self.row_id,
             "token_id": self.token_id,
-            "payload": scrub_payload_for_audit(self.payload),
+        }
+        if self._payload_unavailable:
+            unavailable: _UnavailableDeclarationDetails = {
+                "payload": None,
+                "payload_unavailable": "unencodable_text",
+                "message": _UNENCODABLE_MESSAGE,
+            }
+            return {**identity, **unavailable}
+        return {
+            **identity,
+            "payload": self._audit_details(),
             "message": scrub_text_for_audit(str(self)),
         }
 

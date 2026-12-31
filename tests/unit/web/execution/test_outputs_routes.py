@@ -12,14 +12,17 @@ artefact, gated by a path-allowlist guard that enforces
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import hashlib
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -27,7 +30,9 @@ from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
 from starlette.requests import Request
 from starlette.routing import Route
+from starlette.types import Message
 
+from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.execution import routes as execution_routes
 from elspeth.web.execution.outputs import RunOutputsAuditUnavailableError
@@ -36,10 +41,18 @@ from elspeth.web.execution.schemas import (
     RunOutputsResponse,
     RunStatusResponse,
 )
+from elspeth.web.sessions.protocol import RunNotFoundError
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 
 _TEST_USER_ID = "test-user-123"
 _TEST_SESSION_ID = UUID("11111111-1111-4111-8111-111111111111")
+
+
+@pytest.fixture
+def download_cleanup() -> Iterator[ExitStack]:
+    """Stand in for FastAPI's request lifetime in direct endpoint calls."""
+    with ExitStack() as cleanup:
+        yield cleanup
 
 
 def _candidate_artifact(path: Path) -> RunOutputArtifact:
@@ -118,7 +131,9 @@ def test_artifact_path_resolution_fault_is_not_reported_as_allowlist_rejection(m
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("preview", [False, True])
-async def test_structural_artifact_error_impostor_is_not_used_for_candidate_fallback(monkeypatch, tmp_path, preview) -> None:
+async def test_structural_artifact_error_impostor_is_not_used_for_candidate_fallback(
+    monkeypatch, tmp_path, preview, download_cleanup
+) -> None:
     artifact = _candidate_artifact(tmp_path / "outputs" / "data.csv")
     impostor = HTTPException(status_code=500, detail={"error_type": "artifact_purged_or_moved"})
     monkeypatch.setattr(execution_routes, "_resolved_allowed_artifact_paths", lambda *args, **kwargs: (tmp_path, tmp_path))
@@ -140,6 +155,7 @@ async def test_structural_artifact_error_impostor_is_not_used_for_candidate_fall
                 data_dir=tmp_path,
                 session_id=None,
                 snapshot_dir=tmp_path,
+                cleanup=download_cleanup,
             )
     assert caught.value is impostor
     assert len(attempts) == 1
@@ -168,11 +184,14 @@ class _FakeRun:
 class _FakeSessionService:
     session: _FakeSession = field(default_factory=_FakeSession)
     run: _FakeRun = field(default_factory=_FakeRun)
+    run_error: Exception | None = None
 
     async def get_session(self, session_id: UUID) -> _FakeSession:
         return self.session
 
     async def get_run(self, run_id: UUID) -> _FakeRun:
+        if self.run_error is not None:
+            raise self.run_error
         return self.run
 
 
@@ -200,7 +219,7 @@ def _execution_service_for_status(run_id: UUID) -> _FakeExecutionService:
 
 
 def _request_for_app(app: FastAPI, *, headers: dict[str, str] | None = None) -> SimpleNamespace:
-    return SimpleNamespace(app=app, headers=headers or {})
+    return SimpleNamespace(app=app, headers=headers or {}, is_disconnected=AsyncMock(spec=Request.is_disconnected, return_value=False))
 
 
 def _route_endpoint(app: FastAPI, name: str) -> Callable[..., Awaitable[Any]]:
@@ -214,7 +233,6 @@ def _create_test_app(
     execution_service: _FakeExecutionService | None = None,
     settings: _FakeSettings | None = None,
 ) -> FastAPI:
-    from elspeth.web.auth.middleware import get_current_user
     from elspeth.web.execution.routes import create_execution_router
 
     app = FastAPI()
@@ -307,12 +325,12 @@ class TestRunOutputsManifestEndpoint:
     @pytest.mark.asyncio
     async def test_404_when_run_not_found(self, monkeypatch) -> None:
         run_id = uuid4()
-        svc = _FakeExecutionService(error=ValueError("not found"))
-
-        app = _create_test_app(execution_service=svc)
+        app = _create_test_app(execution_service=_execution_service_for_status(run_id))
+        app.state.session_service.run_error = RunNotFoundError(f"Run not found: {run_id}")
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get(f"/api/runs/{run_id}/outputs")
         assert response.status_code == 404
+        assert response.json() == {"detail": "Run not found"}
 
     @pytest.mark.asyncio
     async def test_503_when_audit_database_unavailable(self, monkeypatch) -> None:
@@ -341,6 +359,43 @@ class TestRunOutputsManifestEndpoint:
 
 
 # ── Content streaming endpoint tests ────────────────────────────────
+
+
+@pytest.fixture
+def output_download(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[FastAPI, str, Path]:
+    run_id = uuid4()
+    sink = tmp_path / "outputs" / str(_TEST_SESSION_ID) / "results.txt"
+    sink.parent.mkdir(parents=True)
+    sink.write_bytes(b"0123456789")
+    _install_manifest_loader(monkeypatch, artifacts=[_file_artifact_in_outputs(sink)], run_id=run_id)
+    app = _create_test_app(_execution_service_for_status(run_id), _FakeSettings(data_dir=str(tmp_path)))
+    return app, f"/api/runs/{run_id}/outputs/art-1/content", tmp_path / ".run-output-snapshots"
+
+
+@dataclass
+class _HeldDownload:
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+    finish: asyncio.Event = field(default_factory=asyncio.Event)
+    disconnect: asyncio.Event = field(default_factory=asyncio.Event)
+
+    async def serve(self, app: FastAPI, path: str, expected_status: int = 200) -> None:
+        async def receive() -> Message:
+            await self.disconnect.wait()
+            return {"type": "http.disconnect"}
+
+        async def send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                assert message["status"] == expected_status
+            elif message["type"] == "http.response.body" and message["body"]:
+                assert message["body"] == b"0123456789"
+                self.started.set()
+                await self.finish.wait()
+
+        await app(
+            {"type": "http", "asgi": {"spec_version": "2.3"}, "method": "GET", "path": path, "headers": [], "query_string": b""},
+            receive,
+            send,
+        )
 
 
 class TestRunOutputContentEndpoint:
@@ -484,10 +539,12 @@ class TestRunOutputContentEndpoint:
 
         real_snapshot = execution_routes._copy_artifact_to_temp_snapshot
 
-        def fake_copy_artifact_to_temp_snapshot(path: Path, snapshot_dir: Path) -> execution_routes._ArtifactFileSnapshot:
+        def fake_copy_artifact_to_temp_snapshot(
+            path: Path, snapshot_dir: Path, cleanup: ExitStack
+        ) -> execution_routes._ArtifactFileSnapshot:
             assert path == sink_file
             assert snapshot_dir == tmp_path / ".run-output-snapshots"
-            snapshot = real_snapshot(path, snapshot_dir)
+            snapshot = real_snapshot(path, snapshot_dir, cleanup)
             sink_file.write_bytes(rewritten)
             return snapshot
 
@@ -568,7 +625,129 @@ class TestRunOutputContentEndpoint:
         assert response.headers["accept-ranges"] == "bytes"
 
     @pytest.mark.asyncio
-    async def test_content_removes_temp_snapshot_when_send_fails(self, monkeypatch, tmp_path) -> None:
+    async def test_fifth_download_waits_for_disconnect_while_another_user_downloads(self, monkeypatch, output_download) -> None:
+        app, path, snapshots = output_download
+        manifest_loaded = asyncio.Event()
+        load = execution_routes.load_run_outputs_for_settings
+        submissions = AsyncMock(wraps=execution_routes.run_stream_read_in_worker)
+
+        def observe_manifest(*args, **kwargs):
+            manifest = load(*args, **kwargs)
+            manifest_loaded.set()
+            return manifest
+
+        monkeypatch.setattr(execution_routes, "load_run_outputs_for_settings", observe_manifest)
+        monkeypatch.setattr(execution_routes, "run_stream_read_in_worker", submissions)
+        held = [_HeldDownload() for _ in range(4)]
+        async with asyncio.TaskGroup() as group, AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            tasks = []
+            for download in held:
+                tasks.append(group.create_task(download.serve(app, path)))
+                await download.started.wait()
+            assert submissions.await_count == 4
+            assert sum(p.stat().st_size for p in snapshots.iterdir()) == 40
+
+            assert execution_routes._DOWNLOAD_WAIT_SECONDS == 60
+            with monkeypatch.context() as patch:
+                patch.setattr(execution_routes, "_DOWNLOAD_WAIT_SECONDS", 0)
+                busy = await client.get(path)
+            assert busy.status_code == 429
+            assert busy.json()["detail"] == "Four of your downloads are still running. Try again when one has finished."
+
+            # The manifest fake runs inline. The handler next suspends at the gate.
+            departed = _HeldDownload()
+            manifest_loaded.clear()
+            abandoned = group.create_task(departed.serve(app, path, 499))
+            await manifest_loaded.wait()
+            departed.disconnect.set()
+            manifest_loaded.clear()
+            fifth = group.create_task(client.get(path, headers={"Range": "bytes=3-3"}))
+            await manifest_loaded.wait()
+            assert execution_routes._downloads[_TEST_USER_ID].requests == 6
+            assert submissions.await_count == 4
+            assert sum(p.stat().st_size for p in snapshots.iterdir()) == 40
+
+            manifest_loaded.clear()
+            cancelled = group.create_task(client.get(path))
+            await manifest_loaded.wait()
+            assert execution_routes._downloads[_TEST_USER_ID].requests == 7
+            cancelled.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await cancelled
+            assert execution_routes._downloads[_TEST_USER_ID].requests == 6
+
+            async def other_user() -> UserIdentity:
+                return UserIdentity(user_id="second-user", username="second")
+
+            app.dependency_overrides[get_current_user] = other_user
+            app.state.session_service.session.user_id = "second-user"
+            wire_test_pipeline_user_authority(app, identity_id="second-user")
+            other = await client.get(path)
+            assert other.status_code == 200
+            assert other.content == b"0123456789"
+            assert "second-user" not in execution_routes._downloads
+            assert submissions.await_count == 5
+            assert not fifth.done() and not abandoned.done()
+
+            held[0].disconnect.set()
+            await tasks[0]
+            await abandoned
+            response = await fifth
+            assert response.status_code == 206
+            assert response.content == b"3"
+            assert submissions.await_count == 6
+            assert len(list(snapshots.iterdir())) == 3
+            for download in held[1:-1]:
+                download.finish.set()
+            await asyncio.gather(*tasks[1:-1])
+            assert len(list(snapshots.iterdir())) == 1
+            held[-1].disconnect.set()
+
+        assert _TEST_USER_ID not in execution_routes._downloads
+        assert list(snapshots.iterdir()) == []
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("failure", ["range", "copy"])
+    async def test_output_download_returns_place_on_error(self, monkeypatch, output_download, failure) -> None:
+        app, path, snapshots = output_download
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            if failure == "range":
+                response = await client.get(path, headers={"Range": "bytes=10-"})
+                assert response.status_code == 416
+            else:
+
+                def fail_copy(*args, **kwargs):
+                    raise OSError("copy failed")
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(execution_routes, "_copy_artifact_to_temp_snapshot", fail_copy)
+                    with pytest.raises(OSError, match="copy failed"):
+                        await client.get(path)
+            assert _TEST_USER_ID not in execution_routes._downloads
+            assert (await client.get(path)).content == b"0123456789"
+        assert _TEST_USER_ID not in execution_routes._downloads
+        assert list(snapshots.iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_cancelled_before_streaming_returns_download_place(self, monkeypatch, output_download) -> None:
+        app, path, snapshots = output_download
+        ready = asyncio.Event()
+
+        async def before_send(*args, **kwargs):
+            ready.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(execution_routes._TempSnapshotStreamingResponse, "__call__", before_send)
+        async with asyncio.TaskGroup() as group:
+            task = group.create_task(_HeldDownload().serve(app, path))
+            await ready.wait()
+            assert len(list(snapshots.iterdir())) == 1
+            task.cancel()
+        assert _TEST_USER_ID not in execution_routes._downloads
+        assert list(snapshots.iterdir()) == []
+
+    @pytest.mark.asyncio
+    async def test_content_removes_temp_snapshot_when_send_fails(self, monkeypatch, tmp_path, download_cleanup) -> None:
         run_id = uuid4()
         outputs_dir = tmp_path / "outputs" / str(_TEST_SESSION_ID)
         outputs_dir.mkdir(parents=True)
@@ -577,45 +756,18 @@ class TestRunOutputContentEndpoint:
         sink_file.write_bytes(sink_bytes)
 
         svc = _execution_service_for_status(run_id)
-
-        def fake_load(*args: object, **kwargs: object) -> RunOutputsResponse:
-            return RunOutputsResponse(
-                run_id=str(run_id),
-                landscape_run_id=str(run_id),
-                artifacts=[
-                    RunOutputArtifact(
-                        artifact_id="art-1",
-                        sink_node_id="results",
-                        artifact_type="file",
-                        path_or_uri=f"file://{sink_file}",
-                        content_hash=hashlib.sha256(sink_bytes).hexdigest(),
-                        size_bytes=len(sink_bytes),
-                        created_at=datetime.now(UTC),
-                        exists_now=True,
-                        downloadable=True,
-                        storage_kind="sink_file",
-                        producer_kind="node_state",
-                        produced_by_state_id="state-legacy",
-                        sink_effect_id=None,
-                        publication_performed=True,
-                        publication_evidence_kind="legacy_returned",
-                    )
-                ],
-            )
-
-        async def fake_to_thread(func, /, *args, **kwargs):
-            return func(*args, **kwargs)
+        _install_manifest_loader(monkeypatch, artifacts=[_file_artifact_in_outputs(sink_file)], run_id=run_id)
 
         snapshot_paths: list[Path] = []
         real_snapshot = execution_routes._copy_artifact_to_temp_snapshot
 
-        def fake_copy_artifact_to_temp_snapshot(path: Path, snapshot_dir: Path) -> execution_routes._ArtifactFileSnapshot:
-            snapshot = real_snapshot(path, snapshot_dir)
+        def fake_copy_artifact_to_temp_snapshot(
+            path: Path, snapshot_dir: Path, cleanup: ExitStack
+        ) -> execution_routes._ArtifactFileSnapshot:
+            snapshot = real_snapshot(path, snapshot_dir, cleanup)
             snapshot_paths.append(snapshot.path)
             return snapshot
 
-        monkeypatch.setattr("elspeth.web.execution.routes.load_run_outputs_for_settings", fake_load)
-        monkeypatch.setattr("elspeth.web.execution.routes.run_sync_in_worker", fake_to_thread)
         monkeypatch.setattr(
             "elspeth.web.execution.routes._copy_artifact_to_temp_snapshot",
             fake_copy_artifact_to_temp_snapshot,
@@ -630,6 +782,7 @@ class TestRunOutputContentEndpoint:
             run_id=run_id,
             artifact_id="art-1",
             request=request,
+            cleanup=download_cleanup,
             user=UserIdentity(user_id=_TEST_USER_ID, username="testuser"),
             service=svc,
         )
@@ -661,9 +814,11 @@ class TestRunOutputContentEndpoint:
 
         assert not snapshot_path.exists()
         assert sink_file.read_bytes() == sink_bytes
+        download_cleanup.close()
+        assert _TEST_USER_ID not in execution_routes._downloads
 
     @pytest.mark.asyncio
-    async def test_409_when_file_content_drifts_under_same_size(self, monkeypatch, tmp_path) -> None:
+    async def test_409_when_file_content_drifts_under_same_size(self, monkeypatch, tmp_path, download_cleanup) -> None:
         """An overwritten in-allowlist file must not be served as the audited artifact.
 
         Regression for elspeth-50189c547c: the endpoint streamed the file after a
@@ -679,8 +834,7 @@ class TestRunOutputContentEndpoint:
         sink_file = outputs_dir / "results.jsonl"
         original = b'{"interaction_id":"INT-1001"}\n'
         sink_file.write_bytes(original)
-        recorded_hash = hashlib.sha256(original).hexdigest()
-        recorded_size = len(original)
+        _install_manifest_loader(monkeypatch, artifacts=[_file_artifact_in_outputs(sink_file)], run_id=run_id)
 
         # Tamper: overwrite with DIFFERENT bytes of the SAME length, so a size
         # check alone would pass — only the content hash catches it.
@@ -689,38 +843,6 @@ class TestRunOutputContentEndpoint:
         sink_file.write_bytes(tampered)
 
         svc = _execution_service_for_status(run_id)
-
-        def fake_load(*args: object, **kwargs: object) -> RunOutputsResponse:
-            return RunOutputsResponse(
-                run_id=str(run_id),
-                landscape_run_id=str(run_id),
-                artifacts=[
-                    RunOutputArtifact(
-                        artifact_id="art-1",
-                        sink_node_id="results",
-                        artifact_type="file",
-                        path_or_uri=f"file://{sink_file}",
-                        content_hash=recorded_hash,
-                        size_bytes=recorded_size,
-                        created_at=datetime.now(UTC),
-                        exists_now=True,
-                        downloadable=True,
-                        storage_kind="sink_file",
-                        producer_kind="node_state",
-                        produced_by_state_id="state-legacy",
-                        sink_effect_id=None,
-                        publication_performed=True,
-                        publication_evidence_kind="legacy_returned",
-                    )
-                ],
-            )
-
-        async def fake_to_thread(func, /, *args, **kwargs):
-            return func(*args, **kwargs)
-
-        monkeypatch.setattr("elspeth.web.execution.routes.load_run_outputs_for_settings", fake_load)
-        monkeypatch.setattr("elspeth.web.execution.routes.run_sync_in_worker", fake_to_thread)
-
         settings = _FakeSettings(data_dir=str(tmp_path))
 
         app = _create_test_app(execution_service=svc, settings=settings)
@@ -731,11 +853,14 @@ class TestRunOutputContentEndpoint:
                 run_id=run_id,
                 artifact_id="art-1",
                 request=request,
+                cleanup=download_cleanup,
                 user=UserIdentity(user_id=_TEST_USER_ID, username="testuser"),
                 service=svc,
             )
         assert exc_info.value.status_code == 409
         assert exc_info.value.detail["error_type"] == "artifact_content_drift"
+        download_cleanup.close()
+        assert _TEST_USER_ID not in execution_routes._downloads
 
     @pytest.mark.asyncio
     async def test_403_when_path_outside_sink_allowlist(self, monkeypatch, tmp_path) -> None:

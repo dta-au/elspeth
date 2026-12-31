@@ -54,7 +54,8 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationKind,
     InterpretationSource,
 )
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.composer_messages import ComposerMessage, lower_for_provider
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessage
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.composition_completion import _pending_interpretation_review_repair_message
@@ -70,6 +71,7 @@ from elspeth.web.composer.prompts import render_system_prompt
 from elspeth.web.composer.protocol import ComposerPluginCrashError, ToolArgumentError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
+from elspeth.web.composer.session_tool import _INTERPRETATION_REVIEW_BLOCKED_MESSAGE
 from elspeth.web.composer.source_demand import SOURCE_DATA_CONTRACT_USER_TERM
 from elspeth.web.composer.state import (
     CompositionState,
@@ -94,8 +96,10 @@ from elspeth.web.interpretation_state import (
     InterpretationReviewPending,
     materialize_state_for_execution,
 )
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import (
+    composition_rejection_events_table,
     sessions_table,
     skill_markdown_history_table,
 )
@@ -105,6 +109,7 @@ from elspeth.web.sessions.service import InterpretationPlaceholderConsumedError,
 from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_value
 from tests.helpers.prompt_review import reviewed_anchor_for, reviewed_anchor_kwargs
 from tests.helpers.session_fences import acquire_compose_context, ensure_session_fence
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -247,9 +252,7 @@ class _ScriptedLLM:
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         self.messages.append(_messages)
         self.tools.append(_tools)
@@ -944,6 +947,7 @@ async def test_pipeline_decision_draft_mismatch_returns_arg_error_not_crash(
     assert len(invocations) == 1
     assert invocations[0].tool_name == "request_interpretation_review"
     assert invocations[0].status.value == "arg_error"
+    assert invocations[0].admission is not None
     # The mismatched echo was not minted. Frozen-state finalization still
     # publishes the exact staged requirement through the honest backend
     # surfacer, so the user can review it without another model turn.
@@ -957,6 +961,8 @@ async def test_pipeline_decision_draft_mismatch_returns_arg_error_not_crash(
 async def test_provider_receives_bounded_review_limit_and_recovers_exact_staged_draft(
     tmp_path: Path, sessions_service: SessionServiceImpl
 ) -> None:
+    from elspeth.contracts.hashing import stable_hash
+
     composer = _build_composer(tmp_path, sessions_service)
     state = _state_with_pipeline_decision_review()
     draft = "Preserve the legitimate document wording in the reviewed pipeline decision. " * 130
@@ -982,6 +988,15 @@ async def test_provider_receives_bounded_review_limit_and_recovers_exact_staged_
         initial_state=state,
     )
     assert [item.status.value for item in result.tool_invocations] == ["arg_error", "success"]
+    rejected, recovered = result.tool_invocations
+    assert rejected.admission is None
+    admitted = recovered.admission
+    assert admitted is not None
+    assert admitted.scope.subject_hash == stable_hash({"session_scope": f"session:{session_id}"})
+    assert admitted.arguments_hash == stable_hash(
+        {"values": {**arguments, "llm_draft": None}, "supplied_paths": sorted([name] for name in arguments)}
+    )
+    assert "drop_raw_html_fields" not in admitted.canonical
     error_messages = [message for message in llm.messages[1] if message.get("tool_call_id") == "oversized_review"]
     assert len(error_messages) == 1
     payload = json.loads(error_messages[0]["content"])
@@ -1033,7 +1048,6 @@ async def test_content_repair_hint_preserves_graph_and_fresh_review_binding(tmp_
     assert events[0].tool_call_id == "repaired_content_review"
     assert events[0].llm_draft == repaired
     assert events[0].composition_state_id == state_id
-    from elspeth.web.sessions.converters import state_from_record
 
     current = await sessions_service.get_current_state(session_id)
     assert current is not None
@@ -1423,7 +1437,7 @@ async def test_staged_review_reply_only_withholds_internal_protocol_echo(
     )
 
     async def provider(messages: list[dict[str, Any]], tools: Any, **kwargs: Any) -> Any:
-        return await llm(messages, tools)
+        return await llm(messages, tools, **kwargs)
 
     monkeypatch.setattr(composer._provider_gateway, "_call_llm", provider)
     ensure_session_fence(
@@ -1710,6 +1724,90 @@ async def test_staged_review_over_masked_invalid_wired_state_spends_a_repair_tur
 
     # Instrument guard: both masked passes ran (fail before repair, clean after).
     assert fake.calls.count(True) >= 2
+
+
+@pytest.mark.asyncio
+async def test_review_block_is_recorded_as_the_refusal_not_a_standing_error(
+    tmp_path: Path,
+    sessions_service: SessionServiceImpl,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A review refused by the runtime preflight is recorded as that refusal.
+
+    The refused ``request_interpretation_review`` call's rejection record
+    names ``interpretation_review_blocked`` and the refusal's message in its
+    queryable columns, as the owner audit view reads them, never a standing
+    composition-state error of the draft (here ``llm_system_prompt_missing``).
+    The unredacted ``planner_payload`` keeps the whole refusal: its ``data``
+    and the runtime preflight finding that caused it.
+    """
+    from elspeth.web.composer import composer_preflight as preflight_module
+
+    composer = _build_composer(tmp_path, sessions_service, with_csv_sink=True)
+    session_id = await _seed_bare_session(sessions_service, "Review block is recorded as the refusal")
+    monkeypatch.setattr(
+        preflight_module,
+        "validate_pipeline",
+        _ModeSequencedValidatePipeline([_masked_structural_failure(), _masked_valid()]),
+    )
+    sink_dir = tmp_path / "outputs" / str(session_id)
+    llm = _ScriptedLLM(
+        [
+            *_staged_review_script_prefix(sink_path=str(sink_dir / "output.csv")),
+            _fake_response_with_tool_call(
+                tool_call_id="call_repair_patch_output",
+                tool_name="patch_output_options",
+                arguments={"sink_name": "scored_rows", "patch": {"path": str(sink_dir / "output2.csv")}},
+            ),
+            _fake_response_with_tool_call(
+                tool_call_id="call_review_after_repair",
+                tool_name="request_interpretation_review",
+                arguments={
+                    "affected_node_id": "rate_node",
+                    "kind": "vague_term",
+                    "user_term": "cool",
+                    "llm_draft": "modern, useful, engaging, and clear for the public.",
+                },
+            ),
+            _fake_text_response("Fixed the contract violation — review still pending."),
+        ]
+    )
+
+    await composer._run_one_turn_for_test(
+        llm=llm,
+        session_id=str(session_id),
+        current_state_id=None,
+        message="create a workflow that rates how cool pages are",
+    )
+
+    # The owner audit view's reader: exactly the refused call, as its refusal.
+    events = await sessions_service.list_composition_rejection_events(session_id)
+    assert [(event.tool_call_id, event.tool_name) for event in events] == [("call_review", "request_interpretation_review")]
+    assert events[0].error_code == "interpretation_review_blocked"
+    assert events[0].message == _INTERPRETATION_REVIEW_BLOCKED_MESSAGE
+
+    # The single unredacted copy of the cause stays whole.
+    with sessions_service._engine.begin() as conn:
+        payloads = (
+            conn.execute(
+                select(composition_rejection_events_table.c.planner_payload).where(
+                    composition_rejection_events_table.c.tool_call_id == "call_review"
+                )
+            )
+            .scalars()
+            .all()
+        )
+    assert len(payloads) == 1
+    assert "<redacted" not in payloads[0]
+    payload = json.loads(payloads[0])
+    assert payload["success"] is False
+    assert payload["data"] == {"_kind": "interpretation_review_blocked", "message": _INTERPRETATION_REVIEW_BLOCKED_MESSAGE}
+    assert payload["validation"]["errors"][0]["component"] == "rejected_mutation"
+    assert payload["validation"]["errors"][0]["error_code"] == "interpretation_review_blocked"
+    assert payload["validation"]["errors"][0]["message"] == _INTERPRETATION_REVIEW_BLOCKED_MESSAGE
+    assert [(error["error_code"], error["message"]) for error in payload["runtime_preflight"]["errors"]] == [
+        ("graph_structure", "consumer requires 'str', producer emits 'Any' for field 'price_display'")
+    ]
 
 
 @pytest.mark.asyncio
@@ -2408,24 +2506,21 @@ async def test_finalization_auto_surfaces_prompt_template_and_does_not_orphan_bl
     assert preflight is None or all(blocker.code != "interpretation_review_orphaned" for blocker in preflight.readiness.blockers)
 
 
-def _auto_wired_disclosure_node(node_id: str, *, draft: str) -> NodeSpec:
-    """An auto-wired control node carrying its server-staged disclosure card
-    (constant ``required_control_auto_wired`` user_term, node-specific draft)."""
+def _gate_review_node(node_id: str, *, draft: str) -> NodeSpec:
+    """A planner-authored gate with a pending decision review."""
     return NodeSpec(
         id=node_id,
-        node_type="transform",
-        plugin="content_safety",
+        node_type="gate",
+        plugin=None,
         input=f"{node_id}_in",
-        on_success=f"{node_id}_out",
+        on_success=None,
         on_error="discard",
         options={
-            "fields": ["content"],
-            "schema": {"mode": "observed"},
             INTERPRETATION_REQUIREMENTS_KEY: [
                 {
                     "id": f"{node_id}_disclosure",
                     "kind": InterpretationKind.PIPELINE_DECISION.value,
-                    "user_term": "required_control_auto_wired",
+                    "user_term": "gate_condition_authored",
                     "status": "pending",
                     "draft": draft,
                     "event_id": None,
@@ -2435,8 +2530,8 @@ def _auto_wired_disclosure_node(node_id: str, *, draft: str) -> NodeSpec:
                 }
             ],
         },
-        condition=None,
-        routes=None,
+        condition="True",
+        routes={"true": f"{node_id}_out", "false": "discard"},
         fork_to=None,
         branches=None,
         policy=None,
@@ -2445,21 +2540,13 @@ def _auto_wired_disclosure_node(node_id: str, *, draft: str) -> NodeSpec:
 
 
 @pytest.mark.asyncio
-async def test_control_fleet_graph_reaches_validatable_state(
+async def test_gate_review_fleet_graph_reaches_validatable_state(
     tmp_path: Path,
     sessions_service: SessionServiceImpl,
 ) -> None:
-    """elspeth-558fa5a321 review finding 3: a graph with FOUR auto-wired control
-    disclosures plus an llm node must be able to reach a state the execution
-    gate accepts. Every disclosure card surfaces in one compose turn despite the
-    shared constant user_term (the g08 wedge), the finalization backend-surfaces
-    the llm_prompt_template review, and after resolving every pending event the
-    gate's materializer reports zero pending interpretation sites — the two
-    surfacing-side tests alone could pass while the session stayed wedged."""
+    """Several reviews sharing one registered term and one prompt review can all resolve."""
     composer = _build_composer(tmp_path, sessions_service)
-    control_nodes = tuple(
-        _auto_wired_disclosure_node(f"content_safety_auto_{i}", draft=f"Auto-wired control disclosure {i}.") for i in range(4)
-    )
+    control_nodes = tuple(_gate_review_node(f"gate_review_{i}", draft=f"Review the routing criterion for gate {i}.") for i in range(4))
     pt_state = _state_with_prompt_template_review_node()
     state = CompositionState(
         source=None,
@@ -2479,10 +2566,10 @@ async def test_control_fleet_graph_reaches_validatable_state(
                         "id": f"call_disclosure_{i}",
                         "name": "request_interpretation_review",
                         "arguments": {
-                            "affected_node_id": f"content_safety_auto_{i}",
+                            "affected_node_id": f"gate_review_{i}",
                             "kind": "pipeline_decision",
-                            "user_term": "required_control_auto_wired",
-                            "llm_draft": f"Auto-wired control disclosure {i}.",
+                            "user_term": "gate_condition_authored",
+                            "llm_draft": f"Review the routing criterion for gate {i}.",
                         },
                     }
                     for i in range(4)
@@ -2521,17 +2608,7 @@ async def test_control_fleet_graph_reaches_validatable_state(
     # The execution gate's materializer must see zero pending sites on the
     # resolved head — the exact check /validate's interpretation_review runs.
     assert resolved_state is not None
-    head = CompositionState.from_dict(
-        {
-            "source": None,
-            "nodes": list(resolved_state.nodes or []),
-            "sources": dict(resolved_state.sources or {}),
-            "edges": [],
-            "outputs": [],
-            "metadata": resolved_state.metadata_ or {},
-            "version": resolved_state.version,
-        }
-    )
+    head = state_from_record(resolved_state)
     materialized = materialize_state_for_execution(head)
     assert not isinstance(materialized, InterpretationReviewPending), materialized
 
@@ -3110,6 +3187,18 @@ def test_pending_interpretation_repair_message_requires_one_call_per_site() -> N
     assert "status is 'pending'" not in message
 
 
+def test_pending_vague_term_repair_message_requires_structured_wiring() -> None:
+    message = _pending_interpretation_review_repair_message(
+        (("rate_node", "cool", InterpretationKind.VAGUE_TERM),),
+        next_turn=1,
+    )
+
+    assert "vague_term:rate_node:cool" in message
+    assert "prompt_template_parts" in message
+    assert '"kind": "interpretation_ref"' in message
+    assert "{{interpretation:" not in message
+
+
 @pytest.mark.asyncio
 async def test_unreviewed_raw_html_cleanup_forces_pipeline_decision_staging_retry(
     tmp_path: Path,
@@ -3608,8 +3697,8 @@ async def test_f6_rate_cap_branch_emits_telemetry_and_writes_audit_row(
     1. Emit the F-15 ``interpretation_rate_cap_exceeded`` telemetry signal
        with ``cap_type='per_term'`` and no tenant identifiers.
     2. Write the AUTO_INTERPRETED_NO_SURFACES audit row via
-       ``record_auto_interpreted_no_surfaces_event`` (NULL surface
-       fields; populated LLM provenance fields; choice=opted_out;
+       ``record_auto_interpreted_no_surfaces_event`` (call ID and LLM
+       provenance populated; NULL surface fields; choice=opted_out;
        interpretation_source=auto_interpreted_no_surfaces).
     3. Return the ARG_ERROR to the LLM so the skill's fallback nudge
        triggers (bake the interpretation directly into the prompt
@@ -3723,7 +3812,7 @@ async def test_f6_rate_cap_branch_emits_telemetry_and_writes_audit_row(
     # fields NULL, LLM provenance fields populated, choice = OPTED_OUT.
     assert auto.composition_state_id is None
     assert auto.affected_node_id is None
-    assert auto.tool_call_id is None
+    assert auto.tool_call_id == "call_capped"
     assert auto.user_term is None
     assert auto.llm_draft is None
     assert auto.kind is InterpretationKind.VAGUE_TERM
@@ -3853,15 +3942,15 @@ def test_tool_argument_error_code_field_is_frozen_after_construction() -> None:
         exc.code = "TAMPERED"  # type: ignore[misc]
 
 
-def test_tool_argument_error_code_defaults_to_none() -> None:
-    """Existing call sites do not pass ``code``; the default is ``None``
-    so the dispatcher's rate-cap discriminant path is opt-in."""
+def test_semantic_argument_error_retains_its_non_rate_cap_code() -> None:
+    """Only an explicit rate-cap code selects the rate-cap path."""
     exc = ToolArgumentError(
         argument="any_arg",
         expected="any expected description",
         actual_type="any actual type",
+        code="semantic_rule",
     )
-    assert exc.code is None
+    assert exc.code == "semantic_rule"
 
 
 # ---------------------------------------------------------------------------
@@ -4018,7 +4107,7 @@ async def test_no_tool_finalizer_auto_surfaces_source_data_contract_without_mode
     advisor_mock = _AdvisorCheckpointFake(AdvisorCheckpointVerdict(ok=True, blocking=False, findings_text="CLEAN"), publication_admit=True)
     composer._advisor_checkpoint._run_advisor_checkpoint = advisor_mock  # type: ignore[method-assign]
 
-    llm_messages: list[dict[str, Any]] = []
+    llm_messages: list[ComposerMessage] = []
     async with acquire_compose_context(sessions_service, session_id) as _compose_ctx:
         outcome = await composer._completion._try_terminate_no_tools(
             turn_evidence=TurnEvidence(
@@ -4563,17 +4652,7 @@ async def test_stranded_prompt_template_requirements_surface_via_backstop(
         )
     assert await sessions_service.list_interpretation_events(session_id, status="pending") == []
 
-    head = CompositionState.from_dict(
-        {
-            "source": None,
-            "nodes": list(resolved_state.nodes or []),
-            "sources": dict(resolved_state.sources or {}),
-            "edges": [],
-            "outputs": [],
-            "metadata": resolved_state.metadata_ or {},
-            "version": resolved_state.version,
-        }
-    )
+    head = state_from_record(resolved_state)
     materialized = materialize_state_for_execution(head)
     assert not isinstance(materialized, InterpretationReviewPending), materialized
 
@@ -4706,15 +4785,13 @@ async def test_review_handoff_generates_fresh_reply_after_persisted_narration(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         if {tool["function"]["name"] for tool in tools} == {"handoff_to_user", "restore_parked_graph"}:
             snapshot = await progress_registry.get_latest("reply-progress")
             assert snapshot.phase == "calling_model"
             assert "reply" in snapshot.headline
-        return await llm(messages, tools)
+        return await llm(messages, tools, prompt_guard_evidence=prompt_guard_evidence)
 
     result = await composer._run_one_turn_for_test(
         llm=observed_llm,
@@ -5081,13 +5158,11 @@ async def test_review_reply_is_bounded_audited_and_cannot_dispatch(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         nonlocal reply_calls
         if {tool["function"]["name"] for tool in tools} != {"handoff_to_user", "restore_parked_graph"}:
-            return await prefix(messages, tools)
+            return await prefix(messages, tools, prompt_guard_evidence=prompt_guard_evidence)
         reply_calls += 1
         if mode == "timeout":
             raise TimeoutError
@@ -5141,11 +5216,6 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
     from litellm.llms.bedrock.chat.converse_transformation import AmazonConverseConfig
 
     from elspeth.contracts.hashing import stable_hash
-    from elspeth.contracts.prompt_guard import (
-        PROMPT_GUARD_CONTENT_PARTS_KEY,
-        PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY,
-        PROMPT_GUARD_TRUST_KEY,
-    )
     from elspeth.web.composer import tool_batch
     from tests.fixtures.identities import grant_test_pipeline_user
     from tests.unit.web.composer.test_turn_effects import _page
@@ -5157,7 +5227,7 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
     model = "anthropic.claude-sonnet-4-6"
     adapter = AmazonConverseConfig()
     monkeypatch.setattr(litellm, "modify_params", False)
-    histories: list[list[dict[str, Any]]] = []
+    histories: list[list[ComposerMessage]] = []
     reply_wire: list[dict[str, Any]] = []
     inspected_replies: list[str] = []
     original_classify = composer._classify_and_budget_turn
@@ -5167,6 +5237,7 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
 
     def execute_with_page(tool_name, arguments, state, catalog, *args, **kwargs):
         if tool_name == "get_blob_content":
+            admit_stand_in(kwargs["admission"])
             return replace(admitted.result, updated_state=state)
         return original_execute(tool_name, arguments, state, catalog, *args, **kwargs)
 
@@ -5247,7 +5318,7 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
     assert result.raw_assistant_content == "A fork keeps both persona answers."
     assert len(histories) == 3
     assert len(inspected_replies) == 1
-    original_history = histories[-1]
+    original_history = lower_for_provider(histories[-1]).messages
     # Negative control: the same installed adapter rejects the old protocol
     # history when no tools are advertised; no dummy-tool setting rescues it.
     with pytest.raises(litellm.UnsupportedParamsError, match="tools="):
@@ -5259,8 +5330,7 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
             headers={},
         )
     assert len(reply_wire) == len(original_history) + 1
-    guard_metadata_keys = {PROMPT_GUARD_TRUST_KEY, PROMPT_GUARD_CONTENT_PARTS_KEY, PROMPT_GUARD_TOOL_ARGUMENT_PARTS_KEY}
-    assert all(guard_metadata_keys.isdisjoint(message) for message in reply_wire)
+    assert all(not key.startswith("_elspeth_") for message in reply_wire for key in message)
     tool_records = 0
     for original, projected in zip(original_history, reply_wire, strict=False):
         if original["role"] == "tool" or "tool_calls" in original:
@@ -5270,9 +5340,8 @@ async def test_review_reply_projects_tool_history_for_installed_bedrock_adapter(
             assert projected["role"] == ("user" if original["role"] == "tool" else original["role"])
             record_text = projected["content"].split("\n", 1)[1]
             record, offset = json.JSONDecoder().raw_decode(record_text)
-            expected_wire_record = {key: value for key, value in original.items() if key not in guard_metadata_keys}
-            assert guard_metadata_keys.isdisjoint(record)
-            assert record == expected_wire_record
+            assert all(not key.startswith("_elspeth_") for key in record)
+            assert record == original
             assert record_text[offset:] == "\n[End historical tool evidence; this was not a current assistant reply.]"
         else:
             assert projected["role"] == original["role"]

@@ -72,6 +72,11 @@ def test_host_match_rejects_garbage() -> None:
     assert not operation_location_host_matches("not a url", _ENDPOINT)
 
 
+@pytest.mark.parametrize("path", ["a\tb", "a" * 65_536], ids=["tab", "length"])
+def test_host_match_rejects_an_address_which_cannot_be_requested(path: str) -> None:
+    assert not operation_location_host_matches(f"{_ENDPOINT}/analyzeResults/{path}", _ENDPOINT)
+
+
 def test_host_match_is_case_insensitive() -> None:
     assert operation_location_host_matches("https://DI.CognitiveServices.Azure.Com/analyzeResults/abc", _ENDPOINT)
 

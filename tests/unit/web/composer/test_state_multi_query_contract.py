@@ -97,7 +97,7 @@ def test_query_override_feedback_gives_the_actual_repair(tmp_path: Path) -> None
     (entry,) = _allowlisted_candidate_feedback(candidate.result)["validation"]["errors"]
     assert entry["error_code"] == "vague_term_query_override"
     assert "own template" in entry["explanation"]
-    assert "Remove the per-query template(s)" in entry["suggested_fix"]
+    assert "Keep per-query templates off this node: remove any it has" in entry["suggested_fix"]
     assert "queries all use the node-level template" in entry["suggested_fix"]
     assert "the repair is wiring" not in str(entry)
     guidance = build_validation_guidance(error.error_code for error in candidate.result.validation.errors)

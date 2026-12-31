@@ -6,7 +6,6 @@ import hashlib
 import hmac
 import re
 import threading
-import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -24,7 +23,7 @@ from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.canonical import stable_hash
-from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, TelemetryEmitCallback
+from elspeth.plugins.infrastructure.clients.base import AuditedClientBase, CallTiming, TelemetryEmitCallback
 from elspeth.plugins.transforms.aws.replay_sdk import DeferredAWSClient, require_replay_fields
 
 if TYPE_CHECKING:
@@ -77,6 +76,11 @@ _APPLIED_GUARDRAIL_ARN = re.compile(r"arn:aws(?:-[^:]+)?:bedrock:[a-z0-9-]{1,20}
 _GUARDRAIL_ORIGINS = frozenset({"REQUEST", "ACCOUNT_ENFORCED", "ORGANIZATION_ENFORCED"})
 _GUARDRAIL_OWNERSHIP = frozenset({"SELF", "CROSS_ACCOUNT"})
 SDK_TOTAL_MAX_ATTEMPTS = 3
+_CONNECT_TIMEOUT_SECONDS = 5
+_READ_TIMEOUT_SECONDS = 15
+# botocore's standard mode pauses at most 20 s before each retry.
+_MAX_RETRY_PAUSE_SECONDS = 20
+LONGEST_GUARDRAIL_CALL_SECONDS = SDK_TOTAL_MAX_ATTEMPTS * (_CONNECT_TIMEOUT_SECONDS + _READ_TIMEOUT_SECONDS + _MAX_RETRY_PAUSE_SECONDS)
 
 
 class _SendAttempts(threading.local):
@@ -535,7 +539,7 @@ class BedrockGuardrailsClient(AuditedClientBase):
         response_payload: RawCallPayload,
         error_payload: RawCallPayload | None,
         status: CallStatus,
-        latency_ms: float,
+        timing: CallTiming,
         replay_evidence: ReplayCallEvidence | None = None,
     ) -> None:
         call = self._record_call(
@@ -545,7 +549,8 @@ class BedrockGuardrailsClient(AuditedClientBase):
             request_data=request_payload,
             response_data=response_payload,
             error=error_payload,
-            latency_ms=latency_ms,
+            latency_ms=timing.latency_ms,
+            limiter_wait_ms=timing.limiter_wait_ms,
             source_call_id=None if replay_evidence is None else replay_evidence.source_call_id,
         )
         session = self._call_mode_session
@@ -573,7 +578,7 @@ class BedrockGuardrailsClient(AuditedClientBase):
         self,
         *,
         status: CallStatus,
-        latency_ms: float,
+        timing: CallTiming,
         request_payload: RawCallPayload,
         response_payload: RawCallPayload,
     ) -> None:
@@ -585,7 +590,8 @@ class BedrockGuardrailsClient(AuditedClientBase):
                     call_type=CallType.HTTP,
                     provider="aws-bedrock-guardrails",
                     status=status,
-                    latency_ms=latency_ms,
+                    latency_ms=timing.latency_ms,
+                    limiter_wait_ms=timing.limiter_wait_ms,
                     state_id=self._telemetry_state_id(),
                     token_id=self._telemetry_token_id(),
                     request_hash=stable_hash(request_payload.to_dict()),
@@ -728,7 +734,7 @@ class BedrockGuardrailsClient(AuditedClientBase):
                 raise AuditIntegrityError(f"Guardrail replay call {evidence.source_call_id} has invalid status")
             response_payload = RawCallPayload(payload)
             error_payload = None if evidence.error_data is None else RawCallPayload(evidence.error_data)
-            latency_ms = evidence.latency_ms if evidence.latency_ms is not None else 0.0
+            timing = CallTiming(latency_ms=evidence.latency_ms, limiter_wait_ms=evidence.limiter_wait_ms)
             self._record_mode_outcome(
                 call_index=call_index,
                 request_payload=request_payload,
@@ -736,12 +742,12 @@ class BedrockGuardrailsClient(AuditedClientBase):
                 response_payload=response_payload,
                 error_payload=error_payload,
                 status=evidence.status,
-                latency_ms=latency_ms,
+                timing=timing,
                 replay_evidence=evidence,
             )
             self._emit_after_audit(
                 status=evidence.status,
-                latency_ms=latency_ms,
+                timing=timing,
                 request_payload=request_payload,
                 response_payload=response_payload,
             )
@@ -757,18 +763,19 @@ class BedrockGuardrailsClient(AuditedClientBase):
                 current_operation_id=self._operation_id,
                 current_call_index=call_index,
             )
-        start = time.perf_counter()
+        timing = CallTiming()
         terminal_error: Exception | None = None
         attempts = 1
         try:
             _reset_send_attempts()
-            response = self._sdk_client.apply_guardrail(
-                guardrailIdentifier=self._guardrail_identifier,
-                guardrailVersion=self._guardrail_version,
-                source=source,
-                outputScope="FULL",
-                content=[{"text": {"text": text, "qualifiers": ["guard_content"]}}],
-            )
+            with timing.provider_call():
+                response = self._sdk_client.apply_guardrail(
+                    guardrailIdentifier=self._guardrail_identifier,
+                    guardrailVersion=self._guardrail_version,
+                    source=source,
+                    outputScope="FULL",
+                    content=[{"text": {"text": text, "qualifiers": ["guard_content"]}}],
+                )
             response_root = _mapping(response)
             response_metadata: object = None
             if "ResponseMetadata" in response_root:
@@ -821,7 +828,6 @@ class BedrockGuardrailsClient(AuditedClientBase):
             error_payload = RawCallPayload({"type": "service_error", "retryable": retryable})
             decision = None
 
-        latency_ms = (time.perf_counter() - start) * 1000
         self._record_mode_outcome(
             call_index=call_index,
             request_payload=request_payload,
@@ -829,11 +835,11 @@ class BedrockGuardrailsClient(AuditedClientBase):
             response_payload=response_payload,
             error_payload=error_payload,
             status=call_status,
-            latency_ms=latency_ms,
+            timing=timing,
         )
         self._emit_after_audit(
             status=call_status,
-            latency_ms=latency_ms,
+            timing=timing,
             request_payload=request_payload,
             response_payload=response_payload,
         )
@@ -860,8 +866,8 @@ def build_bedrock_runtime_client(region: str) -> BedrockRuntimeClient:
         region_name=region,
         config=Config(
             retries={"mode": "standard", "total_max_attempts": SDK_TOTAL_MAX_ATTEMPTS},
-            connect_timeout=5,
-            read_timeout=15,
+            connect_timeout=_CONNECT_TIMEOUT_SECONDS,
+            read_timeout=_READ_TIMEOUT_SECONDS,
         ),
     )
     client.meta.events.register("before-send.bedrock-runtime", _record_send_attempt)

@@ -63,6 +63,11 @@ _NESTED = "[item]"
 _CUSTOM_TYPE = "custom"
 
 
+def escape_validation_error_text(text: str) -> str:
+    """Keep diagnostic text representable in UTF-8 database text columns."""
+    return text.encode("utf-8", errors="backslashreplace").decode("utf-8").replace("\x00", r"\x00")
+
+
 def _alias_heads(alias: str | AliasPath | AliasChoices | None) -> set[str]:
     """The top-level keys a field alias can put at ``loc[0]``."""
     if alias is None:

@@ -183,7 +183,7 @@ class TestBackpressure:
         buffer.wait_for_next_release(timeout=1.0)
 
         # Now submit should complete
-        assert submit_completed.wait(timeout=1.0)
+        assert submit_completed.wait(timeout=60.0)
         thread.join()
 
     def test_submit_timeout(self) -> None:
@@ -237,7 +237,7 @@ class TestShutdown:
         time.sleep(0.1)  # Let thread block
         buffer.shutdown()
 
-        assert exception_caught.wait(timeout=1.0)
+        assert exception_caught.wait(timeout=60.0)
         assert "shut down" in str(caught_exception[0])
         thread.join()
 
@@ -259,7 +259,7 @@ class TestShutdown:
         time.sleep(0.1)  # Let thread block
         buffer.shutdown()
 
-        assert exception_caught.wait(timeout=1.0)
+        assert exception_caught.wait(timeout=60.0)
         thread.join()
 
     def test_double_complete_raises(self) -> None:

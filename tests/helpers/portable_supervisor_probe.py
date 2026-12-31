@@ -13,7 +13,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
-# peer-flood-stalled: the owner is set to resume its first accept this long before its startup deadline
+# peer-flood-stalled: the owner is set to resume its first accept this long (real time) before its startup deadline
 # (half the startup window), so that, when the child connects promptly, the whole flood is meant to wait in
 # the listen queue while the owner is not running. Nothing here observes that the flood was queued.
 STALL_RESUME_BEFORE_DEADLINE_NS = 1_000_000_000
@@ -25,6 +25,12 @@ FLOOD_HOLD_LIMIT_NS = 8_000_000_000
 # The child's waits for the owner. Shorter than the hold, so an owner that never closes the peer over its
 # limit fails the child's own check, not the deadline.
 FLOOD_CHILD_WAIT_SECONDS = 6.0
+# Modes in which the child never authenticates. The owner's whole startup limit passes in this much real
+# time, so that no run waits for the real limit.
+STARTUP_REAL_NS = 2_000_000_000
+NEVER_AUTHENTICATED = frozenset({"no-handshake", "wrong-nonce", "wrong-pid", "partial-hello", "peer-flood", "peer-flood-stalled"})
+# slow-start: the owner's clock says this long has passed since launch before the child connects.
+SLOW_START_NS = 20_000_000_000
 
 
 def event(directory: Path, name: str) -> None:
@@ -47,16 +53,25 @@ def supervise(directory: Path, mode: str, speed: int, ignored_chld: bool) -> int
     namespace = runpy.run_path(str(ROOT / "src/elspeth/composer_mcp/portable_supervisor.py"))
     phase_started = None
     first_reading = None
+    slow_start_seen = False
 
     def clock():
-        nonlocal phase_started, first_reading
-        now = time.monotonic_ns()
+        nonlocal phase_started, first_reading, slow_start_seen
+        now = real_now = time.monotonic_ns()
         if first_reading is None:
             # The owner's first reading sets its startup deadline (STARTUP_NS after it).
             first_reading = now
+        if mode == "slow-start" and now > first_reading and (directory / "child-started").exists():
+            if slow_start_seen and not (directory / "slow-start-kept").exists():
+                # The owner already compared its limit with a late reading and carried on.
+                event(directory, "slow-start-kept")
+            slow_start_seen = True
+            return now + SLOW_START_NS
+        if mode in NEVER_AUTHENTICATED:
+            now = first_reading + (now - first_reading) * namespace["STARTUP_NS"] // STARTUP_REAL_NS
         if mode in ("peer-flood", "peer-flood-stalled") and owner.armed_at is None and not owner.completed:
             witness_pending = not (directory / "peer-limit-refused").exists()
-            if witness_pending and now - first_reading < FLOOD_HOLD_LIMIT_NS:
+            if witness_pending and real_now - first_reading < FLOOD_HOLD_LIMIT_NS:
                 return min(now, first_reading + namespace["STARTUP_NS"] - FLOOD_HOLD_SHORT_NS)
         if owner.armed_at is not None and (not mode.startswith("early-stop") or (directory / "connected").exists()):
             return owner.armed_at + (now - owner.armed_at) * speed
@@ -103,7 +118,7 @@ def supervise(directory: Path, mode: str, speed: int, ignored_chld: bool) -> int
                 if not StalledSocket.stalled:
                     StalledSocket.stalled = True
                     assert first_reading is not None
-                    resume_at = first_reading + namespace["STARTUP_NS"] - STALL_RESUME_BEFORE_DEADLINE_NS
+                    resume_at = first_reading + STARTUP_REAL_NS - STALL_RESUME_BEFORE_DEADLINE_NS
                     time.sleep(max(0, resume_at - time.monotonic_ns()) / 1e9)
                 return super().accept()
 
@@ -307,6 +322,11 @@ def child(directory: Path, mode: str) -> int:
         release_deadline = time.monotonic() + 1.0
         while not (directory / "release-hello").exists():
             assert time.monotonic() < release_deadline
+            time.sleep(0.005)
+    if mode == "slow-start":
+        kept_deadline = time.monotonic() + 10.0
+        while not (directory / "slow-start-kept").exists():
+            assert time.monotonic() < kept_deadline
             time.sleep(0.005)
     connection = connect_supervisor()
     event(directory, "connected")

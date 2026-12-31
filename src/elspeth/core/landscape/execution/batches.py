@@ -582,8 +582,9 @@ class BatchRepository:
                 select(batch_members_table).where(batch_members_table.c.batch_id == batch_id).order_by(batch_members_table.c.ordinal)
             ).fetchall()
             if member_rows:
-                member_result = conn.execute(
-                    batch_members_table.insert(),
+                # Counted as the database returns them: a driver's row count can be that of its last page only.
+                members_written = conn.execute(
+                    batch_members_table.insert().returning(batch_members_table.c.ordinal),
                     [
                         {
                             "batch_id": new_batch_id,
@@ -593,10 +594,10 @@ class BatchRepository:
                         }
                         for member_row in member_rows
                     ],
-                )
-                if member_result.rowcount not in (-1, len(member_rows)):
+                ).all()
+                if len(members_written) != len(member_rows):
                     raise AuditIntegrityError(
-                        f"retry_batch: member INSERT affected {member_result.rowcount} rows for {len(member_rows)} members (batch={new_batch_id})"
+                        f"retry_batch: member INSERT affected {len(members_written)} rows for {len(member_rows)} members (batch={new_batch_id})"
                     )
 
             # 5. Read back the new batch for return

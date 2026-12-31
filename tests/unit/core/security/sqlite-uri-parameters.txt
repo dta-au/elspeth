@@ -1,0 +1,11 @@
+SQLite, URI Filenames, §3.3 “Recognized Query Parameters” (public domain)
+https://www.sqlite.org/uri.html
+Excerpt of parameter names in document order, descriptions omitted.
+
+cache
+immutable
+mode
+modeof
+nolock
+psow
+vfs

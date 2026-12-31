@@ -8,10 +8,12 @@ from unittest.mock import patch
 import pytest
 import sqlalchemy as sa
 
+from elspeth.contracts.auth import AuthProviderType
 from elspeth.contracts.secrets import (
     CreateSecretResult,
     FingerprintKeyMissingError,
     SecretDecryptionError,
+    SecretScope,
 )
 from elspeth.core.security.secret_loader import SecretNotFoundError
 from elspeth.web.secrets.server_store import ServerSecretStore
@@ -984,6 +986,106 @@ class TestResolveScoped:
         assert result is not None
         assert result.value == "secret-val"
         assert local_resolver.resolve_scoped("u1", "KEY", "user") is None
+
+
+class TestHasRefScoped:
+    """``has_ref_scoped`` answers from store metadata with ``resolve_scoped``'s scope semantics.
+
+    Every case states the expected answer AND that it equals
+    ``resolve_scoped(...) is not None`` over the same stores, so the two
+    methods cannot drift apart without a case going red.
+    """
+
+    @staticmethod
+    def _answers(
+        service: WebSecretService, name: str, scope: SecretScope, *, auth_provider_type: AuthProviderType = "local"
+    ) -> tuple[bool, bool]:
+        exists = service.has_ref_scoped("u1", name, scope, auth_provider_type=auth_provider_type)
+        resolved = service.resolve_scoped("u1", name, scope, auth_provider_type=auth_provider_type) is not None
+        return exists, resolved
+
+    @pytest.mark.parametrize("scope", ["user", "server"])
+    def test_each_scope_reads_only_its_own_store(
+        self,
+        service: WebSecretService,
+        user_store: UserSecretStore,
+        monkeypatch: pytest.MonkeyPatch,
+        scope: SecretScope,
+    ) -> None:
+        monkeypatch.setenv("TEST_KEY", "server-val")
+        user_store.set_secret("TEST_KEY", value="user-val", user_id="u1", auth_provider_type="local")
+        user_store.set_secret("USER_ONLY", value="user-val", user_id="u1", auth_provider_type="local")
+
+        assert self._answers(service, "TEST_KEY", scope) == (True, True)
+        assert self._answers(service, "USER_ONLY", "user") == (True, True)
+        assert self._answers(service, "USER_ONLY", "server") == (False, False)
+
+    def test_server_only_secret_is_absent_in_user_scope(self, service: WebSecretService, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEST_KEY", "server-val")
+
+        assert self._answers(service, "TEST_KEY", "server") == (True, True)
+        assert self._answers(service, "TEST_KEY", "user") == (False, False)
+
+    @pytest.mark.parametrize("scope", ["user", "server", "org"])
+    def test_absent_secret_is_absent(self, service: WebSecretService, scope: SecretScope) -> None:
+        assert self._answers(service, "NONEXISTENT", scope) == (False, False)
+
+    def test_org_scope_has_no_store(self, service: WebSecretService, user_store: UserSecretStore, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("TEST_KEY", "server-val")
+        user_store.set_secret("TEST_KEY", value="user-val", user_id="u1", auth_provider_type="local")
+
+        assert self._answers(service, "TEST_KEY", "org") == (False, False)
+
+    @pytest.mark.parametrize("scope", ["user", "server"])
+    def test_missing_fingerprint_key_is_absent(
+        self,
+        service: WebSecretService,
+        user_store: UserSecretStore,
+        monkeypatch: pytest.MonkeyPatch,
+        scope: SecretScope,
+    ) -> None:
+        monkeypatch.setenv("TEST_KEY", "server-val")
+        user_store.set_secret("TEST_KEY", value="user-val", user_id="u1", auth_provider_type="local")
+        assert self._answers(service, "TEST_KEY", scope) == (True, True)
+
+        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY")
+
+        assert self._answers(service, "TEST_KEY", scope) == (False, False)
+
+    def test_undecryptable_user_row_is_absent_without_server_fallback(
+        self, engine: sa.engine.Engine, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("TEST_KEY", "server-val")
+        UserSecretStore(engine=engine, master_key="test-master-key-32chars-minimum!").set_secret(
+            "TEST_KEY", value="user-val", user_id="u1", auth_provider_type="local"
+        )
+        rotated = WebSecretService(
+            user_store=UserSecretStore(engine=engine, master_key="rotated-master-key"),
+            server_store=ServerSecretStore(allowlist=("TEST_KEY",)),
+        )
+
+        assert self._answers(rotated, "TEST_KEY", "user") == (False, False)
+        assert self._answers(rotated, "TEST_KEY", "server") == (True, True)
+
+    def test_user_scope_is_absent_in_server_only_mode(
+        self,
+        user_store: UserSecretStore,
+        server_store: ServerSecretStore,
+    ) -> None:
+        user_store.set_secret("USER_ONLY", value="user-val", user_id="u1", auth_provider_type="local")
+        enabled = WebSecretService(user_store=user_store, server_store=server_store)
+        locked = WebSecretService(user_store=user_store, server_store=server_store, user_secrets_enabled=False)
+
+        assert self._answers(enabled, "USER_ONLY", "user") == (True, True)
+        assert self._answers(locked, "USER_ONLY", "user") == (False, False)
+
+    def test_adapter_binds_auth_provider(self, service: WebSecretService, user_store: UserSecretStore) -> None:
+        from elspeth.web.secrets.service import ScopedSecretResolver
+
+        user_store.set_secret("KEY", value="secret-val", user_id="u1", auth_provider_type="oidc")
+
+        assert ScopedSecretResolver(service, auth_provider_type="oidc").has_ref_scoped("u1", "KEY", "user") is True
+        assert ScopedSecretResolver(service, auth_provider_type="local").has_ref_scoped("u1", "KEY", "user") is False
 
 
 class TestServerOnlyMode:

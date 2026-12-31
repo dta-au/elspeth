@@ -8,14 +8,19 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, cast
 
 import pytest
-from sqlalchemy import event, insert, select, update
+from sqlalchemy import RowMapping, event, insert, select, update
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import OperationalError
 
 import elspeth.core.landscape.database as database_module
 from elspeth.contracts import NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.error_hash import compute_error_hash
 from elspeth.contracts.errors import AuditIntegrityError, RunMembershipLostError, SchedulerLeaseLostError
+from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import GroupLossSpec, SchedulerEventType, TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
@@ -57,6 +62,8 @@ _COORD_TOKEN = CoordinationToken(run_id="run-1", worker_id="worker-b", leader_ep
 # production readers order by. recorded_at is whole-second database time
 # under ADR-047 and ties inside a second; it is evidence, not a key.
 _RECORDING_ORDER = scheduler_events_table.c.seq
+
+_TRANSFORM_DECISION = PendingDecisionRef(PendingDecisionKind.TRANSFORM_ERROR, "error-1", "state-1")
 
 _DISPOSITION_CASES = (
     pytest.param("mark_blocked", TokenWorkStatus.BLOCKED, SchedulerEventType.MARK_BLOCKED, False, id="TS-07"),
@@ -132,6 +139,56 @@ def test_scheduler_events_schema_is_required_run_scoped_contract() -> None:
     assert all(fk.column.table.name != "token_work_items" for fk in scheduler_events_table.foreign_keys)
 
 
+def assert_image_event(item: RowMapping, transition: RowMapping, roles: tuple[tuple[str, str], ...]) -> set[tuple[str, str]]:
+    """Rebuild the image from persisted columns and independently expected roles."""
+    from hashlib import sha256
+
+    phase = "pending_sink" if item["pending_sink_name"] is not None else "blocked" if item["status"] == "blocked" else "ready"
+    cursor = tuple(
+        item[name]
+        for name in (
+            "ingest_sequence",
+            "join_group_id",
+            "lineage_path_json",
+            "coalesce_node_id",
+            "coalesce_name",
+            "row_union_name",
+            "collector_name",
+        )
+    )
+    prefix = stable_hash(
+        (
+            f"token_work_items:{item['work_item_id']}:{phase}",
+            item["run_id"],
+            item["token_id"],
+            item["row_id"],
+            item["node_id"],
+            item["step_index"],
+            cursor,
+            item["attempt"],
+            item["on_success_sink"],
+            item["pending_sink_name"],
+            item["queue_key"] if phase == "blocked" else None,
+            item["barrier_key"] if phase == "blocked" else None,
+            sha256(item["row_payload_json"].encode()).hexdigest(),
+        )
+    )
+    sites = {(prefix + stable_hash(role), digest) for role, digest in roles}
+    fields = {key: value for key, value in transition.items() if key not in ("seq", "recorded_at", "event_id")}
+    for key in ("from_lease_expires_at", "to_lease_expires_at"):
+        if fields[key] is not None:
+            fields[key] = fields[key].isoformat()
+    assert (
+        transition["run_id"],
+        transition["token_id"],
+        transition["work_item_id"],
+        transition["node_id"],
+        transition["to_attempt"],
+    ) == tuple(item[key] for key in ("run_id", "token_id", "work_item_id", "node_id", "attempt"))
+    assert transition["event_id"] == stable_hash((stable_hash(fields), stable_hash((prefix, sorted(sites))) if sites else prefix))
+    return sites
+
+
 def test_enqueue_ready_records_single_idempotent_scheduler_event() -> None:
     from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
     from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
@@ -162,6 +219,8 @@ def test_enqueue_ready_records_single_idempotent_scheduler_event() -> None:
 
     events = _scheduler_events(engine)
     assert duplicate.work_item_id == item.work_item_id
+    with engine.connect() as conn:
+        assert assert_image_event(conn.execute(select(token_work_items_table)).mappings().one(), events[0], ()) == set()
     assert [(event.event_type, event.work_item_id) for event in events] == [(SchedulerEventType.ENQUEUE.value, item.work_item_id)]
     event = events[0]
     assert event.token_id == "token-1"
@@ -823,6 +882,7 @@ def test_transform_disposition_truth_table_commits_exact_row_event_and_branch_lo
     assert_stamped_between(work_item["updated_at"], start=disposition_from, end=disposition_until, tolerance=timedelta(0))
     assert work_item["lease_expires_at"] is None
 
+    expected_context: dict[str, str] = {}
     if expected_status is TokenWorkStatus.BLOCKED:
         # The hold records the token as held, as a PENDING_SINK park does: a
         # claim may have run transforms since the READY enqueue.
@@ -847,8 +907,24 @@ def test_transform_disposition_truth_table_commits_exact_row_event_and_branch_lo
         assert work_item["pending_sink_name"] == "replacement-sink"
         assert work_item["pending_outcome"] == TerminalOutcome.FAILURE.value
         assert work_item["pending_path"] == TerminalPath.ON_ERROR_ROUTED.value
-        assert work_item["pending_error_hash"] == fake_error_hash("replacement-error-hash")
+        assert work_item["pending_error_hash"] == compute_error_hash("replacement error")
         assert work_item["pending_error_message"] == "replacement error"
+        assert transitioned.pending_decision == _TRANSFORM_DECISION
+        assert work_item["pending_decision_kind"] == "transform_error"
+        assert work_item["pending_decision_ref"] == "error-1"
+        assert work_item["pending_decision_state_id"] == "state-1"
+        expected_context["pending_decision_sha256"] = stable_hash(
+            {
+                "pending_decision_kind": work_item["pending_decision_kind"],
+                "pending_decision_ref": work_item["pending_decision_ref"],
+                "pending_decision_state_id": work_item["pending_decision_state_id"],
+                "sink_name": work_item["pending_sink_name"],
+                "outcome": work_item["pending_outcome"],
+                "path": work_item["pending_path"],
+                "error_hash": work_item["pending_error_hash"],
+                "error_message": work_item["pending_error_message"],
+            }
+        )
         assert work_item["lease_owner"] == "worker-b"
 
     assert len(events) == 3
@@ -863,7 +939,7 @@ def test_transform_disposition_truth_table_commits_exact_row_event_and_branch_lo
     assert event["from_attempt"] == event["to_attempt"] == 1
     assert event["caller_owner"] == "worker-b"
     assert event["recorded_at"] == work_item["updated_at"]
-    assert json.loads(cast(str, event["context_json"])) == {}
+    assert json.loads(cast(str, event["context_json"])) == expected_context
 
     assert len(branch_losses) == int(supports_branch_loss)
     if supports_branch_loss:
@@ -1060,6 +1136,7 @@ def test_mark_blocked_refuses_missing_release_key_without_mutation() -> None:
                 "path": "on_error_routed",
                 "error_hash": None,
                 "error_message": "boom",
+                "pending_decision": _TRANSFORM_DECISION,
             },
             "error evidence",
         ),
@@ -1114,6 +1191,17 @@ def test_mark_pending_sink_rejects_incomplete_bundle_without_mutation(bundle_ove
         "error_message": None,
     }
     bundle.update(bundle_overrides)
+
+    # Invalid evidence supplied by a stale owner cannot change the reason
+    # that owner's transition was refused.
+    with pytest.raises(AuditIntegrityError, match="expected lease_owner"):
+        repo.mark_pending_sink(
+            member_token=WorkerMembershipToken(run_id="run-1", worker_id="worker-a"),
+            work_item_id=item.work_item_id,
+            expected_lease_owner="worker-a",
+            **bundle,
+        )
+    assert _disposition_state_snapshot(engine, work_item_id=item.work_item_id) == before
 
     with pytest.raises(AuditIntegrityError, match=expected_reason):
         repo.mark_pending_sink(
@@ -2165,8 +2253,9 @@ def _invoke_normal_disposition(
             sink_name="replacement-sink",
             outcome=TerminalOutcome.FAILURE.value,
             path=TerminalPath.ON_ERROR_ROUTED.value,
-            error_hash=fake_error_hash("replacement-error-hash"),
+            error_hash=compute_error_hash("replacement error"),
             error_message="replacement error",
+            pending_decision=_TRANSFORM_DECISION,
             expected_lease_owner=expected_lease_owner,
             group_losses=group_losses,
         )
@@ -2295,6 +2384,8 @@ def _insert_scheduler_prerequisites(engine: Tier1Engine, *, now: datetime, leade
                 started_at=now,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
                 openrouter_catalog_sha256="0" * 64,
@@ -2364,6 +2455,7 @@ def _insert_scheduler_prerequisites(engine: Tier1Engine, *, now: datetime, leade
                     worker_id=worker_id,
                     run_id="run-1",
                     role="leader" if worker_id == leader_worker_id else "follower",
+                    entry_point="run" if worker_id == leader_worker_id else "join",
                     status="active",
                     registered_at=now,
                     heartbeat_expires_at=now + timedelta(hours=1),
@@ -2385,6 +2477,8 @@ def _insert_foreign_scheduler_prerequisites(engine: Tier1Engine, *, now: datetim
                 started_at=now,
                 config_hash=fake_sha256("config-foreign"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
                 openrouter_catalog_sha256="1" * 64,
@@ -2442,6 +2536,7 @@ def _insert_foreign_scheduler_prerequisites(engine: Tier1Engine, *, now: datetim
                 worker_id="foreign-leader",
                 run_id="run-foreign",
                 role="leader",
+                entry_point="run",
                 status="active",
                 registered_at=now,
                 heartbeat_expires_at=now + timedelta(hours=1),
@@ -2615,6 +2710,7 @@ def test_scheduler_event_store_wraps_database_rejection_as_landscape_record_erro
         store.record(
             cast(Connection, _RejectingConn()),
             event_type=SchedulerEventType.RECOVER_EXPIRED_LEASE,
+            image_hash="a" * 64,
             run_id="run-1",
             token_id="token-1",
             work_item_id="work-1",
@@ -2644,6 +2740,7 @@ def test_scheduler_event_store_rejects_unexpected_returned_identity() -> None:
         store.record(
             cast(Connection, _WrongIdentityConn()),
             event_type=SchedulerEventType.RECOVER_EXPIRED_LEASE,
+            image_hash="a" * 64,
             run_id="run-1",
             token_id="token-1",
             work_item_id="work-1",

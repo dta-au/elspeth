@@ -5,6 +5,7 @@ import importlib.metadata
 import inspect
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -309,7 +310,7 @@ def test_derived_image_installs_as_root_then_restores_the_runtime_uid() -> None:
     assert "USER root" in derived_images
     assert "USER 65532:65532" in derived_images
     root = derived_images.index("USER root")
-    install = derived_images.index("/venv/bin/pip install")
+    install = derived_images.index("/build/uv pip install --python /venv/bin/python")
     runtime_user = derived_images.index("USER 65532:65532")
     assert root < install < runtime_user
 
@@ -322,6 +323,21 @@ def test_derived_image_installs_an_exact_hash_verified_adapter_artifact() -> Non
     assert "sha256sum -c -" in derived_images
     assert "--no-deps /build/yourorg_adapter-X.Y.Z-py3-none-any.whl" in derived_images
     assert "yourorg-adapter==X.Y.Z" not in derived_images
+
+
+def test_derived_image_brings_its_own_installer_for_the_install_step_only() -> None:
+    """The gateway image holds no pip and no uv, so the install step must mount one."""
+    readme = (GATEWAY_ROOT / "README.md").read_text()
+    derived_images = readme[readme.index("### Derived images") :]
+    dockerfile = derived_images.partition("```dockerfile\n")[2].partition("```")[0]
+    install_steps = [step for step in re.split(r"\n(?=[A-Z]+ )", dockerfile) if "pip install" in step]
+
+    assert len(install_steps) == 1
+    (step,) = install_steps
+    assert step.startswith("RUN --network=none ")
+    assert re.search(r"--mount=type=bind,from=ghcr\.io/astral-sh/uv@sha256:[0-9a-f]{64},source=/uv,target=/build/uv ", step)
+    assert step.count("pip install") == step.count("/build/uv pip install --python /venv/bin/python ") == 1
+    assert not re.search(r"(?m)^(COPY|ADD) ", dockerfile)
 
 
 def test_derived_image_documents_provisional_then_final_fingerprint_verification() -> None:

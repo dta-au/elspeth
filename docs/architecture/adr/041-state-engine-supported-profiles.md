@@ -88,9 +88,10 @@ ticket or cancellation record alone never grants Landscape authority.
 
 The envelope retains admitted policy evidence, version-pinned secrets and
 content-addressed input bytes. Runtime, schema, protocol, source and
-distribution compatibility must hold before recovered execution. Unsafe or
-ambiguous effects, incomplete source ingestion and failed identity or
-compatibility checks remain explicit `recovery_required` cases. The header
+distribution compatibility must hold before recovered execution. A run with
+incomplete source ingestion, or one that fails a compatibility check, ends with
+a message for its user. Unsafe or ambiguous effects, unavailable inputs and
+failed identity checks remain explicit `recovery_required` cases. The header
 moves to EXECUTING before plugin initialization or effects; pure-initialization
 replay is restricted to PREPARED with proof of no effects.
 

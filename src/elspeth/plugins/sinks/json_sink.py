@@ -2,8 +2,8 @@
 
 Writes rows to JSON files. Supports JSON array and JSONL formats.
 
-IMPORTANT: Sinks use allow_coercion=False to enforce that transforms
-output correct types. Wrong types = upstream bug = crash.
+Sinks use allow_coercion=False: a row with a wrong type is refused, never
+converted, and goes the output's on_write_failure way.
 """
 
 import codecs
@@ -15,15 +15,18 @@ from typing import TYPE_CHECKING, Any, Literal
 from pydantic import Field, model_validator
 
 from elspeth.contracts import CallType, Determinism, PluginSchema
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.errors import FrameworkBugError, SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.header_modes import HeaderMode
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
+    FALLBACK_ROW_FIELDS,
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
+    ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
     SinkEffectAuditExportSnapshotInput,
@@ -41,6 +44,7 @@ from elspeth.contracts.sink_effects import (
 if TYPE_CHECKING:
     from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.contexts import SinkContext
+from elspeth.core.file_queries import stat_if_present
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import OutputCollisionPolicy, SinkPathConfig, TextEncoding
 from elspeth.plugins.infrastructure.display_headers import (
@@ -48,23 +52,28 @@ from elspeth.plugins.infrastructure.display_headers import (
     display_name_for,
     get_effective_display_headers,
     init_display_headers,
+    missing_header_reason,
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.output_paths import (
+    local_write_target,
     resolve_output_collision_path,
     validate_output_collision_policy_mode,
 )
 from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode_enabled
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+from elspeth.plugins.infrastructure.text_decoding import copy_for_append, line_byte_codec
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._local_file_effects import (
     commit_local_effect,
     continuation_emission,
     inspect_local_effect,
     iter_path_chunks,
+    local_effect_needs_new_plan,
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
+    target_was_present,
 )
 
 
@@ -115,7 +124,7 @@ class JSONSinkConfig(SinkPathConfig):
         return self
 
 
-class JSONSink(BaseSink):
+class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     """Write rows to a JSON file.
 
     Returns ArtifactDescriptor with SHA-256 content hash for audit integrity.
@@ -136,7 +145,7 @@ class JSONSink(BaseSink):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:4c5c6d960228d88d"
+    source_file_hash: str | None = "sha256:2377b0bd99dfd3d5"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -175,13 +184,9 @@ class JSONSink(BaseSink):
         cfg = JSONSinkConfig.from_dict(dict(config), plugin_name=cls.name)
         if purpose is SinkEffectExecutionPurpose.AUDIT_EXPORT:
             cls._validate_audit_export_config(cfg)
-        if purpose is SinkEffectExecutionPurpose.RESUME:
-            # configure_for_resume() switches the live sink to canonical
-            # append before admission is issued; the resolved mode must claim
-            # the mode resume actually executes (elspeth-fc9906e398). A JSON
-            # array target never reaches admission under resume: its
-            # configure_for_resume() refusal aborts the flow first.
-            return ResolvedSinkEffectMode("append")
+        # Every purpose but the audit export runs the configured mode. A
+        # resumed run does too: the effect chain in the Landscape carries the
+        # rows this run already delivered, so resume never needs "append".
         return ResolvedSinkEffectMode(cfg.mode)
 
     @classmethod
@@ -203,19 +208,17 @@ class JSONSink(BaseSink):
     # determinism inherited from BaseSink (IO_WRITE)
 
     # Note: supports_resume is set per-instance in __init__ based on format.
-    # JSONL format supports resume (append), JSON array does not.
-    # JSON array format rewrites the entire file on each write (seek(0) + truncate),
-    # so it cannot append to existing output. JSONL writes line-by-line and can
-    # append to existing files.
+    # The command line resumes a JSONL output and refuses a JSON array output.
     _format: Literal["json", "jsonl"]
     _schema_config: SchemaConfig
     _collision_policy: OutputCollisionPolicy | None
 
     def configure_for_resume(self) -> None:
-        """Configure JSON sink for resume mode.
+        """Configure JSON sink for resume: nothing to switch for JSONL.
 
-        Only JSONL format supports resume. JSON array format rewrites the
-        entire file on each write and cannot append.
+        A resumed JSONL run keeps the configured mode and collision policy;
+        the rows this run already delivered come back from its effect chain.
+        The command line does not resume a JSON array output.
 
         Raises:
             NotImplementedError: If format is JSON array (not JSONL).
@@ -226,8 +229,6 @@ class JSONSink(BaseSink):
                 f"JSON array format rewrites the entire file and cannot append. "
                 f"Use format='jsonl' for resumable JSON output."
             )
-        self._mode = "append"
-        self._collision_policy = "append_or_create"
 
     def _scan_existing_jsonl(self) -> tuple[str | None, list[str] | None]:
         """Scan a non-empty JSONL baseline; return (refusal reason, first-line keys).
@@ -243,6 +244,7 @@ class JSONSink(BaseSink):
         final_character = ""
         try:
             with open(self._path, encoding=self._encoding, newline="") as f:
+                mark = line_byte_codec(f, self._encoding).first_line_prefix
                 for line_index, line in enumerate(f):
                     final_character = line[-1]
                     stripped = line.strip()
@@ -259,6 +261,8 @@ class JSONSink(BaseSink):
                         first_line_keys = list(record.keys())
         except UnicodeError:
             return f"Existing JSONL file is not valid {self._encoding}", None
+        if not final_character and mark:
+            return None, None
         if final_character != "\n":
             return "Existing JSONL output does not end at an LF record boundary", None
         return None, first_line_keys
@@ -292,7 +296,8 @@ class JSONSink(BaseSink):
             return OutputValidationResult.success()
 
         # No file or empty file = valid (will create on first write)
-        if not self._path.exists() or self._path.stat().st_size == 0:
+        present = stat_if_present(self._path)
+        if present is None or present.st_size == 0:
             return OutputValidationResult.success()
 
         baseline_failure, existing = self._scan_existing_jsonl()
@@ -330,20 +335,23 @@ class JSONSink(BaseSink):
             expected = expected_normalized
 
         existing_set, expected_set = set(existing), set(expected)
+        required = {display_name_for(display_map, name) for name in self.declared_required_fields}
+        missing = required - existing_set
 
         if self._schema_config.mode == "fixed":
-            # Fixed: exact field match (set comparison)
-            if existing_set != expected_set:
+            # A fallback row also carries the fields of the output that refused it.
+            extra = existing_set - expected_set
+            fallback_fields = {display_name_for(display_map, field) for field in FALLBACK_ROW_FIELDS}
+            if missing or (extra and not fallback_fields <= extra):
                 return OutputValidationResult.failure(
                     message="JSONL record fields do not match schema (fixed mode)",
                     target_fields=existing,
                     schema_fields=expected,
-                    missing_fields=sorted(expected_set - existing_set),
-                    extra_fields=sorted(existing_set - expected_set),
+                    missing_fields=sorted(missing),
+                    extra_fields=sorted(extra),
                 )
         else:  # mode == "flexible"
             # Flexible: schema fields must exist (extras allowed)
-            missing = expected_set - existing_set
             if missing:
                 return OutputValidationResult.failure(
                     message="JSONL record missing required schema fields (flexible mode)",
@@ -377,19 +385,19 @@ class JSONSink(BaseSink):
         self._format = fmt
 
         # Set resume capability based on format
-        # JSONL can append; JSON array rewrites entirely and cannot resume
+        # The command line resumes JSONL and refuses a JSON array output
         self.supports_resume = fmt == "jsonl"
 
         # Store schema config for audit trail
         # PathConfig (via DataPluginConfig) ensures schema_config is not None
         self._schema_config = cfg.schema_config
 
-        # CRITICAL: allow_coercion=False - wrong types are bugs, not data to fix
+        # allow_coercion=False: a row with a wrong type is refused, never converted
         # Sinks receive PIPELINE DATA (already validated by source)
         self._schema_class: type[PluginSchema] = create_schema_from_config(
             self._schema_config,
             "JSONRowSchema",
-            allow_coercion=False,  # Sinks reject wrong types (upstream bug)
+            allow_coercion=False,
         )
 
         # Set input_schema for protocol compliance
@@ -397,6 +405,9 @@ class JSONSink(BaseSink):
 
         # Required-field enforcement (centralized in SinkExecutor)
         self.declared_required_fields = self._schema_config.get_effective_required_fields()
+
+    def write_target(self) -> SinkWriteTarget:
+        return local_write_target(self._requested_path, mode=self._mode, collision_policy=self._collision_policy, file_format=self._format)
 
     def inspect_effect(
         self,
@@ -460,13 +471,19 @@ class JSONSink(BaseSink):
         diversion_attribution: list[DiversionAttribution] = []
 
         def serialized_rows() -> Iterator[tuple[int, str]]:
-            source_rows = [deep_thaw(member.row) for member in emitted_members]
-            output_rows = apply_display_headers(self, source_rows)
-            for snapshot_member, original, output in zip(emitted_members, source_rows, output_rows, strict=True):
+            for snapshot_member in emitted_members:
                 # A predecessor snapshot member is not in this effect's members:
                 # it re-emits but has no ordinal here to accept or divert.
                 member_effect_id = snapshot_member.member_effect_id
                 current_member = current_by_effect_id[member_effect_id] if member_effect_id in current_by_effect_id else None
+                original = deep_thaw(snapshot_member.row)
+                fallback = snapshot_member.primary_effect_id is not None
+                if current_member is not None and not fallback and (reason := missing_header_reason(self, original, self._schema_config)):
+                    self._divert_row(original, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.SCHEMA)
+                    diverted.append(current_member.ordinal)
+                    diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
+                    continue
+                output = apply_display_headers(self, [original], fallback=fallback)[0]
                 try:
                     serialized = json.dumps(output, indent=self._indent if self._format == "json" else None, allow_nan=False)
                     serialized.encode(self._encoding)
@@ -476,7 +493,7 @@ class JSONSink(BaseSink):
                     reason = f"JSON encoding ({self._encoding}) failed: UnicodeEncodeError"
                     if current_member is None:
                         raise ValueError(f"Predecessor JSON snapshot is incompatible: {reason}") from None
-                    self._divert_row(original, row_index=current_member.ordinal, reason=reason)
+                    self._divert_row(original, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.ENCODING)
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue
@@ -486,7 +503,7 @@ class JSONSink(BaseSink):
                     reason = f"JSON serialization failed: {type(exc).__name__}"
                     if current_member is None:
                         raise ValueError(f"Predecessor JSON snapshot is incompatible: {reason}") from None
-                    self._divert_row(original, row_index=current_member.ordinal, reason=reason)
+                    self._divert_row(original, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.ENCODING)
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue
@@ -495,13 +512,13 @@ class JSONSink(BaseSink):
                 yield snapshot_member.ordinal, serialized
 
         def jsonl_chunks() -> Iterator[bytes]:
-            encoder = codecs.getincrementalencoder(self._encoding)()
-            if include_baseline and target.exists():
+            if include_baseline and target_was_present(request.inspection):
                 validation = self.validate_output_target()
                 if not validation.valid:
                     raise ValueError(f"Existing JSONL output is incompatible: {validation.error_message}")
-                yield from iter_path_chunks(target)
-                encoder.setstate(0)
+                encoder = yield from copy_for_append(iter_path_chunks(target), self._encoding)
+            else:
+                encoder = codecs.getincrementalencoder(self._encoding)()
             for _ordinal, serialized in serialized_rows():
                 yield encoder.encode(serialized + "\n")
             final = encoder.encode("", final=True)
@@ -510,13 +527,13 @@ class JSONSink(BaseSink):
 
         def json_array_chunks() -> Iterator[bytes]:
             # A JSON array is always rebuilt from the full cumulative snapshot:
-            # the config refuses format=json with mode=append and
-            # configure_for_resume refuses every format but jsonl, so
-            # continuation_emission never asks an array to keep file bytes.
+            # the config refuses format=json with mode=append and resume keeps
+            # the configured mode, so continuation_emission never asks an
+            # array to keep file bytes.
             if include_baseline:
                 raise FrameworkBugError(
                     "JSONSink format='json' reached a baseline-append rebuild; JSON arrays never append "
-                    "(mode='append' is refused for format='json' and resume is jsonl-only)."
+                    "(mode='append' is refused for format='json')."
                 )
             encoder = codecs.getincrementalencoder(self._encoding)()
             iterator = iter(serialized_rows())
@@ -560,7 +577,13 @@ class JSONSink(BaseSink):
 
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
-        return reconcile_local_effect(plan)
+        return reconcile_local_effect(plan, plugin_name=self.name, replaces_target=self._replaces_target())
+
+    def _replaces_target(self) -> bool:
+        return self._mode != "append" and self._collision_policy != "fail_if_exists"
+
+    def effect_needs_new_plan(self, plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+        return self._replaces_target() and local_effect_needs_new_plan(plan, commit_started=commit_started)
 
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx
@@ -589,12 +612,30 @@ class JSONSink(BaseSink):
                 issue_code=None,
                 summary="Write rows as JSON-array or JSONL (newline-delimited). Configurable collision_policy, encoding, and on_write_failure routing.",
                 composer_hints=(
-                    "Choose format: 'jsonl' for resumable output. JSON-array rewrites the entire file on every checkpoint — not resumable.",
-                    "collision_policy: 'fail_if_exists', 'auto_increment', or 'append_or_create' (mode: append only). REQUIRED explicitly with mode: write — the composer rejects an implicit collision policy; 'auto_increment' is the safe default.",
-                    "JSON sink writes the row it receives; schema, format, sink name, and output name do not drop fields. Use field_mapper before the sink when the user wants to remove or whitelist fields.",
-                    "For web_scrape results saved without raw page bodies, route the final path through field_mapper(select_only=true) before this sink; a sink named cleanup is not a cleanup transform.",
-                    "on_write_failure is REQUIRED (no default): set 'discard' (drop with an audit record) or a quarantine sink name so single-row write errors don't crash the run; omitting it fails validation.",
-                    "path templating supports {run_id}, {date}, {sink_name} — use these to avoid collision in concurrent or scheduled runs.",
+                    ComposerHint(
+                        "Choose format: 'jsonl' for resumable output. JSON-array rewrites the entire file on every checkpoint — not resumable.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "collision_policy: 'fail_if_exists', 'auto_increment', or 'append_or_create' (mode: append only). REQUIRED explicitly with mode: write — the composer rejects an implicit collision policy; 'auto_increment' is the safe default.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "JSON sink writes the row it receives; schema, format, sink name, and output name do not drop fields. Use field_mapper before the sink when the user wants to remove or whitelist fields.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "For web_scrape results saved without raw page bodies, route the final path through field_mapper(select_only=true) before this sink; a sink named cleanup is not a cleanup transform.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "on_write_failure is REQUIRED (no default): set 'discard' (drop with an audit record) or a quarantine sink name so single-row write errors don't crash the run; omitting it fails validation.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "path templating supports {run_id}, {date}, {sink_name} — use these to avoid collision in concurrent or scheduled runs.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None
@@ -605,15 +646,21 @@ class JSONSink(BaseSink):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
-        hints: list[str] = []
+    ) -> tuple[ComposerHint, ...]:
+        hints: list[ComposerHint] = []
         if "format" in config_snapshot and config_snapshot["format"] == "json":
             hints.append(
-                "format: 'json' (array mode) rewrites the entire file at every checkpoint and is not resumable. "
-                "If the run might be interrupted or long-running, switch to format: 'jsonl'."
+                ComposerHint(
+                    "format: 'json' (array mode) rewrites the entire file at every checkpoint and is not resumable. "
+                    "If the run might be interrupted or long-running, switch to format: 'jsonl'.",
+                    requires_tools=frozenset(),
+                )
             )
         if "on_write_failure" not in config_snapshot:
             hints.append(
-                "on_write_failure is not set, but it is REQUIRED — there is no default. Set it to 'discard' to drop failed rows (with an audit record) or to a quarantine sink name to divert and audit them; a run without it fails validation."
+                ComposerHint(
+                    "on_write_failure is not set, but it is REQUIRED — there is no default. Set it to 'discard' to drop failed rows (with an audit record) or to a quarantine sink name to divert and audit them; a run without it fails validation.",
+                    requires_tools=frozenset(),
+                )
             )
         return tuple(hints)

@@ -255,7 +255,8 @@ class TestExecutionError:
         from elspeth.contracts import ExecutionError
 
         traceback = (
-            'Traceback (most recent call last):\n  File "worker.py", line 10, in run\nRuntimeError: Authorization:\nBearer opaque-token\n'
+            'Traceback (most recent call last):\n  File "worker.py", line 10, in run\n'
+            "RuntimeError: Authorization: Bearer\nopaque-token-of-the-provider\n"
         )
 
         error = ExecutionError(
@@ -278,8 +279,8 @@ class TestExecutionError:
         traceback = (
             "Traceback (most recent call last):\n"
             '  File "worker.py", line 10, in run\n'
-            "RuntimeError: Authorization:\n"
-            'File "Bearer opaque-token"\n'
+            "RuntimeError: Authorization: Bearer\n"
+            "opaque-token-of-the-provider Traceback (most recent call last):\n"
         )
 
         error = ExecutionError(
@@ -300,7 +301,8 @@ class TestExecutionError:
         from elspeth.contracts import ExecutionError
 
         traceback = (
-            'Traceback (most recent call last):\n  File "worker.py", line 10, in run\nRuntimeError: Authorization: Bearer\nopaque-token\n'
+            'Traceback (most recent call last):\n  File "worker.py", line 10, in run\n'
+            f"RuntimeError: Authorization: Bearer {'o' * 24}\nopaque-token\n"
         )
 
         error = ExecutionError(

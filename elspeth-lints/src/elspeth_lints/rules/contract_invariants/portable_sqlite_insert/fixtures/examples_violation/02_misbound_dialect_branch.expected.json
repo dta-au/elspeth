@@ -2,7 +2,7 @@
   {
     "column": 15,
     "file_path": "src/elspeth/writer.py",
-    "fingerprint": "6da5aa9f711c3d69",
+    "fingerprint": "9d2495e083a5b9d4",
     "line": 10,
     "message": "Dialect branch for 'postgresql' invokes the sqlite insert builder 'sqlite_insert'; bind each dialect branch to the insert builder it actually executes.",
     "rule_id": "contract_invariants.portable_sqlite_insert",

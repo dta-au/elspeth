@@ -16,6 +16,7 @@ import pytest
 from pydantic import SecretStr
 from sqlalchemy import select
 
+from elspeth.contracts.composer_messages import UserMessage
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.canonical import stable_hash
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
@@ -23,10 +24,6 @@ from elspeth.web.composer.diagnostic_evidence import DIAGNOSTIC_EVIDENCE_KIND, C
 from elspeth.web.composer.pipeline_planner import PLANNER_TERMINAL_INSTRUCTION
 from elspeth.web.composer.prompt_guard import PromptGuardMount
 from elspeth.web.composer.prompt_guard_clients import AzurePromptGuardClient
-from elspeth.web.composer.protocol import (
-    COMPOSER_HISTORY_USER_AUTHORED_KEY,
-    COMPOSER_HISTORY_USER_MESSAGE_ID_KEY,
-)
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.prompt_guard_config import PromptGuardSettings
@@ -212,11 +209,11 @@ async def test_referential_planner_threshold_retirement_preserves_first_candidat
 
     async def observe_compose(message, messages, state, *args, **kwargs):
         assert message == _CURRENT_REQUEST
-        human = [row for row in messages if COMPOSER_HISTORY_USER_AUTHORED_KEY in row]
+        human = [row for row in messages if isinstance(row, UserMessage) and row.user_authored]
         assert len(human) == 1
-        assert human[0]["content"] == prior_request
-        assert human[0][COMPOSER_HISTORY_USER_AUTHORED_KEY] is True
-        assert human[0][COMPOSER_HISTORY_USER_MESSAGE_ID_KEY] == str(prior.id)
+        assert human[0].content == prior_request
+        assert human[0].user_authored is True
+        assert human[0].user_message_id == str(prior.id)
         owner = kwargs["provider_owner"]
         assert owner.service is sessions
         assert owner.required_work.coordinator is kwargs["required_work"].coordinator

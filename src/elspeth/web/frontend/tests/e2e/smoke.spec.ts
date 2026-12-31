@@ -20,6 +20,8 @@
 // etc., tracked as elspeth-7cf763da7c). The through-UI compose happy path is
 // tracked separately as elspeth-617e1ca703 because it still needs an LLM stub.
 
+import { createHash } from "node:crypto";
+
 import { expect, test } from "@playwright/test";
 
 import {
@@ -73,6 +75,55 @@ test.describe("smoke — boot + auth + application shell", () => {
       expect(session.id).toMatch(/^[a-zA-Z0-9_-]+$/);
       expect(session.title).toBe("playwright-smoke");
       await deleteSession(ctx, session.id);
+    } finally {
+      await ctx.dispose();
+    }
+  });
+
+  test("a separate web origin can verify blob downloads and previews", async ({ page }) => {
+    const token = tokenFromStorageState(await page.context().storageState());
+    const ctx = await authedContext(token);
+    try {
+      const session = await createSession(ctx, "playwright-cross-origin-blob");
+      try {
+        const bytes = Buffer.from("col1,col2\na,b");
+        const upload = await ctx.post(`/api/sessions/${session.id}/blobs`, {
+          multipart: { file: { name: "fixture.csv", mimeType: "text/csv", buffer: bytes } },
+        });
+        expect(upload.status()).toBe(201);
+        const { id } = await upload.json() as { id: string };
+        const blobUrl = `${upload.url()}/${id}`;
+
+        // A static resource supplies a real frontend origin without loading
+        // the SPA. Fetch and its preflight go directly to the backend.
+        await page.goto("/theme-init.js");
+        expect(new URL(page.url()).origin).not.toBe(new URL(blobUrl).origin);
+        const result = await page.evaluate(async ({ blobUrl, token }) => {
+          const headers = { Authorization: `Bearer ${token}` };
+          const content = await fetch(`${blobUrl}/content`, { headers });
+          const preview = await fetch(`${blobUrl}/preview?limit=4`, { headers });
+          return {
+            status: [content.status, preview.status],
+            file: await content.text(),
+            digest: content.headers.get("X-Content-SHA256"),
+            requestId: content.headers.get("X-Request-ID"),
+            preview: await preview.text(),
+            limit: preview.headers.get("X-Preview-Limit"),
+            truncated: preview.headers.get("X-Preview-Truncated"),
+          };
+        }, { blobUrl, token });
+        expect(result).toEqual({
+          status: [200, 200],
+          file: bytes.toString(),
+          digest: createHash("sha256").update(bytes).digest("hex"),
+          requestId: expect.stringMatching(/\S/),
+          preview: "col1",
+          limit: "4",
+          truncated: "true",
+        });
+      } finally {
+        await deleteSession(ctx, session.id);
+      }
     } finally {
       await ctx.dispose();
     }

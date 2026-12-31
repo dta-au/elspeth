@@ -52,7 +52,8 @@ class ProviderResponse:
     def model_dump(self) -> dict[str, Any]:
         if self.model_dump_error is not None:
             raise self.model_dump_error
-        return self.raw_response
+        choices = [{"message": {"content": choice.message.content}, "finish_reason": choice.finish_reason} for choice in self.choices]
+        return {"choices": choices, **self.raw_response}
 
 
 def provider_response(
@@ -137,6 +138,7 @@ class FakeCallRecorder:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         request_ref: str | None = None,
         response_ref: str | None = None,
         approved_prompt_artifact_hash: str | None = None,
@@ -157,6 +159,7 @@ class FakeCallRecorder:
             "response_data": response_data,
             "error": error,
             "latency_ms": latency_ms,
+            "limiter_wait_ms": limiter_wait_ms,
             "request_ref": request_ref,
             "response_ref": response_ref,
             "approved_prompt_artifact_hash": approved_prompt_artifact_hash,
@@ -180,6 +183,7 @@ class FakeCallRecorder:
         error: Any | None = None,
         latency_ms: float | None = None,
         *,
+        limiter_wait_ms: float | None = None,
         call_index: int | None = None,
         request_ref: str | None = None,
         response_ref: str | None = None,
@@ -201,6 +205,7 @@ class FakeCallRecorder:
             "response_data": response_data,
             "error": error,
             "latency_ms": latency_ms,
+            "limiter_wait_ms": limiter_wait_ms,
             "request_ref": request_ref,
             "response_ref": response_ref,
             "approved_prompt_artifact_hash": approved_prompt_artifact_hash,
@@ -226,6 +231,7 @@ class FakeCallRecorder:
             state_id=call_kwargs.get("state_id"),
             operation_id=call_kwargs.get("operation_id"),
             latency_ms=call_kwargs["latency_ms"],
+            limiter_wait_ms=call_kwargs["limiter_wait_ms"],
             approved_prompt_artifact_hash=call_kwargs["approved_prompt_artifact_hash"],
         )
 

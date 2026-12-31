@@ -11,6 +11,7 @@ from typing import Protocol, cast
 from elspeth.contracts import (
     Call,
     NodeState,
+    NodeStateFailed,
     RoutingEvent,
     RowLineage,
     SchedulerEvent,
@@ -21,6 +22,7 @@ from elspeth.contracts import (
     ValidationErrorRecord,
 )
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.core.landscape.data_flow import serialization
 from elspeth.core.landscape.query_repository import QueryRepository
 
 
@@ -312,6 +314,10 @@ def explain(
 
     # Get node states for this token, sorted by step_index
     node_states = sorted(query.get_node_states_for_token(token_id), key=lambda s: s.step_index)
+    # CLI and MCP serialize the complete records, including the original error text.
+    for state in node_states:
+        if isinstance(state, NodeStateFailed):
+            serialization.read_node_error(state.error_json)
 
     # Batch query: Get routing events and calls for all states at once (N+1 fix)
     state_ids = [s.state_id for s in node_states]
@@ -330,6 +336,8 @@ def explain(
 
     # Get transform errors for this token
     transform_errors = data_flow.get_transform_errors_for_token(token_id)
+    for error in transform_errors:
+        serialization.read_transform_verdict(error.error_details_json)
 
     # Get durable scheduler transition history for this token.
     scheduler_events = query.get_scheduler_events(run_id=run_id, token_id=token_id)

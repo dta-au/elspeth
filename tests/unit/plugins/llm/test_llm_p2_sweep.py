@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from types import SimpleNamespace
 from typing import Any
 
 from elspeth.contracts import CallStatus
+from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.enums import RunMode
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
@@ -65,13 +65,15 @@ class TestFinding24ReplayContentFilteredCompletion:
         class ReplaySession:
             mode = RunMode.REPLAY
 
-            def replay_call(self, **kwargs: Any) -> SimpleNamespace:
-                return SimpleNamespace(
+            def replay_call(self, **kwargs: Any) -> ReplayCallEvidence:
+                return ReplayCallEvidence(
                     source_call_id="source-content-filter-call",
                     status=CallStatus.ERROR,
                     response_data=source_response,
                     error_data=source_error,
-                    latency_ms=4.0,
+                    latency_ms=source["latency_ms"],
+                    limiter_wait_ms=source["limiter_wait_ms"],
+                    token_usage=source["token_usage"],
                 )
 
         sdk = FakeOpenAIClient(exception=AssertionError("SDK must not be called in replay"))
@@ -97,6 +99,8 @@ class TestFinding24ReplayContentFilteredCompletion:
         assert replayed["source_call_id"] == "source-content-filter-call"
         assert replayed["error"].to_dict() == source_error
         assert replayed["response_data"].to_dict() == source_response
+        assert replayed["latency_ms"] == source["latency_ms"]
+        assert replayed["limiter_wait_ms"] == source["limiter_wait_ms"]
 
 
 _RETRY_BUDGET_SECONDS = 30

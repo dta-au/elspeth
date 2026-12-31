@@ -99,6 +99,7 @@ class ProviderCallCustody:
         "_admitted_ns",
         "_admitting",
         "_context",
+        "_header_refused",
         "_required_work",
         "_sdk_entered",
         "_service",
@@ -120,6 +121,7 @@ class ProviderCallCustody:
         self.attempt: ProviderAttempt | None = None
         self.call: ComposerLLMCall | None = None
         self._sdk_entered = False
+        self._header_refused = False
         self._admitting = False
         self._admitted_ns = 0
         self._undispatched_recurrence = 0
@@ -193,7 +195,7 @@ class ProviderCallCustody:
         return await self._join(operation)
 
     async def _cancel_undispatched(self, *, model: str) -> tuple[asyncio.CancelledError, ...]:
-        if self.attempt is None or self._sdk_entered:
+        if self.attempt is None or self._sdk_entered or self._header_refused:
             raise AuditIntegrityError("Undispatched disposition lacks exact no-SDK attempt evidence")
         binding = self.required_work
         ticket = binding.coordinator.reserve(
@@ -261,18 +263,28 @@ class ProviderCallCustody:
             self._admitting = False
 
     def mark_sdk_entered(self) -> None:
-        if self.attempt is None or self._sdk_entered or self.call is not None:
+        if self.attempt is None or self._sdk_entered or self._header_refused or self.call is not None:
             raise AuditIntegrityError("Physical provider dispatch lacks exact admitted custody")
         self._sdk_entered = True
 
+    def mark_header_refused(self) -> None:
+        if self.attempt is None or self._sdk_entered or self._header_refused or self.call is not None:
+            raise AuditIntegrityError("Header refusal requires a pending provider admission")
+        self._header_refused = True
+
     def needs_terminal_audit(self) -> bool:
-        return self.attempt is not None and self._sdk_entered and self.call is None
+        return self.attempt is not None and (self._sdk_entered or self._header_refused) and self.call is None
+
+    def _accepts_audit(self, call: ComposerLLMCall) -> bool:
+        if call.is_header_refusal:
+            return self._header_refused
+        return self._sdk_entered
 
     def bind_call(self, call: ComposerLLMCall) -> ComposerLLMCall:
         if type(call) is not ComposerLLMCall:
             raise AuditIntegrityError("Provider audit is not an owned complete call")
-        if self.attempt is None or not self._sdk_entered:
-            raise AuditIntegrityError("Provider audit lacks actual dispatched admission")
+        if self.attempt is None or not self._accepts_audit(call):
+            raise AuditIntegrityError("Provider audit lacks matching admission")
         bound = _bind_attempt_call(call, self.attempt, self._admitted_ns)
         self.call = bound
         return bound
@@ -282,7 +294,7 @@ class ProviderCallCustody:
             raise AuditIntegrityError("Provider retained audit is not nominal")
         if self.attempt is None:
             return False
-        if not self._sdk_entered or call.call_id != self.attempt.attempt_id or call.started_at != self.attempt.started_at:
+        if not self._accepts_audit(call) or call.call_id != self.attempt.attempt_id or call.started_at != self.attempt.started_at:
             raise AuditIntegrityError("Provider audit replaced actual admitted identity")
         self.call = call
         return True
@@ -290,7 +302,7 @@ class ProviderCallCustody:
     async def settle(self) -> None:
         if self.attempt is None:
             return
-        if not self._sdk_entered or self.call is None:
+        if self.call is None or not self._accepts_audit(self.call):
             raise AuditIntegrityError("Required provider attempt lacks complete terminal audit")
         binding = self.required_work
         projection: RequiredWorkTicket | None = None
@@ -324,6 +336,7 @@ class ProviderCallCustody:
         self.attempt = None
         self.call = None
         self._sdk_entered = False
+        self._header_refused = False
         self.raise_deferred_cancellations(cancellations)
 
 

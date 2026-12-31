@@ -10,6 +10,7 @@ export function useAuth() {
   const loadFromStorage = useAuthStore((s) => s.loadFromStorage);
   const isAuthenticated = useAuthStore(selectIsAuthenticated);
   const isLoading = useAuthStore((s) => s.isLoading);
+  const signInUnconfirmed = useAuthStore((s) => s.signInUnconfirmed);
   const user = useAuthStore((s) => s.user);
   const loginError = useAuthStore((s) => s.loginError);
   const login = useAuthStore((s) => s.login);
@@ -20,5 +21,5 @@ export function useAuth() {
     loadFromStorage();
   }, [loadFromStorage]);
 
-  return { isAuthenticated, isLoading, user, loginError, login, loginWithToken, logout };
+  return { isAuthenticated, isLoading, signInUnconfirmed, user, loginError, login, loginWithToken, logout };
 }

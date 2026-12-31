@@ -266,6 +266,7 @@ def test_non_live_run_with_real_sink_records_virtual_effect_without_touching_tar
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.SUCCESS, path=TerminalPath.DEFAULT_FLOW),
             effect_mode="write",
             join_group_id_by_token={tokens[0].token_id: None},
+            error_hash_by_token={tokens[0].token_id: None},
         )
         assert diversions.total == 0
         assert artifact is not None and artifact.publication_performed is False

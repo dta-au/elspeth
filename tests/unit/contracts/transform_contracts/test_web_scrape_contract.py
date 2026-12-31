@@ -161,7 +161,7 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
         """Mock httpx.Client for all contract tests."""
         with (
             patch("socket.getaddrinfo", side_effect=_mock_getaddrinfo()),
-            patch("httpx.Client", autospec=True) as mock_client_class,
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", autospec=True) as mock_client_class,
         ):
             mock_response = _create_http_response()
             mock_client_instance = MagicMock(spec_set=_HTTPX_CLIENT_CLASS)
@@ -257,7 +257,7 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
         landscape = _context_mock(ctx.landscape, "landscape")
         payload_store = _context_mock(ctx.payload_store, "payload_store")
 
-        limiter.acquire.assert_called_once_with(timeout=30)
+        limiter.acquire.assert_called_once_with()
         landscape.allocate_call_index.assert_called_once_with(
             "test-state-001", member_token=ctx.require_member_token(), work_item=ctx.require_work_item()
         )
@@ -267,6 +267,8 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
         assert call_kwargs["call_index"] == 0
         assert call_kwargs["call_type"] is CallType.HTTP
         assert call_kwargs["status"] is CallStatus.SUCCESS
+        assert call_kwargs["limiter_wait_ms"] >= 0
+        assert call_kwargs["latency_ms"] >= 0
         payload_store.store.assert_called_once_with(result.row["page_content"].encode())
 
     @pytest.mark.parametrize(
@@ -408,7 +410,9 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
     ) -> None:
         """Audited clients must return an IP-pinned response request for provenance."""
 
-        def fake_fetch_url(safe_request: Any, process_ctx: PluginContext) -> tuple[httpx.Response, str, Call]:
+        def fake_fetch_url(
+            safe_request: Any, process_ctx: PluginContext, *args: object, **kwargs: object
+        ) -> tuple[httpx.Response, str, Call]:
             assert process_ctx is ctx
             return (
                 httpx.Response(200, content=b"<html><body>missing request</body></html>"),
@@ -465,7 +469,7 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
     ) -> None:
         """Audited clients must return a response request URL with a host."""
 
-        def fake_fetch_url(safe_request: Any, process_ctx: PluginContext) -> tuple[Any, str, Call]:
+        def fake_fetch_url(safe_request: Any, process_ctx: PluginContext, *args: object, **kwargs: object) -> tuple[Any, str, Call]:
             assert process_ctx is ctx
             response = Mock(spec_set=httpx.Response)
             response.request.url.host = None
@@ -489,7 +493,9 @@ class TestWebScrapeContract(TransformContractPropertyTestBase):
     ) -> None:
         """Audited clients must return the IP-pinned request, not the logical hostname."""
 
-        def fake_fetch_url(safe_request: Any, process_ctx: PluginContext) -> tuple[httpx.Response, str, Call]:
+        def fake_fetch_url(
+            safe_request: Any, process_ctx: PluginContext, *args: object, **kwargs: object
+        ) -> tuple[httpx.Response, str, Call]:
             assert process_ctx is ctx
             return (
                 httpx.Response(

@@ -14,7 +14,65 @@ from hypothesis import strategies as st
 
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.run_result import RunResult, derive_terminal_run_status
+from elspeth.contracts.source_end import SourceCutShort, SourceNotReadToEndError
 from tests.fixtures.factories import make_run_result
+
+_CUT = SourceCutShort(source_name="primary", reason="a quote is open.")
+_NO_ROWS = dict.fromkeys(
+    (
+        "rows_processed",
+        "rows_succeeded",
+        "rows_failed",
+        "rows_routed_success",
+        "rows_routed_failure",
+        "rows_quarantined",
+        "rows_coalesce_failed",
+    ),
+    0,
+)
+
+
+class TestSourceNotReadToItsEnd:
+    """One source that was cut short is enough: the run is never complete."""
+
+    @pytest.mark.parametrize(
+        ("rows", "status"),
+        [
+            ({"rows_processed": 3, "rows_succeeded": 3}, RunStatus.COMPLETED_WITH_FAILURES),
+            ({"rows_processed": 3, "rows_succeeded": 1, "rows_failed": 2}, RunStatus.COMPLETED_WITH_FAILURES),
+            ({"rows_processed": 0}, RunStatus.FAILED),
+            ({"rows_processed": 1, "rows_failed": 1, "rows_quarantined": 1}, RunStatus.FAILED),
+        ],
+    )
+    def test_the_status_follows_the_rows_that_succeeded(self, rows: dict[str, int], status: RunStatus) -> None:
+        counts = _NO_ROWS | rows
+
+        assert derive_terminal_run_status(**counts, source_cut_short=True) is status
+        result = RunResult(run_id="run-1", status=status, **counts, sources_cut_short=(_CUT,))
+        assert result.to_dict()["sources_cut_short"] == [{"source_name": "primary", "reason": "a quote is open."}]
+
+        for other in {RunStatus.COMPLETED, RunStatus.EMPTY, RunStatus.COMPLETED_WITH_FAILURES} - {status}:
+            with pytest.raises(ValueError, match="not read to its end"):
+                RunResult(run_id="run-1", status=other, **counts, sources_cut_short=(_CUT,))
+
+    def test_clean_rows_are_a_partial_run_only_with_such_a_source(self) -> None:
+        counts = _NO_ROWS | {"rows_processed": 3, "rows_succeeded": 3}
+
+        assert derive_terminal_run_status(**counts) is RunStatus.COMPLETED
+        with pytest.raises(ValueError, match="COMPLETED_WITH_FAILURES"):
+            RunResult(run_id="run-1", status=RunStatus.COMPLETED_WITH_FAILURES, **counts)
+
+    def test_the_sentence_ends_the_reason_once(self) -> None:
+        assert _CUT.sentence == "source 'primary' was not read to its end: a quote is open. Reading stopped there; the rest was not read."
+
+    def test_a_stop_without_a_reason_is_refused(self) -> None:
+        with pytest.raises(ValueError, match="requires a reason"):
+            SourceNotReadToEndError(" ", error_id="verr_1")
+        for unrecorded in (None, " "):
+            with pytest.raises(ValueError, match="requires"):
+                SourceNotReadToEndError("a quote is open", error_id=unrecorded)
+        with pytest.raises(ValueError, match="requires a source name and a reason"):
+            SourceCutShort(source_name="primary", reason="")
 
 
 class TestRunResultValidation:
@@ -48,6 +106,7 @@ class TestRunResultValidation:
             "rows_expanded",
             "rows_buffered",
             "rows_diverted",
+            "rows_sent_to_fallback",
         ],
     )
     def test_negative_value_rejected(self, field: str) -> None:
@@ -81,6 +140,7 @@ class TestRunResultValidation:
             "rows_expanded",
             "rows_buffered",
             "rows_diverted",
+            "rows_sent_to_fallback",
         ],
     )
     def test_bool_rejected(self, field: str) -> None:

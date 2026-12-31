@@ -2,8 +2,8 @@
 
 Writes rows to CSV files with content hashing for audit integrity.
 
-IMPORTANT: Sinks use allow_coercion=False to enforce that transforms
-output correct types. Wrong types = upstream bug = crash.
+Sinks use allow_coercion=False: a row with a wrong type is refused, never
+converted, and goes the output's on_write_failure way.
 """
 
 from __future__ import annotations
@@ -11,21 +11,28 @@ from __future__ import annotations
 import codecs
 import csv
 import io
-from collections.abc import Callable, Iterator, Mapping
+import re
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from pydantic import Field, model_validator
 
 from elspeth.contracts import CallType, Determinism, PluginSchema
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.errors import SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
+    FALLBACK_ROW_FIELDS,
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
+    ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
     SinkEffectAuditContextCapability,
@@ -35,6 +42,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectInputKind,
     SinkEffectInspection,
     SinkEffectInspectionRequest,
+    SinkEffectMember,
     SinkEffectPipelineMembersInput,
     SinkEffectPlan,
     SinkEffectPrepareRequest,
@@ -44,20 +52,31 @@ from elspeth.contracts.sink_effects import (
 if TYPE_CHECKING:
     from elspeth.contracts.sink import OutputValidationResult
 from elspeth.contracts.contexts import SinkContext
+from elspeth.core.file_queries import stat_if_present
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import CSVDelimiter, OutputCollisionPolicy, SinkPathConfig, TextEncoding
 from elspeth.plugins.infrastructure.display_headers import (
     display_name_for,
+    fallback_column_name,
     get_effective_display_headers,
     init_display_headers,
+    missing_header_reason,
     set_resume_field_resolution,
 )
 from elspeth.plugins.infrastructure.output_paths import (
+    local_write_target,
     resolve_output_collision_path,
     validate_output_collision_policy_mode,
 )
 from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode_enabled
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+from elspeth.plugins.infrastructure.text_decoding import (
+    LineByteCodec,
+    copy_for_append,
+    decoding_codec,
+    line_byte_codec,
+    line_byte_codec_from_head,
+)
 from elspeth.plugins.sinks._audit_export_bundle_effects import (
     commit_audit_export_bundle,
     inspect_audit_export_bundle,
@@ -72,9 +91,11 @@ from elspeth.plugins.sinks._local_file_effects import (
     continuation_emission,
     inspect_local_effect,
     iter_path_chunks,
+    local_effect_needs_new_plan,
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
+    target_was_present,
 )
 
 
@@ -93,6 +114,140 @@ _AUDIT_CONTEXT_FIELDS = (
     "primary_effect_id",
     "row_json",
 )
+
+
+@dataclass(frozen=True, slots=True)
+class _Columns:
+    """The columns of one CSV file: row keys, their header texts, and the keys a direct row may have."""
+
+    data_fields: tuple[str, ...]
+    display_fields: tuple[str, ...]
+    direct_fields: frozenset[str]
+
+
+# The csv module's cell size limit is one value for the whole process.
+_CELL_LIMIT_LOCK = threading.Lock()
+_NO_CELL_LIMIT = 2**31 - 1
+
+
+def _header_in_file(target: Path, *, encoding: str, delimiter: str) -> list[str]:
+    """Return the first record that is not blank, as the CSV source finds its header; empty if the file has none."""
+    with target.open(encoding=decoding_codec(encoding), newline="") as stream:
+        line_byte_codec(stream, stream.encoding)
+        return next((record for record in csv.reader(stream, delimiter=delimiter) if record), [])
+
+
+def _scan_csv_end(chunks: Iterable[str], delimiter: str) -> tuple[bool, str]:
+    """Return whether CSV ends inside a quoted cell and the last character, given non-empty chunks."""
+    opening = re.compile(f'[{re.escape(delimiter)}\r\n]"')
+    separators = {delimiter, "\r", "\n"}
+    state: Literal["start", "quoted", "closing", "plain"] = "start"
+    last = ""
+    for chunk in chunks:
+        index = 0
+        last = chunk[-1]
+        while index < len(chunk):
+            if state == "quoted":
+                quote = chunk.find('"', index)
+                if quote < 0:
+                    break
+                state = "closing"
+                index = quote + 1
+            elif state == "closing":
+                char = chunk[index]
+                index += 1
+                if char == '"':
+                    state = "quoted"
+                elif char in separators:
+                    state = "start"
+                else:
+                    state = "plain"
+            elif state == "start" and chunk[index] == '"':
+                state = "quoted"
+                index += 1
+            else:
+                # In plain text only a separator followed by a quote opens a quoted cell.
+                match = opening.search(chunk, index)
+                if match is None:
+                    state = "start" if last in separators else "plain"
+                    break
+                state = "quoted"
+                index = match.end()
+                del match  # The match holds the entire chunk.
+        del chunk
+    return state == "quoted", last
+
+
+def _append_needs_ending(target: Path, *, encoding: str, delimiter: str, widening: bool, sink_node_id: str) -> bool:
+    """Inspect record boundaries only. The byte copy preserves even undecodable cells."""
+    with target.open(encoding=decoding_codec(encoding), errors="replace", newline="") as stream:
+        line_byte_codec(stream, stream.encoding)
+        quoted, last = _scan_csv_end(iter(lambda: stream.read(64 * 1024), ""), delimiter)
+    if quoted:
+        message = f"Existing CSV output {sink_node_id} is incompatible: the file ends inside a quoted cell and no row can follow it."
+        if widening:
+            message += " It cannot get further columns."
+        raise ValueError(message + " Close the quoted cell or move the file away, then start a new run.")
+    return bool(last) and last not in ("\r", "\n")
+
+
+@contextmanager
+def _widened_records(
+    target: Path, *, encoding: str, delimiter: str, added: Sequence[str], sink_node_id: str
+) -> Iterator[tuple[LineByteCodec, Iterator[str]]]:
+    """Provide the file's codec and its records with ``added`` columns at the right.
+
+    Records are found by the csv reader, because a quoted cell can hold line
+    breaks. The text of each record is kept as it is and only gets empty cells
+    at its end.
+    """
+    names = io.StringIO(newline="")
+    csv.writer(names, delimiter=delimiter, lineterminator="").writerow(added)
+    consumed: list[str] = []
+    ended = False
+
+    def lines(stream: Iterable[str]) -> Iterator[str]:
+        nonlocal ended
+        for line in stream:
+            consumed.append(line)
+            yield line
+        ended = True
+
+    def records(stream: Iterable[str]) -> Iterator[str]:
+        reader = csv.reader(lines(stream), delimiter=delimiter)
+        header_width: int | None = None
+        while True:
+            # A cell this sink wrote may be longer than the reader's limit.
+            with _CELL_LIMIT_LOCK:
+                limit = csv.field_size_limit(_NO_CELL_LIMIT)
+                try:
+                    record = next(reader, None)
+                finally:
+                    csv.field_size_limit(limit)
+            if record is None:
+                return
+            if ended:
+                # The reader wanted more text to finish this record.
+                raise ValueError(f"Existing CSV output {sink_node_id} ends inside a quoted cell; it cannot get further columns")
+            text = "".join(consumed)
+            consumed.clear()
+            if not record:
+                yield text
+                continue
+            body = text.rstrip("\r\n")
+            ending = text[len(body) :] or "\r\n"
+            if header_width is None:
+                header_width = len(record)
+                yield body + delimiter + names.getvalue() + ending
+            elif len(record) > header_width:
+                raise ValueError(
+                    f"Existing CSV output {sink_node_id} has a record with more cells than its header; it cannot get further columns"
+                )
+            else:
+                yield body + delimiter * (header_width - len(record) + len(added)) + ending
+
+    with target.open(encoding=decoding_codec(encoding), newline="") as stream:
+        yield line_byte_codec(stream, stream.encoding), records(stream)
 
 
 class CSVSinkConfig(SinkPathConfig):
@@ -131,7 +286,8 @@ class CSVSinkConfig(SinkPathConfig):
         strict=True,
         description=(
             "Add a bounded readable error_reason backed by the exact durable source/transform failure handoff. "
-            "Requires include_audit_context=true. Missing, ambiguous, redacted or unsupported causes stop preparation; "
+            "Requires include_audit_context=true. A cause withheld by the credential scrub shows a fixed marker. "
+            "Missing, ambiguous or unsupported causes stop preparation; "
             "hash-only linked sink diversions are unsupported. Earlier publications are not rolled back."
         ),
     )
@@ -142,7 +298,8 @@ class CSVSinkConfig(SinkPathConfig):
             "Add disposition_kind and disposition_reason backed by an exact durable source/transform failure "
             "or a unique completed Boolean gate route to this sink. Requires include_audit_context=true; "
             "mutually exclusive with include_error_reason. Gate routing remains a successful decision, not an error. "
-            "Missing, ambiguous or redacted evidence and linked sink diversions stop preparation."
+            "A failure cause withheld by the credential scrub shows a fixed marker. "
+            "Missing or ambiguous evidence and linked sink diversions stop preparation."
         ),
     )
 
@@ -184,7 +341,7 @@ class CSVSinkConfig(SinkPathConfig):
         return self
 
 
-class CSVSink(BaseSink, SinkEffectAuditContextCapability):
+class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCapability):
     """Write rows to a CSV file.
 
     Returns ArtifactDescriptor with SHA-256 content hash for audit integrity.
@@ -218,7 +375,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c3acfd7dc4a8fc84"
+    source_file_hash: str | None = "sha256:aa1924351ef38960"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -256,11 +413,9 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         cfg = CSVSinkConfig.from_dict(dict(config), plugin_name=cls.name)
         if purpose is SinkEffectExecutionPurpose.AUDIT_EXPORT:
             cls._validate_audit_export_config(cfg)
-        if purpose is SinkEffectExecutionPurpose.RESUME:
-            # configure_for_resume() switches the live sink to canonical
-            # append before admission is issued; the resolved mode must claim
-            # the mode resume actually executes (elspeth-fc9906e398).
-            return ResolvedSinkEffectMode("append")
+        # Every purpose but the audit export runs the configured mode. A
+        # resumed run does too: the effect chain in the Landscape carries the
+        # rows this run already delivered, so resume never needs "append".
         return ResolvedSinkEffectMode(cfg.mode)
 
     @classmethod
@@ -300,7 +455,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
 
     # determinism inherited from BaseSink (IO_WRITE)
 
-    # Resume capability: CSV can append to existing files
+    # The command line resumes a CSV output in its configured mode.
     supports_resume: bool = True
     _collision_policy: OutputCollisionPolicy | None
 
@@ -322,19 +477,21 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         return (*_AUDIT_CONTEXT_FIELDS, "error_reason") if self._include_error_reason else _AUDIT_CONTEXT_FIELDS
 
     def configure_for_resume(self) -> None:
-        """Configure CSV sink for resume mode.
+        """Configure CSV sink for resume: nothing to switch.
 
-        Switches from truncate mode to append mode so resume operations
-        add to existing output instead of overwriting.
+        A resumed run keeps the configured mode and collision policy. The
+        rows this run already delivered come back from its effect chain, so
+        a write-mode sink rebuilds exactly this run's rows and an append-mode
+        sink keeps the earlier content once. Switching a write-mode sink to
+        append here would keep another run's bytes under this run's rows.
         """
-        self._mode = "append"
-        self._collision_policy = "append_or_create"
 
     def validate_output_target(self) -> OutputValidationResult:
         """Validate existing CSV file headers against configured schema.
 
         Checks that:
-        - Strict mode: Headers match schema fields exactly (including order)
+        - Strict mode: Headers match schema fields exactly (including order);
+          a file that holds fallback rows has their columns to the right
         - Free mode: All schema fields present (extras allowed)
         - Dynamic mode: No validation (schema adapts to existing headers)
 
@@ -348,26 +505,19 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         from elspeth.contracts.sink import OutputValidationResult
 
         # No file = valid (will create with correct headers)
-        if not self._path.exists():
+        if stat_if_present(self._path) is None:
             return OutputValidationResult.success()
 
-        # Read existing headers
-        with open(self._path, encoding=self._encoding, newline="") as f:
-            reader = csv.DictReader(f, delimiter=self._delimiter)
-            existing = list(reader.fieldnames or [])
+        try:
+            existing = _header_in_file(self._path, encoding=self._encoding, delimiter=self._delimiter)
+        except UnicodeError:
+            return OutputValidationResult.failure(message=f"Existing CSV file is not valid {self._encoding}")
+        except csv.Error as exc:
+            return OutputValidationResult.failure(message=f"Existing CSV header cannot be read: {exc}")
 
-        # Empty file = valid (will write headers on first write)
+        # File without a record = valid (will write headers on first write)
         if not existing:
             return OutputValidationResult.success()
-
-        if self._include_audit_context:
-            if existing != list(self._audit_context_fields()):
-                return OutputValidationResult.failure(
-                    message="CSV audit-context envelope headers do not match",
-                    target_fields=existing,
-                    schema_fields=list(self._audit_context_fields()),
-                )
-            return OutputValidationResult.success(target_fields=existing)
 
         # Dynamic schema = no validation needed
         if self._schema_config.is_observed:
@@ -401,8 +551,11 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         existing_set, expected_set = set(existing), set(expected)
 
         if self._schema_config.mode == "fixed":
-            # Fixed: exact match including order
-            if existing != expected:
+            # Fixed: exact match including order. Fallback rows add their
+            # columns to the right, always with the three that say why a row
+            # is there; without those the extra columns are not ours.
+            fallback_columns = {display_name_for(display_map, field) for field in FALLBACK_ROW_FIELDS}
+            if existing != expected and not (existing[: len(expected)] == expected and fallback_columns <= set(existing[len(expected) :])):
                 return OutputValidationResult.failure(
                     message="CSV headers do not match schema (fixed mode)",
                     target_fields=existing,
@@ -457,19 +610,23 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         # DictWriter's default extrasaction='raise' enforces the lock - any row
         # with fields not in the established fieldnames will error.
 
-        # CRITICAL: allow_coercion=False - wrong types are bugs, not data to fix
+        # allow_coercion=False: a row with a wrong type is refused, never converted
         # Sinks receive PIPELINE DATA (already validated by source)
         self._schema_class: type[PluginSchema] = create_schema_from_config(
             self._schema_config,
             "CSVRowSchema",
-            allow_coercion=False,  # Sinks reject wrong types (upstream bug)
+            allow_coercion=False,
         )
 
         # Set input_schema for protocol compliance
         self.input_schema = self._schema_class
+        self.declared_header_fields = frozenset(self.input_schema.model_fields)
 
         # Required-field enforcement (centralized in SinkExecutor)
         self.declared_required_fields = self._schema_config.get_effective_required_fields()
+
+    def write_target(self) -> SinkWriteTarget:
+        return local_write_target(self._requested_path, mode=self._mode, collision_policy=self._collision_policy, file_format="csv")
 
     def inspect_effect(
         self,
@@ -487,10 +644,18 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
             self._path = resolve_output_collision_path(self._requested_path, self._collision_policy)
         return inspect_local_effect(target_path=self._path, request=request)
 
-    def _divert_row(self, row_data: dict[str, object], *, row_index: int, reason: str) -> None:
+    def _divert_row(
+        self,
+        row_data: dict[str, object],
+        *,
+        row_index: int,
+        reason: str,
+        kind: OutputRefusalKind = OutputRefusalKind.REJECTED,
+        type_fields: tuple[str, ...] = (),
+    ) -> None:
         if self._require_all_rows:
             raise CSVRowRejectedError(f"CSV row {row_index} refused with require_all_rows=true: {reason}") from None
-        super()._divert_row(row_data, row_index=row_index, reason=reason)
+        super()._divert_row(row_data, row_index=row_index, reason=reason, kind=kind, type_fields=type_fields)
 
     def prepare_effect(
         self,
@@ -512,7 +677,12 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
             current_member_effect_ids=current_by_effect_id.keys(),
             target_snapshot_members=target_snapshot_members,
         )
-        baseline_nonempty = include_baseline and target.exists() and target.stat().st_size > 0
+        existing_headers: list[str] = []
+        has_baseline = include_baseline and target_was_present(request.inspection)
+        if has_baseline:
+            existing_headers = _header_in_file(target, encoding=self._encoding, delimiter=self._delimiter)
+        # A file that holds blank lines only has no record to keep: it gets a header, like an empty file.
+        baseline_nonempty = bool(existing_headers)
         if self._include_audit_context:
             rows = []
             for member in emitted_members:
@@ -549,52 +719,82 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         if baseline_nonempty:
             validation = self.validate_output_target()
             if not validation.valid:
-                raise ValueError(f"Existing CSV output is incompatible: {validation.error_message}")
-            with target.open(encoding=self._encoding, newline="") as stream:
-                existing_headers = list(csv.DictReader(stream, delimiter=self._delimiter).fieldnames or ())
-            display_map = get_effective_display_headers(self)
-            if display_map is not None:
-                reverse_map = {value: key for key, value in display_map.items()}
-                data_fields = [display_name_for(reverse_map, header) for header in existing_headers]
-            else:
-                data_fields = existing_headers
-            display_fields = existing_headers
+                raise ValueError(f"Existing CSV output {ctx.sink_node_id} is incompatible: {validation.error_message}")
+            columns = self._append_columns(
+                existing_headers,
+                emitted_members=emitted_members,
+                earlier_members=[member for member in target_snapshot_members if member.member_effect_id not in current_by_effect_id],
+            )
         elif self._include_audit_context:
-            data_fields = list(self._audit_context_fields())
-            display_fields = data_fields
+            audit_fields = tuple(self._audit_context_fields())
+            columns = _Columns(audit_fields, audit_fields, frozenset(audit_fields))
         else:
-            data_fields, display_fields = self._get_field_names_and_display(rows[0])
+            columns = self._new_file_columns(emitted_members)
+        data_fields = columns.data_fields
+        display_fields = columns.display_fields
+        widening = len(display_fields) != len(existing_headers)
+        # A declared predecessor pins a file whose last row this sink terminated.
+        needs_ending = (
+            baseline_nonempty
+            and not predecessor_declared
+            and _append_needs_ending(
+                target, encoding=self._encoding, delimiter=self._delimiter, widening=widening, sink_node_id=ctx.sink_node_id
+            )
+        )
 
         accepted: list[int] = []
         diverted: list[int] = []
         diversion_attribution: list[DiversionAttribution] = []
 
-        def header_text() -> str:
-            buffer = io.StringIO(newline="")
-            csv.writer(buffer, delimiter=self._delimiter).writerow(display_fields)
-            return buffer.getvalue()
+        def header_encoder(line_codec: LineByteCodec) -> tuple[bytes, codecs.IncrementalEncoder]:
+            # Restore a mark the decoder consumed. A new file uses the configured encoder.
+            mark = line_codec.first_line_prefix
+            return mark, codecs.getincrementalencoder(line_codec.codec if mark else self._encoding)()
 
         def chunks() -> Iterator[bytes]:
-            encoder = codecs.getincrementalencoder(self._encoding)()
-            if baseline_nonempty:
-                yield from iter_path_chunks(target)
-                encoder.setstate(0)
+            if baseline_nonempty and not widening:
+                encoder = yield from copy_for_append(iter_path_chunks(target), self._encoding)
+                if needs_ending:
+                    yield encoder.encode("\r\n")
+            elif baseline_nonempty:
+                with _widened_records(
+                    target,
+                    encoding=self._encoding,
+                    delimiter=self._delimiter,
+                    added=display_fields[len(existing_headers) :],
+                    sink_node_id=ctx.sink_node_id,
+                ) as (line_codec, records):
+                    mark, encoder = header_encoder(line_codec)
+                    yield mark
+                    for text in records:
+                        yield encoder.encode(text)
             else:
-                yield encoder.encode(header_text())
-            locked_fields = set(data_fields)
+                head = b""
+                if has_baseline:
+                    with target.open("rb") as raw:
+                        head = raw.read(4)
+                mark, encoder = header_encoder(line_byte_codec_from_head(head, decoding_codec(self._encoding, head)))
+                yield mark
+                buffer = io.StringIO(newline="")
+                csv.writer(buffer, delimiter=self._delimiter).writerow(display_fields)
+                yield encoder.encode(buffer.getvalue())
+            all_fields = frozenset(data_fields)
             for snapshot_member, row in zip(emitted_members, rows, strict=True):
                 if snapshot_member.member_effect_id in current_by_effect_id:
                     current_member = current_by_effect_id[snapshot_member.member_effect_id]
                 else:
                     current_member = None
-                extra_fields = set(row) - locked_fields
+                extra_fields = set(row) - (all_fields if snapshot_member.primary_effect_id is not None else columns.direct_fields)
                 if extra_fields:
-                    reason = "CSV row contains fields outside the established columns: " + ", ".join(
+                    missing = None
+                    if snapshot_member.primary_effect_id is None:
+                        missing = missing_header_reason(self, extra_fields, self._schema_config)
+                    reason = missing or "CSV row contains fields outside the established columns: " + ", ".join(
                         sorted(str(field) for field in extra_fields)
                     )
                     if current_member is None:
                         raise ValueError(f"Predecessor CSV snapshot is incompatible: {reason}")
-                    self._divert_row(row, row_index=current_member.ordinal, reason=reason)
+                    self._divert_row(row, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.SCHEMA)
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue
@@ -617,6 +817,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
                         row,
                         row_index=current_member.ordinal,
                         reason=reason,
+                        kind=OutputRefusalKind.ENCODING,
                     )
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
@@ -625,7 +826,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
                     reason = "CSV serialization failed: csv.Error"
                     if current_member is None:
                         raise ValueError(f"Predecessor CSV snapshot is incompatible: {reason}") from None
-                    self._divert_row(row, row_index=current_member.ordinal, reason=reason)
+                    self._divert_row(row, row_index=current_member.ordinal, reason=reason, kind=OutputRefusalKind.ENCODING)
                     diverted.append(current_member.ordinal)
                     diversion_attribution.append(build_diversion_attribution(ordinal=current_member.ordinal, reason=reason))
                     continue
@@ -659,14 +860,88 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
         if plan.input_kind is SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT:
-            return reconcile_audit_export_bundle(plan)
-        return reconcile_local_effect(plan)
+            return reconcile_audit_export_bundle(plan, plugin_name=self.name)
+        return reconcile_local_effect(plan, plugin_name=self.name, replaces_target=self._replaces_target())
+
+    def _replaces_target(self) -> bool:
+        return self._mode != "append" and self._collision_policy != "fail_if_exists"
+
+    def effect_needs_new_plan(self, plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+        return self._replaces_target() and local_effect_needs_new_plan(plan, commit_started=commit_started)
 
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx
         raise RuntimeError("CSVSink publication requires the recoverable sink effect coordinator") from None
 
-    def _get_field_names_and_display(self, row: dict[str, Any]) -> tuple[list[str], list[str]]:
+    def _first_direct(self, members: Sequence[SinkEffectMember]) -> SinkEffectMember | None:
+        for member in members:
+            if member.primary_effect_id is None and missing_header_reason(self, member.row, self._schema_config) is None:
+                return member
+        return None
+
+    def _new_file_columns(self, members: Sequence[SinkEffectMember]) -> _Columns:
+        """Columns of a file written in full: those of the direct rows, then what fallback rows add."""
+        first_direct = self._first_direct(members)
+        data_fields, display_fields = self._get_field_names_and_display(
+            dict(first_direct.row) if first_direct else {}, fallback_only=all(member.primary_effect_id is not None for member in members)
+        )
+        columns = _Columns(tuple(data_fields), tuple(display_fields), frozenset(data_fields))
+        return self._with_fallback_columns(columns, members)
+
+    def _append_columns(
+        self,
+        existing_headers: list[str],
+        *,
+        emitted_members: Sequence[SinkEffectMember],
+        earlier_members: Sequence[SinkEffectMember],
+    ) -> _Columns:
+        """Columns of a file that is extended: those it has, then what the new rows may add at the right."""
+        display_map = get_effective_display_headers(self) or {}
+        field_by_display = {value: key for key, value in display_map.items()}
+        field_by_display |= {fallback_column_name(name, display_map): name for name in display_map.values()}
+        data_fields = tuple(display_name_for(field_by_display, header) for header in existing_headers)
+        columns = _Columns(data_fields, tuple(existing_headers), frozenset(data_fields))
+        first_direct = self._first_direct(emitted_members)
+        if (
+            first_direct is not None
+            and self._schema_config.is_observed
+            and earlier_members
+            and all(member.primary_effect_id is not None for member in earlier_members)
+            and set(data_fields) == {field for member in earlier_members for field in member.row}
+        ):
+            # Only this run's fallback rows made the header so far. The first
+            # direct row still decides the direct columns, as in a new file.
+            added = [
+                pair
+                for pair in zip(*self._get_field_names_and_display(dict(first_direct.row)), strict=True)
+                if pair[0] not in columns.data_fields
+            ]
+            data_fields += tuple(field for field, _display in added)
+            columns = _Columns(data_fields, columns.display_fields + tuple(display for _field, display in added), frozenset(data_fields))
+        elif self._schema_config.mode == "fixed":
+            columns = replace(columns, direct_fields=frozenset(field.name for field in self._schema_config.fields or ()))
+        return self._with_fallback_columns(columns, emitted_members)
+
+    def _with_fallback_columns(self, columns: _Columns, members: Sequence[SinkEffectMember]) -> _Columns:
+        """Give every field of a fallback row a column.
+
+        A fallback row has the fields of the output that refused it and the
+        three that say why it is here, so it does not have to fit the columns
+        of the direct rows. It was already refused once; there is no further
+        output for it.
+        """
+        display_map = get_effective_display_headers(self) or {}
+        added: dict[str, str] = {}
+        known = frozenset(columns.data_fields)
+        for member in members:
+            if member.primary_effect_id is None:
+                continue
+            for field in member.row:
+                if field not in known and field not in added:
+                    added[field] = display_map[field] if field in display_map else fallback_column_name(field, display_map)
+        return replace(columns, data_fields=(*columns.data_fields, *added), display_fields=(*columns.display_fields, *added.values()))
+
+    def _get_field_names_and_display(self, row: dict[str, Any], *, fallback_only: bool = False) -> tuple[list[str], list[str]]:
         """Get data field names and display names for CSV output.
 
         Field selection depends on schema mode:
@@ -708,6 +983,8 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
         from elspeth.contracts.header_modes import HeaderMode
 
         if self._headers_mode == HeaderMode.CUSTOM:
+            if fallback_only:
+                return data_fields, [display_map[f] if f in display_map else fallback_column_name(f, display_map) for f in data_fields]
             for field in data_fields:
                 if field not in display_map:
                     raise ValueError(
@@ -745,12 +1022,30 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability):
                 issue_code=None,
                 summary="Write rows as CSV. Configurable delimiter, encoding, mode, collision_policy, and header-display overrides.",
                 composer_hints=(
-                    "delimiter (default ',', single character) is an operator concern — pick for the consuming tool (Excel: ','; analytics tools may prefer '\\t'). Quoting is fixed (standard csv quoting); only delimiter and encoding are configurable.",
-                    "collision_policy: 'fail_if_exists', 'auto_increment', or 'append_or_create' (only with mode: append). Unset is the default and OVERWRITES/truncates an existing file — set it deliberately to protect prior runs.",
-                    "To guarantee column order, set schema.mode='fixed' and order schema.fields explicitly, including quarantine sinks. 'observed' infers order from first-row keys. headers changes display names only. Resume appends must preserve established order.",
-                    "on_write_failure is REQUIRED (no default): set 'discard' (drop with an audit record) or a quarantine sink name for per-row write errors; omitting it fails validation.",
-                    "Cells are written verbatim by default, so text starting with =, +, -, @ or a tab can run as a formula in a spreadsheet. Set options.neutralize_formulas=true when output carries untrusted text (LLM output, scraped or uploaded data) bound for Excel; it quote-prefixes those cells.",
-                    "Set options.require_all_rows=true when every pipeline row must be retained: a row refusal then stops preparation before publication instead of routing or discarding it. Earlier publications are not rolled back.",
+                    ComposerHint(
+                        "delimiter (default ',', single character) is an operator concern — pick for the consuming tool (Excel: ','; analytics tools may prefer '\\t'). Quoting is fixed (standard csv quoting); only delimiter and encoding are configurable.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "collision_policy: 'fail_if_exists', 'auto_increment', or 'append_or_create' (only with mode: append). Unset is the default and OVERWRITES/truncates an existing file — set it deliberately to protect prior runs.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "To guarantee column order, set schema.mode='fixed' and order schema.fields explicitly, including quarantine sinks. 'observed' infers order from first-row keys. headers changes display names only. Appends must preserve established order.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "on_write_failure is REQUIRED (no default): set 'discard' (drop with an audit record) or a quarantine sink name for per-row write errors; omitting it fails validation.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Cells are written verbatim by default, so text starting with =, +, -, @ or a tab can run as a formula in a spreadsheet. Set options.neutralize_formulas=true when output carries untrusted text (LLM output, scraped or uploaded data) bound for Excel; it quote-prefixes those cells.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set options.require_all_rows=true when every pipeline row must be retained: a row refusal then stops preparation before publication instead of routing or discarding it. Earlier publications are not rolled back.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

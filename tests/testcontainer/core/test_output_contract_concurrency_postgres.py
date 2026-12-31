@@ -49,7 +49,9 @@ def _contract(name: str, python_type: type) -> SchemaContract:
 
 
 @pytest.mark.timeout(120)
-def test_concurrent_postgres_writers_lock_and_merge_disjoint_contracts(postgres_url: str) -> None:
+@pytest.mark.parametrize("node_type", [NodeType.TRANSFORM, NodeType.SINK])
+def test_concurrent_postgres_writers_lock_and_merge_disjoint_contracts(postgres_url: str, node_type: NodeType) -> None:
+    run_id = f"contract-contention-{node_type.value}"
     first_db = LandscapeDB.from_url(postgres_url)
     second_db = LandscapeDB.from_url(postgres_url)
     winner_holds_node = threading.Event()
@@ -82,23 +84,23 @@ def test_concurrent_postgres_writers_lock_and_merge_disjoint_contracts(postgres_
         first.run_lifecycle.begin_run(
             config={},
             canonical_version="v1",
-            run_id="run-1",
+            run_id=run_id,
             openrouter_catalog_sha256="0" * 64,
             openrouter_catalog_source="bundled",
         )
         first.data_flow.register_node(
-            coordination_token=leader_coordination_token(first, "run-1"),
+            coordination_token=leader_coordination_token(first, run_id),
             plugin_name="mapper",
-            node_type=NodeType.TRANSFORM,
+            node_type=node_type,
             plugin_version="1.0.0",
             config={},
             node_id="xfm",
             output_contract=_contract("base", int),
             schema_config=_SCHEMA,
         )
-        first_member = leader_coordination_token(first, "run-1").membership
+        first_member = leader_coordination_token(first, run_id).membership
         second_member = RunCoordinationRepository(second_db.engine).admit_follower(
-            run_id="run-1", worker_id="contract-peer", config_hash=stable_hash({}), window_seconds=60
+            run_id=run_id, worker_id=f"{run_id}-peer", config_hash=stable_hash({}), window_seconds=60
         )
         failures: list[BaseException] = []
 
@@ -132,12 +134,12 @@ def test_concurrent_postgres_writers_lock_and_merge_disjoint_contracts(postgres_
 
         assert not any(thread.is_alive() for thread in threads)
         assert failures == []
-        _, stored = first.data_flow.get_node_contracts("run-1", "xfm")
+        _, stored = first.data_flow.get_node_contracts(run_id, "xfm")
         assert stored is not None
         assert {field.normalized_name for field in stored.fields} == {"base", "left", "right"}
         with first_db.read_only_connection() as conn:
             stored_hash = conn.execute(
-                select(nodes_table.c.output_contract_hash).where((nodes_table.c.run_id == "run-1") & (nodes_table.c.node_id == "xfm"))
+                select(nodes_table.c.output_contract_hash).where((nodes_table.c.run_id == run_id) & (nodes_table.c.node_id == "xfm"))
             ).scalar_one()
         assert stored_hash == stored.version_hash()
     finally:

@@ -13,22 +13,24 @@ from pydantic import ValidationError
 from sqlalchemy import insert
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
+from elspeth.contracts.composer_messages import AssistantMessage, lower_for_provider
 from elspeth.core.canonical import canonical_json
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.prompts import history_message_indices
 from elspeth.web.composer.redaction import redact_tool_call_response
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.state import CompositionState, ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools._common import _duplicate_consumer_repair_suggestions
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.routes._helpers import _composer_chat_history
+from tests.helpers.proposal_admission import admitted
 from tests.unit.web.composer._fork_facts_graph import chain
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
 CANARY = "CANARY-7f3a-repair"
 TOOLS = ("create_blob", "get_blob_content", "request_interpretation_review", "set_pipeline", "patch_node_options")
-REMOVED = {"strategy", "current_input", "new_input", "tool_sequence", "tool", "arguments"}
+REMOVED = {"strategy", "affected_consumers", "current_input", "new_input", "tool_sequence", "tool", "arguments", "connection"}
 
 
 def _old_response(arguments: object) -> dict[str, Any]:
@@ -58,24 +60,26 @@ def _invocation(tool: str, response: dict[str, object]) -> ComposerToolInvocatio
     arguments = canonical_json({})
     result = canonical_json(response)
     now = datetime(2026, 11, 20, tzinfo=UTC)
-    return ComposerToolInvocation(
-        tool_call_id="call_repair_old",
-        tool_name=tool,
-        arguments_canonical=arguments,
-        arguments_hash=hashlib.sha256(arguments.encode()).hexdigest(),
-        result_canonical=result,
-        result_hash=hashlib.sha256(result.encode()).hexdigest(),
-        status=ComposerToolStatus.SUCCESS,
-        error_class=None,
-        error_message=None,
-        version_before=1,
-        version_after=1,
-        started_at=now,
-        finished_at=now,
-        latency_ms=1,
-        actor="composer-web:test",
-        authority_arguments_canonical=arguments if tool == "set_pipeline" else None,
-        authority_arguments_hash=hashlib.sha256(arguments.encode()).hexdigest() if tool == "set_pipeline" else None,
+    return admitted(
+        ComposerToolInvocation(
+            tool_call_id="call_repair_old",
+            tool_name=tool,
+            arguments_canonical=arguments,
+            arguments_hash=hashlib.sha256(arguments.encode()).hexdigest(),
+            result_canonical=result,
+            result_hash=hashlib.sha256(result.encode()).hexdigest(),
+            status=ComposerToolStatus.SUCCESS,
+            error_class=None,
+            error_message=None,
+            version_before=1,
+            version_after=1,
+            started_at=now,
+            finished_at=now,
+            latency_ms=1,
+            actor="composer-web:test",
+            authority_arguments_canonical=arguments if tool == "set_pipeline" else None,
+            authority_arguments_hash=hashlib.sha256(arguments.encode()).hexdigest() if tool == "set_pipeline" else None,
+        )
     )
 
 
@@ -99,31 +103,37 @@ def _exact_set_pipeline_arguments(state: CompositionState, catalog: CatalogServi
 
 def test_duplicate_consumer_producer_and_shared_tool_validation_have_only_facts() -> None:
     state = chain(steps=2, shared=2, llm_count=2)
-    suggestions = _duplicate_consumer_repair_suggestions(state, state.validate())
-    # Facts plus one direction sentence: the connection, every consumer id,
-    # and the reason. No node data, strategy, or ready-made tool call.
+    suggestions = _duplicate_consumer_repair_suggestions(state.validate())
+    # The error owns the connection and consumer ids. The hint carries only
+    # code and reason, with no node data, strategy, or ready-made tool call.
     assert suggestions == [
         {
             "code": "duplicate_connection_consumer",
-            "connection": "shared",
             "reason": (
-                "One connection can feed one processing node; every node listed reads this one. "
-                "Change only the input bindings; a routing_only rewire keeps a transform's options."
+                "One connection feeds one processing node; each duplicate_connection_consumer error names its connection and readers. "
+                "A routing_only rewire preserves a transform's options."
             ),
-            "affected_consumers": [{"id": "llm_00"}, {"id": "llm_01"}],
         }
     ]
 
     catalog = _mock_catalog()
     cases = {
-        "create_blob": {},
-        "get_blob_content": {},
-        "request_interpretation_review": {},
+        "create_blob": {"filename": "rows.csv", "mime_type": "text/csv", "content": "id\n1\n"},
+        "get_blob_content": {"blob_id": str(uuid4())},
+        "request_interpretation_review": {
+            "affected_node_id": "llm_00",
+            "kind": "vague_term",
+            "user_term": "important",
+            "llm_draft": "Affects a customer",
+        },
         "patch_node_options": {"node_id": "llm_00", "patch": {}},
     }
     for tool, arguments in cases.items():
         result = execute_tool(tool, arguments, state, catalog).to_dict()
         assert result["validation"]["graph_repair_suggestions"] == suggestions, tool
+        [error] = [entry for entry in result["validation"]["errors"] if entry.get("error_code") == "duplicate_connection_consumer"]
+        assert error["component"] == "connection:shared", tool
+        assert "node 'llm_00' (llm_00) and node 'llm_01' (llm_01)" in error["message"], tool
         serialized = json.dumps(result["validation"]["graph_repair_suggestions"])
         assert all(f'"{key}"' not in serialized for key in REMOVED), tool
 
@@ -132,6 +142,18 @@ def test_duplicate_consumer_producer_and_shared_tool_validation_have_only_facts(
     candidate = _exact_set_pipeline_arguments(state, catalog)
     set_result = execute_tool("set_pipeline", candidate, state, catalog, validate_arguments=True).to_dict()
     assert set_result["validation"]["graph_repair_suggestions"] == []
+
+
+def test_duplicate_consumer_hint_checks_every_matching_error_component() -> None:
+    validation = ValidationSummary(
+        is_valid=False,
+        errors=(
+            ValidationEntry("connection:shared", "Duplicate consumer", "high", error_code="duplicate_connection_consumer"),
+            ValidationEntry("node:t1", "Duplicate consumer", "high", error_code="duplicate_connection_consumer"),
+        ),
+    )
+    with pytest.raises(AssertionError, match="duplicate_connection_consumer error has component 'node:t1'"):
+        _duplicate_consumer_repair_suggestions(validation)
 
 
 @pytest.mark.parametrize("arguments", [{CANARY: CANARY}, "<redacted-repair-arguments>"])
@@ -199,6 +221,7 @@ async def test_old_stored_tool_row_is_excluded_from_provider_history(composer_se
     assert CANARY not in stored[1].content
     assert stored[1].tool_calls[0]["invocation"]["arguments_canonical"] == '"<redacted-repair-arguments>"'
     history = _composer_chat_history(stored)
-    assert history == [{"role": "assistant", "content": ""}]
+    assert history == [AssistantMessage("")]
     assert history_message_indices(history) == ()
-    assert all(value not in json.dumps(history) for value in (CANARY, "old-strategy", "old-input", "old-new-input"))
+    wire = json.dumps(lower_for_provider(history).messages)
+    assert all(value not in wire for value in (CANARY, "old-strategy", "old-input", "old-new-input"))

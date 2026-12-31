@@ -40,6 +40,7 @@ import structlog
 from sqlalchemy.engine import Engine
 from sqlalchemy.pool import StaticPool
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
@@ -410,7 +411,9 @@ async def test_review_acceptance_keeps_no_full_artifact_for_blob_backed_system(
     )
     blob_service = BlobServiceImpl(engine, tmp_path)
     async with lease:
-        blob = await blob_service.create_blob(session_id, "system.txt", content, "text/plain", session_operation_context=lease.context)
+        blob = await blob_service.create_blob(
+            session_id, "system.txt", content, "text/plain", session_operation_context=lease.context, origin=UserRequest()
+        )
     sessions_service._inline_blob_read = lambda context, blob_id: blob_service.read_blob_content_sync(blob_id, context)
     options = _multi_query_options()
     options["system_prompt"] = {"blob_ref": str(blob.id), "mode": "inline_content", "sha256": sha256(content).hexdigest()}

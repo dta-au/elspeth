@@ -10,6 +10,7 @@ from functools import lru_cache
 from typing import TYPE_CHECKING, Any, Literal, Protocol, cast, get_args
 from uuid import UUID
 
+from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
@@ -19,11 +20,12 @@ from elspeth.contracts.enums import Determinism
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.secrets import SecretInventoryItem
-from elspeth.contracts.session_operation import SessionOperationContext
+from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.sink_effect_diagnostics import load_sink_effect_recovery_history
 from elspeth.web.audit_readiness.models import (
     AuditReadinessSnapshot,
+    ComposerEffectReadiness,
     PluginPolicyReadinessRow,
     PluginPolicyReadinessSnapshot,
     ReadinessRow,
@@ -51,9 +53,8 @@ from elspeth.web.plugin_policy.models import (
 )
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
-from elspeth.web.sessions.converters import (
-    state_from_record as _default_state_from_record,
-)
+from elspeth.web.sessions.converters import state_from_committed_record
+from elspeth.web.sessions.time_normalization import restore_utc
 
 # Mirror of validation.py's private constant — duplicated to keep the
 # dependency unidirectional (audit_readiness depends on the result shape,
@@ -70,7 +71,7 @@ def load_sink_effect_diagnostic(db: LandscapeDB, effect_id: str) -> SinkEffectRe
     effect = history.effect
 
     def timestamp(value: str | None) -> datetime | None:
-        return None if value is None else datetime.fromisoformat(value)
+        return None if value is None else restore_utc(datetime.fromisoformat(value))
 
     attempts = tuple(
         SinkEffectAttemptDiagnostic(
@@ -471,6 +472,8 @@ class _SessionServiceLike(Protocol):
     # session_id is UUID to match SessionServiceImpl.get_current_state (web/sessions/service.py:1884).
     async def get_current_state(self, session_id: UUID) -> Any: ...
 
+    async def unsettled_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]: ...
+
     # Mirror of SessionServiceProtocol.list_interpretation_events
     # (web/sessions/protocol.py:757). Used by the llm_interpretations
     # row to count pending/resolved events and to detect a session-wide
@@ -493,15 +496,6 @@ class _SecretServiceLike(Protocol):
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]: ...  # sync; caller uses run_sync_in_worker
 
 
-class _SettingsLike(Protocol):
-    # ``WebSettings`` declares this as a Pydantic ``Field`` with a default
-    # (web/config.py:107), which mypy sees as a read-only ``int`` attribute
-    # on the model class.  Mirror the read-only declaration so the Protocol
-    # accepts the model without a write-vs-read variance complaint.
-    @property
-    def payload_store_retention_days(self) -> int: ...
-
-
 class ReadinessService:
     """Compose audit-readiness signals into a snapshot for the panel."""
 
@@ -511,7 +505,6 @@ class ReadinessService:
         execution_service: _ExecutionServiceLike,
         session_service: _SessionServiceLike,
         scoped_secret_resolver: _SecretServiceLike,
-        settings: _SettingsLike,
         state_from_record: Callable[..., CompositionState] | None = None,
         web_plugin_policy: WebPluginPolicy | None = None,
         plugin_snapshot_factory: Callable[[str], PluginAvailabilitySnapshot] | None = None,
@@ -522,14 +515,13 @@ class ReadinessService:
         self._execution_service = execution_service
         self._session_service = session_service
         self._scoped_secret_resolver = scoped_secret_resolver
-        self._settings = settings
         self._web_plugin_policy = web_plugin_policy
         self._plugin_snapshot_factory = plugin_snapshot_factory
         self._operator_profile_registry = operator_profile_registry
         self._catalog = catalog
         self._tutorial_profile = tutorial_profile
         self._state_from_record: Callable[..., CompositionState] = (
-            state_from_record if state_from_record is not None else _default_state_from_record
+            state_from_record if state_from_record is not None else state_from_committed_record
         )
 
     async def compute_snapshot(
@@ -611,7 +603,7 @@ class ReadinessService:
             _build_validation_row(validation),
             _build_plugin_trust_row(state),
             _build_provenance_row(validation),
-            _build_retention_row(self._settings.payload_store_retention_days),
+            _build_retention_row(),
             _build_llm_interpretations_row(
                 has_llm_transform=has_llm_transform,
                 has_llm_source=has_llm_source,
@@ -635,6 +627,15 @@ class ReadinessService:
         # ``session_id`` is rendered as ``str`` in the JSON envelope; the
         # model's pydantic ``Field(min_length=1)`` accepts the canonical
         # 36-char UUID representation.
+        effect_readiness = None
+        # The owner endpoint holds BLOB_READ. Share publication computes its
+        # own snapshot under COMPOSE and omits owner-scoped audit facts.
+        if session_operation_context.operation_kind is SessionOperationKind.BLOB_READ:
+            effects = await self._session_service.unsettled_effect_receipts(session_id)
+            effect_readiness = ComposerEffectReadiness(
+                missing_evidence=sum(effect.outcome == "missing_evidence" for effect in effects),
+                audited_partial=sum(effect.outcome == "audited_partial" for effect in effects),
+            )
         return AuditReadinessSnapshot(
             session_id=str(session_id),
             composition_version=state.version,
@@ -642,6 +643,7 @@ class ReadinessService:
             rows=rows,
             validation_result=validation,
             plugin_policy_readiness=policy_readiness,
+            composer_effect_receipts=effect_readiness,
         )
 
 
@@ -1025,14 +1027,17 @@ def _build_provenance_row(result: ValidationResult) -> ReadinessRow:
     )
 
 
-def _build_retention_row(retention_days: int) -> ReadinessRow:
-    """System-configured; no user requirement to compare against."""
+RETENTION_ROW_SUMMARY = "Payload cleanup is unavailable in this build"
+RETENTION_ROW_DETAIL = "Keep payloads with their database because row-level hashes alone cannot restore missing content for replay."
+
+
+def _build_retention_row() -> ReadinessRow:
     return ReadinessRow(
         id="retention",
         label="Retention",
         status="not_applicable",
-        summary=f"System retention: {retention_days} days",
-        detail=("Per-composition retention configuration is not yet exposed; configured retention applies to all payloads."),
+        summary=RETENTION_ROW_SUMMARY,
+        detail=RETENTION_ROW_DETAIL,
         component_ids=(),
     )
 

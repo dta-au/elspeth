@@ -11,9 +11,6 @@ import pytest
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.test_routes import (
-    _close_app_session_engines as _close_app_session_engines,
-)
-from tests.unit.web.sessions.test_routes import (
     _create_test_composition_proposal,
     _make_app,
     _save_test_composition_state,
@@ -35,9 +32,10 @@ def _rule(
     plugin: str = "azure_blob",
     option_key: str = "sas_token",
 ) -> SecretWiringRuleSettings:
-    return SecretWiringRuleSettings.model_validate(
-        {"secret": secret, "component_type": component_type, "plugin": plugin, "option_key": option_key}
-    )
+    rule = {"secret": secret, "component_type": component_type, "plugin": plugin, "option_key": option_key}
+    if plugin == "azure_blob" and option_key in ("sas_token", "client_secret"):
+        rule["origin"] = "https://acceptfixture.blob.core.windows.net"
+    return SecretWiringRuleSettings.model_validate(rule)
 
 
 def _prepare_accept(
@@ -58,6 +56,7 @@ def _prepare_accept(
     secrets.list_refs.return_value = inventory
     secrets.has_ref.side_effect = lambda _user_id, name, *, auth_provider_type: name in resolved
     secrets.resolve.side_effect = lambda _user_id, name, *, auth_provider_type: resolved[name]
+    secrets.has_ref_scoped.side_effect = lambda _user_id, name, scope, *, auth_provider_type: name in resolved
     secrets.resolve_scoped.side_effect = lambda _user_id, name, scope, *, auth_provider_type: resolved[name]
     app.state.scoped_secret_resolver = ScopedSecretResolver(secrets, auth_provider_type=app.state.settings.auth_provider)
     client = TestClient(app)

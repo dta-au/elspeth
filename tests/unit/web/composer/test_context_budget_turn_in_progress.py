@@ -24,11 +24,22 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_messages import (
+    AssistantMessage,
+    ComposerMessage,
+    SystemMessage,
+    ToolCallRecord,
+    ToolResultMessage,
+    UserMessage,
+)
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
+from elspeth.contracts.prompt_guard import PromptGuardContentPart
+from elspeth.core.canonical import canonical_json
 from elspeth.web.composer import pipeline_planner
 from elspeth.web.composer import service as composer_service
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_TOOL_RESULT_STUB
-from elspeth.web.composer.context_budget_apply import message_wire_split, request_wire_bytes
+from elspeth.web.composer.context_budget_apply import detached_request_wire_bytes
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
 from elspeth.web.composer.pipeline_planner import (
     _HATCH_TRANSCRIPT_HEADER,
@@ -80,6 +91,7 @@ _advisor_end_gate_clean = _advisor_end_gate_clean_fixture
 
 _CURRENT_MESSAGE = "Build a CSV pipeline"
 _CALL_IDS = ("call-1", "call-2", "call-3")
+_STATE_ORIGIN = ToolResultOrigin("get_pipeline_state", ToolResultVariant.COMPLETED)
 
 
 def _three_rounds() -> tuple[Any, ...]:
@@ -217,7 +229,7 @@ class _AnchoringProvider(_RecordingProvider):
 
     async def complete(self, **kwargs: Any) -> Any:
         response = await super().complete(**kwargs)
-        response.usage.prompt_tokens = request_wire_bytes(kwargs["messages"], kwargs["tools"]) // 4
+        response.usage.prompt_tokens = detached_request_wire_bytes(kwargs["messages"], kwargs["tools"]) // 4
         return response
 
 
@@ -266,7 +278,7 @@ async def test_every_accounting_input_holds_on_a_multi_round_turn_and_the_turns_
     assert last["anchor_tokens"] is not None
     sent = provider.requests[3]["messages"]
     turn_start = sent.index(_turn_in_progress(sent)[0])
-    earlier_rounds = message_wire_split(sent[turn_start + 1 : -2], None).total_bytes
+    earlier_rounds = sum(len(canonical_json(message).encode("utf-8")) for message in sent[turn_start + 1 : -2])
     assert earlier_rounds > 2 * (base * 3 // 10)
     assert last["anchor_shared_bytes"] >= earlier_rounds
     budget = result.llm_calls[3].context_budget
@@ -275,12 +287,12 @@ async def test_every_accounting_input_holds_on_a_multi_round_turn_and_the_turns_
 
 async def _fit_two_round_turn(
     service: ComposerServiceImpl,
-    llm_messages: list[dict[str, Any]],
+    llm_messages: list[ComposerMessage],
     *,
     recorder: Any,
     history: ContextBudgetHistory,
     reply_stage: bool,
-) -> tuple[list[dict[str, Any]], Any]:
+) -> tuple[list[ComposerMessage], Any]:
     plugin_snapshot, policy_catalog = service._policy_context.build("test-user")
     state = _empty_state()
     frame = service._context_budget_frame(
@@ -317,8 +329,8 @@ def _stored_history_that_stubbed(*tool_call_ids: str, shed: list[int]) -> Contex
     return ContextBudgetHistory.from_records([_audit_row(1, stored)])
 
 
-def _sent_text(messages: list[dict[str, Any]]) -> str:
-    return "\n".join(str(message["content"]) for message in messages)
+def _sent_text(messages: list[ComposerMessage]) -> str:
+    return "\n".join(str(message.content) for message in messages)
 
 
 @pytest.mark.asyncio
@@ -441,7 +453,7 @@ async def test_a_multi_round_planner_turn_whose_own_content_exceeds_the_byte_max
             )
         except PipelinePlannerError as refusal:
             assert refused, max_request_bytes
-            assert refusal.code == "CONTEXT_BUDGET_EXHAUSTED"
+            assert refusal.code == "context_budget_exhausted"
             assert refusal.detail_codes[0] == "context_ceiling_bytes"
             assert len(completion.requests) == len(recorder.llm_calls) == 3
         else:
@@ -453,20 +465,16 @@ async def test_a_multi_round_planner_turn_whose_own_content_exceeds_the_byte_max
             assert call.context_budget is not None and call.context_budget.stubbed_tool_call_ids == ()
 
 
-def _planner_two_round_messages(first: str, second: str) -> list[dict[str, Any]]:
-    def _round(call_id: str, content: str) -> list[dict[str, Any]]:
+def _planner_two_round_messages(first: str, second: str) -> list[ComposerMessage]:
+    def _round(call_id: str, content: str) -> list[ComposerMessage]:
         return [
-            {
-                "role": "assistant",
-                "content": None,
-                "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "get_pipeline_state", "arguments": "{}"}}],
-            },
-            {"role": "tool", "tool_call_id": call_id, "content": content},
+            AssistantMessage(None, (ToolCallRecord(call_id, "get_pipeline_state", "{}"),)),
+            ToolResultMessage(call_id, content, (PromptGuardContentPart(content),), _STATE_ORIGIN),
         ]
 
     return [
-        {"role": "system", "content": "skill"},
-        {"role": "user", "content": "reference"},
+        SystemMessage("skill"),
+        UserMessage("reference"),
         _planner_request_message({"intent": "Convert the data."}),
         *_round("c1", first),
         *_round("c2", second),
@@ -543,8 +551,9 @@ _EARLIER_EVENTS = (0, 1, 2)
 _THIS_TURN_EVENTS = (4, 5)
 
 
-def _hatch_events_sent(applied: list[dict[str, Any]]) -> list[Any]:
-    content = applied[3]["content"]
+def _hatch_events_sent(applied: list[ComposerMessage]) -> list[Any]:
+    content = applied[3].content
+    assert isinstance(content, str)
     assert content.startswith(_HATCH_TRANSCRIPT_HEADER)
     events = json.loads(content.removeprefix(_HATCH_TRANSCRIPT_HEADER))["events"]
     assert type(events) is list
@@ -565,7 +574,7 @@ def test_the_hatch_sheds_only_events_of_earlier_turns_oldest_first_and_refuses_w
             applied, record, _ = _fit_hatch_request(transcript, earlier_calls=(), policy=_context_policy(max_request_bytes=ceiling))
         except PipelinePlannerError as refusal:
             assert count > len(_EARLIER_EVENTS), count
-            assert refusal.code == "CONTEXT_BUDGET_EXHAUSTED" and refusal.detail_codes[0] == "context_ceiling_bytes"
+            assert refusal.code == "context_budget_exhausted" and refusal.detail_codes[0] == "context_ceiling_bytes"
             refused += 1
             continue
         assert set(record.shed_hatch_event_indices) <= set(_EARLIER_EVENTS)

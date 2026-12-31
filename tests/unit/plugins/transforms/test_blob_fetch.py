@@ -16,6 +16,7 @@ from elspeth.contracts.audit import Call
 from elspeth.contracts.call_mode import ReplaySSRFRequest
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.contracts.uri import HttpTarget
 from elspeth.core.security.web import SSRFBlockedError, SSRFSafeRequest
 from elspeth.testing import make_field, make_pipeline_row
 from tests.fixtures.factories import make_context
@@ -32,7 +33,9 @@ class _PayloadStoreFake:
         return hashlib.sha256(content).hexdigest()
 
 
-def _safe_request_for(url: str, *, resolved_ip: str = "203.0.113.10") -> SSRFSafeRequest:
+def _safe_request_for(url: str | HttpTarget, *, resolved_ip: str = "203.0.113.10") -> SSRFSafeRequest:
+    if isinstance(url, HttpTarget):
+        url = url.url
     parsed = urllib.parse.urlparse(url)
     scheme = parsed.scheme.lower()
     port = parsed.port or (443 if scheme == "https" else 80)
@@ -113,10 +116,10 @@ def test_blob_fetch_fixed_url_needs_no_url_column(monkeypatch: pytest.MonkeyPatc
     fixed_url = "https://example.test/data.csv"
     seen: list[str] = []
 
-    def _validate(url: str, *, allowed_ranges: Any = ()) -> SSRFSafeRequest:
+    def _validate(target: HttpTarget, *, allowed_ranges: Any = ()) -> SSRFSafeRequest:
         del allowed_ranges
-        seen.append(url)
-        return _safe_request_for(url)
+        seen.append(target.url)
+        return _safe_request_for(target)
 
     monkeypatch.setattr(blob_fetch_module, "validate_url_for_ssrf", _validate)
     options = _config(url=fixed_url, schema={"mode": "observed"})
@@ -129,7 +132,7 @@ def test_blob_fetch_fixed_url_needs_no_url_column(monkeypatch: pytest.MonkeyPatc
         headers={"content-type": "text/csv"},
         request=httpx.Request("GET", "https://203.0.113.10:443/data.csv"),
     )
-    monkeypatch.setattr(transform, "_fetch_url", lambda _safe, _ctx: (response, fixed_url, _call()))
+    monkeypatch.setattr(transform, "_fetch_url", lambda _safe, _ctx, *, parse: (response, fixed_url, _call()))
 
     result = transform.process(make_pipeline_row({"batch_id": "run-1"}), make_context())
 
@@ -214,7 +217,7 @@ def test_blob_fetch_stores_body_and_emits_blob_reference(monkeypatch: pytest.Mon
     transform = BlobFetch(_config())
     payload_store = _PayloadStoreFake()
     transform._payload_store = payload_store
-    transform._fetch_url = lambda _safe, _ctx: (response, "https://example.test/data.csv", _call())  # type: ignore[method-assign]
+    monkeypatch.setattr(transform, "_fetch_url", lambda _safe, _ctx, *, parse: (response, "https://example.test/data.csv", _call()))
 
     result = transform.process(
         make_pipeline_row({"url": "https://example.test/data.csv", "batch_id": "run-1"}),
@@ -259,7 +262,7 @@ def test_blob_fetch_redacts_persisted_final_url(monkeypatch: pytest.MonkeyPatch)
     )
     transform = BlobFetch(_config())
     transform._payload_store = _PayloadStoreFake()
-    transform._fetch_url = lambda _safe, _ctx: (response, final_url, _call())  # type: ignore[method-assign]
+    monkeypatch.setattr(transform, "_fetch_url", lambda _safe, _ctx, *, parse: (response, final_url, _call()))
 
     result = transform.process(make_pipeline_row({"url": original_url}), make_context())
 
@@ -299,7 +302,7 @@ def test_blob_fetch_redacts_url_in_error_reason(monkeypatch: pytest.MonkeyPatch)
     )
     transform = BlobFetch(_config())
     transform._payload_store = _PayloadStoreFake()
-    transform._fetch_url = lambda _safe, _ctx: (response, original_url, _call())  # type: ignore[method-assign]
+    monkeypatch.setattr(transform, "_fetch_url", lambda _safe, _ctx, *, parse: (response, original_url, _call()))
 
     result = transform.process(make_pipeline_row({"url": original_url}), make_context())
 
@@ -368,7 +371,7 @@ def test_blob_fetch_replay_uses_archived_pin_without_dns(monkeypatch: pytest.Mon
         request=httpx.Request("GET", "https://93.184.216.34/file.pdf"),
     )
 
-    def _fetch(safe: SSRFSafeRequest, _ctx: Any) -> tuple[httpx.Response, str, Call]:
+    def _fetch(safe: SSRFSafeRequest, _ctx: Any, *, parse: object) -> tuple[httpx.Response, str, Call]:
         captured.append(safe)
         return response, url, _call()
 
@@ -402,7 +405,7 @@ def test_blob_fetch_rejects_unapproved_content_type(monkeypatch: pytest.MonkeyPa
     transform = BlobFetch(_config())
     payload_store = _PayloadStoreFake()
     transform._payload_store = payload_store
-    transform._fetch_url = lambda _safe, _ctx: (response, "https://example.test/file.pdf", _call())  # type: ignore[method-assign]
+    monkeypatch.setattr(transform, "_fetch_url", lambda _safe, _ctx, *, parse: (response, "https://example.test/file.pdf", _call()))
 
     result = transform.process(make_pipeline_row({"url": "https://example.test/file.pdf"}), make_context())
 
@@ -437,7 +440,7 @@ def test_blob_fetch_rejection_metadata_keeps_the_raw_header_not_the_normalized_t
     transform = BlobFetch(_config())
     payload_store = _PayloadStoreFake()
     transform._payload_store = payload_store
-    transform._fetch_url = lambda _safe, _ctx: (response, "https://example.test/file.pdf", _call())  # type: ignore[method-assign]
+    monkeypatch.setattr(transform, "_fetch_url", lambda _safe, _ctx, *, parse: (response, "https://example.test/file.pdf", _call()))
 
     result = transform.process(make_pipeline_row({"url": "https://example.test/file.pdf"}), make_context())
 
@@ -469,7 +472,7 @@ def test_blob_fetch_records_absent_content_type_header_as_none(monkeypatch: pyte
     transform = BlobFetch(_config())
     payload_store = _PayloadStoreFake()
     transform._payload_store = payload_store
-    transform._fetch_url = lambda _safe, _ctx: (response, "https://example.test/file", _call())  # type: ignore[method-assign]
+    monkeypatch.setattr(transform, "_fetch_url", lambda _safe, _ctx, *, parse: (response, "https://example.test/file", _call()))
 
     result = transform.process(make_pipeline_row({"url": "https://example.test/file"}), make_context())
 
@@ -489,3 +492,82 @@ def test_discovery_registers_blob_fetch() -> None:
 
     transform = manager.get_transform_by_name("blob_fetch")
     assert transform.name == "blob_fetch"
+
+
+@pytest.mark.parametrize("status", [100, 200, 204, 205, 304, 600])
+def test_blob_status_and_empty_payload_agree_with_recorded_call(status: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import closing
+    from unittest.mock import patch
+
+    import respx
+
+    from elspeth.plugins.transforms.blob_fetch import BlobFetch
+    from tests.unit.plugins.clients.test_http import recorded_row
+    from tests.unit.plugins.transforms.test_web_scrape import _mock_getaddrinfo, _RateLimitRegistryFake
+
+    with (
+        recorded_row() as (ctx, factory),
+        patch("socket.getaddrinfo", _mock_getaddrinfo("93.184.216.34")),
+        respx.mock,
+        closing(BlobFetch(_config(allowed_content_types=["text/csv"]))) as transform,
+    ):
+        store = _PayloadStoreFake()
+        monkeypatch.setattr(ctx, "payload_store", store)
+        monkeypatch.setattr(ctx, "rate_limit_registry", _RateLimitRegistryFake())
+        respx.get("https://93.184.216.34:443/file").respond(status, content=b"", headers={"content-type": "text/csv"})
+        transform.on_start(ctx)
+        result = transform.process(make_pipeline_row({"url": "https://example.test/file"}), ctx)
+        [call] = factory.execution.get_all_calls_for_run(ctx.run_id)
+        if status == 200:
+            assert call.status is CallStatus.SUCCESS and result.status == "success"
+            assert store.stored_payloads == [b""]
+        else:
+            assert call.status is CallStatus.ERROR
+            assert result.status == "error" and result.reason is not None
+            assert result.reason["reason"] == "api_error" and not result.retryable
+            assert store.stored_payloads == []
+
+
+@pytest.mark.parametrize(
+    "media",
+    ["application/pdf", "text/csv", None, "broken", "text/csv; charset", 'text/csv; name="data.csv"'],
+    ids=["refused", "admitted", "missing", "invalid", "missing-value", "parameter"],
+)
+def test_fetch_audits_media_before_storage(media: str | None, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+    from unittest.mock import patch
+
+    import respx
+
+    from elspeth.plugins.transforms.blob_fetch import BlobFetch
+    from tests.unit.plugins.clients.test_http import recorded_row
+    from tests.unit.plugins.transforms.test_web_scrape import _mock_getaddrinfo, _RateLimitRegistryFake
+
+    body = b"id\n1\n"
+    with recorded_row() as (ctx, factory), patch("socket.getaddrinfo", _mock_getaddrinfo("93.184.216.34")), respx.mock:
+        store = _PayloadStoreFake()
+        monkeypatch.setattr(ctx, "payload_store", store)
+        monkeypatch.setattr(ctx, "rate_limit_registry", _RateLimitRegistryFake())
+        transform = BlobFetch(_config(allowed_content_types=["text/csv"]))
+        respx.get("https://93.184.216.34:443/file").respond(200, content=body, headers={"content-type": media} if media is not None else {})
+        transform.on_start(ctx)
+        try:
+            result = transform.process(make_pipeline_row({"url": "https://example.test/file"}), ctx)
+        finally:
+            transform.close()
+        [call] = factory.execution.get_all_calls_for_run(ctx.run_id)
+        if media in ("text/csv", 'text/csv; name="data.csv"'):
+            assert call.status is CallStatus.SUCCESS
+            assert result.row is not None and result.row["blob_content_type"] == "text/csv"
+            assert store.stored_payloads == [body]
+        else:
+            assert result.status == "error" and result.row is None and store.stored_payloads == []
+            assert call.status is CallStatus.ERROR and call.error_json is not None
+            error = json.loads(call.error_json)
+            assert result.reason is not None
+            if media in ("broken", "text/csv; charset"):
+                assert (error["type"], error["reason"]) == ("MalformedResponseError", "media_type.invalid")
+                assert "content_type" not in result.reason
+            else:
+                assert (error["type"], error["reason"]) == ("ResponseRefusedError", "content_type_not_allowed")
+                assert result.reason["content_type"] == media

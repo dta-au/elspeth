@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import errno
 from concurrent.futures import Future
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -61,7 +62,16 @@ async def actual_canonical_failed_manual_carrier(store, tmp_path, monkeypatch, *
             await proposals.accept_composition_proposal(
                 session_id=sid,
                 proposal_id=expected.authority.row.id,
-                request=Request({"type": "http", "app": app, "state": {"request_id": str(uuid4())}}),
+                request=Request(
+                    {
+                        "type": "http",
+                        "app": app,
+                        "method": "POST",
+                        "path": f"/api/sessions/{sid}/proposals/{expected.authority.row.id}/accept",
+                        "route": SimpleNamespace(path="/api/sessions/{session_id}/proposals/{proposal_id}/accept"),
+                        "state": {"request_id": str(uuid4())},
+                    }
+                ),
                 user=UserIdentity(user_id="alice", username="alice"),
                 body=AcceptProposalRequest(draft_hash=expected.authority.proposal.draft_hash),
             )

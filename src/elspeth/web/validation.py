@@ -6,9 +6,8 @@ validation also live here so config loading, request validation, and runtime
 secret stores share one contract instead of drifting independently.
 
 Phase 5b (F-34) — the interpretation-event helpers
-(``_validate_accepted_value_content``, ``reject_credential_shaped_content``,
-``_warn_pii_shaped_content``) live in this module rather than a new
-``_validation_helpers.py`` so that
+(``_validate_accepted_value_content``, ``reject_credential_material``) live
+in this module rather than a new ``_validation_helpers.py`` so that
 ``elspeth.web.sessions.schemas`` (request schema validation) and
 ``elspeth.web.composer.tools`` (tool-boundary validation) share a single
 import path with no peer cross-imports between the two consumer modules.
@@ -18,15 +17,13 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Iterable
-from dataclasses import dataclass
-from typing import Literal
 
 from pydantic_core import PydanticCustomError
 
 from elspeth.contracts.credential_material import (
-    CONSERVATIVE_PATTERN_SPECS,
+    CREDENTIAL_PATTERNS,
     CREDENTIAL_REFUSAL_DETAIL,
+    redact_credential_urls,
 )
 from elspeth.web.credential_scan import scan_best_effort
 
@@ -93,48 +90,7 @@ def is_reserved_server_secret_name(name: str) -> bool:
 # Both consumers import these helpers from a single module so a future
 # audit can confirm the boundary is uniformly enforced.  Tests for
 # ``InterpretationResolveRequest`` (Task 3) and the tool boundary
-# (Task 5) exercise the same regex set.
-#
-# Phase 11 deferred: name/address PII detection.  Documenting the deferral
-# here so a future agent reading the prefilter does not assume the absent
-# pattern is an oversight.
-
-
-# Credit-card-shaped pattern.  Matched separately so the LUHN check can be
-# applied before flagging (avoids false positives on date-like strings of
-# the form ``2024-01-02-1234``).
-_CREDIT_CARD_RE: re.Pattern[str] = re.compile(r"\b(\d{4})[\s-](\d{4})[\s-](\d{4})[\s-](\d{4})\b")
-_SSN_RE: re.Pattern[str] = re.compile(r"\b\d{3}-\d{2}-\d{4}\b")
-_CREDENTIAL_REJECTION_MESSAGE = "That looks like a credential — please re-enter without secrets."
-
-
-def _luhn_check(digits: str) -> bool:
-    """Return True if ``digits`` (a string of digit characters) is LUHN-valid."""
-    total = 0
-    parity = len(digits) % 2
-    for index, char in enumerate(digits):
-        digit = int(char)
-        if index % 2 == parity:
-            digit *= 2
-            if digit > 9:
-                digit -= 9
-        total += digit
-    return total % 10 == 0
-
-
-# PII patterns that warn (telemetry) but do not reject.  Surfaced for the
-# tool-boundary helper in Task 5; defined here so Task 3 and Task 5 share
-# a single regex set.  The schema layer (``amended_value``) does NOT emit
-# the warning — telemetry is only fired at the tool boundary where the
-# enclosing handler has session context for the signal.
-_PII_WARNING_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("email", re.compile(r"\b[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}\b")),
-    (
-        "phone",
-        re.compile(r"(\+?1?\s?)?(\(?\d{3}\)?[\s.\-]?\d{3}[\s.\-]?\d{4})"),
-    ),
-    ("ssn_like", re.compile(r"\b\d{3}[-\s]\d{2}[-\s]\d{4}\b")),
-)
+# (Task 5) exercise the same checks.
 
 
 def reject_credential_material(value: object) -> None:
@@ -143,84 +99,17 @@ def reject_credential_material(value: object) -> None:
         raise PydanticCustomError("credential_material_rejected", CREDENTIAL_REFUSAL_DETAIL)
 
 
-def reject_credential_shaped_content(value: str) -> None:
-    """Raise ``ValueError`` if ``value`` matches any credential-shape regex.
-
-    Used at two boundaries:
-    - ``InterpretationResolveRequest`` schema validator (Task 3): rejects
-      a user-typed amendment.
-    - ``request_interpretation_review`` tool handler (Task 5): rejects an
-      LLM-supplied ``user_term`` or ``llm_draft``.
-
-    The error message is intentionally constant ("That looks like a
-    credential — please re-enter without secrets.") so that automated
-    log scanners can spot rejection events without parsing the field
-    label.  Both consumers wrap or surface this message verbatim.
-
-    Credit-card rejection runs a LUHN check before flagging to avoid
-    false positives on date-like strings.  All other patterns are
-    structural matches.
-    """
-    reject_credential_material(value)
-    if _SSN_RE.search(value) is not None:
-        raise ValueError(_CREDENTIAL_REJECTION_MESSAGE)
-    cc_match = _CREDIT_CARD_RE.search(value)
-    if cc_match is not None and _luhn_check("".join(cc_match.groups())):
-        raise ValueError(_CREDENTIAL_REJECTION_MESSAGE)
-
-
-def _redact_sensitive_content(value: str, *, pii_shapes: Literal["all", "email_ssn"] = "all") -> str:
-    """Substitute credential/PII-shaped substrings with fixed sentinels.
+def _redact_sensitive_content(value: str) -> str:
+    """Substitute each known credential format with its named marker.
 
     This is for egress surfaces that should preserve surrounding diagnostic
-    prose while removing sensitive tokens. Rejection boundaries should keep
-    using :func:`reject_credential_shaped_content`.
+    prose. Rejection boundaries should keep using
+    :func:`reject_credential_material`.
     """
-
     redacted = value
-    for name, pattern in CONSERVATIVE_PATTERN_SPECS:
+    for name, pattern in CREDENTIAL_PATTERNS:
         redacted = pattern.sub(f"<redacted-sensitive:{name}>", redacted)
-
-    def _card_replacement(match: re.Match[str]) -> str:
-        digits = "".join(match.groups())
-        if _luhn_check(digits):
-            return "<redacted-sensitive:credit_card>"
-        return match.group(0)
-
-    if pii_shapes == "all":
-        redacted = _CREDIT_CARD_RE.sub(_card_replacement, redacted)
-    for name, pattern in _PII_WARNING_PATTERNS:
-        if pii_shapes == "all" or name in {"email", "ssn_like"}:
-            redacted = pattern.sub(f"<redacted-sensitive:{name}>", redacted)
-    return redacted
-
-
-@dataclass(frozen=True, slots=True)
-class PIIWarning:
-    """Operational-telemetry payload for a PII-shaped value detected in input.
-
-    Carries the pattern name (``email`` / ``phone`` / ``ssn_like``) but
-    explicitly NOT the matched value — telemetry MUST NOT carry PII even
-    when the source field has already been written to the audit DB.  The
-    audit DB is the legal record; telemetry is operational visibility and
-    carries minimal context per the audit-primacy contract.
-    """
-
-    pattern_name: str
-
-
-def _warn_pii_shaped_content(value: str) -> Iterable[PIIWarning]:
-    """Yield a ``PIIWarning`` for each PII pattern that matches ``value``.
-
-    Does NOT raise.  Callers (Task 5 tool boundary) emit a telemetry
-    signal per warning and continue processing the request.  The schema
-    layer (Task 3) does not call this — telemetry has no handler in
-    schema validation and the value is already rejected if it matches a
-    credential pattern.
-    """
-    for name, pattern in _PII_WARNING_PATTERNS:
-        if pattern.search(value):
-            yield PIIWarning(pattern_name=name)
+    return redact_credential_urls(redacted)
 
 
 # Permitted whitespace: horizontal tab (\t), line feed (\n), carriage
@@ -245,8 +134,8 @@ def _validate_accepted_value_content(value: str) -> None:
     * Non-whitespace control characters (NUL, BEL, VT, FF, ESC, DEL,
       etc.). Horizontal tab, line feed, and carriage return are
       explicitly permitted.
-    * Credential-shaped content (delegates to
-      :func:`reject_credential_shaped_content`).
+    * A known credential format (delegates to
+      :func:`reject_credential_material`).
 
     Applied at two distinct boundaries (defense-in-depth for F-2):
 
@@ -260,4 +149,4 @@ def _validate_accepted_value_content(value: str) -> None:
         raise ValueError(
             "accepted_value must not contain non-printable control characters (horizontal tab, newline, and carriage return are permitted)"
         )
-    reject_credential_shaped_content(value)
+    reject_credential_material(value)

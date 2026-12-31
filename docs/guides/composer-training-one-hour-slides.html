@@ -16,7 +16,7 @@
          Home / End            first / last
          N                     toggle speaker notes
          T                     toggle light / dark
-         G then a number       go to slide (or edit #n in the URL)
+         G, digits, Enter      go to slide (or edit #n in the URL)
          P / Ctrl+P            print (one slide per page, notes beneath)
 -->
 <style>
@@ -231,7 +231,7 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
   <div class="pipe">
     <div class="node src"><small>Source</small>8 transactions</div><span class="arrow">→</span>
     <div class="node gt"><small>Gate</small>amount &gt; 1000?</div><span class="arrow">→</span>
-    <div class="stack"><div class="node sk"><small>Sink</small>high_values.csv</div><div class="node sk"><small>Sink</small>normal.csv</div></div>
+    <div class="stack"><div class="node sk"><small>Sink</small>high_values.csv</div><div class="node sk"><small>Sink</small>normal.csv</div><div class="node sk"><small>Sink</small>gate_errors.csv</div></div>
   </div>
   <aside class="notes"><p>This is the tutorial's own welcome copy, so it is the same wording participants will meet in the product. Give the concrete example on screen: 8 transactions come in; a rule sends the ones over $1000 to one file and the rest to another. That is a pipeline. Everything in the hour is a variation on it.</p></aside>
 </section>
@@ -258,7 +258,7 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
     <div class="card"><h3>YAML — the operator path</h3><p>Hand-edited, version-controlled, reviewed before it runs.</p></div>
     <div class="card"><h3>Web Composer — you describe it</h3><p>An LLM builds it <em>through tools</em>; ELSPETH validates it.</p></div>
   </div>
-  <p style="font-size:20px">Same plugins · same validator · same runner · same audit trail. "There is no separate UI-only validator."</p>
+  <p style="font-size:20px">Same plugins · same validator · same runner · same audit trail. Composer checks the same runtime contracts.</p>
   <div class="quote">The LLM proposes changes. ELSPETH records, validates, and gates the resulting pipeline.<span class="cite">docs/release/composer-guide.md</span></div>
   <aside class="notes"><p>Plant the sentence you will return to all hour: the LLM is not the authority. It proposes; you review; ELSPETH validates and records. The Composer is not a second engine.</p></aside>
 </section>
@@ -274,18 +274,18 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
       <div style="border-right:1px solid var(--color-border);padding:12px;display:flex;flex-direction:column">
         <div class="chip" style="align-self:flex-start;margin-bottom:8px">Authoring pane</div>
         <div style="margin:0 0 10px;font-size:13px;color:var(--color-text-secondary)">Describe the result you want. Inspect each applied change or pending proposal.</div>
-        <div class="ribbon">Looked up: list_sources</div>
-        <div class="pcard commit"><div class="hd"><span>Applied: set_source</span><span class="chip">audit 3f9a1c2e</span></div><div style="font-size:13px">Use the uploaded transactions CSV as the source.</div></div>
+        <div class="ribbon">Looked up: Browses the catalog of available source plugins on this deployment. <code>list_sources</code></div>
+        <div class="pcard commit"><div class="hd"><span>Applied: Sets the pipeline’s data source <code>set_source</code></span></div><div style="font-size:13px">Use the uploaded transactions CSV as the source.</div></div>
         <div style="margin-top:auto;border:1px solid var(--color-border-strong);border-radius:var(--radius-md);padding:8px 10px;color:var(--color-text-muted);font-size:13px">Message input …</div>
       </div>
       <div style="display:flex;flex-direction:column;background:var(--color-surface-inspector)">
-        <div class="tabs"><span class="tab on">Graph</span><span class="tab">Spec</span><span class="tab">YAML</span><span class="tab">Run</span><span style="margin-left:auto;font-size:12px;color:var(--color-text-muted);padding:6px 10px">Plugin catalog · Focus graph</span></div>
-        <div class="body" style="flex:1;display:grid;place-items:center"><div class="pipe"><div class="node src"><small>Source</small>transactions</div><span class="arrow">→</span><div class="node gt"><small>Gate</small>amount_threshold</div><span class="arrow">→</span><div class="stack"><div class="node sk"><small>Sink</small>high_values</div><div class="node sk"><small>Sink</small>output</div></div></div></div>
+        <div class="tabs"><span class="tab on">Workflow</span><span class="tab">Approvals</span><span class="tab">Spec</span><span class="tab">YAML</span><span class="tab">Checks</span><span class="tab">Run</span><span style="margin-left:auto;font-size:12px;color:var(--color-text-muted);padding:6px 10px">Plugin catalog</span></div>
+        <div class="body" style="flex:1;display:grid;place-items:center"><div class="pipe"><div class="node src"><small>Source</small>transactions</div><span class="arrow">→</span><div class="node gt"><small>Gate</small>amount_threshold</div><span class="arrow">→</span><div class="stack"><div class="node sk"><small>Sink</small>high_values</div><div class="node sk"><small>Sink</small>output</div><div class="node sk"><small>Sink</small>gate_errors</div></div></div></div>
       </div>
     </div>
-    <div class="bar" style="border-top:1px solid var(--color-border);border-bottom:0"><span>Validation: <b style="color:var(--color-success)">Passed</b></span><span>Audit: <b style="color:var(--color-success)">Ready</b></span><span style="margin-left:auto" class="btn">Save for review</span><span class="btn">Import YAML</span><span class="btn danger">Run pipeline</span></div>
+    <div class="bar" style="border-top:1px solid var(--color-border);border-bottom:0"><span class="btn">Share inspect link</span><span class="btn danger">Run pipeline</span></div>
   </div>
-  <aside class="notes"><p>Point, name, move on. Header: wordmark, session switcher, version selector, Account. Left: the authoring conversation. Right: the pipeline artifact with four tabs (empty pipeline shows only Graph and Run). Bottom: the action bar. Clicking a status opens the Inspector (Validation / Audit). The divider drags; "Collapse authoring pane" gives the graph the whole width.</p><p>Demo, 2 min: Account → Composer preferences (Theme, Detail level — leave defaults). Press ? for the shortcuts dialog: Ctrl+K palette, Ctrl+E Run pipeline, Ctrl+/ focus chat. Plugin catalog (Ctrl+Shift+P): Sources / Transforms / Sinks — "you never have to remember their names".</p></aside>
+  <aside class="notes"><p>Point, name, move on. Header: wordmark, session switcher, version selector, Account. Left: the authoring conversation. Right: the pipeline artifact with six tabs (empty pipeline enables only Workflow and Run). Bottom: the action bar. Checks shows validation and audit readiness. The divider drags; "Hide conversation" gives the graph the whole width.</p><p>Demo, 2 min: Account (theme) → Composer preferences (Detail level — leave defaults). Press ? for the shortcuts dialog: Ctrl+K palette, Ctrl+E Run pipeline, Ctrl+/ focus chat. Plugin catalog (Ctrl+Shift+P): Sources / Transforms / Sinks — "you never have to remember their names".</p></aside>
 </section>
 
 <section class="slide" data-seg="2">
@@ -303,8 +303,8 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
   <div class="kicker"><span class="seg">Segment 2 · The shell</span><span class="mode">Trainer demo</span></div>
   <h2>Three signals in the authoring conversation</h2>
   <div class="cols w3">
-    <div><h3>A ribbon</h3><div class="ribbon">Looked up: list_transforms</div><p class="mini">It read something. Nothing changed.</p></div>
-    <div><h3>Applied or pending change</h3><div class="pcard commit"><div class="hd"><span>Applied: set_pipeline</span><span class="chip">audit 8c1d…</span></div><div style="font-size:13px"><b>Why:</b> route by amount<br><b>Affects:</b> source, gate, 2 sinks</div></div><p class="mini">With Approval required, a proposal instead waits for Accept or Reject.</p></div>
+    <div><h3>A ribbon</h3><div class="ribbon">Looked up: Browses the catalog of available transform and gate plugins. <code>list_transforms</code></div><p class="mini">It read something. Nothing changed.</p></div>
+    <div><h3>Applied or pending change</h3><div class="pcard commit"><div class="hd"><span>Applied: Replaces the entire pipeline configuration in a single operation.</span></div><div style="font-size:13px"><code>set_pipeline</code></div></div><p class="mini">With Approval required, a proposal instead waits for Accept or Reject.</p></div>
     <div><h3>A decision card</h3><div class="pcard pending"><div class="hd"><span>Classify step · prompt</span></div><div style="font-size:13px">The LLM wrote the instruction for this step.</div><div style="margin-top:8px"><span class="btn">View prompt</span> <span class="btn primary dim">Approve</span> <span class="btn">Change…</span></div></div></div>
   </div>
   <div class="alert info" style="margin-top:6px">Auto-apply on can commit eligible changes without Accept. Run pipeline is always a separate action; pending review cards still need your decision.</div>
@@ -320,7 +320,7 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
     <li><code>Composer preferences → Reset tutorial</code> brings it back any time.</li>
   </ul>
   <div class="quote" style="font-size:19px">Scrape these three synthetic project-brief pages and, for each page, have an LLM write a short summary of the page. Remove the raw HTML and write the rows to a JSON file named project_brief_summaries.json.<span class="cite">the frozen tutorial prompt</span></div>
-  <aside class="notes"><p>Two ways to use it. (A) Pre-work: ask participants to complete it before the session (~10 min, needs the live LLM and network); then Segment 2 can be shorter and you can reference "the assumption callout you saw". (B) Live opener: run it yourself on a reset account instead of the shell demo — it hits web scrape, LLM, auto-wired controls, run, and the audit story in one pass. Do not do both; do not promise participants a re-run — a completed tutorial flow is not re-enterable within the same tutorial session.</p></aside>
+  <aside class="notes"><p>Two ways to use it. (A) Pre-work: ask participants to complete it before the session (~10 min, needs the live LLM and network); then Segment 2 can be shorter and you can reference "the assumption callout you saw". (B) Live opener: run it yourself on a reset account instead of the shell demo — it hits web scrape, LLM, planner-authored required controls, run, and the audit story in one pass. Do not do both; do not promise participants a re-run — a completed tutorial flow is not re-enterable within the same tutorial session.</p></aside>
 </section>
 
 <!-- ═══════════════════════════ SEGMENT 3 — First pipeline (11–24) ══════ -->
@@ -328,7 +328,7 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
 <section class="slide section-title" data-seg="3">
   <div class="kicker"><span class="seg">Segment 3 · 11–24 min</span><span class="mode hands">Hands-on</span></div>
   <h1>Your first pipeline</h1>
-  <p>Input: 8 transactions (<code>id, name, amount, category</code>).<br>Rule: amount &gt; 1000 → <code>high_values.csv</code>; everything else → <code>normal.csv</code>.</p>
+  <p>Input: 8 transactions (<code>id, name, amount, category</code>).<br>Rule: amount &gt; 1000 → <code>high_values.csv</code>; amount ≤ 1000 → <code>normal.csv</code>.</p>
   <p style="font-size:18px">Bonus outcome: afterwards, ask "why did Bob's $1500 go to high_values?" and get an answer.</p>
   <aside class="notes"><p>Everyone builds the threshold-gate pipeline from your-first-pipeline.md Option B. Build alongside on the projector, half a step ahead.</p></aside>
 </section>
@@ -343,28 +343,29 @@ table.tbl{border-collapse:collapse;width:100%;font-size:16px}
       <li>Paste the prompt →</li>
       <li>Inspect the graph and versioned change. If asked for field types: <code>id: int</code>, <code>name: str</code>, <code>amount: int</code>, <code>category: str</code>.</li>
       <li>Resolve pending review cards; accept or reject a pipeline proposal if one remains pending.</li>
-      <li>When <code>Validation: Passed</code> → <code>Run pipeline</code> → confirm the dialog.</li>
+      <li>When <code>Checks</code> shows the pipeline is ready → <code>Run pipeline</code> → confirm the dialog.</li>
     </ul></div>
     <div><pre>Use the uploaded transactions CSV as the source.
 Build a pipeline that routes rows with
 amount &gt; 1000 to a high_values CSV output
 and all other rows to a normal CSV output.
+Send rows the gate cannot route to a gate_errors CSV output.
 Validate it before running.</pre><p class="mini">Prompt from <code>docs/guides/your-first-pipeline.md</code>, Option B.</p></div>
   </div>
-  <aside class="notes"><p>Circulate. Common stumbles: (1) someone types before uploading — ask them to attach the file and clarify the request; (2) a "Source data" / "Data contract" card appears — that is Segment 4's topic, tell them to read it and Acknowledge; (3) the disclosure dialog on Run — read it out: "This run leaves the composer and uses your stored credentials".</p></aside>
+  <aside class="notes"><p>Circulate. Common stumbles: (1) someone types before uploading — ask them to attach the file and clarify the request; (2) a "Source data" / "Data contract" card appears — that is Segment 5's topic, tell them to read it and Acknowledge; (3) the disclosure dialog on Run — read it out: "This run leaves the composer and uses your stored credentials".</p></aside>
 </section>
 
 <section class="slide" data-seg="3">
   <div class="kicker"><span class="seg">Segment 3 · Your first pipeline</span><span class="mode hands">Hands-on</span></div>
   <h2>Reading a proposal card when one is pending</h2>
   <div class="cols">
-    <div class="pcard" style="align-self:start"><div class="hd"><span>Proposed: set_pipeline</span><span class="chip">audit 8c1d4b7e</span></div>
-      <div style="font-size:14px;margin-bottom:6px">Route transactions by amount into two CSV outputs.</div>
-      <div style="font-size:14px"><b>Why:</b> the request names a threshold of 1000 and two outputs.<br><b>Affects:</b> transactions (source), amount_threshold (gate), high_values, output (sinks)</div>
+    <div class="pcard" style="align-self:start"><div class="hd"><span>Proposed: Replaces the entire pipeline configuration in a single operation. <code>set_pipeline</code></span><span class="chip">audit 8c1d4b7e</span></div>
+      <div style="font-size:14px;margin-bottom:6px">Route by amount and keep gate errors separately.</div>
+      <div style="font-size:14px"><b>Why:</b> the request names a threshold of 1000 and three outputs.<br><b>Affects:</b> transactions (source), amount_threshold (gate), high_values, output, gate_errors (sinks)</div>
       <details style="font-size:13px;margin:8px 0"><summary>View arguments (JSON)</summary></details>
       <span class="btn primary">Accept</span> <span class="btn">Reject</span></div>
     <div class="col"><ul>
-      <li><code>Proposed: &lt;tool&gt;</code> — what it wants to do</li>
+      <li><code>Proposed: &lt;description&gt;</code> — what it wants to do</li>
       <li>Summary — in your words</li>
       <li><code>Why:</code> its reasoning · <code>Affects:</code> which components</li>
       <li>Before/after diff, and the raw arguments if you want them</li>
@@ -379,16 +380,16 @@ Validate it before running.</pre><p class="mini">Prompt from <code>docs/guides/y
   <div class="kicker"><span class="seg">Segment 3 · Your first pipeline</span><span class="mode hands">Hands-on</span></div>
   <h2>The graph</h2>
   <div class="cols">
-    <div><div class="pipe" style="margin-top:10px"><div class="node src"><small>Source</small>transactions</div><span class="arrow">→</span><div class="node gt"><small>Gate</small>amount_threshold</div><span class="arrow">→</span><div class="stack"><div class="node sk"><small>Sink</small>high_values</div><div class="node sk"><small>Sink</small>output</div></div></div>
+    <div><div class="pipe" style="margin-top:10px"><div class="node src"><small>Source</small>transactions</div><span class="arrow">→</span><div class="node gt"><small>Gate</small>amount_threshold</div><span class="arrow">→</span><div class="stack"><div class="node sk"><small>Sink</small>high_values</div><div class="node sk"><small>Sink</small>output</div><div class="node sk"><small>Sink</small>gate_errors</div></div></div>
       <div class="card paper" style="font-size:14px"><b>amount_threshold config</b> <span class="tb tb-gate">gate</span><div class="hr"></div><b>Settings</b><br>Condition &nbsp; <code>row['amount'] &gt; 1000</code><br><details><summary>Connections &amp; schema</summary></details></div></div>
     <div class="col"><ul>
-      <li><code>Graph</code> tab: one source, one gate, two sinks</li>
+      <li><code>Workflow</code> tab: one source, one gate, three sinks</li>
       <li>Click a node → <code>&lt;id&gt; config</code>, <code>Settings</code>, <code>Connections &amp; schema</code></li>
       <li>Node label ends with its state: "passed validation" / "has warnings" / "has validation errors" / "not yet validated"</li>
-      <li><code>Focus graph</code> (<kbd>Ctrl+Shift+G</kbd>) for full screen</li>
+      <li><kbd>Ctrl+Shift+G</kbd> selects Workflow. Choose <code>Fullscreen</code> for full screen</li>
     </ul></div>
   </div>
-  <aside class="notes"><p>Six component types, six fixed colours — Source green, Transform amber, Gate purple, Sink orange, Aggregation cyan, Coalesce teal. They will see these on every screen; name them once.</p></aside>
+  <aside class="notes"><p>Examples of component colours — Source green, Transform amber, Gate purple, Sink orange, Aggregation cyan, Coalesce teal. They will see these on every screen; name them once.</p></aside>
 </section>
 
 <section class="slide" data-seg="3">
@@ -398,11 +399,11 @@ Validate it before running.</pre><p class="mini">Prompt from <code>docs/guides/y
     <div class="card paper" style="font-size:15px;align-self:start"><b>amount_threshold</b> &nbsp;<span class="tb tb-gate">gate</span><div class="hr"></div>
       <div class="row"><span>Reads from</span><code>gate_in</code></div>
       <div class="row"><span>Routes</span><span><code>'true'</code> → high_values · <code>'false'</code> → output</span></div>
-      <div class="row"><span>On error</span><span>dropped (recorded in the audit trail)</span></div></div>
+      <div class="row"><span>On error</span><span>gate_errors</span></div></div>
     <div class="col"><ul>
       <li><code>Spec</code> tab: <code>Sources</code> / <code>Nodes</code> / <code>Outputs</code>, each with a one-sentence description</li>
       <li>Routing in plain English: "Reads from", "Then", "Routes", "Rows failing validation"</li>
-      <li>"dropped (recorded in the audit trail)" — even a discard is evidence</li>
+      <li>Every gate needs <code>on_error</code>. Here <code>gate_errors</code> keeps any row the gate cannot route.</li>
     </ul></div>
   </div>
   <aside class="notes"><p>The Spec tab is what a reviewer who does not read YAML reads. Point at the Routes line on the gate.</p></aside>
@@ -425,16 +426,18 @@ gates:
   input: gate_in
   condition: row['amount'] &gt; 1000
   routes: {'true': high_values, 'false': output}
+  on_error: gate_errors
 sinks:
+  gate_errors: {plugin: csv, on_write_failure: discard, options: {…}}
   output:      {plugin: csv, on_write_failure: discard, options: {…}}
   high_values: {plugin: csv, on_write_failure: discard, options: {…}}</pre>
     <div class="col"><ul>
-      <li><code>YAML</code> tab: the same pipeline as text. <code>Copy</code> / <code>Download</code> → <code>pipeline-v&lt;n&gt;.yaml</code></li>
+      <li><code>YAML</code> tab: the same pipeline as text. <code>Copy</code> / <code>Download</code> → <code>&lt;session&gt;-v&lt;n&gt;.yaml</code></li>
       <li>Sections you will recognise: <code>sources:</code>, <code>gates:</code>, <code>sinks:</code></li>
       <li>Banner: deployment-owned configuration — including the <code>landscape</code> audit destination — is supplied at run time and never written here</li>
     </ul></div>
   </div>
-  <aside class="notes"><p>Put the CLI example's settings.yaml side by side for 20 seconds — same shape. "Whatever you build here, an operator can run from the command line, and vice versa."</p></aside>
+  <aside class="notes"><p>Put the CLI example's settings.yaml side by side for 20 seconds — same shape. Restore file bindings and supply deployment settings before running the export on the command line.</p></aside>
 </section>
 
 <!-- ═══════════════════════════ SEGMENT 4 — What just happened (24–28) ══ -->
@@ -445,7 +448,7 @@ sinks:
   <div class="grid2" style="margin-top:8px">
     <div class="card"><b>Validated</b>the resulting pipeline — wiring, route targets, schema compatibility</div>
     <div class="card"><b>Recorded</b>a new version (<code>v2 ▾</code> in the header) — every committed change is versioned</div>
-    <div class="card"><b>Gated</b>the run — <code>Run pipeline</code> was disabled until <code>Validation: Passed</code></div>
+    <div class="card"><b>Gated</b>the run — <code>Run pipeline</code> was disabled until the execution checks passed</div>
     <div class="card"><b>Wrote the audit trail</b>run configuration, every row's path, the gate result per row, output file hashes</div>
   </div>
   <aside class="notes"><p>Short, spoken over their finished runs. These four verbs are the product.</p></aside>
@@ -457,21 +460,21 @@ sinks:
   <div class="cols">
     <div class="mock"><div class="bar"><b>Run results</b><span class="badge ok" style="margin-left:6px">completed</span><span style="margin-left:auto">Runs (1)</span></div>
       <div class="body" style="font-size:13px">
-        <div class="row"><span>Rows read / processed / rejected</span><span class="num">8 / 8 / 0</span></div>
-        <div class="row"><span>Tokens emitted / terminal / succeeded</span><span class="num">8 / 8 / 8</span></div>
-        <div class="row"><span>Routed / quarantined / discarded</span><span class="num">8 / 0 / 0</span></div>
-        <div class="row"><span>Audit closure</span><span class="badge ok">closed</span></div>
+        <div class="row"><span>Source rows</span><span class="num">8</span></div>
+        <div class="row"><span>Tokens succeeded / Tokens failed</span><span class="num">8 / 0</span></div>
+        <div class="row"><span>Tokens emitted / Tokens terminal</span><span class="num">8 / 8</span></div>
+        <div class="row"><span>Audit closure</span><span>complete — every row is accounted for.</span></div>
         <div style="margin:10px 0 4px;font-weight:600">Outputs</div>
-        <div class="row"><span>csv · high_values.csv · 4 rows</span><code>sha256 9b1f…e3</code></div>
-        <div class="row"><span>csv · normal.csv · 4 rows</span><code>sha256 21c7…0a</code></div>
+        <div class="row"><span>csv · high_values.csv</span><code>sha256 9b1f…e3</code></div>
+        <div class="row"><span>csv · normal.csv</span><code>sha256 21c7…0a</code></div>
       </div></div>
     <div class="col"><ul>
-      <li>Status and <strong>accounting</strong>: rows read / processed / rejected; tokens emitted / terminal / succeeded / failed; routed / quarantined / discarded</li>
+      <li>Status and <strong>accounting</strong>: source rows, tokens succeeded and failed, audit closure and accounting detail</li>
       <li><code>Outputs</code>: every artefact with type, name, size, and a short content hash</li>
       <li><code>Runs (n)</code> opens the history drawer</li>
     </ul></div>
   </div>
-  <aside class="notes"><p>Ask them to find the count 4 / 4 across the two sinks. Then: "The content hash is how you prove, later, that the file an auditor holds is the file this run wrote."</p></aside>
+  <aside class="notes"><p>Ask them to preview the CSVs and count four data rows in each. Then: "The content hash is how you prove, later, that the file an auditor holds is the file this run wrote."</p></aside>
 </section>
 
 <section class="slide" data-seg="4">
@@ -480,7 +483,7 @@ sinks:
   <p style="font-size:20px"><span class="tb tb-source">source</span> &nbsp;<span class="tb tb-transform">transform</span> &nbsp;<span class="tb tb-gate">gate</span> &nbsp;<span class="tb tb-sink">sink</span> &nbsp;<span class="tb tb-aggregation">aggregation</span> &nbsp;<span class="tb tb-coalesce">coalesce</span></p>
   <ul>
     <li>Structure: <strong>source</strong>, <strong>transform</strong>, <strong>gate</strong>, <strong>sink</strong> (the user's output), <strong>edge</strong> / connection, <strong>node</strong></li>
-    <li><strong>Discard</strong> vs <strong>quarantine</strong>: <code>discard</code> drops the row but records it; a production pipeline routes failures to a quarantine sink for review instead</li>
+    <li><strong>Discard</strong> vs <strong>quarantine</strong>: <code>discard</code> sends the row to no output but records it; a production pipeline routes failures to a quarantine sink for review instead</li>
     <li>The word <strong>fork</strong> will mean two things later — a pipeline branch, and forking a chat message. Always say which.</li>
   </ul>
   <aside class="notes"><p>The tutorial's own caveat, verbatim: "This worked example sets validation failures to 'discard' … A production pipeline routes non-conformant rows to a quarantine sink for review instead of dropping them."</p></aside>
@@ -521,20 +524,20 @@ Keep the same routing.</pre>
 
 <section class="slide" data-seg="5">
   <div class="kicker"><span class="seg">Segment 5 · Adding an LLM</span><span class="mode hands">Hands-on</span></div>
-  <h2>The controls you did not ask for</h2>
+  <h2>The controls the deployment requires</h2>
   <div class="pipe" style="justify-content:center;margin:14px 0 22px">
     <div class="node src"><small>Source</small>transactions</div><span class="arrow">→</span>
-    <div class="node tr ghost"><small>Transform · auto-wired</small>prompt shield</div><span class="arrow">→</span>
+    <div class="node tr ghost"><small>Transform · required</small>prompt shield</div><span class="arrow">→</span>
     <div class="node tr"><small>Transform</small>classify (LLM)</div><span class="arrow">→</span>
-    <div class="node tr ghost"><small>Transform · auto-wired</small>content safety</div><span class="arrow">→</span>
+    <div class="node tr ghost"><small>Transform · required</small>content safety</div><span class="arrow">→</span>
     <div class="node gt"><small>Gate</small>amount_threshold</div>
   </div>
   <ul>
     <li>Look at the graph: a <strong>prompt shield</strong> before the LLM and a <strong>content safety</strong> check after it — nodes you did not author</li>
-    <li>The deployment requires them on every path that carries LLM input or output. ELSPETH wired them and staged a decision card saying so</li>
+    <li>The deployment requires them on every path that carries LLM input or output. The planner added them to its proposal; an edit that opens a gap in that coverage is refused</li>
   </ul>
   <div class="quote" style="font-size:19px">Anything fetched from outside is untrusted, and text on a page can be written to steer a model.<span class="cite">tutorial shield note</span></div>
-  <aside class="notes"><p>On a deployment where the controls are "required", an LLM node without them is rejected, not warned about; the Composer auto-wires the deployment's chosen implementation and discloses it. If your deployment has no shield authorised, use the tutorial's caveat instead: "Running an LLM over fetched content without a shield is always a high-risk decision, not a default." Either way this is the slide where "the LLM is not the authority" becomes visible on screen.</p></aside>
+  <aside class="notes"><p>On a deployment where the controls are "required", an edit that introduces an uncovered LLM path is rejected. The planner proposes the deployment's chosen implementation. If your deployment has no shield authorised, use the tutorial's caveat instead: "Running an LLM over fetched content without a shield is always a high-risk decision, not a default." Either way this is the slide where "the LLM is not the authority" becomes visible on screen.</p></aside>
 </section>
 
 <section class="slide" data-seg="5">
@@ -552,9 +555,9 @@ Keep the same routing.</pre>
   <div class="kicker"><span class="seg">Segment 5 · Adding an LLM</span><span class="mode hands">Hands-on</span></div>
   <h2>Run it</h2>
   <ul>
-    <li>Clear the cards → <code>Validation: Passed</code> → <code>Run pipeline</code></li>
-    <li>Run tab: LLM calls appear in the accounting; outputs now carry <code>llm_category</code></li>
-    <li>Every LLM call's request and response is recorded (hashed, payload stored) — that is what makes the run <strong>replayable</strong></li>
+    <li>Clear the cards → check execution readiness in <code>Checks</code> → <code>Run pipeline</code></li>
+    <li>Run tab: inspect the outputs. They now carry <code>llm_category</code></li>
+    <li><strong>Replay</strong> of a successful LLM call needs the recorded request and response. A hash alone cannot reproduce the response.</li>
   </ul>
   <div class="spacer"></div>
   <div class="alert warn">Run disclosure: "This run leaves the composer and uses your stored credentials" — read it before confirming.</div>
@@ -565,16 +568,16 @@ Keep the same routing.</pre>
 
 <section class="slide" data-seg="6">
   <div class="kicker"><span class="seg">Segment 6 · Advanced shapes</span><span class="mode">Trainer demo · pre-built sessions</span></div>
-  <h2>The nine structures the planner can author</h2>
+  <h2>The ten structures the planner can author</h2>
   <div class="grid2" style="font-size:19px">
     <div>Linear chains</div><div>Conditional gates</div>
     <div>Multiple outputs</div><div><strong style="color:var(--c-coalesce)">Fork and coalesce</strong></div>
     <div>Multi-source fan-in</div><div><strong style="color:var(--c-aggregation)">Batch aggregation</strong></div>
     <div><strong style="color:var(--c-transform)">Row expansion</strong></div><div>Error routing</div>
-    <div>Structured LLM output read downstream</div><div></div>
+    <div>Structured LLM output read downstream</div><div>Row union</div>
   </div>
-  <div class="quote" style="font-size:18px;margin-top:20px">These are the same nine canonical classes the parity corpus verifies across every authoring surface.<span class="cite">docs/guides/user-manual.md</span></div>
-  <aside class="notes"><p>Do not enumerate on stage; leave the slide up. You are going to show four. Load each from "Find a session…" — Graph, then the Spec's routing lines, then name the problem it solves. Two minutes each.</p></aside>
+  <div class="quote" style="font-size:18px;margin-top:20px">The user manual lists these ten classes from the Composer parity fixtures.<span class="cite">docs/guides/user-manual.md</span></div>
+  <aside class="notes"><p>Do not enumerate on stage; leave the slide up. You are going to show four. Load each from "Find a session…" — Workflow, then the Spec's routing lines, then name the problem it solves. Two minutes each.</p></aside>
 </section>
 
 <section class="slide" data-seg="6">
@@ -592,7 +595,7 @@ Keep the same routing.</pre>
     <li>Spec: "Forks every row to" two branches → "Merges branches" · "Merge policy: require_all"</li>
     <li>Rule of thumb: a coalesce <strong>merges fields</strong>; the row count goes N → 1</li>
   </ul>
-  <aside class="notes"><p>Spec tab shows "every row continues to all branches". Mention the merge policies in one breath — require_all, best_effort (with a timeout), first — and move on.</p></aside>
+  <aside class="notes"><p>Spec tab shows "every row continues to all branches". Mention the merge policies in one breath — require_all, quorum, best_effort (with a timeout), first — and move on.</p></aside>
 </section>
 
 <section class="slide" data-seg="6">
@@ -653,21 +656,21 @@ Keep the same routing.</pre>
   <div class="cols">
     <div class="mock"><div class="bar"><b>Audit</b><span style="margin-left:auto;font-size:11px">Checked 2 min ago · as of v3</span></div>
       <div class="body" style="padding:0">
-        <div class="row"><span>Validation</span><span class="badge block">Blocks run</span></div>
-        <div class="row"><span>Plugin trust</span><span class="badge block">Blocks run</span></div>
+        <div class="row"><span>Validation</span><span class="badge adv">Advisory</span></div>
+        <div class="row"><span>Plugin trust</span><span class="badge adv">Advisory</span></div>
         <div class="row"><span>Provenance</span><span class="badge adv">Advisory</span></div>
         <div class="row"><span>Retention</span><span class="badge adv">Advisory</span></div>
-        <div class="row"><span>LLM interpretations</span><span class="badge adv">Advisory</span></div>
-        <div class="row"><span>Secrets</span><span class="badge block">Blocks run</span></div>
-        <div style="padding:10px;display:flex;gap:8px"><span class="btn">Refresh</span><span class="btn">Explain</span><span class="btn">Collapse</span></div>
+        <div class="row"><span>LLM interpretations</span><span class="badge block">Blocks run</span></div>
+        <div class="row"><span>Secrets</span><span class="badge adv">Advisory</span></div>
+        <div style="padding:10px;display:flex;gap:8px"><span class="btn">Explain</span><span class="btn">Collapse</span></div>
       </div></div>
     <div class="col"><ul>
-      <li><code>Audit: Ready</code> → Inspector → <code>Audit</code>. Collapsed: <code>✓ Audit ready</code>. Expanded: six rows</li>
+      <li><code>Checks</code> → <code>Audit ready</code>. Expanded: six rows</li>
       <li>"Rows marked 'Blocks run' must be clear before you can run this pipeline; the rest are advisory and do not stop a run."</li>
       <li><code>Explain</code> → <strong>"What this pipeline will record"</strong> — the audit story in prose, <em>before</em> a single row moves</li>
     </ul></div>
   </div>
-  <aside class="notes"><p>This is the thesis on screen: audit readiness is checked at authoring time, not discovered afterwards. Open Explain and read two sentences of it. (Which rows block vs advise is decided per row by the service; the mock shows a typical split.)</p></aside>
+  <aside class="notes"><p>This is the thesis on screen: audit readiness is checked at authoring time, not discovered afterwards. Open Explain and read two sentences of it. Validation also blocks when execution is not ready.</p></aside>
 </section>
 
 <section class="slide" data-seg="7">
@@ -675,12 +678,12 @@ Keep the same routing.</pre>
   <h2>When validation fails</h2>
   <div class="alert err"><b>Validation failed</b><br><b>classify:</b> Two steps aren't connected correctly: the "transactions" step's output doesn't match what "classify" expects.<br><span class="mini">Suggestion: declare the field the LLM reads as a required input, or produce it upstream.</span> &nbsp;<span class="chip">Technical details</span></div>
   <ul>
-    <li>Load the broken session. <code>Validation: 1 errors</code> → Inspector → headline in plain English, <code>Suggestion:</code> beneath, raw dump behind <code>Technical details</code></li>
-    <li>Click the error → jumps to the node in <code>Graph</code></li>
-    <li>Fix it by telling the planner — you see <code>Looked up: explain_validation_error</code>, then a repair proposal</li>
+    <li>Load the broken session. <code>Checks</code> → <code>Validation failed</code> → headline in plain English, <code>Suggestion:</code> beneath, raw dump behind <code>Technical details</code></li>
+    <li>Click the error → jumps to the node in <code>Workflow</code></li>
+    <li>Fix it by telling the planner — it can use <code>explain_validation_error</code> and propose a repair</li>
   </ul>
-  <div class="alert info" style="margin-top:auto">Two gates: <code>Run pipeline</code> shows its blocker as a plain line above the button; <code>Save for review</code> is stricter still. Advisory checks never block Run.</div>
-  <aside class="notes"><p>An advisor checkpoint can allow a run while still blocking completion — so Run can be live while Save for review is greyed. Raw internal ids are never the headline; the humaniser resolves them to the step's description or plugin.</p></aside>
+  <div class="alert info" style="margin-top:auto">Two gates: <code>Run pipeline</code> shows its blocker as a plain line above the button; <code>Share inspect link</code> is stricter still. Advisory checks never block Run.</div>
+  <aside class="notes"><p>An advisor checkpoint can allow a run while still blocking completion — so Run can be live while Share inspect link is greyed. Raw internal ids are never the headline; the humaniser resolves them to the step's description or plugin.</p></aside>
 </section>
 
 <section class="slide" data-seg="7">
@@ -691,8 +694,8 @@ Keep the same routing.</pre>
     <div class="tier t2"><h3>Tier 2 — your rows, once validated</h3><p>Types are trusted downstream and never coerced. A wrong type there is an <strong>upstream bug to fix</strong>; meanwhile that row (at a batch node, the whole batch) fails through its error route instead of stopping the run.</p></div>
     <div class="tier t1"><h3>Tier 1 — ELSPETH's own audit records</h3><p>Fully trusted, so any anomaly <strong>crashes</strong>. "Silently coercing bad audit data would be evidence tampering."</p></div>
   </div>
-  <div class="alert info" style="margin-top:16px">Source validation uses its configured failure route so other rows can continue. A row that contradicts an acknowledged producer guarantee instead records failed boundary evidence and stops the run.</div>
-  <div class="quote" style="font-size:18px;margin-top:16px">A CSV with garbage in row 500 should not crash a 10,000-row pipeline. A corrupted audit record should crash immediately.<span class="cite">README.md — Data Trust Model</span></div>
+  <div class="alert info" style="margin-top:16px">Source validation uses its configured failure route so other rows can continue. That includes a row without a column that you promised on a data-contract card.</div>
+  <div class="quote" style="font-size:18px;margin-top:16px">A CSV with garbage in row 500 should not crash a 10,000-row pipeline. A corrupted audit record should crash immediately.<span class="cite">docs/guides/data-trust-and-error-handling.md</span></div>
   <aside class="notes"><p>One nuance worth saying: tiers follow the data flow, not the plugin. An LLM in the middle of your graph creates a fresh Tier-3 boundary the moment the model answers.</p></aside>
 </section>
 
@@ -700,16 +703,15 @@ Keep the same routing.</pre>
   <div class="kicker"><span class="seg">Segment 7 · Trust and evidence</span><span class="mode">Talk</span></div>
   <h2>After the run: what survives, and for how long</h2>
   <ul>
-    <li>Run accounting closes the books: every row reached exactly one terminal outcome, or the run says so (<code>Audit closure</code>)</li>
-    <li>Deeper questions live outside the browser: <code>elspeth explain --run latest --row 2</code> — the lineage tree for Bob's $1500</li>
+    <li>Run accounting closes the books: every token reached exactly one terminal outcome, or the run says so (<code>Audit closure</code>)</li>
+    <li>Deeper questions live outside the browser: <code>elspeth explain --run "$RUN_ID" --row "$ROW_ID" --database "$DATABASE"</code> — use the Landscape IDs for the $1500 transaction</li>
   </ul>
-  <div class="cols w3" style="flex:0 0 auto;margin:14px 0">
-    <div class="card"><h3 style="color:var(--color-success)">FULL</h3><p class="mini">Deterministic. Re-run and get identical results.</p></div>
-    <div class="card" style="border-color:var(--c-source)"><h3 style="color:var(--c-source)">REPLAY</h3><p class="mini">Any LLM step. Replay from recorded responses. <strong>Yours, by construction.</strong></p></div>
-    <div class="card"><h3 style="color:var(--color-warning)">ATTRIBUTABLE ONLY</h3><p class="mini">Payloads purged. Hashes survive; the content does not.</p></div>
+  <div class="cols" style="flex:0 0 auto;margin:14px 0">
+    <div class="card"><h3 style="color:var(--color-success)">full_reproducible</h3><p class="mini">Deterministic or seeded. Re-run and get identical results.</p></div>
+    <div class="card" style="border-color:var(--c-source)"><h3 style="color:var(--c-source)">replay_reproducible</h3><p class="mini">External calls, other nondeterminism or I/O. LLM replay needs recorded responses.</p></div>
   </div>
-  <div class="quote" style="font-size:18px">Hashes survive payload deletion.<span class="cite">docs/release/guarantees.md §1.4</span></div>
-  <aside class="notes"><p>Be honest about the boundary: the web UI shows accounting, artefacts and fork/expand lineage frames; the full per-row lineage explorer is the CLI / MCP surface. The three grades are the runs table's reproducibility_grade.</p></aside>
+  <div class="quote" style="font-size:18px">A missing file leaves its recorded hash available.<span class="cite">docs/release/guarantees.md §1.4</span></div>
+  <aside class="notes"><p>Be honest about the boundary: the web UI shows accounting, artefacts and fork/expand lineage frames; the full per-row lineage explorer is the CLI / MCP surface. The two grades are the runs table's reproducibility_grade.</p></aside>
 </section>
 
 <!-- ═══════════════════════════ SEGMENT 8 — Getting work out (53–58) ════ -->
@@ -718,23 +720,23 @@ Keep the same routing.</pre>
   <div class="kicker"><span class="seg">Segment 8 · Getting work out</span><span class="mode">Demo + quick try</span></div>
   <h2>YAML out, YAML in</h2>
   <div class="cols">
-    <div class="col"><h3>Out</h3><ul><li><code>YAML</code> tab → <code>Copy</code> / <code>Download</code> (<code>pipeline-v&lt;n&gt;.yaml</code>)</li><li>Every export writes an audit event</li><li>Palette <code>Export YAML</code> / <kbd>Ctrl+Shift+Y</kbd> open the tab</li></ul></div>
-    <div class="col"><h3>In</h3><ul><li><code>Import YAML</code> (action bar): paste or choose a file</li><li>Live <code>Parsed preview</code> + <code>Validation summary</code> before anything is sent</li><li>Bind uploaded files for session-bound sources</li><li>Import <strong>replaces</strong> the pipeline — the old one stays in version history</li></ul></div>
+    <div class="col"><h3>Out</h3><ul><li><code>YAML</code> tab → <code>Copy</code> / <code>Download</code> (<code>&lt;session&gt;-v&lt;n&gt;.yaml</code>)</li><li>Fetching YAML records the export event</li><li>Palette <code>Export YAML</code> / <kbd>Ctrl+Shift+Y</kbd> open the tab</li></ul></div>
+    <div class="col"><h3>In</h3><ul><li>Enable <code>Show technical detail</code></li><li><code>Import YAML</code> (action bar): paste or choose a file</li><li>Live <code>Parsed preview</code> + <code>Validation summary</code> before anything is sent</li><li>Bind uploaded files for session-bound sources</li><li>Import <strong>replaces</strong> the pipeline — the old one stays in version history</li></ul></div>
   </div>
   <aside class="notes"><p>Fast demo; invite participants to try any one thing on their own session. Import's confirm text: "Importing will replace the current pipeline with the one in this YAML. The version you have now stays in your version history, and you can revert to it afterwards."</p></aside>
 </section>
 
 <section class="slide" data-seg="8">
   <div class="kicker"><span class="seg">Segment 8 · Getting work out</span><span class="mode">Demo</span></div>
-  <h2>Save for review</h2>
+  <h2>Share inspect link</h2>
   <ul>
-    <li><code>Save for review</code> → <strong>Share for review</strong> → a <code>Share URL</code></li>
-    <li>The reviewer must be signed in; sees a frozen snapshot: graph, YAML, and the six-row audit panel <em>as it stood when you shared</em>; cannot edit, run, or fork</li>
-    <li>Only available when validation passes and no readiness row is in error</li>
+    <li><code>Share inspect link</code> → <strong>Share for review</strong> → <code>Create link</code> → a <code>Share URL</code></li>
+    <li>The reviewer must be signed in; sees a frozen snapshot: graph, YAML, and the six-row audit panel with secrets detail withheld. The original is read-only. The owner can allow importing a copy</li>
+    <li>Only available when validation and completion checks pass and no readiness row is in error</li>
   </ul>
   <div class="spacer"></div>
   <div class="quote" style="font-size:19px">Sharing a known-broken state is share-theatre.<span class="cite">docs/guides/sharing-pipelines.md</span></div>
-  <aside class="notes"><p>Links expire (30 days by default) and a re-share of the unchanged pipeline produces the same snapshot digest. A compliance reviewer can save for review without running anything.</p></aside>
+  <aside class="notes"><p>Links expire (30 days by default) and re-minting preserves the snapshot digest. The owner can share for review without running anything.</p></aside>
 </section>
 
 <section class="slide" data-seg="8">
@@ -785,7 +787,7 @@ Keep the same routing.</pre>
     <li style="font-size:18px"><code>examples/README.md</code> — "If You Want to See…" lookup table; every advanced shape has a runnable example</li>
   </ul>
   <div class="spacer"></div>
-  <div class="quote big">Validation and audit are part of the workflow, not after-the-fact diagnostics.<span class="cite">README.md</span></div>
+  <div class="quote big">Validation and audit are part of the workflow, not after-the-fact diagnostics.<span class="cite">AGENTS.md</span></div>
   <aside class="notes"><p>Close on the pitch, one last time. Then stop; do not run over.</p></aside>
 </section>
 

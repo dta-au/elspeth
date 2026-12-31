@@ -6,11 +6,6 @@ import pytest
 from tests.fixtures.chaosweb import _build_config_from_marker
 
 
-@pytest.fixture(autouse=True)
-def register_chaosweb_marker(pytestconfig: pytest.Config) -> None:
-    pytestconfig.addinivalue_line("markers", "chaosweb: configure the ChaosWeb fixture")
-
-
 def test_marker_rejects_positional_arguments(tmp_path: Path) -> None:
     marker = pytest.mark.chaosweb({"rate_limit_pct": 100.0}).mark
     with pytest.raises(pytest.UsageError, match="positional"):

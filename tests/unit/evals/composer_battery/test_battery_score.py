@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
-from evals.lib.battery_capture import Capture, Instrument
+from evals.lib.battery_capture import Capture, Instrument, tool_outcomes
 from evals.lib.battery_scenario import Floor, load_scenario
 from evals.lib.battery_score import (
     EXCLUSION_KINDS,
@@ -26,6 +26,8 @@ from evals.lib.battery_score import (
 )
 
 from elspeth.web.composer.tools.discovery import is_mutation_tool
+from elspeth.web.composer.visible_tool_event import VISIBLE_TOOL_EVENT_KIND
+from tests.fixtures.listed_tool_invocation import listed_tool_row
 from tests.unit.evals.composer_battery import threadgen as tg
 
 REPO = Path(__file__).resolve().parents[4]
@@ -110,7 +112,7 @@ def test_near_miss_durable_applied_with_lying_rejected_stamp_does_not_repair() -
 def test_cancelled_outcome_is_not_applied_so_a_retry_is_a_repair() -> None:
     rows = tg.ideal_thread(ARGS)
     rows[-1]["composition_state_id"] = None
-    rows[-1]["tool_calls"] = [{"_kind": "audit", "invocation": {"status": "cancelled", "version_before": 1, "version_after": 1}}]
+    rows[-1]["tool_calls"] = listed_tool_row("sp", "set_pipeline", ARGS, status="cancelled")["tool_calls"]
     rows.append(tg.audit_row(20))
     rows.append(tg.assistant_row(21, [tg.call("sp2", "set_pipeline", ARGS)]))
     rows.append(tg.tool_row(22, "sp2", "as21", state_id="state-3"))
@@ -607,16 +609,8 @@ def test_mutation_observability_uses_persisted_redaction_and_durable_delta(evide
         payload.pop("data", None)
     mutation["content"] = json.dumps(payload)
     if evidence in {"applied", "completed"}:
-        mutation["tool_calls"] = [
-            {
-                "_kind": "audit",
-                "invocation": {
-                    "status": "success",
-                    "version_before": 2,
-                    "version_after": 3 if evidence == "applied" else 2,
-                },
-            }
-        ]
+        listed = listed_tool_row("sp", "set_pipeline", ARGS, before=2, after=3 if evidence == "applied" else 2)
+        mutation["tool_calls"] = listed["tool_calls"]
     cap = tg.capture(rows, state=ARGS)
     path = score_path(cap)
     score = score_run(cap, SC)
@@ -666,10 +660,15 @@ def test_ambiguous_mutation_correlation_cannot_prove_application(corruption: str
         "negative_delta",
         "early_row",
         "wrong_kind",
+        "masquerading_companion",
         "multiple_envelopes",
         "unknown_status",
         "missing_status",
+        "missing_display",
+        "missing_display_with_pending_content",
+        "changed_arguments",
         "rejected_content",
+        "completed_refusal",
     ],
 )
 def test_conflicting_capture_evidence_never_certifies_clean_application(corruption: str) -> None:
@@ -680,34 +679,96 @@ def test_conflicting_capture_evidence_never_certifies_clean_application(corrupti
     elif corruption == "early_row":
         row["sequence_no"] = 0
     else:
-        invocation = {"status": "success", "version_before": 1, "version_after": 2}
+        if corruption == "failed_delta":
+            listed = listed_tool_row("sp", "set_pipeline", ARGS, status="arg_error")
+        elif corruption == "completed_refusal":
+            listed = listed_tool_row("sp", "set_pipeline", ARGS, status="failed", after=1)
+        else:
+            listed = listed_tool_row("sp", "set_pipeline", ARGS)
+        row["tool_calls"] = listed["tool_calls"]
+        invocation = row["tool_calls"][0]["invocation"]
         if corruption == "inner_id":
             invocation["tool_call_id"] = "another-call"
         elif corruption == "inner_name":
             invocation["tool_name"] = "set_source"
         elif corruption == "failed_delta":
-            invocation["status"] = "arg_error"
+            invocation["version_after"] = 2
         elif corruption == "unknown_status":
             invocation["status"] = "banana"
         elif corruption == "missing_status":
             invocation.pop("status")
-        elif corruption == "rejected_content":
+        elif corruption in {"missing_display", "missing_display_with_pending_content"}:
+            del invocation["display_result_variant"]
+            if corruption == "missing_display_with_pending_content":
+                row["content"] = json.dumps({"success": True, "data": {"status": "APPROVAL_REQUIRED"}})
+        elif corruption == "changed_arguments":
+            invocation["arguments_canonical"] += " "
+        elif corruption in {"rejected_content", "completed_refusal"}:
             row["content"] = json.dumps({"success": False})
         elif corruption == "negative_delta":
             invocation.update(version_before=-2, version_after=-1)
-        row["tool_calls"] = [{"_kind": "unrelated" if corruption == "wrong_kind" else "audit", "invocation": invocation}]
-        if corruption == "multiple_envelopes":
-            row["tool_calls"].append({"_kind": "audit", "invocation": {"status": "arg_error"}})
+        elif corruption == "wrong_kind":
+            row["tool_calls"][0]["_kind"] = "unrelated"
+        elif corruption == "masquerading_companion":
+            row["tool_calls"][0]["_kind"] = VISIBLE_TOOL_EVENT_KIND
+            assert tool_outcomes(tg.capture(rows, state=ARGS))["sp"] == "unknown"
+        elif corruption == "multiple_envelopes":
+            row["tool_calls"].extend(listed_tool_row("sp", "set_pipeline", ARGS, status="arg_error")["tool_calls"])
     path = score_path(tg.capture(rows, state=ARGS))
     score = score_run(tg.capture(rows, state=ARGS), SC)
     assert not path.applied_any and path.applied_mutation_calls == 0
     assert not score.clean and not score.optimal
     if corruption == "pending_state":
         assert path.approval_pending_calls == 1 and path.approval_unknown_calls == 0
-    elif corruption in {"failed_delta", "rejected_content"}:
+    elif corruption in {"failed_delta", "completed_refusal"}:
         assert "abandoned_mutation" in _classes(score)
     else:
-        assert path.approval_unknown_calls == 1 and not score.green
+        assert path.approval_unknown_calls == 1 and path.approval_pending_calls == 0 and not score.green
+
+
+@pytest.mark.parametrize("corruption", ["schema", "call_id", "name", "parent", "missing_reference", "bad_reference", "mixed"])
+def test_listed_primary_requires_its_companion_identity(corruption: str) -> None:
+    rows = tg.ideal_thread(ARGS)
+    row = listed_tool_row("sp", "set_pipeline", ARGS, primary=True)
+    row["sequence_no"] = rows[-1]["sequence_no"]
+    rows[-2]["id"] = row["parent_assistant_id"]
+    rows[-1] = row
+    cap = tg.capture(rows, state=ARGS)
+    assert tool_outcomes(cap)["sp"] == "applied"
+    assert score_path(cap).applied_mutation_calls == 1
+    (event,) = row["tool_calls"]
+    if corruption == "schema":
+        event["schema"] = "other"
+    elif corruption == "call_id":
+        event["tool_call_id"] = "other"
+    elif corruption == "name":
+        event["tool_name"] = "set_source"
+    elif corruption == "parent":
+        event["parent_assistant_id"] = "other"
+    elif corruption == "missing_reference":
+        del event["stored_payload_hash"]
+    elif corruption == "bad_reference":
+        event["stored_display_result_hash"] = "invalid"
+    else:
+        event["invocation"] = listed_tool_row("sp", "set_pipeline", ARGS)["tool_calls"][0]["invocation"]
+    path = score_path(cap)
+    assert not path.applied_any and path.applied_mutation_calls == 0
+    assert path.approval_unknown_calls == 1 and path.excluded == "approval_unobservable"
+
+
+def test_invalid_listed_lookup_cannot_certify_a_clean_run() -> None:
+    rows = tg.ideal_thread(ARGS)
+    rows[2]["tool_calls"][0] = tg.call("d0", "get_pipeline_state")
+    lookup = listed_tool_row("d0", "get_pipeline_state", {}, after=1)
+    rows[3]["tool_calls"] = lookup["tool_calls"]
+    rows[3]["content"] = lookup["content"]
+    cap = tg.capture(rows, state=ARGS)
+    assert tool_outcomes(cap)["d0"] == "completed"
+    assert score_run(cap, SC).clean
+    del rows[3]["tool_calls"][0]["invocation"]["display_result_variant"]
+    assert tool_outcomes(cap)["d0"] == "unknown"
+    score = score_run(cap, SC)
+    assert score.excluded == "capture" and not score.clean and not score.optimal
 
 
 def test_shared_cohort_state_id_does_not_transfer_application_between_calls() -> None:

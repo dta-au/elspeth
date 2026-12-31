@@ -5,9 +5,9 @@ from pathlib import Path
 import pytest
 
 _ROOT = Path(__file__).parents[3]
-_BOUNDARY_DISTINCTION = (
+_REJECTED_ROWS = (
     "Source validation uses its configured failure route so other rows can continue. "
-    "A row that contradicts an acknowledged producer guarantee instead records failed boundary evidence and stops the run."
+    "That includes a row without a column that you promised on a data-contract card."
 )
 
 
@@ -18,10 +18,10 @@ _BOUNDARY_DISTINCTION = (
         "docs/guides/composer-training-one-hour-slides.html",
     ),
 )
-def test_training_distinguishes_source_validation_from_producer_guarantees(relative_path: str) -> None:
+def test_training_says_that_a_row_without_a_promised_column_costs_only_itself(relative_path: str) -> None:
     text = " ".join((_ROOT / relative_path).read_text(encoding="utf-8").split())
 
-    assert _BOUNDARY_DISTINCTION in text
+    assert _REJECTED_ROWS in text
     assert "Auto-apply on" in text
     assert "Approval required" in text
     assert "Transforms step" not in text

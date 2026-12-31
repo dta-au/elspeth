@@ -123,12 +123,6 @@ class CollectSink(_TestSinkBase):
         """Alias for results — some tests use this name."""
         return self.results
 
-    def on_start(self, ctx: Any) -> None:
-        pass
-
-    def on_complete(self, ctx: Any) -> None:
-        pass
-
     def write(self, rows: Any, ctx: Any) -> SinkWriteResult:
         self.results.extend(rows)
         self._artifact_counter += 1
@@ -228,9 +222,6 @@ class CollectSink(_TestSinkBase):
         self._effect_diverted_ordinals[request.effect_id] = diverted
         return plan
 
-    def _get_diversions(self) -> tuple[RowDiversion, ...]:
-        return tuple(self._diversion_log)
-
     def commit_effect(
         self,
         plan: SinkEffectPlan,
@@ -301,12 +292,6 @@ class FailingSink(CollectSink):
         super().__init__(name, node_id=node_id)
         self._error_message = error_message
 
-    def on_start(self, ctx: Any) -> None:
-        pass
-
-    def on_complete(self, ctx: Any) -> None:
-        pass
-
     def write(self, rows: Any, ctx: Any) -> SinkWriteResult:
         raise RuntimeError(self._error_message)
 
@@ -359,12 +344,6 @@ class DivertingSink(CollectSink):
         limit = self._divert_count if self._divert_count is not None else len(ordinals)
         self._configured_divert_ordinals = frozenset(ordinals[:limit])
         return super().prepare_effect(request, ctx)
-
-    def on_start(self, ctx: Any) -> None:
-        pass
-
-    def on_complete(self, ctx: Any) -> None:
-        pass
 
     def write(self, rows: Any, ctx: Any) -> SinkWriteResult:
         del ctx

@@ -27,7 +27,7 @@ Create custom sources, transforms, and sinks for ELSPETH pipelines.
 
 ## Prerequisites
 
-- **Python 3.14+** with type hints, dataclasses
+- **Python 3.14** with type hints, dataclasses
 - **Pydantic v2** for config validation
 - **ELSPETH concepts** - Read [Data Trust and Error Handling](docs/guides/data-trust-and-error-handling.md) for the Three-Tier Trust Model
 
@@ -191,7 +191,7 @@ SOURCE (Sense) → TRANSFORM (Decide) → SINK (Act)
 |------|---------|------------|------------|---------|
 | **Source** | Load data from external systems | `BaseSource` | `load()` | `SourceContext` |
 | **Transform** | Process/classify rows | `BaseTransform` | `process()` | `TransformContext` |
-| **Sink** | Publish output through the recoverable effect protocol | `BaseSink` | `prepare_effect()`, `commit_effect()`, `reconcile_effect()` | `RestrictedSinkEffectContext` |
+| **Sink** | Publish output through the recoverable effect protocol | `BaseSink` | `inspect_effect()`, `prepare_effect()`, `commit_effect()`, `reconcile_effect()` | `RestrictedSinkEffectContext` |
 
 ### The Trust Model: Who Can Coerce Data?
 
@@ -199,7 +199,7 @@ SOURCE (Sense) → TRANSFORM (Decide) → SINK (Act)
 |-------------|-------------------|-----|
 | **Source** | ✅ Yes | External data boundary - normalize incoming data |
 | **Transform** | ❌ No for pipeline row data; ✅ only for new external responses fetched by the transform | Pipeline data types are already validated; any HTTP/LLM/DB/file response is a fresh external boundary |
-| **Sink** | ❌ No | Wrong types = upstream bug → crash |
+| **Sink** | ❌ No | The engine routes invalid sink input via `on_write_failure` |
 
 **Rule:** Trust follows data flow, not plugin type. A transform that calls an
 HTTP API, LLM, database, or file creates a new Tier 3 boundary inside the
@@ -334,6 +334,17 @@ tests require every registered built-in to provide all four. See
 ### TransformResult Options
 
 ```python
+from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.schema_contract_factory import create_contract_from_config
+from elspeth.plugins.infrastructure.results import TransformResult
+
+output_contract = create_contract_from_config(
+    SchemaConfig.from_dict({"mode": "fixed", "fields": ["value: int"]})
+)
+output_dict = {"value": 3}
+row1, row2 = {"value": 1}, {"value": 2}
+
 # Success - transformed row (success_reason is REQUIRED)
 TransformResult.success(
     PipelineRow(output_dict, output_contract),
@@ -361,19 +372,38 @@ contract for the aggregate shape in `__init__` and return a `PipelineRow` with
 that contract:
 
 ```python
+from dataclasses import replace
 from typing import Any
 
+from elspeth.contracts import Determinism
+from elspeth.contracts.contexts import TransformContext
+from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.plugins.infrastructure.base import BaseTransform
+from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 
 
 class BatchStatsTransform(BaseTransform):
-    name = "batch_stats"
+    name = "example_batch_stats"
+    plugin_version = "1.0.0"
+    source_file_hash: str | None = "sha256:0000000000000000"  # Replace before CI
     determinism = Determinism.DETERMINISTIC
     is_batch_aware = True  # Receives list[PipelineRow] instead of PipelineRow
 
+    declared_output_fields = frozenset({"count", "sum", "mean"})
+    config_model = TransformDataConfig
+
     def __init__(self, config: dict[str, Any]) -> None:
         super().__init__(config)
+        cfg = TransformDataConfig.from_dict(config, plugin_name=self.name)
+        self._initialize_declared_input_fields(cfg)
+        required = set(cfg.schema_config.required_fields or ()) | {"value"}
+        self._schema_config = replace(cfg.schema_config, required_fields=tuple(sorted(required)))
+        self.input_schema, self.output_schema = self._create_schemas(
+            self._schema_config, "Summary", adds_fields=True
+        )
         self._output_schema_config = SchemaConfig(
             mode="fixed",
             fields=(
@@ -390,6 +420,8 @@ class BatchStatsTransform(BaseTransform):
 
         values: list[int | float] = []
         for index, row in enumerate(rows):
+            if "value" not in row:
+                return TransformResult.error({"reason": "missing_field", "field": "value"})
             value = row["value"]
             # Row data: never coerced, never raised. `type()`, not isinstance:
             # bool is an int. The reason names the row index, field and type,
@@ -423,7 +455,9 @@ class BatchStatsTransform(BaseTransform):
 ```yaml
 aggregations:
 - name: compute_stats
-  plugin: batch_stats
+  plugin: example_batch_stats
+  options:
+    schema: {mode: observed}
   input: processed           # Explicit input connection
   on_success: stats_out      # Named output connection
   on_error: discard          # Sink name for batch errors, or 'discard'
@@ -476,16 +510,39 @@ lists its blind spots).
 For transforms that expand one row into multiple rows:
 
 ```python
+from typing import Any
+
+from elspeth.contracts import Determinism
+from elspeth.contracts.contexts import TransformContext
+from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.plugins.infrastructure.base import BaseTransform
+from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.contracts.contract_propagation import propagate_contract
 
 
 class ExpandItemsTransform(BaseTransform):
     name = "expand_items"
+    plugin_version = "1.0.0"
+    source_file_hash: str | None = "sha256:0000000000000000"  # Replace before CI
     determinism = Determinism.DETERMINISTIC
     creates_tokens = True  # Engine creates new tokens for each output
     declared_output_fields = frozenset({"item", "item_index"})
+    config_model = TransformDataConfig
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        super().__init__(config)
+        cfg = TransformDataConfig.from_dict(config, plugin_name=self.name)
+        self._initialize_declared_input_fields(cfg)
+        self._schema_config = cfg.schema_config
+        self.input_schema, self.output_schema = self._create_schemas(
+            cfg.schema_config, "ExpandItems", adds_fields=True
+        )
+        self._output_schema_config = self._build_output_schema_config(cfg.schema_config)
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
+        if "items" not in row:
+            return TransformResult.error({"reason": "missing_field", "field": "items"})
         items = row["items"]
         # A list-shaped field is typed `any` by the source, which validates
         # nothing, so check it here. PipelineRow deep-freezes row data, so a
@@ -502,19 +559,17 @@ class ExpandItemsTransform(BaseTransform):
                 retryable=False,
             )
 
-        output_rows = []
-        for i, item in enumerate(items):
-            output = {**row.to_dict(), "item": item, "item_index": i}
-            output_contract = propagate_contract(
-                row.contract,
-                output,
-                transform_adds_fields=True,
-            )
-            output_contract = self._apply_declared_output_field_contracts(output_contract)
-            output_contract = self._align_output_contract(output_contract)
-            output_rows.append(PipelineRow(output, output_contract))
-
-        return TransformResult.success_multi(output_rows, success_reason={"action": "split"})
+        if not items:
+            return TransformResult.success_empty(success_reason={"action": "filtered"})
+        outputs = [{**row.to_dict(), "item": item, "item_index": i}
+                   for i, item in enumerate(items)]
+        contract = propagate_contract(row.contract, outputs[0], transform_adds_fields=True)
+        contract = self._apply_declared_output_field_contracts(contract)
+        contract = self._align_output_contract(contract)
+        return TransformResult.success_multi(
+            [PipelineRow(output, contract) for output in outputs],
+            success_reason={"action": "split", "metadata": {"output_count": len(items)}},
+        )
 ```
 
 For production deaggregation code, use `line_explode` as the reference pattern:
@@ -612,6 +667,8 @@ class MySource(BaseSource):
                     admitted = admit_source_row(
                         validated,
                         schema_config=self._schema_config,
+                        guaranteed_fields=self.declared_guaranteed_fields,
+                        source_written_fields=frozenset(),
                         builder=self._contract_builder,
                         contract=self.get_schema_contract(),
                         resolution=None,  # this source has no header normalization
@@ -666,6 +723,15 @@ class MySource(BaseSource):
 ### SourceRow Options
 
 ```python
+from elspeth.contracts import SourceRow
+from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.schema_contract_factory import create_contract_from_config
+
+source_contract = create_contract_from_config(
+    SchemaConfig.from_dict({"mode": "fixed", "fields": ["id: int", "value: int"]})
+)
+raw_row = {"id": 2, "value": "invalid"}
+
 # Valid row - proceed to processing
 SourceRow.valid({"id": 1, "value": 100}, contract=source_contract, source_row_index=0)
 
@@ -674,7 +740,7 @@ SourceRow.quarantined(
     row=raw_row,
     error="Invalid type",
     destination="quarantine_sink",
-    source_row_index=0,
+    source_row_index=1,
 )
 ```
 
@@ -758,6 +824,7 @@ All data-processing plugins require schema configuration.
 schema:
   mode: observed
 
+---
 # Fixed - only these fields
 schema:
   mode: fixed
@@ -766,6 +833,7 @@ schema:
     - "name: str"
     - "active: bool"
 
+---
 # At least these, allow more
 schema:
   mode: flexible
@@ -805,7 +873,7 @@ class TestMyTransformContract(TransformContractPropertyTestBase):
     def valid_input(self):
         return {"id": 1, "value": 10.0}
 
-    # 15+ contract tests are inherited automatically!
+    # The protocol and property tests are inherited automatically.
 ```
 
 ### Running Tests
@@ -820,11 +888,11 @@ class TestMyTransformContract(TransformContractPropertyTestBase):
 
 ### Test Base Classes
 
-| Base Class | Location | Inherited Tests |
-|------------|----------|-----------------|
-| `SourceContractPropertyTestBase` | `tests/unit/contracts/source_contracts/` | 14 tests |
-| `TransformContractPropertyTestBase` | `tests/unit/contracts/transform_contracts/` | 15 tests |
-| `SinkDeterminismContractTestBase` | `tests/unit/contracts/sink_contracts/` | 17 tests |
+| Base Class | Location |
+|------------|----------|
+| `SourceContractPropertyTestBase` | `tests/unit/contracts/source_contracts/` |
+| `TransformContractPropertyTestBase` | `tests/unit/contracts/transform_contracts/` |
+| `SinkDeterminismContractTestBase` | `tests/unit/contracts/sink_contracts/` |
 
 <details>
 <summary><strong>Contract Tests Reference</strong></summary>
@@ -833,8 +901,8 @@ class TestMyTransformContract(TransformContractPropertyTestBase):
 
 | Contract | Test |
 |----------|------|
-| Has `name` attribute | `test_source_has_name` |
-| Has `output_schema` attribute | `test_source_has_output_schema` |
+| Has `name` attribute | `test_source_engine_identity_surface_is_coherent` |
+| Has `output_schema` attribute | `test_source_engine_identity_surface_is_coherent` |
 | `load()` returns iterator | `test_load_returns_iterator` |
 | `load()` yields `SourceRow` only | `test_load_yields_source_rows` |
 | `close()` is idempotent | `test_close_is_idempotent` |
@@ -843,9 +911,9 @@ class TestMyTransformContract(TransformContractPropertyTestBase):
 
 | Contract | Test |
 |----------|------|
-| Has `name` attribute | `test_transform_has_name` |
-| Has `input_schema` attribute | `test_transform_has_input_schema` |
-| Has `output_schema` attribute | `test_transform_has_output_schema` |
+| Has `name` attribute | `test_transform_engine_identity_surface_is_coherent` |
+| Has `input_schema` attribute | `test_transform_engine_identity_surface_is_coherent` |
+| Has `output_schema` attribute | `test_transform_engine_identity_surface_is_coherent` |
 | `process()` returns `TransformResult` | `test_process_returns_transform_result` |
 | `close()` is idempotent | `test_close_is_idempotent` |
 
@@ -866,7 +934,7 @@ commit, uncertain outcomes, reconciliation, and any remote-service behaviour.
 ### "Plugin not found"
 
 ```
-KeyError: 'my_transform'
+PluginNotFoundError: Unknown transform plugin: my_transform. Available transform plugins: [...]
 ```
 
 **Fix:** Confirm the plugin file lives in a scanned directory and the class
@@ -877,12 +945,14 @@ subdirectory to `PLUGIN_SCAN_CONFIG` in
 ### "schema is required"
 
 ```
-ValidationError: schema_config is required
+PluginConfigError: Invalid configuration for TransformDataConfig: schema: Field required.
 ```
 
-**Fix:** Extend `TransformDataConfig`, not `PluginConfig`:
+**Fix:** Supply `schema: {mode: observed}` or a declared schema in `options`. Require it in the config model.
 
 ```python
+from elspeth.plugins.infrastructure.config_base import PluginConfig, TransformDataConfig
+
 # Wrong
 class MyConfig(PluginConfig): ...
 
@@ -895,11 +965,8 @@ class MyConfig(TransformDataConfig): ...
 **Fix:** Make `name` a class attribute, not instance attribute:
 
 ```python
-class MyTransform(BaseTransform):
-    name = "my_transform"  # Class attribute (correct)
-
-    def __init__(self, config):
-        self.name = "my_transform"  # Instance attribute (wrong)
+# In the MyTransform class body, alongside determinism:
+name = "my_transform"
 ```
 
 ### Validation failures in transform

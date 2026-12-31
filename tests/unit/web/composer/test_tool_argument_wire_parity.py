@@ -171,10 +171,12 @@ def test_missing_relation_endpoint_is_rejected(monkeypatch: pytest.MonkeyPatch, 
 
 def test_closed_empty_policy_cannot_lose_an_advertised_key(monkeypatch: pytest.MonkeyPatch) -> None:
     definitions = get_tool_definitions()
-    definition = next(item for item in definitions if item["name"] == "list_blobs")
+    definition = next(item for item in definitions if item["name"] == "list_sources")
+    assert definition["parameters"]["properties"] == {}
+    assert _admitted_argument_keys()["list_sources"] == frozenset()
     definition["parameters"]["properties"]["new_knob"] = {"type": "string"}
     monkeypatch.setitem(globals(), "get_tool_definitions", lambda: definitions)
-    with pytest.raises(AssertionError, match=r"list_blobs.*new_knob"):
+    with pytest.raises(AssertionError, match=r"list_sources.*new_knob"):
         _assert_admitted_wire()
 
 

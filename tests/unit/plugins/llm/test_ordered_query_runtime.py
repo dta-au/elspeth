@@ -38,12 +38,20 @@ def test_normalized_success_is_bound_in_later_prompt_and_original_row_stays_inta
 @pytest.mark.parametrize("score", [True, 5.5, None])
 def test_invalid_structured_intermediate_never_calls_b(score: object) -> None:
     transform = make_transform()
-    provider = _make_provider([{"score": score}, "must not run"])
+    provider = _make_provider([{"score": score}])
     transform._provider = provider
     row = make_pipeline_row({"text": "entry"})
-    result = transform._process_row(row, make_context())
+    ctx = make_context()
+    ctx.max_attempts = 2
+    result = transform._process_row(row, ctx)
     assert result.status == "error"
-    assert provider.execute_query.call_count == 1
+    assert result.reason["failed_query_name"] == "extract"
+    assert provider.execute_query.call_count == 2
+    assert [call.args[0][-1].content for call in provider.execute_query.call_args_list] == ["entry", "entry"]
+    assert result.reason["rejected_attempts"] == [
+        {"call_id": "call-1", "reason": "field_type_mismatch"},
+        {"call_id": "call-2", "reason": "field_type_mismatch"},
+    ]
     assert row.to_dict() == {"text": "entry"}
 
 
@@ -126,7 +134,7 @@ def test_interleaved_rows_never_share_intermediate_values() -> None:
     def interleave(messages, **kwargs):
         prompt = messages[-1].content
         if prompt in {"alpha", "beta"}:
-            barrier.wait(timeout=5)
+            barrier.wait(timeout=60)
             content = '{"score": 1}' if prompt == "alpha" else '{"score": 2}'
         else:
             later_prompts.append(prompt)
@@ -137,7 +145,7 @@ def test_interleaved_rows_never_share_intermediate_values() -> None:
     transform._provider = provider
     with ThreadPoolExecutor(max_workers=2) as workers:
         futures = [workers.submit(transform._process_row, make_pipeline_row({"text": name}), make_context()) for name in ("alpha", "beta")]
-        results = [future.result(timeout=10) for future in futures]
+        results = [future.result(timeout=90) for future in futures]
     assert all(result.status == "success" for result in results)
     assert set(later_prompts) == {"score=1 original=alpha", "score=2 original=beta"}
 

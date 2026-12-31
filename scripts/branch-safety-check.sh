@@ -16,8 +16,9 @@
 # the report is against whatever `origin/*` was last fetched, and says so.
 #
 # Checks, and the incident each one encodes:
-#   in-progress    unfinished operations FAIL; commit may finish a resolved merge
-#                  only when no other operation or unmerged index entries remain
+#   in-progress    unfinished operations FAIL; commit may finish a resolved merge,
+#                  and rebase may continue a resolved rebase, only when no other
+#                  operation or unmerged index entries remain
 #   protected      on main or release/*: commit WARNs; rebase/push FAIL unless
 #                  --allow-protected (never move release/main unless asked)
 #   staged-paths   .claude/lanes|handovers|red-team|worktrees, *.log, *.done, *.pid,
@@ -108,7 +109,19 @@ if ! unmerged="$(git ls-files --unmerged)"; then
 elif [ -n "$unmerged" ]; then
     report FAIL in-progress "unmerged index entries remain" "git ls-files --unmerged"
 elif [ -n "$inprog" ]; then
-    report FAIL in-progress "unfinished:$inprog" "ls $GIT_DIR"
+    # A resolved rebase may continue: exactly one rebase directory, no other
+    # operation, no MERGE_HEAD. rebase-apply counts only with its "rebasing"
+    # marker, because `git am` uses the same directory.
+    rb=""
+    case "$inprog" in
+        " rebase-merge") rb=rebase-merge ;;
+        " rebase-apply") [ -e "$GIT_DIR/rebase-apply/rebasing" ] && rb=rebase-apply ;;
+    esac
+    if [ -n "$rb" ] && [ "$INTENT" = rebase ] && [ ! -e "$GIT_DIR/MERGE_HEAD" ]; then
+        report PASS in-progress "resolved $rb ready for git rebase --continue; no other operation" "ls $GIT_DIR; git ls-files --unmerged"
+    else
+        report FAIL in-progress "unfinished:$inprog" "ls $GIT_DIR"
+    fi
 elif [ -e "$GIT_DIR/MERGE_HEAD" ]; then
     if [ "$INTENT" = commit ]; then
         report PASS in-progress "resolved merge ready for completion by commit; no other operation" "ls $GIT_DIR; git ls-files --unmerged"

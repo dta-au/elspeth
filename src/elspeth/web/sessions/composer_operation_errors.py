@@ -16,10 +16,16 @@ from elspeth.contracts.secrets import FingerprintKeyMissingError, SecretDecrypti
 from elspeth.web.async_workers import AsyncWorkerAdmissionTimeoutError
 from elspeth.web.composer.prompt_guard import PromptGuardRefused
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
-from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.composer_operations import CONTEXT_BUDGET_FAILURE_CODE, ComposerOperationError, ComposerRequiredRecoveryFailure
-from elspeth.web.sessions.protocol import PromptFileTooLargeError, StaleComposeStateError
+from elspeth.web.sessions.protocol import (
+    DAMAGED_SESSION_DETAIL,
+    PromptFileTooLargeError,
+    StaleComposeStateError,
+    StoredGraphIntegrityError,
+)
 
 _JSON: TypeAdapter[JsonValue] = TypeAdapter(JsonValue)
 _RETRYABLE_STORAGE_ERRNOS = frozenset((errno.EIO, errno.ENOSPC, errno.EROFS))
@@ -144,6 +150,7 @@ def _leaves(exc: BaseException) -> tuple[BaseException, ...]:
                 leaf,
                 (
                     AuditIntegrityError,
+                    EarlierReleaseStoredDataError,
                     SQLAlchemyError,
                     AsyncWorkerAdmissionTimeoutError,
                     RequiredGenerationUnavailable,
@@ -182,11 +189,22 @@ def project_composer_operation_error(
         if isinstance(leaf, AuditIntegrityError):
             body: dict[str, JsonValue] = {
                 "error_type": "audit_integrity_error",
-                "detail": "ELSPETH stopped before replying because it could not verify this session's audit trail.",
+                "detail": (
+                    StoredGraphIntegrityError.public_detail
+                    if isinstance(leaf, StoredGraphIntegrityError)
+                    else "ELSPETH stopped before replying because it could not verify this session's audit trail."
+                ),
                 "request_id": request_id,
             }
             if leaf.failed_turn is None:
-                body.update(diagnostic="no_failed_turn_metadata", reason="originated outside compose-loop annotation scope")
+                body.update(
+                    diagnostic="no_failed_turn_metadata",
+                    reason=(
+                        "stored_graph_unavailable"
+                        if isinstance(leaf, StoredGraphIntegrityError)
+                        else "originated outside compose-loop annotation scope"
+                    ),
+                )
             else:
                 failed = leaf.failed_turn
                 body["failed_turn"] = {
@@ -226,6 +244,8 @@ def project_composer_operation_error(
         return _http_error(leaf.http_status, payload, str(payload["error_type"]))
     if isinstance(leaf, SessionOperationFenceLost):
         return _http_error(404, {"detail": "Session not found"})
+    if isinstance(leaf, SessionOperationRecordDamagedError):
+        return _http_error(409, {"detail": DAMAGED_SESSION_DETAIL})
     if isinstance(leaf, SessionOperationConflictError):
         return _http_error(409, {"detail": "Session operation is already active"})
     if isinstance(leaf, StaleComposeStateError):
@@ -238,6 +258,10 @@ def project_composer_operation_error(
             },
             "stale_compose_state",
         )
+    if isinstance(leaf, EarlierReleaseStoredDataError):
+        # The same nested 409 body the earlier-release conversation refusal
+        # answers on the messages route, so the client recognises its code.
+        return _http_error(409, {"detail": {**leaf.http_detail(), "request_id": request_id}}, leaf.code)
     if isinstance(leaf, PromptFileTooLargeError):
         # The review-card writer refuses a prompt file over an inline cap when a pipeline proposal is
         # accepted. Answer 413 with the YAML import's body shape: the error code and a message naming only

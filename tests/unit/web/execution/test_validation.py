@@ -30,12 +30,15 @@ from elspeth.core.dag.models import EdgeContractError, GraphValidationError, Gra
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError, get_shared_plugin_manager
 from elspeth.web.composer import yaml_generator as yaml_generator_module
 from elspeth.web.composer.state import (
+    CompositionNormalizationMismatchError,
+    CompositionRestoreError,
     CompositionState,
     NodeSpec,
     OutputSpec,
     PipelineMetadata,
     SourceSpec,
 )
+from elspeth.web.composer.yaml_generator import generate_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution import validation as validation_module
@@ -54,6 +57,7 @@ from elspeth.web.execution.validation import (
     validate_pipeline_for_trained_operator as _validate_pipeline_for_trained_operator,
 )
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY, SOURCE_AUTHORING_KEY
+from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import (
     PluginAvailability,
@@ -123,6 +127,38 @@ def validate_pipeline_for_web_principal(
         catalog=catalog,
         **kwargs,
     )
+
+
+class _NoSecrets:
+    def has_ref(self, principal: str, name: str) -> bool:
+        return False
+
+
+def _blob_identity_web_context(
+    tmp_path: Path, component_type: str
+) -> tuple[WebSettings, PluginAvailabilitySnapshot, OperatorProfileRegistry]:
+    settings = WebSettings(
+        data_dir=tmp_path,
+        composer_max_composition_turns=10,
+        composer_context_max_prompt_tokens=200_000,
+        composer_max_discovery_turns=5,
+        composer_timeout_seconds=30.0,
+        composer_rate_limit_per_minute=60,
+        shareable_link_signing_key=b"\x00" * 32,
+        plugin_allowlist=(f"{component_type}:azure_blob",),
+    )
+    runtime = RuntimeWebPluginConfig.from_settings(settings)
+    policy = compile_web_plugin_policy(registry=get_shared_plugin_manager(), settings=runtime)
+    profiles = OperatorProfileRegistry(policy=policy, settings=runtime)
+    snapshot = build_plugin_snapshot(
+        policy=policy,
+        catalog=create_catalog_service(),
+        profiles=profiles,
+        principal_scope="local:alice",
+        secret_inventory=_NoSecrets(),
+        generation_key=b"blob-origin-test",
+    )
+    return settings, snapshot, profiles
 
 
 def _make_source(options: dict[str, Any] | None = None, plugin: str = "csv") -> SourceSpec:
@@ -1019,6 +1055,7 @@ class _FakeYamlGenerator:
 class _FakeSettings:
     gates: tuple[Any, ...] = ()
     coalesce: tuple[Any, ...] = ()
+    max_expand_group_width: int | None = None
     landscape: Any = field(default_factory=lambda: SimpleNamespace(export=SimpleNamespace(enabled=False, sink=None)))
 
     def model_dump(self, *, mode: str = "json") -> dict[str, Any]:
@@ -1090,7 +1127,8 @@ def test_validate_pipeline_public_signature_is_stable_through_boundary_decorator
         "blob_get_metadata: 'Callable[[UUID], BlobRecord | None] | None' = None, "
         "blob_get_content: 'Callable[[UUID], tuple[BlobRecord, bytes]] | None' = None, "
         "allow_pending_interpretation_placeholders: 'bool' = False, session_id: 'str | None' = None, "
-        "mcp_root_authority: 'McpConfiguredRootAuthority | None' = None) -> 'ValidationResult'"
+        "mcp_root_authority: 'McpConfiguredRootAuthority | None' = None, "
+        "deferred_secret_values: 'DeferredSecretValueValidation | None' = None) -> 'ValidationResult'"
     )
 
     # The single literal comparison IS the whole guarantee: inspect.signature
@@ -3250,6 +3288,163 @@ _AZURE_SEARCH_AUTHORED: dict[str, Any] = {
 }
 
 
+@pytest.mark.parametrize("component_type", ["source", "sink"])
+@pytest.mark.parametrize("managed_identity_value", [True, "yes", 1])
+@pytest.mark.parametrize(
+    ("rule_origin", "component_origin", "admitted"),
+    [
+        pytest.param(None, "https://teamstore.blob.core.windows.net", False, id="no-rule"),
+        pytest.param(
+            "https://teamstore.blob.core.windows.net",
+            "https://other.blob.core.windows.net",
+            False,
+            id="other-address",
+        ),
+        pytest.param(
+            "https://teamstore.blob.core.windows.net",
+            "https://teamstore.blob.core.windows.net",
+            True,
+            id="admitted",
+        ),
+        pytest.param(
+            "https://teamstore.blob.core.windows.net:8443",
+            "https://TEAMSTORE.BLOB.CORE.WINDOWS.NET:8443/",
+            True,
+            id="normalized-origin",
+        ),
+    ],
+)
+def test_web_validation_applies_blob_managed_identity_origin_policy(
+    tmp_path: Path,
+    component_type: str,
+    managed_identity_value: object,
+    rule_origin: str | None,
+    component_origin: str,
+    admitted: bool,
+) -> None:
+    settings, snapshot, profiles = _blob_identity_web_context(tmp_path, component_type)
+    input_path = tmp_path / "blobs" / "managed-identity-origin" / "input.csv"
+    input_path.parent.mkdir(parents=True)
+    input_path.write_text("name\nAda\n", encoding="utf-8")
+    (tmp_path / "outputs").mkdir()
+    identity_options = {
+        "auth_mode": "managed_identity",
+        "use_managed_identity": managed_identity_value,
+        "account_url": component_origin,
+        "container": "data",
+        "blob_path": "rows.csv",
+        "format": "csv",
+        "schema": {"mode": "observed"},
+    }
+    if component_type == "source":
+        state = CompositionState(
+            source=SourceSpec(
+                plugin="azure_blob",
+                on_success="rows",
+                options=identity_options,
+                on_validation_failure="discard",
+            ),
+            nodes=(),
+            edges=(),
+            outputs=(
+                OutputSpec(
+                    name="rows",
+                    plugin="csv",
+                    options={"path": "outputs/out.csv", "schema": {"mode": "observed"}},
+                    on_write_failure="discard",
+                ),
+            ),
+            metadata=PipelineMetadata(),
+            version=1,
+        )
+    else:
+        state = CompositionState(
+            source=SourceSpec(
+                plugin="csv",
+                on_success="rows",
+                options={"path": "blobs/managed-identity-origin/input.csv", "schema": {"mode": "observed"}},
+                on_validation_failure="discard",
+            ),
+            nodes=(),
+            edges=(),
+            outputs=(OutputSpec(name="rows", plugin="azure_blob", options=identity_options, on_write_failure="discard"),),
+            metadata=PipelineMetadata(),
+            version=1,
+        )
+    policy = SecretWiringPolicy(
+        rules=() if rule_origin is None else (SecretWiringRule(None, component_type, "azure_blob", "use_managed_identity", rule_origin),)
+    )
+
+    result = validation_module.validate_pipeline(
+        state,
+        settings,
+        yaml_generator_module,
+        plugin_snapshot=snapshot,
+        profile_registry=profiles,
+        catalog=create_catalog_service(),
+        secret_wiring_policy=policy,
+        session_id="managed-identity-origin",
+    )
+
+    assert result.is_valid is admitted
+    if not admitted:
+        rendered = " ".join(error.message for error in result.errors)
+        assert "option 'use_managed_identity'" in rendered
+        assert "secret_wiring_allowlist" in rendered
+        if rule_origin is not None:
+            assert rule_origin not in rendered
+
+
+def test_web_validation_reads_false_managed_identity_flag_as_sas(tmp_path: Path) -> None:
+    settings, snapshot, profiles = _blob_identity_web_context(tmp_path, "source")
+    (tmp_path / "outputs").mkdir()
+    state = CompositionState(
+        source=SourceSpec(
+            plugin="azure_blob",
+            on_success="rows",
+            options={
+                "use_managed_identity": "false",
+                "sas_token": {"secret_ref": "BLOB_KEY"},
+                "account_url": "https://teamstore.blob.core.windows.net",
+                "container": "data",
+                "blob_path": "rows.csv",
+                "format": "csv",
+                "schema": {"mode": "observed"},
+            },
+            on_validation_failure="discard",
+        ),
+        nodes=(),
+        edges=(),
+        outputs=(
+            OutputSpec(
+                name="rows",
+                plugin="csv",
+                options={"path": "outputs/out.csv", "schema": {"mode": "observed"}},
+                on_write_failure="discard",
+            ),
+        ),
+        metadata=PipelineMetadata(),
+        version=1,
+    )
+
+    result = validation_module.validate_pipeline(
+        state,
+        settings,
+        yaml_generator_module,
+        plugin_snapshot=snapshot,
+        profile_registry=profiles,
+        catalog=create_catalog_service(),
+        secret_service=FakeSecretService({"BLOB_KEY"}),
+        secret_wiring_policy=SecretWiringPolicy(
+            rules=(SecretWiringRule("BLOB_KEY", "source", "azure_blob", "sas_token", "https://teamstore.blob.core.windows.net"),)
+        ),
+        user_id="alice",
+        session_id="managed-identity-origin",
+    )
+
+    assert result.is_valid is True
+
+
 class TestValidatePipelineAzureAISearchIsProfileOnly:
     """The guarantee that replaces the managed-identity refusal, at the validation layer.
 
@@ -5260,11 +5455,9 @@ class TestSecretRefResolutionBeforeSettingsLoad:
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
-        mock_yaml_gen.generate_yaml.return_value = (
-            "source:\n  plugin: csv\n  on_success: transform_in\n"
-            "  on_validation_failure: discard\n  options:\n"
-            "    api_key:\n      secret_ref: MY_KEY\n"
-        )
+        # The real generator's document for this state: the admitted site is a
+        # position in it, so a hand-written document would not hold it.
+        mock_yaml_gen.generate_yaml.return_value = generate_yaml(state)
         secret_svc = FakeSecretService(available_refs={"MY_KEY"})
 
         mock_settings = _fake_settings()
@@ -5287,7 +5480,8 @@ class TestSecretRefResolutionBeforeSettingsLoad:
         # secrets are not serialized back through YAML.
         mock_load_config.assert_called_once()
         resolved_config = mock_load_config.call_args.args[0]
-        assert resolved_config["source"]["options"]["api_key"] == "fake"
+        (source,) = resolved_config["sources"].values()
+        assert source["options"]["api_key"] == "fake"
         # Settings load check passed
         assert _check(result, "settings_load").passed is True
 
@@ -5306,11 +5500,7 @@ class TestSecretRefResolutionBeforeSettingsLoad:
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
-        mock_yaml_gen.generate_yaml.return_value = (
-            "source:\n  plugin: csv\n  on_success: transform_in\n"
-            "  on_validation_failure: discard\n  options:\n"
-            "    api_key: ${OPENROUTER_API_KEY}\n"
-        )
+        mock_yaml_gen.generate_yaml.return_value = generate_yaml(state)
         secret_svc = FakeSecretService(available_refs={"OPENROUTER_API_KEY"})
 
         mock_settings = _fake_settings()
@@ -5331,7 +5521,8 @@ class TestSecretRefResolutionBeforeSettingsLoad:
 
         mock_load_config.assert_called_once()
         resolved_config = mock_load_config.call_args.args[0]
-        assert resolved_config["source"]["options"]["api_key"] == "fake"
+        (source,) = resolved_config["sources"].values()
+        assert source["options"]["api_key"] == "fake"
         assert _check(result, "settings_load").passed is True
 
     @patch("elspeth.web.execution.validation.load_settings_from_config_dict")
@@ -6365,12 +6556,10 @@ class TestPluginPolicySuggestions:
 class TestValidatePipelineStateShapeMaterialization:
     """A rehydrated state that cannot be lowered to YAML is a verdict, not a 500.
 
-    ``CompositionState.from_dict`` accepts persisted sessions whose node shapes
-    Stage 1 would reject, and ``_validate_pipeline_impl`` runs no Stage-1 pass
-    before materialization — so every rehydrate consumer (tutorial, sessions,
-    proposals, execute) could reach ``generate_yaml`` with a state
-    it refuses to lower. Those refusals are authoring defects and belong in the
-    ledger; a genuine bug inside the generator must still surface as a 500.
+    Restore rejects malformed storage, but can admit a current-format draft
+    whose graph Stage 1 would reject. Validation runs no Stage-1 pass before
+    materialization, so controlled lowering refusals for these drafts belong
+    in the ledger. A genuine bug inside the generator still propagates.
     """
 
     @staticmethod
@@ -6437,8 +6626,8 @@ class TestValidatePipelineStateShapeMaterialization:
         assert all(check.passed for check in result.checks)
         assert _check(result, "schema_compatibility").passed is True
 
-    # Each shape poisons exactly ONE field on the green base above. Every one is
-    # accepted by CompositionState.from_dict — that is the persistence vector.
+    # Each fixture below is admitted by the stored reader but exercises a
+    # draft graph that cannot be materialized.
 
     @staticmethod
     def _poison_gate_condition(state_dict: dict[str, Any]) -> None:
@@ -6449,7 +6638,7 @@ class TestValidatePipelineStateShapeMaterialization:
                 "plugin": None,
                 "input": "results",
                 "on_success": None,
-                "on_error": None,
+                "on_error": "discard",
                 "options": {},
                 "routes": {"true": "sink_in"},
             }
@@ -6464,7 +6653,7 @@ class TestValidatePipelineStateShapeMaterialization:
                 "plugin": None,
                 "input": "results",
                 "on_success": None,
-                "on_error": None,
+                "on_error": "discard",
                 "options": {},
                 "condition": "row['a'] > 0",
             }
@@ -6519,20 +6708,6 @@ class TestValidatePipelineStateShapeMaterialization:
         )
 
     @staticmethod
-    def _poison_unknown_node_type(state_dict: dict[str, Any]) -> None:
-        state_dict["nodes"].append(
-            {
-                "id": "x1",
-                "node_type": "flux_capacitor",
-                "plugin": None,
-                "input": "results",
-                "on_success": "sink_in",
-                "on_error": None,
-                "options": {},
-            }
-        )
-
-    @staticmethod
     def _poison_queue_input(state_dict: dict[str, Any]) -> None:
         state_dict["nodes"].append(
             {
@@ -6555,7 +6730,6 @@ class TestValidatePipelineStateShapeMaterialization:
             pytest.param(_poison_row_union_branches, id="row_union_branches"),
             pytest.param(_poison_transform_on_error, id="transform_on_error"),
             pytest.param(_poison_aggregation_on_error, id="aggregation_on_error"),
-            pytest.param(_poison_unknown_node_type, id="unknown_node_type"),
             pytest.param(_poison_queue_input, id="queue_input"),
         ],
     )
@@ -6572,6 +6746,16 @@ class TestValidatePipelineStateShapeMaterialization:
         assert result.is_valid is False
         _assert_complete_failure_ledger(result, "blob_inline_refs")
         assert [error.error_code for error in result.errors] == ["state_shape_materialization"]
+
+    def test_stored_unknown_node_kind_is_refused_before_materialization(
+        self,
+        state_dict_and_settings: tuple[dict[str, Any], WebSettings],
+    ) -> None:
+        state_dict, _ = state_dict_and_settings
+        state_dict["nodes"][0]["node_type"] = "flux_capacitor"
+
+        with pytest.raises(CompositionRestoreError, match=r"node\.node_type must be a known composer node kind"):
+            CompositionState.from_dict(state_dict)
 
     @pytest.mark.parametrize(
         "exc",
@@ -6603,32 +6787,51 @@ class TestValidatePipelineStateShapeMaterialization:
         with pytest.raises(type(exc)):
             validate_pipeline_for_web_principal(CompositionState.from_dict(state_dict), settings, _RaisingYamlGenerator())
 
-    def test_rehydrated_coalesce_missing_merge_and_policy_are_normalized_not_crashed(
+    @staticmethod
+    def _with_authored_coalesce(state_dict: dict[str, Any]) -> CompositionState:
+        state = CompositionState.from_dict(state_dict)
+        coalesce = replace(
+            state.nodes[0],
+            id="c1",
+            node_type="coalesce",
+            plugin=None,
+            input="results",
+            on_success="sink_in",
+            on_error=None,
+            options={},
+            branches={"b1": "results"},
+        )
+        return replace(state, nodes=(*state.nodes, coalesce))
+
+    @pytest.mark.parametrize("missing", ["merge", "policy"])
+    def test_stored_coalesce_missing_a_default_is_refused(
+        self,
+        state_dict_and_settings: tuple[dict[str, Any], WebSettings],
+        missing: str,
+    ) -> None:
+        state_dict, _ = state_dict_and_settings
+        payload = self._with_authored_coalesce(state_dict).to_dict()
+        incomplete = dict(payload["nodes"][-1])
+        del incomplete[missing]
+
+        with pytest.raises(CompositionNormalizationMismatchError, match="must carry its explicit policy and merge"):
+            CompositionState.from_dict({**payload, "nodes": [*payload["nodes"][:-1], incomplete]})
+
+    def test_authored_coalesce_defaults_survive_storage_and_materialization(
         self,
         state_dict_and_settings: tuple[dict[str, Any], WebSettings],
     ) -> None:
-        """The two members fixed at the construction boundary, not at the seam.
-
-        ``NodeSpec.__post_init__`` records the runtime defaults for merge and
-        policy, so materialization must PASS — asserting only "no crash" would
-        let the seam mask the regression as a red verdict if either default were
-        ever removed.
-        """
+        """Writing authored defaults must not rely on the stored reader or lowerer to invent them."""
         state_dict, settings = state_dict_and_settings
-        state_dict["nodes"].append(
-            {
-                "id": "c1",
-                "node_type": "coalesce",
-                "plugin": None,
-                "input": "results",
-                "on_success": "sink_in",
-                "on_error": None,
-                "options": {},
-                "branches": {"b1": "results"},
-            }
-        )
+        authored = self._with_authored_coalesce(state_dict)
+        assert (authored.nodes[-1].merge, authored.nodes[-1].policy) == ("union", "require_all")
+        payload = authored.to_dict()
+        assert (payload["nodes"][-1]["merge"], payload["nodes"][-1]["policy"]) == ("union", "require_all")
+        restored = CompositionState.from_dict(payload)
+        (lowered,) = yaml_generator_module.generate_pipeline_dict(restored)["coalesce"]
+        assert (lowered["merge"], lowered["policy"]) == ("union", "require_all")
 
-        result = validate_pipeline_for_web_principal(CompositionState.from_dict(state_dict), settings, yaml_generator_module)
+        result = validate_pipeline_for_web_principal(restored, settings, yaml_generator_module)
 
         assert _check(result, "blob_inline_refs").passed is True
         assert [error.error_code for error in result.errors] != ["state_shape_materialization"]

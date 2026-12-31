@@ -9,11 +9,11 @@ from typing import get_args
 
 import pytest
 from pydantic import ValidationError
-from tests.fixtures.dag_scenario_corpus.harness import RenderedScenario, build_scenario
-from tests.fixtures.dag_scenario_corpus.schema import GraphEvidence, GraphNodeType, GraphNodeTypeCount
 
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts.enums import NodeType
+from tests.fixtures.dag_scenario_corpus.harness import RenderedScenario, build_scenario
+from tests.fixtures.dag_scenario_corpus.schema import GraphEvidence, GraphNodeType, GraphNodeTypeCount
 
 
 def test_corpus_graph_node_types_match_production_node_types() -> None:

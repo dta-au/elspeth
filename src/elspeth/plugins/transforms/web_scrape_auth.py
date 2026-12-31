@@ -8,6 +8,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, SecretStr, model_validator
 
+from elspeth.contracts.http_header_values import require_bearer_token, require_http_header_value
+from elspeth.core.secrets import is_deferred_secret_value
 from elspeth.core.security.web import HTTPOrigin, parse_http_origin
 
 _HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+\Z")
@@ -67,6 +69,8 @@ class WebScrapeAuthConfig(BaseModel):
             folded = header_name.casefold()
             if _HEADER_NAME.fullmatch(header_name) is None or folded in _RESERVED_HEADERS or folded.startswith(_RESERVED_HEADER_PREFIXES):
                 raise ValueError("auth.header_name is not an allowed API-key header")
+        if not is_deferred_secret_value(self.credential.get_secret_value()):
+            self.header()
         return self
 
     @property
@@ -76,10 +80,12 @@ class WebScrapeAuthConfig(BaseModel):
     def header(self) -> tuple[str, str]:
         """Build one wire header without exposing secret bytes in exceptions."""
         credential = self.credential.get_secret_value()
+        if self.scheme == "api_key":
+            require_http_header_value(credential, self.header_name or "X-API-Key", config_field="auth.credential")
+        elif self.scheme == "bearer":
+            require_bearer_token(credential, config_field="auth.credential")
         if not credential or len(credential) > 4096 or any(ord(char) < 32 or ord(char) > 126 for char in credential):
             raise ValueError("auth credential is empty, oversized, or not a safe ASCII header value")
-        if self.scheme == "bearer" and " " in credential:
-            raise ValueError("auth bearer credential must not contain spaces")
         if self.scheme == "basic":
             if ":" not in credential:
                 raise ValueError("auth basic credential must be user-id:password (RFC 7617)")

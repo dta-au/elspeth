@@ -1,10 +1,12 @@
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
+from sqlalchemy import select
 
 from elspeth.contracts import (
     CallStatus,
@@ -16,21 +18,19 @@ from elspeth.contracts import (
     TerminalOutcome,
     TerminalPath,
 )
-from elspeth.contracts.audit import TokenRef
+from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError, CoalesceFailureReason, RowUnionFailureReason
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.payload_store import (
-    IntegrityError as PayloadIntegrityError,
-)
-from elspeth.contracts.payload_store import (
-    PayloadNotFoundError,
     PayloadStore,
 )
+from elspeth.contracts.row_data import CallDataResult, CallDataState, RowDataResult, RowDataState
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB, QueryRepository
 from elspeth.core.landscape._database_ops import DatabaseOps
 from elspeth.core.landscape.factory import RecorderFactory
@@ -43,8 +43,10 @@ from elspeth.core.landscape.model_loaders import (
     TokenOutcomeLoader,
     TokenParentLoader,
 )
-from elspeth.core.landscape.row_data import RowDataResult, RowDataState
 from elspeth.core.landscape.run_status_projection import AuditRunStatusProjection
+from elspeth.core.landscape.schema import node_states_table
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from tests.fixtures.audit_hashing import fake_error_hash
 from tests.fixtures.landscape import (
     claim_test_work_item,
@@ -54,6 +56,9 @@ from tests.fixtures.landscape import (
     make_recorder_with_run,
     register_test_node,
 )
+from tests.fixtures.payload_calls import _run, recorded_call
+from tests.fixtures.retention import enrolled_landscape
+from tests.fixtures.run_payload_admission import active_run_payload
 
 _DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 
@@ -83,39 +88,6 @@ def _claim_for_state(factory: RecorderFactory, state_id: str) -> TokenWorkItem:
         node_id=state.node_id,
         step_index=state.step_index,
     )
-
-
-class _PayloadStoreStub:
-    """Configurable PayloadStore fake for row payload retrieval tests."""
-
-    def __init__(
-        self,
-        *,
-        store_ref: str = "ref-hash",
-        retrieve_result: bytes | Exception = b'{"x": 1}',
-    ) -> None:
-        self._store_ref = store_ref
-        self._retrieve_result = retrieve_result
-        self.stored_payloads: list[bytes] = []
-        self.retrieved_hashes: list[str] = []
-        self.deleted_hashes: list[str] = []
-
-    def store(self, content: bytes) -> str:
-        self.stored_payloads.append(content)
-        return self._store_ref
-
-    def retrieve(self, content_hash: str) -> bytes:
-        self.retrieved_hashes.append(content_hash)
-        if isinstance(self._retrieve_result, Exception):
-            raise self._retrieve_result
-        return self._retrieve_result
-
-    def exists(self, content_hash: str) -> bool:
-        return content_hash == self._store_ref
-
-    def delete(self, content_hash: str) -> bool:
-        self.deleted_hashes.append(content_hash)
-        return content_hash == self._store_ref
 
 
 def _setup(*, run_id: str = "run-1") -> tuple[LandscapeDB, RecorderFactory]:
@@ -441,7 +413,7 @@ class TestGetNodeStatesForToken:
             0,
             {"name": "test"},
             state_id="state-retry",
-            attempt=1,
+            attempt=NodeAttempt(number=1, claim_first=0),
             member_token=leader_coordination_token(factory, "run-1").membership,
         )
 
@@ -549,48 +521,19 @@ class TestGetRowData:
         assert result.state == RowDataState.NEVER_STORED
         assert result.data is None
 
-    def test_store_not_configured_when_ref_exists_but_no_store(self):
-        """Row has source_data_ref but QueryRepository has no payload_store → STORE_NOT_CONFIGURED."""
-        db = make_landscape_db()
-        # Create a factory WITH a payload store so the row gets a ref
-        payload_store = _PayloadStoreStub(store_ref="abc123")
-        factory = RecorderFactory(db, payload_store=payload_store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        factory.data_flow.register_node(
-            plugin_name="csv",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            node_id="source-0",
-            schema_config=_DYNAMIC_SCHEMA,
-            coordination_token=leader_coordination_token(factory, "run-1"),
+        token = leader_coordination_token(factory, "run-1")
+        operation = factory.execution.begin_operation("source-0", "source_load", coordination_token=token)
+        call = factory.execution.record_operation_call(
+            operation.operation_id,
+            CallType.LLM,
+            CallStatus.SUCCESS,
+            RawCallPayload({"prompt": 1}),
+            RawCallPayload({"answer": 2}),
+            call_index=0,
+            coordination_token=token,
         )
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"x": 1},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-
-        # Query through a repo WITHOUT a payload store
-        ops = DatabaseOps(db)
-        repo = QueryRepository(
-            ops,
-            row_loader=RowLoader(),
-            token_loader=TokenLoader(),
-            token_parent_loader=TokenParentLoader(),
-            node_state_loader=NodeStateLoader(),
-            routing_event_loader=RoutingEventLoader(),
-            call_loader=CallLoader(),
-            token_outcome_loader=TokenOutcomeLoader(),
-            payload_store=None,
-        )
-        result = repo.get_row_data("row-1")
-        assert result.state == RowDataState.STORE_NOT_CONFIGURED
-        assert result.data is None
+        assert call.response_hash is not None and call.response_ref is None
+        assert RecorderFactory.read_only(db).execution.get_call_response_data(call.call_id) == CallDataResult(CallDataState.HASH_ONLY, None)
 
 
 class TestGetRowDataReprFallback:
@@ -601,108 +544,40 @@ class TestGetRowDataReprFallback:
     and return REPR_FALLBACK state instead of AVAILABLE.
     """
 
-    def test_repr_fallback_detected_on_readback(self, tmp_path):
+    def _read_published(self, tmp_path: Path, data: dict[str, object]) -> RowDataResult:
+        root = tmp_path / "payloads"
+        graph = ExecutionGraph()
+        graph.add_node("source-0", node_type=NodeType.SOURCE, plugin_name="csv")
+        with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+            store = active_run_payload(db, root, "run-1", dependencies=PayloadDependencyPlan.from_graph(graph))
+            factory = RecorderFactory(db, payload_store=store)
+            register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
+            row, _ = factory.data_flow.create_row_with_token(
+                "source-0",
+                0,
+                data,
+                row_id="row-1",
+                source_row_index=0,
+                ingest_sequence=0,
+                coordination_token=leader_coordination_token(factory, "run-1"),
+            )
+            reader = DiagnosticPayloadStore(db, root, run_id="run-1")
+            return RecorderFactory.read_only(db, payload_store=reader).query.get_row_data(row.row_id)
+
+    def test_repr_fallback_detected_on_readback(self, tmp_path: Path) -> None:
         """Payload containing only the _repr sentinel returns REPR_FALLBACK."""
-        import json
-
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-
-        # Store a repr-fallback payload directly
-        sentinel_payload = json.dumps({"_repr": "repr(some_unparseable_data)"}).encode("utf-8")
-        ref = store.store(sentinel_payload)
-
-        factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-
-        # Create the row, then patch the source_data_ref to point to our sentinel
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"x": 1},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-
-        from sqlalchemy import update
-
-        from elspeth.core.landscape.schema import rows_table
-
-        with db.write_connection() as conn:
-            conn.execute(update(rows_table).where(rows_table.c.row_id == "row-1").values(source_data_ref=ref))
-
-        ops = DatabaseOps(db)
-        repo = QueryRepository(
-            ops,
-            row_loader=RowLoader(),
-            token_loader=TokenLoader(),
-            token_parent_loader=TokenParentLoader(),
-            node_state_loader=NodeStateLoader(),
-            routing_event_loader=RoutingEventLoader(),
-            call_loader=CallLoader(),
-            token_outcome_loader=TokenOutcomeLoader(),
-            payload_store=store,
-        )
-
-        result = repo.get_row_data("row-1")
+        result = self._read_published(tmp_path, {"_repr": "repr(some_unparseable_data)"})
 
         assert result.state == RowDataState.REPR_FALLBACK
         assert result.data is not None
         assert result.data["_repr"] == "repr(some_unparseable_data)"
 
-    def test_dict_with_repr_plus_other_keys_is_available(self, tmp_path):
+    def test_dict_with_repr_plus_other_keys_is_available(self, tmp_path: Path) -> None:
         """A dict containing _repr along with other keys is not a sentinel — returns AVAILABLE."""
-        import json
-
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        db = make_landscape_db()
-        store = FilesystemPayloadStore(tmp_path / "payloads")
-
-        not_sentinel = json.dumps({"_repr": "something", "other_key": "value"}).encode("utf-8")
-        ref = store.store(not_sentinel)
-
-        factory = RecorderFactory(db, payload_store=store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        register_test_node(factory.data_flow, "run-1", "source-0", node_type=NodeType.SOURCE, plugin_name="csv")
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"x": 1},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-
-        from sqlalchemy import update
-
-        from elspeth.core.landscape.schema import rows_table
-
-        with db.write_connection() as conn:
-            conn.execute(update(rows_table).where(rows_table.c.row_id == "row-1").values(source_data_ref=ref))
-
-        ops = DatabaseOps(db)
-        repo = QueryRepository(
-            ops,
-            row_loader=RowLoader(),
-            token_loader=TokenLoader(),
-            token_parent_loader=TokenParentLoader(),
-            node_state_loader=NodeStateLoader(),
-            routing_event_loader=RoutingEventLoader(),
-            call_loader=CallLoader(),
-            token_outcome_loader=TokenOutcomeLoader(),
-            payload_store=store,
-        )
-
-        result = repo.get_row_data("row-1")
+        result = self._read_published(tmp_path, {"_repr": "something", "other_key": "value"})
 
         assert result.state == RowDataState.AVAILABLE
+        assert result.data == {"_repr": "something", "other_key": "value"}
 
 
 class TestGetToken:
@@ -1770,6 +1645,7 @@ class TestExplainRow:
 
         assert lineage is not None
         assert lineage.payload_available is False
+        assert lineage.source_data is None
 
     def test_source_data_hash_present(self):
         _, factory = _setup()
@@ -1806,36 +1682,6 @@ class TestExplainRow:
 
         assert lineage is not None
         assert lineage.created_at is not None
-
-    def test_source_data_none_without_payload_store(self):
-        # Explicitly use a factory with no payload store so source_data_ref is absent.
-        # (make_factory now defaults to MockPayloadStore; override for this path.)
-        db = make_landscape_db()
-        factory = RecorderFactory(db)  # No payload store
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        factory.data_flow.register_node(
-            plugin_name="csv",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            node_id="source-0",
-            schema_config=_DYNAMIC_SCHEMA,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"x": 1},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-
-        lineage = factory.query.explain_row("run-1", "row-1")
-
-        assert lineage is not None
-        assert lineage.source_data is None
 
 
 class TestRoutingEventsOrderedByExecution:
@@ -1902,7 +1748,7 @@ class TestRoutingEventsOrderedByExecution:
             0,
             {"x": 1},
             state_id="bbb-state-retry",
-            attempt=1,
+            attempt=NodeAttempt(number=1, claim_first=0),
             member_token=leader_coordination_token(factory, "run-1").membership,
         )
         # step=1, attempt=0 → state_id="aaa..." (sorts FIRST lexicographically)
@@ -2003,7 +1849,7 @@ class TestCallsOrderedByExecution:
             0,
             {"x": 1},
             state_id="bbb-state-retry",
-            attempt=1,
+            attempt=NodeAttempt(number=1, claim_first=0),
             member_token=leader_coordination_token(factory, "run-1").membership,
         )
         factory.execution.begin_node_state(
@@ -2286,312 +2132,129 @@ class TestDirectQueryRepositoryConstruction:
 
         assert rows == []
 
-    def test_get_row_data_store_not_configured(self):
-        """payload_store=None → STORE_NOT_CONFIGURED for rows with refs."""
-        payload_store = _PayloadStoreStub()
-        # Create factory WITH payload store so create_row sets source_data_ref
-        db = make_landscape_db()
-        factory = RecorderFactory(db, payload_store=payload_store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        factory.data_flow.register_node(
-            plugin_name="csv",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            node_id="source-0",
-            schema_config=_DYNAMIC_SCHEMA,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"x": 1},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
+    def test_configured_and_unconfigured_readers_of_the_same_row(self, tmp_path: Path) -> None:
+        with enrolled_landscape(tmp_path) as deployment:
+            run = deployment.start("run")
+            run.row(0, {"key": "value"})
+            run.finish()
+            (row,) = run.factory.query.get_rows("run")
+            reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id="run")
+            for store, expected in (
+                (None, RowDataResult(RowDataState.STORE_NOT_CONFIGURED, None)),
+                (reader, RowDataResult(RowDataState.AVAILABLE, {"key": "value"})),
+            ):
+                repo = QueryRepository(
+                    DatabaseOps(deployment.db),
+                    row_loader=RowLoader(),
+                    token_loader=TokenLoader(),
+                    token_parent_loader=TokenParentLoader(),
+                    node_state_loader=NodeStateLoader(),
+                    routing_event_loader=RoutingEventLoader(),
+                    call_loader=CallLoader(),
+                    token_outcome_loader=TokenOutcomeLoader(),
+                    payload_store=store,
+                )
+                assert repo.get_row_data(row.row_id) == expected
+                lineage = repo.explain_row("run", row.row_id)
+                assert lineage is not None and lineage.source_data_hash == row.source_data_hash
+                assert lineage.payload_available is (store is not None)
+                assert lineage.source_data == expected.data
 
-        # Create a QueryRepository WITHOUT a payload store, same DB
-        ops = DatabaseOps(db)
-        repo_no_store = QueryRepository(
-            ops,
-            row_loader=RowLoader(),
-            token_loader=TokenLoader(),
-            token_parent_loader=TokenParentLoader(),
-            node_state_loader=NodeStateLoader(),
-            routing_event_loader=RoutingEventLoader(),
-            call_loader=CallLoader(),
-            token_outcome_loader=TokenOutcomeLoader(),
-            payload_store=None,
-        )
-        result = repo_no_store.get_row_data("row-1")
-        assert result.state == RowDataState.STORE_NOT_CONFIGURED
-
-    def test_get_row_data_with_valid_payload(self):
-        """Payload store returns valid JSON → AVAILABLE with data."""
-        payload = json.dumps({"key": "value"}).encode("utf-8")
-        payload_store = _PayloadStoreStub(retrieve_result=payload)
-        db = make_landscape_db()
-        factory = RecorderFactory(db, payload_store=payload_store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        factory.data_flow.register_node(
-            plugin_name="csv",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            node_id="source-0",
-            schema_config=_DYNAMIC_SCHEMA,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"key": "value"},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-
-        ops = DatabaseOps(db)
-        repo = QueryRepository(
-            ops,
-            row_loader=RowLoader(),
-            token_loader=TokenLoader(),
-            token_parent_loader=TokenParentLoader(),
-            node_state_loader=NodeStateLoader(),
-            routing_event_loader=RoutingEventLoader(),
-            call_loader=CallLoader(),
-            token_outcome_loader=TokenOutcomeLoader(),
-            payload_store=payload_store,
-        )
-        result = repo.get_row_data("row-1")
-
-        assert result.state == RowDataState.AVAILABLE
-        assert result.data == {"key": "value"}
+    def test_recorded_response_distinguishes_missing_from_unconfigured(self, tmp_path: Path) -> None:
+        with _run(f"sqlite:///{tmp_path / 'calls.db'}", tmp_path, journal=False) as run:
+            call = recorded_call(run)
+            ref = call.response_ref
+            assert ref is not None and ref == call.response_hash
+            root = tmp_path / "payloads"
+            reader = DiagnosticPayloadStore(run.db, root, run_id=run.store.run_id)
+            execution = RecorderFactory.read_only(run.db, payload_store=reader).execution
+            assert RecorderFactory.read_only(run.db).execution.get_call_response_data(call.call_id) == CallDataResult(
+                CallDataState.STORE_NOT_CONFIGURED, None
+            )
+            assert execution.get_call_response_data(call.call_id) == CallDataResult(CallDataState.AVAILABLE, {"answer": 2})
+            path = root / ref[:2] / ref
+            path.rename(path.with_suffix(".unavailable"))
+            assert execution.get_call_response_data(call.call_id) == CallDataResult(CallDataState.MISSING, None)
 
 
-class TestGetRowDataErrorHandling:
-    """C1 + M3: Error handling for get_row_data() payload retrieval.
+class TestReadOnlyPayloadErrors:
+    def test_an_integral_double_beyond_2_53_is_read_back_as_that_double(self, tmp_path: Path) -> None:
+        with enrolled_landscape(tmp_path) as deployment:
+            run = deployment.start("run")
+            ref = run.row(0, {"x": 1e17})
+            run.finish()
+            (row,) = run.factory.query.get_rows("run")
+            reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id="run")
+            assert reader.retrieve(ref) == b'{"x":100000000000000000}'
+            result = RecorderFactory.read_only(deployment.db, payload_store=reader).query.get_row_data(row.row_id)
+            assert result.data == {"x": 1e17}
+            assert result.data is not None and type(result.data["x"]) is float
 
-    Tests cover JSONDecodeError, UnicodeDecodeError, PayloadIntegrityError,
-    OSError — all should raise AuditIntegrityError with row context.
-    """
+    @pytest.mark.parametrize("encoded", [b"not-json{{", b"\xff\xfe", b"[1,2,3]"])
+    def test_malformed_registered_source(self, tmp_path: Path, encoded: bytes) -> None:
+        from elspeth.core.landscape.data_flow import tokens
 
-    def _make_repo_with_row(self, payload_store: PayloadStore) -> QueryRepository:
-        """Create a repo+row where the row has a source_data_ref.
+        with enrolled_landscape(tmp_path) as deployment:
+            run = deployment.start("run")
+            # Inject an encoder fault before hashing and registering the actual bytes.
+            with patch.object(tokens, "canonical_json") as encode:
+                encode.return_value.encode.return_value = encoded
+                ref = run.row(0, {"x": 1})
+            run.finish()
+            (row,) = run.factory.query.get_rows("run")
+            reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id="run")
+            assert reader.retrieve(ref) == encoded
+            repo = RecorderFactory.read_only(deployment.db, payload_store=reader).query
+            message = f"Corrupt payload for row {row.row_id}"
+            if encoded.startswith(b"["):
+                message += ".*expected JSON object, got list"
+            with pytest.raises(AuditIntegrityError, match=message):
+                repo.get_row_data(row.row_id)
+            with pytest.raises(AuditIntegrityError, match=message):
+                repo.explain_row("run", row.row_id)
 
-        The payload_store is used for BOTH the factory (so create_row stores a ref)
-        and the QueryRepository (so retrieval goes through the fake).
-        """
-        db = make_landscape_db()
-        # Factory WITH payload store — so create_row sets source_data_ref
-        factory = RecorderFactory(db, payload_store=payload_store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        factory.data_flow.register_node(
-            plugin_name="csv",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            node_id="source-0",
-            schema_config=_DYNAMIC_SCHEMA,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"x": 1},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-        # QueryRepository with SAME mock store — so retrieval hits our mock
-        ops = DatabaseOps(db)
-        return QueryRepository(
-            ops,
-            row_loader=RowLoader(),
-            token_loader=TokenLoader(),
-            token_parent_loader=TokenParentLoader(),
-            node_state_loader=NodeStateLoader(),
-            routing_event_loader=RoutingEventLoader(),
-            call_loader=CallLoader(),
-            token_outcome_loader=TokenOutcomeLoader(),
-            payload_store=payload_store,
-        )
+    def test_corruption_and_storage_failure_never_mean_missing(self, tmp_path: Path) -> None:
+        from elspeth.core.payload_ledger import files
 
-    def test_an_integral_double_beyond_2_53_is_read_back_as_that_double(self):
-        # Row payloads are canonical JSON, where RFC 8785 writes 1e17 as
-        # 100000000000000000; source replay re-hashes this data, and an int
-        # beyond ±(2**53-1) cannot be hashed (review-codexfix-handoffs-r1 F1).
-        payload_store = _PayloadStoreStub(retrieve_result=b'{"x":100000000000000000}')
-        repo = self._make_repo_with_row(payload_store)
+        with enrolled_landscape(tmp_path) as deployment:
+            run = deployment.start("run")
+            ref = run.row(0, {"x": 1})
+            run.finish()
+            (row,) = run.factory.query.get_rows("run")
+            reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id="run")
+            repo = RecorderFactory.read_only(deployment.db, payload_store=reader).query
+            fault = OSError(13, "Permission denied", "/srv/private/payloads/ref-hash")
+            with patch.object(files, "read", side_effect=fault):
+                for read in (lambda: repo.get_row_data(row.row_id), lambda: repo.explain_row("run", row.row_id)):
+                    with pytest.raises(AuditIntegrityError) as failure:
+                        read()
+                    assert str(failure.value) == f"Payload retrieval failed for row {row.row_id}: reason=payload_store_os_error"
+                    assert ref not in str(failure.value)
+            deployment.damage_file(ref, replacement=b"damaged")
+            message = f"Payload integrity check failed for row {row.row_id}"
+            with pytest.raises(AuditIntegrityError, match=message):
+                repo.get_row_data(row.row_id)
+            with pytest.raises(AuditIntegrityError, match=message):
+                repo.explain_row("run", row.row_id)
 
-        result = repo.get_row_data("row-1")
-
-        assert result.data == {"x": 1e17}
-        assert result.data is not None
-        assert type(result.data["x"]) is float
-
-    def test_json_decode_error_raises_audit_integrity(self):
-        payload_store = _PayloadStoreStub(retrieve_result=b"not-json{{")
-        repo = self._make_repo_with_row(payload_store)
-
-        with pytest.raises(AuditIntegrityError, match="Corrupt payload for row row-1"):
-            repo.get_row_data("row-1")
-
-    def test_unicode_decode_error_raises_audit_integrity(self):
-        payload_store = _PayloadStoreStub(retrieve_result=b"\xff\xfe")
-        repo = self._make_repo_with_row(payload_store)
-
-        with pytest.raises(AuditIntegrityError, match="Corrupt payload for row row-1"):
-            repo.get_row_data("row-1")
-
-    def test_payload_integrity_error_raises_audit_integrity(self):
-        payload_store = _PayloadStoreStub(retrieve_result=PayloadIntegrityError("hash mismatch"))
-        repo = self._make_repo_with_row(payload_store)
-
-        with pytest.raises(AuditIntegrityError, match="Payload integrity check failed for row row-1"):
-            repo.get_row_data("row-1")
-
-    def test_os_error_raises_audit_integrity(self):
-        payload_store = _PayloadStoreStub(retrieve_result=OSError("Permission denied"))
-        repo = self._make_repo_with_row(payload_store)
-
-        with pytest.raises(AuditIntegrityError, match="Payload retrieval failed for row row-1"):
-            repo.get_row_data("row-1")
-
-    def test_os_error_message_does_not_expose_backend_details(self):
-        payload_store = _PayloadStoreStub(retrieve_result=OSError(13, "Permission denied", "/srv/private/payloads/ref-hash"))
-        repo = self._make_repo_with_row(payload_store)
-
-        with pytest.raises(AuditIntegrityError) as exc_info:
-            repo.get_row_data("row-1")
-
-        message = str(exc_info.value)
-        assert message == "Payload retrieval failed for row row-1: reason=payload_store_os_error"
-        assert "ref=ref-hash" not in message
-        assert "reason=payload_store_os_error" in message
-        assert "Permission denied" not in message
-        assert "/srv/private/payloads" not in message
-        assert "Errno 13" not in message
-
-    def test_non_dict_json_raises_audit_integrity(self):
-        payload_store = _PayloadStoreStub(retrieve_result=json.dumps([1, 2, 3]).encode("utf-8"))
-        repo = self._make_repo_with_row(payload_store)
-
-        with pytest.raises(AuditIntegrityError, match="expected JSON object, got list"):
-            repo.get_row_data("row-1")
-
-    def test_valid_json_returns_available(self):
-        payload_store = _PayloadStoreStub(retrieve_result=json.dumps({"key": "val"}).encode("utf-8"))
-        repo = self._make_repo_with_row(payload_store)
-
-        result = repo.get_row_data("row-1")
-
-        assert result.state == RowDataState.AVAILABLE
-        assert result.data == {"key": "val"}
-
-
-class TestExplainRowErrorHandling:
-    """C2 + H2/M1 + M3: Error handling for explain_row() payload retrieval.
-
-    Tests cover UnicodeDecodeError, OSError, and PayloadIntegrityError — all
-    should raise AuditIntegrityError. The OSError handler was changed from
-    silent degradation to crash per Tier 1 trust model.
-    """
-
-    def _make_repo_with_row(self, payload_store: PayloadStore) -> QueryRepository:
-        """Create a repo+row where the row has a source_data_ref."""
-        db = make_landscape_db()
-        factory = RecorderFactory(db, payload_store=payload_store)
-        factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="run-1")
-        factory.data_flow.register_node(
-            plugin_name="csv",
-            node_type=NodeType.SOURCE,
-            plugin_version="1.0",
-            config={},
-            node_id="source-0",
-            schema_config=_DYNAMIC_SCHEMA,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-        factory.data_flow.create_row_with_token(
-            "source-0",
-            0,
-            {"x": 1},
-            row_id="row-1",
-            source_row_index=0,
-            ingest_sequence=0,
-            coordination_token=leader_coordination_token(factory, "run-1"),
-        )
-        ops = DatabaseOps(db)
-        return QueryRepository(
-            ops,
-            row_loader=RowLoader(),
-            token_loader=TokenLoader(),
-            token_parent_loader=TokenParentLoader(),
-            node_state_loader=NodeStateLoader(),
-            routing_event_loader=RoutingEventLoader(),
-            call_loader=CallLoader(),
-            token_outcome_loader=TokenOutcomeLoader(),
-            payload_store=payload_store,
-        )
-
-    def test_unicode_decode_error_raises_audit_integrity(self):
-        payload_store = _PayloadStoreStub(retrieve_result=b"\xff\xfe")
-        repo = self._make_repo_with_row(payload_store)
-
-        with pytest.raises(AuditIntegrityError, match="Corrupt payload for row row-1"):
-            repo.explain_row("run-1", "row-1")
-
-    def test_os_error_raises_audit_integrity(self):
-        """H2: OSError during payload retrieval is infrastructure failure — crash, don't degrade."""
-        payload_store = _PayloadStoreStub(retrieve_result=OSError("NFS timeout"))
-        repo = self._make_repo_with_row(payload_store)
-
-        with pytest.raises(AuditIntegrityError, match="Payload retrieval failed for row row-1"):
-            repo.explain_row("run-1", "row-1")
-
-    def test_payload_integrity_error_raises_audit_integrity(self):
-        payload_store = _PayloadStoreStub(retrieve_result=PayloadIntegrityError("hash mismatch"))
-        repo = self._make_repo_with_row(payload_store)
-
-        with pytest.raises(AuditIntegrityError, match="Payload integrity check failed for row row-1"):
-            repo.explain_row("run-1", "row-1")
-
-    def test_json_decode_error_raises_audit_integrity(self):
-        payload_store = _PayloadStoreStub(retrieve_result=b"not-json{{")
-        repo = self._make_repo_with_row(payload_store)
-
-        with pytest.raises(AuditIntegrityError, match="Corrupt payload for row row-1"):
-            repo.explain_row("run-1", "row-1")
-
-    def test_purged_payload_returns_lineage_without_data(self):
-        """PayloadNotFoundError (purged) is the only graceful degradation — not a crash."""
-        payload_store = _PayloadStoreStub(retrieve_result=PayloadNotFoundError("deadbeef" * 8))
-        repo = self._make_repo_with_row(payload_store)
-
-        lineage = repo.explain_row("run-1", "row-1")
-
-        assert lineage is not None
-        assert lineage.source_data is None
-        assert lineage.payload_available is False
-
-    def test_get_row_data_purged_returns_purged_state(self):
-        """get_row_data returns PURGED when payload was removed by retention policy."""
-        payload_store = _PayloadStoreStub(retrieve_result=PayloadNotFoundError("deadbeef" * 8))
-        repo = self._make_repo_with_row(payload_store)
-
-        result = repo.get_row_data("row-1")
-
-        assert result.state == RowDataState.PURGED
-        assert result.data is None
+    def test_confirmed_absence_preserves_lineage(self, tmp_path: Path) -> None:
+        with enrolled_landscape(tmp_path) as deployment:
+            run = deployment.start("run")
+            ref = run.row(0, {"x": 1})
+            run.finish()
+            (row,) = run.factory.query.get_rows("run")
+            reader = DiagnosticPayloadStore(deployment.db, deployment.store.base_path, run_id="run")
+            repo = RecorderFactory.read_only(deployment.db, payload_store=reader).query
+            assert repo.get_row_data(row.row_id).state is RowDataState.AVAILABLE
+            deployment.damage_file(ref)
+            lineage = repo.explain_row("run", row.row_id)
+            assert lineage is not None and lineage.source_data_hash == row.source_data_hash
+            assert lineage.source_data is None and lineage.payload_available is False
+            assert repo.get_row_data(row.row_id) == RowDataResult(RowDataState.MISSING, None)
 
     def test_run_id_mismatch_raises_value_error(self):
         """H3: Cross-run mismatch is a caller bug, not a normal 'not found'."""
-        payload_store = _PayloadStoreStub()
-        _db, repo, factory = _make_repo(payload_store=payload_store)
+        _db, repo, factory = _make_repo()
         factory.data_flow.create_row_with_token(
             "source-0",
             0,
@@ -2867,6 +2530,19 @@ class TestAuditRunStatusProjection:
         self._fail_state(factory, token_id="tok-branch-b", node_id="coalesce-1", state_id="cs-b")
 
         assert factory.run_status_projection.count_failed_coalesce_barrier_rows("run-1") == 1
+
+    def test_duplicate_failure_reason_cannot_change_barrier_count(self) -> None:
+        db, factory = self._setup_coalesce()
+        self._branch_token(factory, "tok-branch-a", _fork("fg-1", "branch_a"))
+        self._fail_state(factory, token_id="tok-branch-a", node_id="coalesce-1", state_id="cs-a")
+        assert factory.run_status_projection.count_failed_coalesce_barrier_rows("run-1") == 1
+        with db.write_connection() as conn:
+            state = node_states_table.c.state_id == "cs-a"
+            original = conn.execute(select(node_states_table.c.error_json).where(state)).scalar_one()
+            damaged = original[:-1] + ',"failure_reason":"late_arrival_after_merge"}'
+            conn.execute(node_states_table.update().where(state).values(error_json=damaged))
+        with pytest.raises(AuditIntegrityError, match="FAILED barrier node_state"):
+            factory.run_status_projection.count_failed_coalesce_barrier_rows("run-1")
 
     def test_two_fork_groups_of_one_exploded_row_are_two_barriers(self):
         """json_explode -> fork -> coalesce: sibling EXPAND members share one

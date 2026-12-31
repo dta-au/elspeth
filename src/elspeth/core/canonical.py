@@ -223,6 +223,8 @@ def compute_full_topology_hash(graph: ExecutionGraph) -> str:
     Returns:
         SHA-256 hash of canonical full topology representation.
     """
+    from elspeth.core.config import node_identity_config
+
     nx_graph = graph.get_nx_graph()
 
     topology_data = {
@@ -232,7 +234,9 @@ def compute_full_topology_hash(graph: ExecutionGraph) -> str:
                     "node_id": n,
                     "plugin_name": graph.get_node_info(n).plugin_name,
                     "node_type": graph.get_node_info(n).node_type.value,
-                    "config_hash": stable_hash(graph.get_node_info(n).config),
+                    "config_hash": stable_hash(
+                        node_identity_config(graph.get_node_info(n).config, plugin_name=graph.get_node_info(n).plugin_name)
+                    ),
                 }
                 for n in nx_graph.nodes()
             ],
@@ -296,8 +300,7 @@ def _edge_to_canonical_dict(
 def is_non_canonical_number(value: object) -> bool:
     """Return whether ``value`` is a number canonical JSON refuses by its VALUE.
 
-    The one authority for the canonical-number rule at the Tier-3 boundaries
-    (the source schema's admission check and the quarantine sanitizer): a
+    The source schema uses this check at admission. A
     number is non-canonical exactly when this module's canonicalizer refuses
     it with ``ValueError`` — an integer outside the JSON safe range
     ±(2**53-1) (``rfc8785.IntegerDomainError``), a NaN or infinite float or
@@ -316,41 +319,3 @@ def is_non_canonical_number(value: object) -> bool:
     except ValueError:
         return True
     return False
-
-
-@trust_boundary(
-    tier=3,
-    source=(
-        "external row data on the quarantine path — already-malformed values being normalized so they "
-        "can pass through canonical_json/stable_hash for the quarantine record"
-    ),
-    source_param="obj",
-    suppresses=("R5",),
-    invariant=(
-        "replaces numbers canonical JSON refuses by value (NaN, Infinity, integers outside the JSON safe "
-        "range) with None inside recognized dict/ndarray/list/tuple shapes and returns every other value "
-        "unchanged; never raises on malformed input"
-    ),
-    non_raising=True,
-)
-def sanitize_for_canonical(obj: Any) -> Any:
-    """Recursively replace non-canonical numbers (``is_non_canonical_number``) with None.
-
-    Used at Tier-3 trust boundaries (quarantine path) to normalize external
-    data so it can safely pass through canonical_json and stable_hash: NaN,
-    Infinity, and integers outside the JSON safe range ±(2**53-1).
-    Per docs/guides/data-trust-and-error-handling.md §Coercion Rules by Plugin
-    Type, sources MAY coerce to normalize external data at ingestion.
-
-    The quarantine error message records what was originally wrong with the data,
-    so replacing such a number with None preserves auditability.
-    """
-    if isinstance(obj, dict):
-        return {k: sanitize_for_canonical(v) for k, v in obj.items()}
-    if isinstance(obj, np.ndarray):
-        return sanitize_for_canonical(obj.tolist())
-    if isinstance(obj, (list, tuple)):
-        return [sanitize_for_canonical(v) for v in obj]
-    if is_non_canonical_number(obj):
-        return None
-    return obj

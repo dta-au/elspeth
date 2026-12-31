@@ -1,15 +1,17 @@
 # tests/plugins/clients/test_audited_http_client.py
 """Tests for AuditedHTTPClient."""
 
-from unittest.mock import MagicMock, NonCallableMagicMock, create_autospec, patch
+from collections.abc import Iterator
+from unittest.mock import NonCallableMagicMock, create_autospec, patch
 
 import httpx
 import pytest
 
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit_protocols import CallRecorder
-from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport
+from elspeth.plugins.infrastructure.clients.deadline import DeadlineBoundTransport, GuardedClient
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_audit_authority
 
 
@@ -29,15 +31,9 @@ class TestAuditedHTTPClient:
         """Successful HTTP POST is recorded to audit trail with full response body."""
         mock_execution = self._create_mock_execution()
 
-        # Mock httpx.Client with JSON response
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = b'{"result": "success"}'
-        mock_response.json.return_value = {"result": "success"}
-        mock_response.text = '{"result": "success"}'
+        mock_response = make_streaming_response(headers={"content-type": "application/json"}, body=b'{"result": "success"}')
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -46,11 +42,10 @@ class TestAuditedHTTPClient:
                 telemetry_emit=lambda event: None,
                 timeout=30.0,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
             response = client.post(
                 "https://api.example.com/v1/process",
+                response_classifier=accept_http_response,
                 json={"data": "value"},
             )
 
@@ -75,12 +70,9 @@ class TestAuditedHTTPClient:
         """Each call gets a unique, incrementing call index."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response, make_streaming_response()):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -88,12 +80,10 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
             # Make multiple calls
-            client.post("https://api.example.com/first")
-            client.post("https://api.example.com/second")
+            client.post("https://api.example.com/first", response_classifier=accept_http_response)
+            client.post("https://api.example.com/second", response_classifier=accept_http_response)
 
         # Check call indices
         calls = mock_execution.record_call.call_args_list
@@ -105,7 +95,7 @@ class TestAuditedHTTPClient:
         """Failed HTTP call records error details."""
         mock_execution = self._create_mock_execution()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(httpx.ConnectError("Connection refused")):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -113,11 +103,9 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.side_effect = httpx.ConnectError("Connection refused")
 
             with pytest.raises(httpx.ConnectError):
-                client.post("https://api.example.com/v1/process")
+                client.post("https://api.example.com/v1/process", response_classifier=accept_http_response)
 
         # Verify error was recorded
         mock_execution.record_call.assert_called_once()
@@ -130,13 +118,9 @@ class TestAuditedHTTPClient:
         """ELSPETH success-path bugs must not be misclassified as provider failures."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = b'{"ok": true}'
-        mock_response.text = '{"ok": true}'
+        mock_response = make_streaming_response(headers={"content-type": "application/json"}, body=b'{"ok": true}')
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -144,14 +128,12 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
             with (
                 patch.object(client, "_filter_response_headers", side_effect=TypeError("header filter bug")),
                 pytest.raises(TypeError, match="header filter bug"),
             ):
-                client.post("https://api.example.com/v1/process")
+                client.post("https://api.example.com/v1/process", response_classifier=accept_http_response)
 
         mock_execution.record_call.assert_not_called()
 
@@ -168,12 +150,9 @@ class TestAuditedHTTPClient:
 
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -187,10 +166,8 @@ class TestAuditedHTTPClient:
                     "X-Request-Id": "req-123",
                 },
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://api.example.com/v1/process")
+            client.post("https://api.example.com/v1/process", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         recorded_headers = call_kwargs["request_data"].to_dict()["headers"]
@@ -230,12 +207,9 @@ class TestAuditedHTTPClient:
         mock_execution1 = self._create_mock_execution()
         mock_execution2 = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response, make_streaming_response()):
             # Client 1 with credential A
             client1 = AuditedHTTPClient(
                 **mock_audit_authority(),
@@ -256,12 +230,9 @@ class TestAuditedHTTPClient:
                 headers={"Authorization": "Bearer credential-B"},
             )
 
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
-
             # Same URL and body, different credentials
-            client1.post("https://api.example.com/v1/process", json={"data": "test"})
-            client2.post("https://api.example.com/v1/process", json={"data": "test"})
+            client1.post("https://api.example.com/v1/process", response_classifier=accept_http_response, json={"data": "test"})
+            client2.post("https://api.example.com/v1/process", response_classifier=accept_http_response, json={"data": "test"})
 
         # Get the recorded request_data for each call (now CallPayload DTOs)
         request_data_1 = mock_execution1.record_call.call_args[1]["request_data"].to_dict()
@@ -287,12 +258,9 @@ class TestAuditedHTTPClient:
 
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -304,10 +272,8 @@ class TestAuditedHTTPClient:
                     "Content-Type": "application/json",
                 },
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://api.example.com/v1/process")
+            client.post("https://api.example.com/v1/process", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         recorded_headers = call_kwargs["request_data"].to_dict()["headers"]
@@ -333,12 +299,7 @@ class TestAuditedHTTPClient:
 
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
-
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream():
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -350,22 +311,17 @@ class TestAuditedHTTPClient:
                     "Content-Type": "application/json",
                 },
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
             with pytest.raises(FrameworkBugError, match="Sensitive header 'Authorization' cannot be fingerprinted"):
-                client.post("https://api.example.com/v1/process")
+                client.post("https://api.example.com/v1/process", response_classifier=accept_http_response)
 
     def test_base_url_prepended(self) -> None:
         """Base URL is prepended to request path."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -374,30 +330,26 @@ class TestAuditedHTTPClient:
                 telemetry_emit=lambda event: None,
                 base_url="https://api.example.com",
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("/v1/process", json={"data": "value"})
+            client.post("/v1/process", response_classifier=accept_http_response, json={"data": "value"})
 
         # Verify full URL was recorded
         call_kwargs = mock_execution.record_call.call_args[1]
         assert call_kwargs["request_data"].to_dict()["url"] == "https://api.example.com/v1/process"
 
         # Verify httpx was called with full URL
-        mock_client.post.assert_called_once()
-        actual_url = mock_client.post.call_args[0][0]
+        (request,) = requests
+        assert request.method == "POST"
+        actual_url = str(request.url)
         assert actual_url == "https://api.example.com/v1/process"
 
     def test_base_url_trailing_slash_url_leading_slash(self) -> None:
         """Base URL with trailing slash + URL with leading slash produces single slash."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response) as requests:
             # Both have slashes - would cause double slash with naive concat
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
@@ -407,28 +359,25 @@ class TestAuditedHTTPClient:
                 telemetry_emit=lambda event: None,
                 base_url="https://api.example.com/",
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("/v1/process")
+            client.post("/v1/process", response_classifier=accept_http_response)
 
         # Should have exactly one slash, not double
         call_kwargs = mock_execution.record_call.call_args[1]
         assert call_kwargs["request_data"].to_dict()["url"] == "https://api.example.com/v1/process"
 
-        actual_url = mock_client.post.call_args[0][0]
+        (request,) = requests
+        assert request.method == "POST"
+        actual_url = str(request.url)
         assert actual_url == "https://api.example.com/v1/process"
 
     def test_base_url_no_trailing_slash_url_no_leading_slash(self) -> None:
         """Base URL without trailing slash + URL without leading slash produces correct URL."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response) as requests:
             # Neither has slashes - would cause missing slash with naive concat
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
@@ -438,53 +387,62 @@ class TestAuditedHTTPClient:
                 telemetry_emit=lambda event: None,
                 base_url="https://api.example.com/v1",
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("process")
+            client.post("process", response_classifier=accept_http_response)
 
         # Should have slash separator inserted
         call_kwargs = mock_execution.record_call.call_args[1]
         assert call_kwargs["request_data"].to_dict()["url"] == "https://api.example.com/v1/process"
 
-        actual_url = mock_client.post.call_args[0][0]
+        (request,) = requests
+        assert request.method == "POST"
+        actual_url = str(request.url)
         assert actual_url == "https://api.example.com/v1/process"
 
-    def test_response_body_size_recorded(self) -> None:
-        """Response body size is recorded in bytes."""
+    @pytest.mark.parametrize("capped", [False, True], ids=["uncapped", "exact-cap"])
+    def test_response_body_size_recorded(self, capped: bool) -> None:
+        """Read the wire body once, even without a cap, and record its byte count."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b'{"result": "data", "count": 42}'
+        body = b'{"result": "data", "count": 42}'
 
-        with patch("httpx.Client") as mock_client_class:
+        class SingleReadBody(httpx.SyncByteStream):
+            consumed = False
+
+            def __iter__(self) -> Iterator[bytes]:
+                assert not self.consumed, "HTTPX buffered the body before the audited reader"
+                self.consumed = True
+                yield body[:5]
+                yield body[5:]
+
+        stream = SingleReadBody()
+        wire = httpx.Response(200, headers={"content-length": str(len(body))}, stream=stream)
+        with mock_http_stream(wire):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
                 state_id="state_123",
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
+                max_response_body_bytes=len(body) if capped else None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://api.example.com/v1/process")
+            response = client.post("https://api.example.com/v1/process", response_classifier=accept_http_response)
 
+        assert stream.consumed
+        assert wire.is_closed
+        assert response.content == body
         call_kwargs = mock_execution.record_call.call_args[1]
-        assert call_kwargs["response_data"].to_dict()["body_size"] == len(mock_response.content)
+        assert call_kwargs["response_data"].to_dict()["body_size"] == len(body)
+        assert call_kwargs["response_data"].to_dict()["headers"]["content-length"] == str(len(body))
 
     def test_request_headers_merged(self) -> None:
         """Per-request headers are merged with default headers."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -493,17 +451,17 @@ class TestAuditedHTTPClient:
                 telemetry_emit=lambda event: None,
                 headers={"Content-Type": "application/json"},
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
             client.post(
                 "https://api.example.com/v1/process",
+                response_classifier=accept_http_response,
                 headers={"X-Custom-Header": "custom-value"},
             )
 
         # Verify headers were passed to httpx
-        mock_client.post.assert_called_once()
-        actual_headers = mock_client.post.call_args[1]["headers"]
+        (request,) = requests
+        assert request.method == "POST"
+        actual_headers = request.headers
         assert actual_headers["Content-Type"] == "application/json"
         assert actual_headers["X-Custom-Header"] == "custom-value"
 
@@ -511,12 +469,12 @@ class TestAuditedHTTPClient:
         """Timeout configuration is passed to httpx client."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with (
+            patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", wraps=GuardedClient) as mock_client_class,
+            mock_http_stream(mock_response) as requests,
+        ):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -525,10 +483,8 @@ class TestAuditedHTTPClient:
                 telemetry_emit=lambda event: None,
                 timeout=60.0,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://api.example.com/v1/process")
+            client.post("https://api.example.com/v1/process", response_classifier=accept_http_response)
 
         # The timeout reaches the client, and the client's transport is the
         # deadline-bound one that makes that timeout the request's total.
@@ -538,19 +494,19 @@ class TestAuditedHTTPClient:
         assert kwargs["follow_redirects"] is False
         assert isinstance(kwargs["transport"], DeadlineBoundTransport)
         assert all(mount is None or isinstance(mount, DeadlineBoundTransport) for mount in kwargs["mounts"].values())
-        assert mock_client.post.call_args.kwargs["timeout"] == 60.0
+        (request,) = requests
+        assert request.method == "POST"
+        assert request.extensions["timeout"] == httpx.Timeout(60.0).as_dict()
 
     def test_response_headers_recorded(self) -> None:
         """Response headers are recorded in audit trail."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = httpx.Headers({"content-type": "application/json", "x-request-id": "req-456"})
-        mock_response.content = b"{}"
-        mock_response.text = "{}"
+        mock_response = make_streaming_response(
+            headers=httpx.Headers({"content-type": "application/json", "x-request-id": "req-456"}), body=b"{}"
+        )
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -558,10 +514,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://api.example.com/v1/process")
+            client.post("https://api.example.com/v1/process", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         response_headers = call_kwargs["response_data"].to_dict()["headers"]
@@ -572,12 +526,9 @@ class TestAuditedHTTPClient:
         """When no base_url, the full URL is used as-is."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -586,10 +537,8 @@ class TestAuditedHTTPClient:
                 telemetry_emit=lambda event: None,
                 # No base_url
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://other-api.example.com/endpoint")
+            client.post("https://other-api.example.com/endpoint", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         assert call_kwargs["request_data"].to_dict()["url"] == "https://other-api.example.com/endpoint"
@@ -598,12 +547,9 @@ class TestAuditedHTTPClient:
         """HTTP call with None json body is handled."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -611,11 +557,9 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
             # Call without json
-            client.post("https://api.example.com/endpoint")
+            client.post("https://api.example.com/endpoint", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         assert call_kwargs["request_data"].to_dict()["json"] is None
@@ -624,21 +568,20 @@ class TestAuditedHTTPClient:
         """Sensitive response headers (cookies, auth) are filtered from audit trail."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = httpx.Headers(
-            {
-                "content-type": "application/json",
-                "x-request-id": "req-456",
-                "set-cookie": "session=secret-session-token; HttpOnly",
-                "www-authenticate": "Bearer realm=api",
-                "x-auth-token": "sensitive-token-value",
-            }
+        mock_response = make_streaming_response(
+            headers=httpx.Headers(
+                {
+                    "content-type": "application/json",
+                    "x-request-id": "req-456",
+                    "set-cookie": "session=secret-session-token; HttpOnly",
+                    "www-authenticate": "Bearer realm=api",
+                    "x-auth-token": "sensitive-token-value",
+                }
+            ),
+            body=b"{}",
         )
-        mock_response.content = b"{}"
-        mock_response.text = "{}"
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -646,10 +589,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://api.example.com/v1/process")
+            client.post("https://api.example.com/v1/process", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         response_headers = call_kwargs["response_data"].to_dict()["headers"]
@@ -667,12 +608,9 @@ class TestAuditedHTTPClient:
         """Per-request timeout overrides the client's default timeout."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response) as requests:
             # Client has default timeout of 30s
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
@@ -682,26 +620,22 @@ class TestAuditedHTTPClient:
                 telemetry_emit=lambda event: None,
                 timeout=30.0,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
             # Request with per-request timeout of 120s
-            client.post("https://api.example.com/endpoint", timeout=120.0)
+            client.post("https://api.example.com/endpoint", response_classifier=accept_http_response, timeout=120.0)
 
         # Verify per-request timeout was passed to the post() call
-        mock_client.post.assert_called_once()
-        assert mock_client.post.call_args[1]["timeout"] == 120.0
+        (request,) = requests
+        assert request.method == "POST"
+        assert request.extensions["timeout"] == httpx.Timeout(120.0).as_dict()
 
     def test_none_timeout_uses_default(self) -> None:
         """When timeout=None is passed, the client's default timeout is used."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -710,27 +644,22 @@ class TestAuditedHTTPClient:
                 telemetry_emit=lambda event: None,
                 timeout=45.0,  # Default
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
             # Request without explicit timeout
-            client.post("https://api.example.com/endpoint")
+            client.post("https://api.example.com/endpoint", response_classifier=accept_http_response)
 
         # Verify default timeout was passed to the post() call
-        mock_client.post.assert_called_once()
-        assert mock_client.post.call_args[1]["timeout"] == 45.0
+        (request,) = requests
+        assert request.method == "POST"
+        assert request.extensions["timeout"] == httpx.Timeout(45.0).as_dict()
 
     def test_non_json_response_body_recorded_as_text(self) -> None:
         """Non-JSON response body is recorded as text."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "text/plain"}
-        mock_response.content = b"Plain text response"
-        mock_response.text = "Plain text response"
+        mock_response = make_streaming_response(headers={"content-type": "text/plain"}, body=b"Plain text response")
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -738,10 +667,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://api.example.com/endpoint")
+            client.post("https://api.example.com/endpoint", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         assert call_kwargs["response_data"].to_dict()["body"] == "Plain text response"
@@ -750,13 +677,11 @@ class TestAuditedHTTPClient:
         """JSON response body is recorded as parsed dict."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json; charset=utf-8"}
-        mock_response.content = b'{"choices": [{"message": {"content": "Hello"}}]}'
-        mock_response.text = '{"choices": [{"message": {"content": "Hello"}}]}'
+        mock_response = make_streaming_response(
+            headers={"content-type": "application/json; charset=utf-8"}, body=b'{"choices": [{"message": {"content": "Hello"}}]}'
+        )
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -764,10 +689,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://api.example.com/endpoint")
+            client.post("https://api.example.com/endpoint", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         assert call_kwargs["response_data"].to_dict()["body"] == {"choices": [{"message": {"content": "Hello"}}]}
@@ -776,14 +699,9 @@ class TestAuditedHTTPClient:
         """HTTP 4xx responses are recorded with ERROR status."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 401
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = b'{"error": "Unauthorized"}'
-        mock_response.json.return_value = {"error": "Unauthorized"}
-        mock_response.text = '{"error": "Unauthorized"}'
+        mock_response = make_streaming_response(401, headers={"content-type": "application/json"}, body=b'{"error": "Unauthorized"}')
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -791,10 +709,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            response = client.post("https://api.example.com/v1/process")
+            response = client.post("https://api.example.com/v1/process", response_classifier=accept_http_response)
 
         # Response is still returned (caller decides what to do)
         assert response.status_code == 401
@@ -811,13 +727,9 @@ class TestAuditedHTTPClient:
         """HTTP 5xx responses are recorded with ERROR status."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 503
-        mock_response.headers = {"content-type": "text/plain"}
-        mock_response.content = b"Service Unavailable"
-        mock_response.text = "Service Unavailable"
+        mock_response = make_streaming_response(503, headers={"content-type": "text/plain"}, body=b"Service Unavailable")
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -825,10 +737,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            response = client.post("https://api.example.com/v1/process")
+            response = client.post("https://api.example.com/v1/process", response_classifier=accept_http_response)
 
         # Response is still returned
         assert response.status_code == 503
@@ -845,12 +755,9 @@ class TestAuditedHTTPClient:
         mock_execution = self._create_mock_execution()
 
         # Test 201 Created
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 201
-        mock_response.headers = {}
-        mock_response.content = b"{}"
+        mock_response = make_streaming_response(201, body=b"{}")
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -858,10 +765,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            response = client.post("https://api.example.com/v1/resource")
+            response = client.post("https://api.example.com/v1/resource", response_classifier=accept_http_response)
 
         assert response.status_code == 201
 
@@ -877,13 +782,9 @@ class TestAuditedHTTPClient:
         """
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 302
-        mock_response.headers = {"location": "https://new-location.example.com"}
-        mock_response.content = b""
-        mock_response.text = ""
+        mock_response = make_streaming_response(302, headers={"location": "https://new-location.example.com"})
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -891,10 +792,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            response = client.post("https://api.example.com/v1/resource")
+            response = client.post("https://api.example.com/v1/resource", response_classifier=accept_http_response)
 
         assert response.status_code == 302
 
@@ -915,13 +814,9 @@ class TestAuditedHTTPClient:
         # Create 150KB text response (exceeds old 100KB truncation limit)
         large_text = "x" * 150_000
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "text/plain"}
-        mock_response.content = large_text.encode("utf-8")
-        mock_response.text = large_text
+        mock_response = make_streaming_response(headers={"content-type": "text/plain"}, body=large_text.encode("utf-8"))
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -929,10 +824,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://api.example.com/large-response")
+            client.post("https://api.example.com/large-response", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         recorded_body = call_kwargs["response_data"].to_dict()["body"]
@@ -956,13 +849,9 @@ class TestAuditedHTTPClient:
         json_str = json.dumps(large_json)
         assert len(json_str) > 100_000, "Test setup error: JSON not large enough"
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = json_str.encode("utf-8")
-        mock_response.text = json_str
+        mock_response = make_streaming_response(headers={"content-type": "application/json"}, body=json_str.encode("utf-8"))
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -970,10 +859,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://api.example.com/large-json")
+            client.post("https://api.example.com/large-json", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         recorded_body = call_kwargs["response_data"].to_dict()["body"]
@@ -997,14 +884,9 @@ class TestAuditedHTTPClient:
         # PNG file signature + minimal IHDR chunk
         binary_data = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "image/png"}
-        mock_response.content = binary_data
-        # Note: .text would raise UnicodeDecodeError for real binary data
-        # For this test, we're verifying the code path that uses .content instead
+        mock_response = make_streaming_response(headers={"content-type": "image/png"}, body=binary_data)
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1012,10 +894,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            client.post("https://api.example.com/image")
+            client.post("https://api.example.com/image", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         recorded_body = call_kwargs["response_data"].to_dict()["body"]
@@ -1041,13 +921,9 @@ class TestAuditedHTTPClient:
         # JSON with NaN (Python's json.loads accepts this)
         json_with_nan = '{"value": NaN, "other": "data"}'
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = json_with_nan.encode("utf-8")
-        mock_response.text = json_with_nan
+        mock_response = make_streaming_response(headers={"content-type": "application/json"}, body=json_with_nan.encode("utf-8"))
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1055,11 +931,9 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
             # Should NOT crash - should record as parse failure
-            response = client.post("https://api.example.com/endpoint")
+            response = client.post("https://api.example.com/endpoint", response_classifier=accept_http_response)
 
         # Response object is still returned to caller
         assert response.status_code == 200
@@ -1086,13 +960,9 @@ class TestAuditedHTTPClient:
         # JSON with Infinity (Python's json.loads accepts this)
         json_with_infinity = '{"value": Infinity, "count": 42}'
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = json_with_infinity.encode("utf-8")
-        mock_response.text = json_with_infinity
+        mock_response = make_streaming_response(headers={"content-type": "application/json"}, body=json_with_infinity.encode("utf-8"))
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1100,11 +970,9 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
             # Should NOT crash - should record as parse failure
-            response = client.post("https://api.example.com/endpoint")
+            response = client.post("https://api.example.com/endpoint", response_classifier=accept_http_response)
 
         assert response.status_code == 200
         mock_execution.record_call.assert_called_once()
@@ -1121,13 +989,9 @@ class TestAuditedHTTPClient:
 
         json_with_neg_infinity = '{"value": -Infinity}'
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = json_with_neg_infinity.encode("utf-8")
-        mock_response.text = json_with_neg_infinity
+        mock_response = make_streaming_response(headers={"content-type": "application/json"}, body=json_with_neg_infinity.encode("utf-8"))
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1135,10 +999,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            response = client.post("https://api.example.com/endpoint")
+            response = client.post("https://api.example.com/endpoint", response_classifier=accept_http_response)
 
         assert response.status_code == 200
         call_kwargs = mock_execution.record_call.call_args[1]
@@ -1156,13 +1018,9 @@ class TestAuditedHTTPClient:
         # NaN nested in array within object
         json_with_nested_nan = '{"data": {"values": [1, 2, NaN, 4]}}'
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = json_with_nested_nan.encode("utf-8")
-        mock_response.text = json_with_nested_nan
+        mock_response = make_streaming_response(headers={"content-type": "application/json"}, body=json_with_nested_nan.encode("utf-8"))
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1170,10 +1028,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            response = client.post("https://api.example.com/endpoint")
+            response = client.post("https://api.example.com/endpoint", response_classifier=accept_http_response)
 
         assert response.status_code == 200
         call_kwargs = mock_execution.record_call.call_args[1]
@@ -1192,13 +1048,9 @@ class TestAuditedHTTPClient:
         # Valid JSON with edge cases
         valid_json = '{"null_value": null, "negative": -42.5, "empty": {}, "array": [1, 2, 3]}'
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = valid_json.encode("utf-8")
-        mock_response.text = valid_json
+        mock_response = make_streaming_response(headers={"content-type": "application/json"}, body=valid_json.encode("utf-8"))
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1206,10 +1058,8 @@ class TestAuditedHTTPClient:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.post.return_value = mock_response
 
-            response = client.post("https://api.example.com/endpoint")
+            response = client.post("https://api.example.com/endpoint", response_classifier=accept_http_response)
 
         assert response.status_code == 200
         call_kwargs = mock_execution.record_call.call_args[1]
@@ -1241,13 +1091,9 @@ class TestAuditedHTTPClientGet:
         mock_execution = self._create_mock_execution()
 
         # Mock httpx.Client with HTML response
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "text/html"}
-        mock_response.content = b"<html><body>Content</body></html>"
-        mock_response.text = "<html><body>Content</body></html>"
+        mock_response = make_streaming_response(headers={"content-type": "text/html"}, body=b"<html><body>Content</body></html>")
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1256,10 +1102,8 @@ class TestAuditedHTTPClientGet:
                 telemetry_emit=lambda event: None,
                 timeout=30.0,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.get.return_value = mock_response
 
-            response = client.get("https://example.com/page")
+            response = client.get("https://example.com/page", response_classifier=accept_http_response)
 
         # Verify response
         assert response.status_code == 200
@@ -1283,13 +1127,9 @@ class TestAuditedHTTPClientGet:
         """GET with query params records params in audit trail and passes to httpx."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = b'{"result": "ok"}'
-        mock_response.text = '{"result": "ok"}'
+        mock_response = make_streaming_response(headers={"content-type": "application/json"}, body=b'{"result": "ok"}')
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1297,19 +1137,18 @@ class TestAuditedHTTPClientGet:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.get.return_value = mock_response
 
-            response = client.get("https://api.example.com/search", params={"q": "test", "limit": 10})
+            response = client.get(
+                "https://api.example.com/search", response_classifier=accept_http_response, params={"q": "test", "limit": 10}
+            )
 
         # Verify response
         assert response.status_code == 200
 
         # Verify params were passed to httpx
-        mock_client.get.assert_called_once()
-        call_args = mock_client.get.call_args
-        assert call_args[0][0] == "https://api.example.com/search"
-        assert call_args[1]["params"] == {"q": "test", "limit": 10}
+        (request,) = requests
+        assert request.method == "GET"
+        assert str(request.url) == "https://api.example.com/search?q=test&limit=10"
 
         # Verify params were recorded in audit trail
         call_kwargs = mock_execution.record_call.call_args[1]
@@ -1319,12 +1158,9 @@ class TestAuditedHTTPClientGet:
         """GET with base_url prepends base to path correctly."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1333,25 +1169,24 @@ class TestAuditedHTTPClientGet:
                 telemetry_emit=lambda event: None,
                 base_url="https://api.example.com",
             )
-            mock_client = mock_client_class.return_value
-            mock_client.get.return_value = mock_response
 
-            client.get("/v1/resource")
+            client.get("/v1/resource", response_classifier=accept_http_response)
 
         # Verify full URL was recorded
         call_kwargs = mock_execution.record_call.call_args[1]
         assert call_kwargs["request_data"].to_dict()["url"] == "https://api.example.com/v1/resource"
 
         # Verify httpx was called with full URL
-        mock_client.get.assert_called_once()
-        actual_url = mock_client.get.call_args[0][0]
+        (request,) = requests
+        assert request.method == "GET"
+        actual_url = str(request.url)
         assert actual_url == "https://api.example.com/v1/resource"
 
     def test_get_failed_call_records_error(self) -> None:
         """Failed HTTP GET call records error details."""
         mock_execution = self._create_mock_execution()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(httpx.ConnectError("Connection refused")):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1359,11 +1194,9 @@ class TestAuditedHTTPClientGet:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.get.side_effect = httpx.ConnectError("Connection refused")
 
             with pytest.raises(httpx.ConnectError):
-                client.get("https://example.com/page")
+                client.get("https://example.com/page", response_classifier=accept_http_response)
 
         # Verify error was recorded
         mock_execution.record_call.assert_called_once()
@@ -1379,12 +1212,9 @@ class TestAuditedHTTPClientGet:
 
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1393,10 +1223,8 @@ class TestAuditedHTTPClientGet:
                 telemetry_emit=lambda event: None,
                 headers={"Authorization": "Bearer secret-token"},
             )
-            mock_client = mock_client_class.return_value
-            mock_client.get.return_value = mock_response
 
-            client.get("https://api.example.com/resource")
+            client.get("https://api.example.com/resource", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         recorded_headers = call_kwargs["request_data"].to_dict()["headers"]
@@ -1410,13 +1238,9 @@ class TestAuditedHTTPClientGet:
         """GET with JSON response records parsed dict."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = b'{"items": [1, 2, 3]}'
-        mock_response.text = '{"items": [1, 2, 3]}'
+        mock_response = make_streaming_response(headers={"content-type": "application/json"}, body=b'{"items": [1, 2, 3]}')
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1424,10 +1248,8 @@ class TestAuditedHTTPClientGet:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.get.return_value = mock_response
 
-            client.get("https://api.example.com/data")
+            client.get("https://api.example.com/data", response_classifier=accept_http_response)
 
         call_kwargs = mock_execution.record_call.call_args[1]
         assert call_kwargs["response_data"].to_dict()["body"] == {"items": [1, 2, 3]}
@@ -1436,13 +1258,9 @@ class TestAuditedHTTPClientGet:
         """GET with 4xx response is recorded with ERROR status."""
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 404
-        mock_response.headers = {"content-type": "text/plain"}
-        mock_response.content = b"Not Found"
-        mock_response.text = "Not Found"
+        mock_response = make_streaming_response(404, headers={"content-type": "text/plain"}, body=b"Not Found")
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1450,10 +1268,8 @@ class TestAuditedHTTPClientGet:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.get.return_value = mock_response
 
-            response = client.get("https://example.com/missing")
+            response = client.get("https://example.com/missing", response_classifier=accept_http_response)
 
         # Response is still returned
         assert response.status_code == 404
@@ -1474,13 +1290,9 @@ class TestAuditedHTTPClientGet:
 
         json_with_nan = '{"metric": NaN}'
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {"content-type": "application/json"}
-        mock_response.content = json_with_nan.encode("utf-8")
-        mock_response.text = json_with_nan
+        mock_response = make_streaming_response(headers={"content-type": "application/json"}, body=json_with_nan.encode("utf-8"))
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1488,10 +1300,8 @@ class TestAuditedHTTPClientGet:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.get.return_value = mock_response
 
-            response = client.get("https://api.example.com/metrics")
+            response = client.get("https://api.example.com/metrics", response_classifier=accept_http_response)
 
         assert response.status_code == 200
         mock_execution.record_call.assert_called_once()
@@ -1509,12 +1319,9 @@ class TestAuditedHTTPClientGet:
 
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1522,13 +1329,16 @@ class TestAuditedHTTPClientGet:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.get.return_value = mock_response
 
-            client.get("https://api.example.com/search", params={"q": "hello", "api_key": "SECRET123", "limit": 10})
+            client.get(
+                "https://api.example.com/search",
+                response_classifier=accept_http_response,
+                params={"q": "hello", "api_key": "SECRET123", "limit": 10},
+            )
 
-        mock_client.get.assert_called_once()
-        assert mock_client.get.call_args[1]["params"] == {"q": "hello", "api_key": "SECRET123", "limit": 10}
+        (request,) = requests
+        assert request.method == "GET"
+        assert dict(request.url.params) == {"q": "hello", "api_key": "SECRET123", "limit": "10"}
 
         call_kwargs = mock_execution.record_call.call_args[1]
         recorded_params = call_kwargs["request_data"].to_dict()["params"]
@@ -1544,12 +1354,9 @@ class TestAuditedHTTPClientGet:
 
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1557,13 +1364,12 @@ class TestAuditedHTTPClientGet:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.get.return_value = mock_response
 
-            client.get("https://api.example.com/search?q=hello&token=SECRET_TOKEN")
+            client.get("https://api.example.com/search?q=hello&token=SECRET_TOKEN", response_classifier=accept_http_response)
 
-        mock_client.get.assert_called_once()
-        assert mock_client.get.call_args[0][0] == "https://api.example.com/search?q=hello&token=SECRET_TOKEN"
+        (request,) = requests
+        assert request.method == "GET"
+        assert str(request.url) == "https://api.example.com/search?q=hello&token=SECRET_TOKEN"
 
         call_kwargs = mock_execution.record_call.call_args[1]
         recorded_url = call_kwargs["request_data"].to_dict()["url"]
@@ -1580,7 +1386,7 @@ class TestAuditedHTTPClientGet:
 
         mock_execution = self._create_mock_execution()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream() as requests:
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1588,12 +1394,15 @@ class TestAuditedHTTPClientGet:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
 
             with pytest.raises(FrameworkBugError, match="Sensitive query parameter 'token' cannot be fingerprinted"):
-                client.get("https://api.example.com/search", params={"q": "hello", "token": "SECRET_TOKEN"})
+                client.get(
+                    "https://api.example.com/search",
+                    response_classifier=accept_http_response,
+                    params={"q": "hello", "token": "SECRET_TOKEN"},
+                )
 
-        mock_client.get.assert_not_called()
+        assert requests == []
         mock_execution.record_call.assert_not_called()
 
     def test_get_sensitive_query_param_dev_mode_filters_from_audit(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1603,12 +1412,9 @@ class TestAuditedHTTPClientGet:
 
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
-        with patch("httpx.Client") as mock_client_class:
+        with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1616,13 +1422,14 @@ class TestAuditedHTTPClientGet:
                 run_id="run_abc",
                 telemetry_emit=lambda event: None,
             )
-            mock_client = mock_client_class.return_value
-            mock_client.get.return_value = mock_response
 
-            client.get("https://api.example.com/search", params={"q": "hello", "token": "SECRET_TOKEN"})
+            client.get(
+                "https://api.example.com/search", response_classifier=accept_http_response, params={"q": "hello", "token": "SECRET_TOKEN"}
+            )
 
-        mock_client.get.assert_called_once()
-        assert mock_client.get.call_args[1]["params"] == {"q": "hello", "token": "SECRET_TOKEN"}
+        (request,) = requests
+        assert request.method == "GET"
+        assert dict(request.url.params) == {"q": "hello", "token": "SECRET_TOKEN"}
 
         call_kwargs = mock_execution.record_call.call_args[1]
         recorded_params = call_kwargs["request_data"].to_dict()["params"]
@@ -1637,10 +1444,7 @@ class TestAuditedHTTPClientGet:
 
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
         safe_request = SSRFSafeRequest(
             original_url="https://api.example.com/search?token=URL_SECRET&q=hello",
@@ -1652,14 +1456,10 @@ class TestAuditedHTTPClientGet:
             bare_hostname="api.example.com",
         )
 
-        shared_client = create_autospec(httpx.Client, instance=True)
-        ssrf_context = create_autospec(httpx.Client, instance=True)
-        ssrf_client = create_autospec(httpx.Client, instance=True)
-        ssrf_context.__enter__.return_value = ssrf_client
-        ssrf_client.get.return_value = mock_response
-
-        with patch("httpx.Client") as mock_client_class:
-            mock_client_class.side_effect = [shared_client, ssrf_context]
+        with (
+            mock_http_stream(mock_response) as requests,
+            patch.object(httpx.Client, "stream", autospec=True, side_effect=httpx.Client.stream) as stream,
+        ):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1671,16 +1471,22 @@ class TestAuditedHTTPClientGet:
             response, final_url, _call = client.request_ssrf_safe(
                 "GET",
                 safe_request,
+                response_classifier=accept_http_response,
                 params={"api_key": "PARAM_SECRET", "q": "hello"},
             )
 
         assert response.status_code == 200
+        stream.assert_called_once()
+        assert stream.call_args.args[1:] == ("GET", "https://93.184.216.34:443/search?token=URL_SECRET&q=hello")
+        assert stream.call_args.kwargs["params"] == {"api_key": "PARAM_SECRET", "q": "hello"}
         # httpx params replace a URL's existing query on the wire. The final
         # logical URL must describe that request, including the mapped values.
         assert final_url == "https://api.example.com/search?api_key=PARAM_SECRET&q=hello"
-        ssrf_client.get.assert_called_once()
-        assert ssrf_client.get.call_args[0][0] == "https://93.184.216.34:443/search?token=URL_SECRET&q=hello"
-        assert ssrf_client.get.call_args[1]["params"] == {"api_key": "PARAM_SECRET", "q": "hello"}
+        (request,) = requests
+        assert request.method == "GET"
+        assert str(request.url) == "https://93.184.216.34/search?api_key=PARAM_SECRET&q=hello"
+        assert request.headers["host"] == "api.example.com"
+        assert dict(request.url.params) == {"api_key": "PARAM_SECRET", "q": "hello"}
 
         call_kwargs = mock_execution.record_call.call_args[1]
         recorded_request = call_kwargs["request_data"].to_dict()
@@ -1706,10 +1512,7 @@ class TestAuditedHTTPClientGet:
 
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
         safe_request = SSRFSafeRequest(
             original_url="https://api.example.com/page",
@@ -1724,14 +1527,7 @@ class TestAuditedHTTPClientGet:
         def _telemetry_bug(event: object) -> None:
             raise TypeError("telemetry bug")
 
-        shared_client = create_autospec(httpx.Client, instance=True)
-        ssrf_context = create_autospec(httpx.Client, instance=True)
-        ssrf_client = create_autospec(httpx.Client, instance=True)
-        ssrf_context.__enter__.return_value = ssrf_client
-        ssrf_client.get.return_value = mock_response
-
-        with patch("httpx.Client") as mock_client_class:
-            mock_client_class.side_effect = [shared_client, ssrf_context]
+        with mock_http_stream(mock_response):
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1740,7 +1536,7 @@ class TestAuditedHTTPClientGet:
                 telemetry_emit=_telemetry_bug,
             )
             with pytest.raises(TypeError, match="telemetry bug"):
-                client.request_ssrf_safe("GET", safe_request)
+                client.request_ssrf_safe("GET", safe_request, response_classifier=accept_http_response)
 
         # Exactly one audit row, and it is the SUCCESS record — not a duplicate
         # ERROR row misattributing the telemetry bug to the HTTP call.
@@ -1756,10 +1552,7 @@ class TestAuditedHTTPClientGet:
 
         mock_execution = self._create_mock_execution()
 
-        mock_response = MagicMock(spec=httpx.Response)
-        mock_response.status_code = 200
-        mock_response.headers = {}
-        mock_response.content = b""
+        mock_response = make_streaming_response()
 
         safe_request = SSRFSafeRequest(
             original_url="https://api.example.com/search",
@@ -1771,14 +1564,7 @@ class TestAuditedHTTPClientGet:
             bare_hostname="api.example.com",
         )
 
-        shared_client = create_autospec(httpx.Client, instance=True)
-        ssrf_context = create_autospec(httpx.Client, instance=True)
-        ssrf_client = create_autospec(httpx.Client, instance=True)
-        ssrf_context.__enter__.return_value = ssrf_client
-        ssrf_client.post.return_value = mock_response
-
-        with patch("httpx.Client") as mock_client_class:
-            mock_client_class.side_effect = [shared_client, ssrf_context]
+        with mock_http_stream(mock_response) as requests:
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1790,12 +1576,17 @@ class TestAuditedHTTPClientGet:
             client.request_ssrf_safe(
                 "POST",
                 safe_request,
+                response_classifier=accept_http_response,
                 json={"ok": True},
                 params={"api_key": "PARAM_SECRET", "q": "hello"},
             )
 
-        ssrf_client.post.assert_called_once()
-        assert ssrf_client.post.call_args[1]["params"] == {"api_key": "PARAM_SECRET", "q": "hello"}
+        (request,) = requests
+        assert request.method == "POST"
+        assert str(request.url) == "https://93.184.216.34/search?api_key=PARAM_SECRET&q=hello"
+        assert request.headers["host"] == "api.example.com"
+        assert request.content == b'{"ok":true}'
+        assert dict(request.url.params) == {"api_key": "PARAM_SECRET", "q": "hello"}
 
     def test_redirect_hop_fingerprints_sensitive_query_params_in_audit(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Redirect hop audit records fingerprint sensitive query params."""
@@ -1806,16 +1597,12 @@ class TestAuditedHTTPClientGet:
 
         mock_execution = self._create_mock_execution()
 
-        redirect_response = MagicMock(spec=httpx.Response)
-        redirect_response.is_redirect = True
-        redirect_response.headers = {"location": "/next?signature=REDIRECT_SECRET&q=ok"}
-        redirect_response.request = httpx.Request("GET", "https://api.example.com/start?api_key=FROM_SECRET")
-
-        final_response = MagicMock(spec=httpx.Response)
-        final_response.is_redirect = False
-        final_response.status_code = 200
-        final_response.headers = {}
-        final_response.request = httpx.Request("GET", "https://api.example.com/next?signature=REDIRECT_SECRET&q=ok")
+        redirect_response = httpx.Response(
+            302,
+            headers={"location": "/next?signature=REDIRECT_SECRET&q=ok"},
+            request=httpx.Request("GET", "https://api.example.com/start?api_key=FROM_SECRET"),
+        )
+        final_response = make_streaming_response(body=b"done")
 
         redirect_request = SSRFSafeRequest(
             original_url="https://api.example.com/next?signature=REDIRECT_SECRET&q=ok",
@@ -1827,17 +1614,10 @@ class TestAuditedHTTPClientGet:
             bare_hostname="api.example.com",
         )
 
-        shared_client = create_autospec(httpx.Client, instance=True)
-        hop_context = create_autospec(httpx.Client, instance=True)
-        hop_client = create_autospec(httpx.Client, instance=True)
-        hop_context.__enter__.return_value = hop_client
-        hop_client.get.return_value = final_response
-
         with (
-            patch("httpx.Client") as mock_client_class,
+            mock_http_stream(final_response) as requests,
             patch("elspeth.plugins.infrastructure.clients.http.validate_url_for_ssrf", return_value=redirect_request),
         ):
-            mock_client_class.side_effect = [shared_client, hop_context]
             client = AuditedHTTPClient(
                 **mock_audit_authority(),
                 execution=mock_execution,
@@ -1854,11 +1634,15 @@ class TestAuditedHTTPClientGet:
                 original_url="https://api.example.com/start?api_key=FROM_SECRET",
             )
 
-        assert response is final_response
+        assert response.request is final_response.request
+        assert response.status_code == 200
+        assert response.content == b"done"
         assert redirects_followed == 1
         assert final_url == "https://api.example.com/next?signature=REDIRECT_SECRET&q=ok"
-        hop_client.get.assert_called_once()
-        assert hop_client.get.call_args[0][0] == "https://93.184.216.34:443/next?signature=REDIRECT_SECRET&q=ok"
+        (request,) = requests
+        assert request.method == "GET"
+        assert str(request.url) == "https://93.184.216.34/next?signature=REDIRECT_SECRET&q=ok"
+        assert request.headers["host"] == "api.example.com"
 
         call_kwargs = mock_execution.record_call.call_args[1]
         recorded_request = call_kwargs["request_data"].to_dict()

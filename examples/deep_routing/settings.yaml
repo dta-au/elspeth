@@ -1,7 +1,7 @@
 # Deep Routing Example — Deeply Nested Gates and Transforms
 #
 # Demonstrates a complex decision tree with 3 transforms, 5 gates, and
-# 7 terminal sinks. The DAG is 8 nodes deep at its longest path.
+# 8 terminal sinks. The DAG is 9 nodes deep at its longest path.
 #
 # Scenario: Loan application triage pipeline. Applications are screened
 # for restricted content, normalized, then routed through a cascade of
@@ -13,18 +13,18 @@
 #                                   └─(on_error)─> quarantine
 #
 #     ─> [amount_tier] ─┬─ micro_loans (< 5000)
-#                       └─ regular ─> [credit_check] ─┬─ good (≥ 700) ─> [loan_type] ─┬─ mortgage ─> [term_check] ─┬─ long_term_mortgages (≥ 240)
-#                                                     │                                │                            └─ short_term_mortgages
-#                                                     │                                └─ approved_other
-#                                                     └─ poor ─> [risk_level] ─┬─ high_risk (≥ 50000)
-#                                                                              └─ manual_review
+#                       └─ regular ─> [credit_check] ─┬─ good_credit (≥ 700) ─> [loan_type] ─┬─ mortgage_path ─> [term_check] ─┬─ long_term_mortgages (≥ 240)
+#                                                     │                                      │                                 └─ short_term_mortgages
+#                                                     │                                      └─ approved_other
+#                                                     └─ poor_credit ─> [risk_level] ─┬─ high_risk (≥ 50000)
+#                                                                                     └─ manual_review
 #
 # Key concepts demonstrated:
 #   - 5 chained gates creating a 4-level deep decision tree
 #   - keyword_filter with on_error routing to quarantine
 #   - field_mapper for column renaming/restructuring
 #   - truncate for note length normalization
-#   - Every row reaches exactly one of 7 terminal sinks
+#   - Every row reaches exactly one of 8 terminal sinks
 #   - Full audit lineage through 8 hops (source → screen → map → trim → 4 gates → sink)
 
 sources:
@@ -102,6 +102,7 @@ gates:
   routes:
     'true': regular
     'false': micro_loans
+  on_error: gate_errors
 
 # Gate 2: Regular loans split by creditworthiness
 - name: credit_check
@@ -110,6 +111,7 @@ gates:
   routes:
     'true': good_credit
     'false': poor_credit
+  on_error: gate_errors
 
 # Gate 3: Good-credit applications split by loan type
 - name: loan_type
@@ -118,6 +120,7 @@ gates:
   routes:
     'true': mortgage_path
     'false': approved_other
+  on_error: gate_errors
 
 # Gate 4: Mortgages split by term length (long vs short)
 - name: term_check
@@ -126,6 +129,7 @@ gates:
   routes:
     'true': long_term_mortgages
     'false': short_term_mortgages
+  on_error: gate_errors
 
 # Gate 5: Poor-credit applications assessed by risk (amount threshold)
 - name: risk_level
@@ -134,8 +138,15 @@ gates:
   routes:
     'true': high_risk
     'false': manual_review
+  on_error: gate_errors
 
 sinks:
+  gate_errors:
+    plugin: csv
+    on_write_failure: discard
+    options:
+      path: examples/deep_routing/output/gate_errors.csv
+      schema: {mode: observed}
   quarantine:
     plugin: csv
     on_write_failure: discard
@@ -244,3 +255,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/deep_routing/runs/audit.db
+
+payload_store:
+  base_path: examples/deep_routing/runs/payloads

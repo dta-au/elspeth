@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from elspeth.contracts.blobs import STORAGE_MIME_TYPES
 from elspeth.web.blobs.protocol import (
     AllowedMimeType,
     BlobCreator,
@@ -14,6 +15,18 @@ from elspeth.web.blobs.protocol import (
     StorageMimeType,
 )
 from elspeth.web.blobs.service import sanitize_filename
+
+_BLOB_BYTES_CONTENT = {mime: {"schema": {"type": "string", "format": "binary"}} for mime in sorted(STORAGE_MIME_TYPES)}
+BLOB_DOWNLOAD_RESPONSE = {
+    "description": "Stored file bytes, with the recorded media type.",
+    "content": _BLOB_BYTES_CONTENT,
+    "headers": {"Content-Disposition": {"schema": {"type": "string"}}, "X-Content-SHA256": {"schema": {"type": "string"}}},
+}
+BLOB_PREVIEW_RESPONSE = {
+    "description": "A bounded prefix, with the recorded media type.",
+    "content": _BLOB_BYTES_CONTENT,
+    "headers": {"X-Preview-Truncated": {"schema": {"type": "boolean"}}, "X-Preview-Limit": {"schema": {"type": "integer"}}},
+}
 
 # Wire-form Literal mirror of contracts.enums.CreationModality (Phase 5a
 # Task 2.5). The API surface uses a Literal alias rather than the StrEnum

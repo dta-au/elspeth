@@ -24,6 +24,7 @@ class _SinkStub:
 class _SettingsStub:
     gates: list[object] = field(default_factory=list)
     coalesce: list[object] = field(default_factory=list)
+    max_expand_group_width: int | None = None
     landscape: object = field(default_factory=lambda: SimpleNamespace(export=SimpleNamespace(enabled=False, sink=None)))
 
     def model_dump(self, *, mode: str = "python") -> dict[str, object]:

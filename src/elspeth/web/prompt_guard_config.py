@@ -7,6 +7,7 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator
 
+from elspeth.contracts.http_header_values import require_http_header_value
 from elspeth.core.url_validation import validate_credential_safe_https_url
 
 AZURE_PROMPT_SHIELDS_API_VERSION = "2024-09-01"
@@ -43,6 +44,7 @@ class AzurePromptGuardSettings(BaseModel):
     @classmethod
     def validate_subscription_key(cls, value: SecretStr) -> SecretStr:
         text = value.get_secret_value()
+        require_http_header_value(text, "Ocp-Apim-Subscription-Key")
         if (
             not 1 <= len(text) <= 1024
             or not text.isascii()

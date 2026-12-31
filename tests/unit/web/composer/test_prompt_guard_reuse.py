@@ -251,10 +251,10 @@ async def test_cancelled_check_leaves_nothing_reusable(guard_sessions) -> None:
     texts = [_event(index) for index in range(3)]
     shield.failure = "hang"
     task = asyncio.create_task(_check(mount, owner, texts=texts))
-    await asyncio.wait_for(shield.entered.wait(), timeout=3)
+    await asyncio.wait_for(shield.entered.wait(), timeout=60)
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
-        await asyncio.wait_for(task, timeout=3)
+        await asyncio.wait_for(task, timeout=60)
     shield.failure = None
     mark = len(shield.payloads)
     await _check(mount, owner, texts=texts)

@@ -26,8 +26,10 @@ def test_group_loss_spec_is_frozen_with_its_six_fields():
         "token_id",
         "reason",
         "applied_in_memory_epoch",
+        "committed_with_outcome",
     ]
     assert spec.applied_in_memory_epoch is None
+    assert spec.committed_with_outcome is False
     with pytest.raises(dataclasses.FrozenInstanceError):
         spec.reason = "other"  # type: ignore[misc]
 

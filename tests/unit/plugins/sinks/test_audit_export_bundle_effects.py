@@ -60,7 +60,7 @@ def _snapshot(
         export_format="csv",
         exporter_version="landscape-exporter-auth-v2",
         compartment_id="test-compartment",
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         chunking_algorithm_version="complete-frame-v1",
         include_raw_error_rows=False,
         per_chunk_byte_limit=1024 * 1024,
@@ -105,7 +105,7 @@ def _snapshot(
         signer_key_id="audit-key-v1" if signed else "UNSIGNED",
         record_count=len(bundle.record_frames),
         total_bytes=sum(len(frame) for frame in bundle.record_frames),
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         exported_at=COMPLETED_AT,
         source_completed_at=COMPLETED_AT,
         source_status="completed",
@@ -124,7 +124,7 @@ def _snapshot(
             registry_key_hash=bundle.registry_key_hash,
             manifest_hash=bundle.manifest_hash,
             snapshot_hash=bundle.snapshot_hash,
-            serialization_version="audit-export-v3",
+            serialization_version="audit-export-v4",
             export_format=AuditExportFormat.CSV,
             signing_mode=AuditExportSigningMode.HMAC_SHA256 if signed else AuditExportSigningMode.UNSIGNED,
             signer_key_id="audit-key-v1" if signed else "UNSIGNED",
@@ -198,7 +198,7 @@ def _forged_snapshot_frame(frame: bytes) -> tuple[SinkEffectAuditExportSnapshotI
         signer_key_id="UNSIGNED",
         record_count=1,
         total_bytes=len(chunk_bytes),
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         exported_at=COMPLETED_AT,
         source_completed_at=COMPLETED_AT,
         source_status="completed",
@@ -217,7 +217,7 @@ def _forged_snapshot_frame(frame: bytes) -> tuple[SinkEffectAuditExportSnapshotI
             registry_key_hash="2" * 64,
             manifest_hash="3" * 64,
             snapshot_hash="4" * 64,
-            serialization_version="audit-export-v3",
+            serialization_version="audit-export-v4",
             export_format=AuditExportFormat.CSV,
             signing_mode=AuditExportSigningMode.UNSIGNED,
             signer_key_id="UNSIGNED",
@@ -339,13 +339,13 @@ def test_prepare_pins_exact_csv_files_manifest_and_aggregate_hash(tmp_path: Path
     assert sorted(path.name for path in stage.iterdir()) == [
         "audit_export_config.csv",
         "audit_manifest.v2.json",
-        "audit_records.v3.jsonl",
+        "audit_records.v4.jsonl",
         "auth_event_coverage.csv",
         "node.csv",
         "run.csv",
     ]
     assert (stage / "audit_manifest.v2.json").read_bytes() == manifest_bytes
-    assert (stage / "audit_records.v3.jsonl").read_bytes() == (
+    assert (stage / "audit_records.v4.jsonl").read_bytes() == (
         b"".join(snapshot.reader.iter_verified_chunks()) + snapshot.reader.read_verified_signed_manifest()
     )
     assert not manifest_bytes.endswith(b"\n")
@@ -357,7 +357,7 @@ def test_prepare_pins_exact_csv_files_manifest_and_aggregate_hash(tmp_path: Path
     assert [entry["relative_path"] for entry in files] == [
         "audit_export_config.csv",
         "audit_manifest.v2.json",
-        "audit_records.v3.jsonl",
+        "audit_records.v4.jsonl",
         "auth_event_coverage.csv",
         "node.csv",
         "run.csv",
@@ -660,7 +660,7 @@ def test_portable_csv_bundle_refuses_file_set_and_type_mutations(tmp_path: Path,
         manifest = stage / "audit_manifest.v2.json"
         manifest.write_bytes(manifest.read_bytes() + b"changed")
     elif mutation == "portable_record":
-        records_path = stage / "audit_records.v3.jsonl"
+        records_path = stage / "audit_records.v4.jsonl"
         records_path.write_bytes(records_path.read_bytes().replace(b'"run-1"', b'"run-x"', 1))
     else:
         run_csv = stage / "run.csv"
@@ -781,7 +781,9 @@ def test_commit_publishes_once_and_exact_existing_converges(tmp_path: Path) -> N
     assert result.diverted_ordinals == ()
     assert target.is_dir()
     assert not stage.exists()
-    assert bundle_effects.reconcile_audit_export_bundle(plan).kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR
+    assert (
+        bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv").kind is SinkEffectReconcileKind.APPLIED_WITH_EXACT_DESCRIPTOR
+    )
 
 
 @pytest.mark.parametrize(
@@ -810,7 +812,7 @@ def test_each_crash_seam_reconciles_closed(
     monkeypatch.setattr(bundle_effects, seam, crash)
     with pytest.raises(InjectedCrash):
         bundle_effects.commit_audit_export_bundle(plan)
-    assert bundle_effects.reconcile_audit_export_bundle(plan).kind is expected
+    assert bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv").kind is expected
 
 
 @pytest.mark.parametrize("seam", ["_before_rename", "_after_rename_before_bundle_fsync"])
@@ -836,7 +838,7 @@ def test_commit_parent_replacement_cannot_redirect_publication(
         bundle_effects.commit_audit_export_bundle(plan)
 
     assert not (victim / "audit").exists()
-    assert bundle_effects.reconcile_audit_export_bundle(plan).kind is SinkEffectReconcileKind.UNKNOWN
+    assert bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv").kind is SinkEffectReconcileKind.UNKNOWN
 
 
 @pytest.mark.parametrize("mutation", ["extra", "missing", "changed_manifest", "symlink", "case_alias"])
@@ -858,7 +860,7 @@ def test_divergent_existing_tree_is_unknown_and_never_replaced(tmp_path: Path, m
 
     with pytest.raises(bundle_effects.AuditExportBundleCollisionError):
         bundle_effects.commit_audit_export_bundle(plan)
-    assert bundle_effects.reconcile_audit_export_bundle(plan).kind is SinkEffectReconcileKind.UNKNOWN
+    assert bundle_effects.reconcile_audit_export_bundle(plan, plugin_name="csv").kind is SinkEffectReconcileKind.UNKNOWN
 
 
 def test_reordered_durable_manifest_is_tier_one_corruption(tmp_path: Path) -> None:
@@ -868,7 +870,7 @@ def test_reordered_durable_manifest_is_tier_one_corruption(tmp_path: Path) -> No
     tampered = replace(plan, safe_evidence=changed)
 
     with pytest.raises(bundle_effects.AuditExportBundlePreconditionError):
-        bundle_effects.reconcile_audit_export_bundle(tampered)
+        bundle_effects.reconcile_audit_export_bundle(tampered, plugin_name="csv")
 
 
 @pytest.mark.parametrize(

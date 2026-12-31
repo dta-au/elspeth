@@ -13,13 +13,14 @@ import hashlib
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from elspeth.contracts import RouteDestination, RoutingMode, error_edge_label
 from elspeth.contracts.enums import NodeType, OutputMode
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig, get_raw_schema_config
+from elspeth.contracts.security import SecretFingerprintError
 from elspeth.contracts.types import (
     AggregationName,
     BranchName,
@@ -50,6 +51,7 @@ from elspeth.core.dag.guarantees import (
 from elspeth.core.dag.models import (
     _NODE_ID_MAX_LENGTH,
     BranchInfo,
+    GraphErrorCode,
     GraphValidationError,
     _GateEntry,
     _suggest_similar,
@@ -60,6 +62,7 @@ from elspeth.core.expression_types import SchemaFieldType
 if TYPE_CHECKING:
     from elspeth.contracts import BatchTransformProtocol, SinkProtocol, SourceProtocol, TransformProtocol
     from elspeth.contracts.schema_contract import OutputFieldDeclaration
+    from elspeth.contracts.sink import SinkWriteTarget
     from elspeth.core.config import (
         AggregationSettings,
         CoalesceSettings,
@@ -130,6 +133,43 @@ class _RowUnionBranchSpec:
     row_union_node_id: NodeID
     input_connection: str
     uses_transform_chain: bool
+
+
+_APPENDABLE_FILE_FORMATS: Final = frozenset({"csv", "jsonl", "text"})
+
+
+def _refuse_shared_write_targets(sinks: Mapping[str, SinkProtocol]) -> None:
+    """Refuse outputs of one run that would overwrite or block each other's file.
+
+    The settings do not fix the write order: an output that receives the rows
+    another one refused is written after it. So an output that needs the target
+    alone, or appends behind another format, makes the group invalid in any order.
+    """
+    writers: dict[str, list[tuple[str, SinkWriteTarget]]] = defaultdict(list)
+    for name, sink in sinks.items():
+        target = sink.write_target()
+        if target is not None:
+            writers[target.location].append((name, target))
+    for group in writers.values():
+        targets = [target for _name, target in group]
+        formats = {target.file_format for target in targets}
+        behaviours = {target.on_existing for target in targets}
+        if len(group) == 1 or ("exclusive" not in behaviours and (len(formats) == 1 or "append" not in behaviours)):
+            continue
+        names = ", ".join(f"'{name}'" for name, _target in group)
+        spellings = " = ".join(dict.fromkeys(target.display for target in targets))
+        ways = ["Give each output its own path"]
+        if len(formats) == 1 and formats <= _APPENDABLE_FILE_FORMATS:
+            ways.append("or set mode: append with collision_policy: append_or_create on all of them to collect their rows in one file")
+        if None not in formats:
+            ways.append("or set mode: write with collision_policy: auto_increment on all of them to get one numbered file each")
+        raise GraphValidationError(
+            f"Outputs {names} write to the same target: {spellings}. With these settings one of them would replace the "
+            f"rows of another or fail because of them. {', '.join(ways)}.",
+            component_id=group[-1][0],
+            component_type="sink",
+            code=GraphErrorCode.OUTPUTS_SHARE_WRITE_TARGET,
+        )
 
 
 def _validate_output_schema_contract(transform: Any) -> None:
@@ -342,6 +382,8 @@ def build_execution_graph(
     pre-ADR singular ``source=`` / ``source_settings=`` keyword shim
     and its ``legacy_single_source_invocation`` branch are deleted.
     """
+    from elspeth.core.config import node_identity_config
+
     if not sources:
         raise GraphValidationError("ExecutionGraph requires at least one source")
     if not sinks:
@@ -358,7 +400,7 @@ def build_execution_graph(
     queue_settings = queues or {}
     graph = cls()
 
-    def node_id(prefix: str, name: str, config: NodeConfig, sequence: int | None = None) -> NodeID:
+    def node_id(prefix: str, name: str, config: NodeConfig, sequence: int | None = None, *, plugin_name: str | None = None) -> NodeID:
         """Generate deterministic node ID based on plugin type and config.
 
         Node IDs must be deterministic for checkpoint/resume compatibility.
@@ -373,6 +415,7 @@ def build_execution_graph(
             name: Plugin name
             config: Plugin configuration dict
             sequence: Optional sequence number for duplicate configs (transforms, aggregations)
+            plugin_name: Plugin of the node, whose options may hold a credential
 
         Returns:
             Deterministic node ID
@@ -380,7 +423,11 @@ def build_execution_graph(
         # Create stable hash of config using RFC 8785 canonical JSON
         # CRITICAL: Must use canonical_json() not json.dumps() for true determinism
         # (floats, nested dicts, datetime serialization must be consistent)
-        config_str = canonical_json(config)
+        try:
+            identity = node_identity_config(config, plugin_name=plugin_name)
+        except SecretFingerprintError as exc:
+            raise GraphValidationError(str(exc), component_id=name, component_type=prefix) from exc
+        config_str = canonical_json(identity)
         config_hash = hashlib.sha256(config_str.encode()).hexdigest()[:12]  # 48 bits
 
         # Include sequence number for nodes that can have duplicates
@@ -452,7 +499,7 @@ def build_execution_graph(
             )
         source_node_config = dict(source_config)
         source_node_config["source_name"] = source_name
-        source_id = node_id("source", source_name, source_node_config)
+        source_id = node_id("source", source_name, source_node_config, plugin_name=source_instance.name)
         source_ids[source_name] = source_id
         graph.add_node(
             source_id,
@@ -469,7 +516,7 @@ def build_execution_graph(
     sink_ids: dict[SinkName, NodeID] = {}
     for sink_name, sink in sinks.items():
         sink_config = sink.config
-        sid = node_id("sink", sink_name, sink_config)
+        sid = node_id("sink", sink_name, sink_config, plugin_name=sink.name)
         sink_ids[SinkName(sink_name)] = sid
         sink_schema_config = _parse_contract_schema_config(
             sink_config,
@@ -488,6 +535,7 @@ def build_execution_graph(
             declared_read_fields=sink.declared_read_fields,
         )
 
+    _refuse_shared_write_targets(sinks)
     graph.set_sink_id_map(sink_ids)
 
     # Build declared scheduling queues. V1 queue semantics are pass-through
@@ -521,7 +569,7 @@ def build_execution_graph(
     for seq, wired in enumerate(transforms):
         transform = wired.plugin
         transform_config = transform.config
-        tid = node_id("transform", wired.settings.name, transform_config)
+        tid = node_id("transform", wired.settings.name, transform_config, plugin_name=transform.name)
         transform_ids_by_name[wired.settings.name] = tid
         transform_ids_by_seq[seq] = tid
 
@@ -591,7 +639,7 @@ def build_execution_graph(
             "options": dict(agg_config.options),
             "input_schema": transform_config["schema"],  # Input validation, not output
         }
-        aid = node_id("aggregation", agg_name, agg_node_config)
+        aid = node_id("aggregation", agg_name, agg_node_config, plugin_name=transform.name)
         aggregation_ids[AggregationName(agg_name)] = aid
 
         # Aggregations have dynamic output by design — BatchStats produces
@@ -643,9 +691,8 @@ def build_execution_graph(
         gate_node_config = {
             "condition": gate_config.condition,
             "routes": dict(gate_config.routes),
+            "on_error": gate_config.on_error,
         }
-        if gate_config.on_error is not None:
-            gate_node_config["on_error"] = gate_config.on_error
         if gate_config.fork_to:
             gate_node_config["fork_to"] = list(gate_config.fork_to)
 
@@ -897,7 +944,7 @@ def build_execution_graph(
                     "policy": scope.policy,
                 },
             }
-            col_id = node_id("collector", collector_name, collector_node_config)
+            col_id = node_id("collector", collector_name, collector_node_config, plugin_name=transform.name)
             collector_ids[CollectorName(collector_name)] = col_id
             collector_transforms[CollectorName(collector_name)] = transform
             collector_output_schema_config = transform._output_schema_config
@@ -1669,12 +1716,10 @@ def build_execution_graph(
                 mode=RoutingMode.DIVERT,
             )
 
-    # Config-gate row-error edges. These are structural audit markers, not
-    # normal route labels: GateExecutor emits the DIVERT event only when this
-    # row's expression evaluation fails and a named policy sink is configured.
+    # DIVERT edges record rows the gate cannot route to a configured destination.
     for gate_config in gates:
         gate_on_error = gate_config.on_error
-        if gate_on_error is None or gate_on_error == "discard":
+        if gate_on_error == "discard":
             continue
         if SinkName(gate_on_error) not in sink_ids:
             if gate_on_error in closer_name_to_node:

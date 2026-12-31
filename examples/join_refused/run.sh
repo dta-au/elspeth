@@ -16,9 +16,8 @@
 #                             leader's config by ONE scalar (temperature
 #                             0.0 -> 0.1) -> JoinRefusedError, exit 1
 #
-# The assertion is on the REASON, not the exit code. Exit 1 is JoinRefusedError
-# generically, and the admission path has four refusal arms (filesystem
-# preflight, run not RUNNING, config-hash mismatch, no live leader seat), so an
+# The assertion is on the REASON, not the exit code. Several admission checks
+# can return exit 1, including graph compatibility and config hash, so an
 # exit-1-only check would pass for the wrong reason — including for a run that
 # had already finished.
 #
@@ -58,6 +57,7 @@ cleanup() {
 trap cleanup EXIT
 
 rm -f "$DB" "$DB-wal" "$DB-shm"
+rm -rf examples/join_refused/runs/payloads  # belongs to the database
 rm -f examples/join_refused/output/results.json examples/join_refused/output/quarantined.json
 mkdir -p examples/join_refused/runs examples/join_refused/output
 
@@ -119,7 +119,7 @@ echo ""
 
 # --- ARM 2: the refusal, against the SAME live run ---------------------------
 # run_workers rows are single-use and never deleted, so COUNT(*) is a stable
-# zero-mutation probe: an admitted joiner INSERTs a row, a refused one must not.
+# zero-mutation probe: an admitted joiner INSERTs a row, a config-hash mismatch must not.
 WORKERS_BEFORE="$(ro_query "SELECT COUNT(*) FROM run_workers WHERE run_id='$RUN_ID';")"
 echo "ARM 2 (the refusal): joining with settings_mismatched.yaml..."
 REFUSAL_OUTPUT="$(mktemp)"

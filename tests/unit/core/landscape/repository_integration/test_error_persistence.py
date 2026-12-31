@@ -14,7 +14,6 @@ from tests.fixtures.landscape import claim_test_work_item, ingest_quarantine_row
 
 from elspeth.contracts.enums import NodeType, RoutingMode
 from elspeth.contracts.schema import SchemaConfig
-from elspeth.core.canonical import sanitize_for_canonical
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.lineage import explain
@@ -65,7 +64,7 @@ class TestValidationErrorPersistence:
         # Act: Record a validation error
         error_token = ctx.record_validation_error(
             row={"id": "row-1", "bad_field": "not_an_int"},
-            error="Field 'bad_field' expected int, got str",
+            error="Field 'bad_field' expected int, got str\ud800\x00",
             schema_mode="fixed",
             destination="quarantine_sink",
         )
@@ -79,7 +78,7 @@ class TestValidationErrorPersistence:
         assert result is not None
         assert result.run_id == run_id
         assert result.node_id == "source_node"
-        assert "bad_field" in result.error
+        assert result.error == r"Field 'bad_field' expected int, got str\ud800\x00"
         assert result.schema_mode == "fixed"
         assert result.destination == "quarantine_sink"
 
@@ -438,7 +437,7 @@ class TestErrorEventExplainQuery:
             factory,
             run_id=run_id,
             source_node_id=source_node.node_id,
-            row=sanitize_for_canonical(raw_row),
+            row=raw_row,
             error="Row contains NaN",
             validation_error_id=error_token.error_id,
         ).token

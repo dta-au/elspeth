@@ -40,7 +40,7 @@ class PluginNotFoundError(ValueError):
     """Raised when a plugin name is not found in the registry."""
 
 
-def _registered_transform_classes() -> tuple[type[BaseTransform], ...]:
+def registered_transform_classes() -> tuple[type[BaseTransform], ...]:
     """Return registered transforms after enforcing the nominal base contract."""
     transforms = cast("list[type[object]]", get_shared_plugin_manager().get_transforms())
     invalid = [plugin_cls.__name__ for plugin_cls in transforms if not issubclass(plugin_cls, BaseTransform)]
@@ -51,14 +51,12 @@ def _registered_transform_classes() -> tuple[type[BaseTransform], ...]:
 
 def http_fetch_transform_names() -> frozenset[str]:
     """Return the canonical registered vocabulary for direct HTTP fetchers."""
-    return frozenset(plugin_cls.name for plugin_cls in _registered_transform_classes() if plugin_cls.fetches_http)
+    return frozenset(plugin_cls.name for plugin_cls in registered_transform_classes() if plugin_cls.fetches_http)
 
 
 def untrusted_content_transform_names() -> frozenset[str]:
     """Return transforms whose produced content requires untrusted-input controls."""
-    return frozenset(
-        plugin_cls.name for plugin_cls in _registered_transform_classes() if plugin_cls.content_trust is ContentTrust.UNTRUSTED
-    )
+    return frozenset(plugin_cls.name for plugin_cls in registered_transform_classes() if plugin_cls.content_trust is ContentTrust.UNTRUSTED)
 
 
 def _raise_if_invalid(errors: list[ValidationError], label: str, name: str) -> None:

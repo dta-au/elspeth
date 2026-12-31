@@ -18,8 +18,9 @@ residual mutability window is first-party in-process only.
 import ast
 import re
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Annotated, Any, Literal, NewType
 from urllib.parse import urlparse
 
@@ -36,6 +37,8 @@ from elspeth.contracts.audit_export import (
     validate_content_namespace,
     validate_credential_free_identifier,
 )
+from elspeth.contracts.audited_url import NO_ADDRESS, AuditedURL, clean_url, fingerprint_of_field
+from elspeth.contracts.config.runtime import ResolvedServiceRateLimit
 from elspeth.contracts.emitted_option import ENV_VAR_REFERENCE_PATTERN
 from elspeth.contracts.enums import UNIQUE_NODE_NAMES_RULE, OutputMode, RunMode
 from elspeth.contracts.freeze import deep_thaw
@@ -178,12 +181,18 @@ def load_bounded_pipeline_yaml(yaml_content: str) -> Any:
 
 
 RenderedPipelineYamlText = NewType("RenderedPipelineYamlText", str)
-"""YAML text :func:`render_pipeline_yaml` rendered from a document in memory."""
+"""YAML text that :func:`render_pipeline_yaml` wrote from a document in memory."""
 
 
 def render_pipeline_yaml(document: object) -> RenderedPipelineYamlText:
-    """Render an in-memory pipeline configuration as ``yaml.dump(document, default_flow_style=False)``."""
-    return RenderedPipelineYamlText(yaml.dump(document, default_flow_style=False))
+    """Write a pipeline document as YAML text, every mapping in the order it is declared.
+
+    The order of a mapping is part of the pipeline: the last branch of a union
+    merge wins, and sources are read in the order they stand. This is the one
+    writer of pipeline YAML in the product
+    (``tests/unit/architecture/test_pipeline_text_keeps_the_declared_order.py``).
+    """
+    return RenderedPipelineYamlText(yaml.dump(document, default_flow_style=False, sort_keys=False))
 
 
 def load_rendered_pipeline_yaml(rendered: RenderedPipelineYamlText) -> Any:
@@ -243,7 +252,7 @@ def _validate_node_name_chars(value: str, *, field_label: str) -> None:
     underscores, and hyphens. This prevents NUL injection, whitespace
     smuggling, unicode confusables, and SQL/shell metacharacters.
     """
-    if not _VALID_NODE_NAME_RE.match(value):
+    if not _VALID_NODE_NAME_RE.fullmatch(value):
         raise ValueError(
             f"{field_label} '{value}' contains invalid characters. "
             "Node names must start with a letter and contain only letters, digits, underscores, and hyphens."
@@ -270,7 +279,7 @@ def _validate_connection_name_chars(value: str, *, field_label: str) -> None:
     Connection names can start with a letter or digit and contain only
     letters, digits, underscores, and hyphens.
     """
-    if not _VALID_CONNECTION_NAME_RE.match(value):
+    if not _VALID_CONNECTION_NAME_RE.fullmatch(value):
         raise ValueError(
             f"{field_label} '{value}' contains invalid characters. "
             "Names must start with a letter or digit and contain only letters, digits, underscores, and hyphens."
@@ -423,11 +432,8 @@ class SecretsConfig(BaseModel):
         if parsed.scheme.lower() != "https":
             raise ValueError(f"vault_url must use HTTPS protocol, got: {parsed.scheme}://")
 
-        # SSRF / credential-boundary hardening (elspeth-7572facbc6). A well-formed
-        # Key Vault endpoint is host-only: no userinfo, no non-standard port, no
-        # path/query/fragment, and its host is an approved Key Vault suffix.
-        # Rejecting these stops a settings file from aiming a
-        # DefaultAzureCredential-backed client at an arbitrary HTTPS host.
+        # A Key Vault address is a host only: no userinfo, no non-standard port, no
+        # path/query/fragment, and its host ends in an approved Key Vault suffix.
         if parsed.username or parsed.password:
             raise ValueError(f"vault_url must not contain userinfo (user:pass@), got: {v}")
         try:
@@ -687,7 +693,7 @@ class AggregationSettings(BaseModel):
 
     name: str = Field(description="Aggregation identifier (unique within pipeline)")
     plugin: str = Field(description="Plugin name to instantiate")
-    input: str = Field(description="Named input connection (must match an upstream on_success value)")
+    input: str = Field(description="Named input connection from an upstream producer")
     on_success: str | None = Field(
         default=None,
         description="Connection name or sink name for aggregation output",
@@ -784,14 +790,19 @@ class GateSettings(BaseModel):
     Example YAML:
         gates:
           - name: quality_check
+            input: scored
             condition: "row['confidence'] >= 0.85"
+            on_error: review_sink
             routes:
-              high: quality_ok
-              low: review_sink
+              "true": quality_ok
+              "false": review_sink
           - name: parallel_analysis
+            input: quality_ok
             condition: "True"
+            on_error: discard
             routes:
-              all: fork
+              "true": fork
+              "false": discard
             fork_to:
               - path_a
               - path_b
@@ -800,25 +811,33 @@ class GateSettings(BaseModel):
     model_config = {"frozen": True, "extra": "forbid"}
 
     name: str = Field(description="Gate identifier (unique within pipeline)")
-    input: str = Field(description="Named input connection (must match an upstream on_success value)")
+    input: str = Field(description="Named input connection from an upstream producer")
     condition: str = Field(description="Expression to evaluate (validated by ExpressionParser)")
     routes: dict[str, str] = Field(
         max_length=32,
         description="Maps route labels to destinations (connection name, sink name, 'fork', or virtual 'discard')",
     )
-    on_error: str | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
-        description=(
-            "Optional per-row expression-evaluation failure policy: a sink name "
-            "to divert the row, or 'discard'. Omission preserves fail-fast execution."
-        ),
+    on_error: str = Field(
+        description="A sink name, 'discard', or — from inside a bound region — that region's closer "
+        "for rows whose condition cannot be evaluated or gives no configured route",
     )
     fork_to: list[str] | None = Field(
         default=None,
         max_length=32,
         description="List of paths for fork operations",
     )
+
+    @model_validator(mode="before")
+    @classmethod
+    def require_on_error(cls, data: Any) -> Any:
+        if type(data) is not dict or ("on_error" in data and data["on_error"] is not None):
+            return data
+        raw_name = data["name"] if "name" in data else None
+        name = raw_name.strip() if isinstance(raw_name, str) and raw_name.strip() else "<unnamed>"
+        raise ValueError(
+            f"Gate '{name}' is missing required field 'on_error'. Set on_error to a sink name "
+            "that receives the rows the gate cannot route, or to 'discard' to send them to no output."
+        )
 
     @field_validator("name")
     @classmethod
@@ -900,20 +919,10 @@ class GateSettings(BaseModel):
 
     @field_validator("on_error")
     @classmethod
-    def validate_on_error(cls, v: str | None) -> str | None:
-        """Validate the optional row-error policy: a sink name, 'discard', or omitted.
-
-        Shape-only at parse time — this validator accepts any reasonably-shaped
-        identifier, so a name that turns out to be neither a sink nor omitted
-        also passes here when it names a bound region's closer (coalesce/
-        row_union/collector; spec §7 rule 9), from inside that region. Whether
-        the name resolves to a sink or a legal in-region closer is a build-time
-        (DAG compilation) concern, not this parser's.
-        """
-        if v is None:
-            return None
+    def validate_on_error(cls, v: str) -> str:
+        """Validate the name or 'discard'. DAG compilation resolves sinks and closers."""
         if not v.strip():
-            raise ValueError("on_error must be a sink name, 'discard', or omitted")
+            raise ValueError("on_error must be a sink name or 'discard'")
         value = v.strip()
         if value == "discard":
             return value
@@ -989,7 +998,7 @@ class GateSettings(BaseModel):
         elif parser.is_provably_non_routable():
             # The expression statically returns a numeric value, which GateExecutor
             # cannot turn into a route label (it accepts only bool or str). Reject at
-            # config time rather than deferring the TypeError to the first row.
+            # config time because every row would fail.
             raise ValueError(
                 f"Gate '{self.name}' condition ({self.condition!r}) statically returns a numeric value, "
                 f"which can never be a route label. Gate conditions must evaluate to a boolean "
@@ -1229,7 +1238,7 @@ class SourceSettings(BaseModel):
 
     model_config = {"frozen": True, "extra": "forbid"}
 
-    plugin: str = Field(description="Plugin name (csv_local, json, http_poll, etc.)")
+    plugin: str = Field(description="Plugin name (csv, json, text, etc.)")
     on_success: str = Field(
         ...,  # Required - no default
         description="Connection name or sink name for rows that pass source validation",
@@ -1528,7 +1537,7 @@ class TransformSettings(BaseModel):
 
     name: str = Field(description="Unique identifier for this transform (drives node IDs and audit records)")
     plugin: str = Field(description="Plugin name")
-    input: str = Field(description="Named input connection (must match an upstream on_success value)")
+    input: str = Field(description="Named input connection from an upstream producer")
     on_success: str = Field(
         description="Connection name or sink name for successfully processed rows",
     )
@@ -1580,10 +1589,11 @@ class TransformSettings(BaseModel):
 class SinkSettings(BaseModel):
     """Sink plugin configuration per architecture."""
 
-    model_config = {"frozen": True, "extra": "forbid"}
+    model_config = {"frozen": True, "extra": "forbid", "hide_input_in_errors": True}
 
-    plugin: str = Field(description="Plugin name (csv, json, database, webhook, etc.)")
+    plugin: str = Field(description="Plugin name (csv, json, database, etc.)")
     options: dict[str, Any] = Field(
+        repr=False,
         default_factory=dict,
         description="Plugin-specific configuration options",
     )
@@ -1662,7 +1672,7 @@ class LandscapeExportSettings(BaseModel):
     exporter_version: Literal["landscape-exporter-auth-v2"] = "landscape-exporter-auth-v2"
     auth_events: Literal["omitted", "deployment_snapshot"] = "omitted"
     compartment_id: str | None = None
-    serialization_version: Literal["audit-export-v3"] = "audit-export-v3"
+    serialization_version: Literal["audit-export-v4"] = "audit-export-v4"
     chunking_algorithm_version: str = Field(default="record-framing-v1", min_length=1, max_length=64)
     include_raw_error_rows: bool = False
     total_record_limit: int | None = Field(default=None, gt=0, le=AUDIT_EXPORT_MAX_TOTAL_RECORDS)
@@ -1795,7 +1805,7 @@ class LandscapeExportSettings(BaseModel):
 class LandscapeSettings(BaseModel):
     """Landscape audit system configuration per architecture."""
 
-    model_config = {"frozen": True, "extra": "forbid"}
+    model_config = {"frozen": True, "extra": "forbid", "hide_input_in_errors": True}
 
     enabled: bool = Field(default=True, description="Reserved — Landscape recording is always active (audit trail is mandatory)")
 
@@ -1822,6 +1832,7 @@ class LandscapeSettings(BaseModel):
     # explicit deployments override this in their own settings.yaml.
     url: str = Field(
         default="sqlite:///./data/audit.db",
+        repr=False,
         description="Full SQLAlchemy database URL",
     )
     encryption_key_env: str = Field(
@@ -1838,7 +1849,7 @@ class LandscapeSettings(BaseModel):
     )
     dump_to_jsonl_path: str | None = Field(
         default=None,
-        description="Optional path for JSONL change journal (default: derived from landscape.url)",
+        description="JSONL change journal path. SQLite derives it from landscape.url when omitted. PostgreSQL requires an explicit path.",
     )
     dump_to_jsonl_fail_on_error: bool = Field(
         default=False,
@@ -1873,23 +1884,15 @@ class LandscapeSettings(BaseModel):
         type while the URL opens another. SQLCipher uses sqlite:// URLs
         with a passphrase — the scheme is 'sqlite' for both backends.
         """
-        from sqlalchemy.engine.url import make_url
+        from elspeth.contracts.database_dialect import DATABASE_DRIVERS
+        from elspeth.contracts.database_url import parse_database_url
 
-        # Valid URL scheme prefixes for each backend
-        backend_to_schemes: dict[str, tuple[str, ...]] = {
-            "sqlite": ("sqlite",),
-            "sqlcipher": ("sqlite",),  # same scheme, different runtime
-            "postgresql": ("postgresql",),
-        }
-        parsed = make_url(self.url)
-        # drivername can be "postgresql+psycopg2" etc. — check the base
-        base_scheme = parsed.drivername.split("+")[0]
-        allowed = backend_to_schemes[self.backend]
+        parsed = parse_database_url(self.url)
+        base_scheme = DATABASE_DRIVERS[parsed.drivername]
+        allowed = ("sqlite" if self.backend == "sqlcipher" else self.backend,)
         if base_scheme not in allowed:
             raise ValueError(
-                f"backend={self.backend!r} requires URL scheme "
-                f"{' or '.join(repr(s) for s in allowed)}, "
-                f"got {parsed.drivername!r} from url={self.url!r}"
+                f"backend={self.backend!r} requires URL scheme {' or '.join(repr(s) for s in allowed)}, got {parsed.drivername!r}"
             )
         return self
 
@@ -1909,9 +1912,9 @@ class ConcurrencySettings(BaseModel):
 class DatabaseSettings(BaseModel):
     """Database connection configuration."""
 
-    model_config = {"frozen": True, "extra": "forbid"}
+    model_config = {"frozen": True, "extra": "forbid", "hide_input_in_errors": True}
 
-    url: str = Field(description="SQLAlchemy database URL")
+    url: str = Field(description="SQLAlchemy database URL", repr=False)
     pool_size: int = Field(default=5, gt=0, description="Connection pool size")
     echo: bool = Field(default=False, description="Echo SQL statements")
 
@@ -1921,7 +1924,10 @@ class ServiceRateLimit(BaseModel):
 
     model_config = {"frozen": True, "extra": "forbid"}
 
-    requests_per_minute: int = Field(default=60, gt=0, description="Maximum requests per minute")
+    requests_per_minute: int | None = Field(default=None, gt=0, description="Override the default requests per minute")
+    limiter_wait_seconds: float | None = Field(
+        default=None, strict=True, gt=0, allow_inf_nan=False, description="Override the default limiter wait cap"
+    )
 
 
 class RateLimitSettings(BaseModel):
@@ -1942,26 +1948,34 @@ class RateLimitSettings(BaseModel):
     model_config = {"frozen": True, "extra": "forbid"}
 
     enabled: bool = Field(default=True, description="Enable rate limiting for external calls")
-    default_requests_per_minute: int = Field(default=60, gt=0, description="Default per-minute rate limit for unconfigured services")
+    default_requests_per_minute: int = Field(default=60, gt=0, description="Requests per minute unless overridden for a service")
+    default_limiter_wait_seconds: float | None = Field(
+        default=None,
+        strict=True,
+        gt=0,
+        allow_inf_nan=False,
+        description="Maximum limiter wait in seconds unless overridden, null for no cap",
+    )
     persistence_path: str | None = Field(default=None, description="SQLite path for cross-process limits")
     services: dict[str, ServiceRateLimit] = Field(default_factory=dict, description="Per-service rate limit configurations")
 
-    def get_service_config(self, service_name: str) -> ServiceRateLimit:
-        """Get rate limit config for a service, with fallback to defaults."""
-        if service_name in self.services:
-            return self.services[service_name]
-        return ServiceRateLimit(
-            requests_per_minute=self.default_requests_per_minute,
+    def get_service_config(self, service_name: str) -> ResolvedServiceRateLimit:
+        """Resolve rate and wait cap independently."""
+        return ResolvedServiceRateLimit.from_overrides(
+            self.services.get(service_name), self.default_requests_per_minute, self.default_limiter_wait_seconds
         )
 
 
 class CheckpointSettings(BaseModel):
     """Configuration for crash recovery checkpointing.
 
-    Checkpoint frequency trade-offs:
-    - every_row: Safest, can resume from any row. Higher I/O overhead.
-    - every_n: Balance safety and performance. Lose up to N-1 rows on crash.
-    - aggregation_only: Fastest, checkpoint only at aggregation flushes.
+    A checkpoint is made after an output write is durable, at most one per
+    write however many rows it holds. It keeps the trigger times of open
+    batches; finished rows are recorded with the write itself, so no frequency
+    loses them.
+    - every_row: at the first row of every write.
+    - every_n: at the first row of a write that completes a multiple of N rows.
+    - aggregation_only: the same as every_row today.
     """
 
     model_config = {"frozen": True, "extra": "forbid"}
@@ -1982,7 +1996,7 @@ class RetrySettings(BaseModel):
 
     model_config = {"frozen": True, "extra": "forbid"}
 
-    max_attempts: int = Field(default=3, gt=0, description="Maximum retry attempts")
+    max_attempts: int = Field(default=3, gt=0, description="Maximum total attempts, including the first attempt")
     initial_delay_seconds: float = Field(default=1.0, ge=0.01, description="Initial backoff delay")
     max_delay_seconds: float = Field(default=60.0, ge=0.1, description="Maximum backoff delay")
     exponential_base: float = Field(default=2.0, gt=1.0, description="Exponential backoff base")
@@ -1998,7 +2012,18 @@ class PayloadStoreSettings(BaseModel):
         default=Path(".elspeth/payloads"),
         description="Base path for filesystem backend",
     )
-    retention_days: int = Field(default=90, gt=0, description="Payload retention in days")
+    shared: bool = Field(
+        default=False,
+        strict=True,
+        description="Use bounded shared-filesystem retries for CLI payload reads and treat unresolved visibility as transient.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _refuse_payload_retention(cls, data: object) -> object:
+        if isinstance(data, Mapping) and "retention_days" in data:
+            raise ValueError("Remove payload_store.retention_days because this build cannot clean up payloads.")
+        return data
 
 
 class ExporterSettings(BaseModel):
@@ -2079,7 +2104,7 @@ class TelemetrySettings(BaseModel):
     )
     fail_on_total_exporter_failure: bool = Field(
         default=True,
-        description="Fail the run if all exporters fail (when enabled)",
+        description="Raise an error on flush when consecutive total exporter failures reach max_consecutive_failures",
     )
     max_consecutive_failures: int = Field(
         default=10,
@@ -2103,7 +2128,7 @@ class ElspethSettings(BaseModel):
     layer; deep-freezing Settings would break the deepcopy loading pipeline).
     """
 
-    model_config = {"frozen": True, "extra": "forbid"}
+    model_config = {"frozen": True, "extra": "forbid", "hide_input_in_errors": True}
 
     # Required - core pipeline definition
     sources: dict[str, SourceSettings] = Field(
@@ -2148,7 +2173,7 @@ class ElspethSettings(BaseModel):
     transforms: list[TransformSettings] = Field(
         default_factory=list,
         max_length=500,
-        description="Ordered list of transforms/gates to apply",
+        description="Transform configurations. Connections determine execution order.",
     )
 
     # Optional - engine-level gates (config-driven routing)
@@ -2528,7 +2553,8 @@ def _expand_env_string(value: str) -> str:
         # No env var and no default - fail fast with clear error
         raise ValueError(
             f"Required environment variable '{var_name}' is not set. "
-            f"Either set the variable or use ${{{{var_name}}:-default}} syntax for optional values."
+            "Export it or, without --managed, put it in a .env in the folder you start from or in a file named with --env-file. "
+            f"For an optional value write ${{{var_name}:-default}}."
         )
 
     return _ENV_VAR_PATTERN.sub(replacer, value)
@@ -2924,6 +2950,7 @@ def _sanitize_dsn(
     url: str,
     *,
     fail_if_no_key: bool = True,
+    sqlcipher: bool = False,
 ) -> tuple[str, str | None, bool]:
     """Sanitize a database connection URL by removing/fingerprinting the password.
 
@@ -2934,9 +2961,14 @@ def _sanitize_dsn(
 
     Returns:
         Tuple of (sanitized_url, password_fingerprint or None, had_password)
-        The third element indicates whether the original URL had a password.
+        The third element indicates whether a credential field was removed.
+        Rejected URLs other than bad ports, including URLs the driver cannot
+        compile, yield a category marker, None and False.
 
     Raises:
+        InvalidDatabaseURL: If the port is invalid.
+        ValueError: If sqlcipher=True and a SQLCipher connect option is repeated or
+                    cannot be converted.
         SecretFingerprintError: If password found, no key available,
                                 and fail_if_no_key=True
 
@@ -2944,113 +2976,40 @@ def _sanitize_dsn(
         >>> _sanitize_dsn("postgresql://user:secret@host/db")  # secret-scan: allow-this-line
         ("postgresql://user@host/db", "abc123...", True)
     """
-    from sqlalchemy.engine import URL
-    from sqlalchemy.engine.url import make_url
-    from sqlalchemy.exc import ArgumentError
-
-    from elspeth.contracts.url import _scrub_odbc_connect_value
+    from elspeth.contracts.database_url import DatabaseURLRejection, InvalidDatabaseURL, parse_database_url
+    from elspeth.contracts.url import SanitizedDatabaseUrl
+    from elspeth.core.security import secret_fingerprint
 
     try:
-        parsed = make_url(url)
-    except ArgumentError as parse_err:
-        # Not a valid SQLAlchemy URL — but it might still contain credentials.
-        # A typo in the scheme (e.g. "postgreql://user:secret@host/db") bypasses
-        # make_url() parsing, so we must check for credential patterns before
-        # passing the raw URL through.  The RFC 3986 userinfo pattern is
-        # "://<user>:<password>@<host>".
-        import re
+        parsed = parse_database_url(url)
+    except InvalidDatabaseURL as parse_err:
+        if parse_err.reason is DatabaseURLRejection.BAD_PORT:
+            raise
+        return parse_err.reason.marker, None, False
 
-        if re.search(r"://[^/@]+:[^/@]+@", url):
-            raise SecretFingerprintError(
-                "Unparsable database URL appears to contain credentials "
-                "(detected '://<user>:<password>@<host>' pattern). "
-                "Fix the URL so SQLAlchemy can parse it, or remove the "
-                "embedded password. Raw URL will NOT be passed through to "
-                "prevent credential leaks into the audit trail."
-            ) from parse_err
-        return url, None, False
-
-    # Check for credentials in query parameters (case-insensitive).
-    # Database drivers accept passwords via ?password=, ?pwd=, ?passwd=,
-    # and ODBC embeds them in ?odbc_connect=...PWD=...
-    _SENSITIVE_KEYS = frozenset({"password", "pwd", "passwd", "pass"})
-    scrubbed_query: dict[str, str | tuple[str, ...]] = {}
-    query_had_password = False
-    query_password_value: str | None = None
-
-    for key, value in parsed.query.items():
-        if key.lower() in _SENSITIVE_KEYS:
-            query_had_password = True
-            if query_password_value is None:
-                query_password_value = value if isinstance(value, str) else value[0]
-        elif key.lower() == "odbc_connect":
-            # SQLAlchemy's URL parser already percent-decodes query values, so
-            # each value is a plain connection string. Operate on it directly
-            # and store the scrubbed result decoded, so URL.create() below
-            # encodes it exactly once. Repeated query params arrive as a tuple.
-            values = value if isinstance(value, tuple) else (value,)
-            scrubbed_values: list[str] = []
-            embedded_password_found = False
-            for connect_value in values:
-                scrubbed_connect, embedded_passwords = _scrub_odbc_connect_value(connect_value)
-                scrubbed_values.append(scrubbed_connect)
-                if embedded_passwords:
-                    embedded_password_found = True
-                    if query_password_value is None:
-                        query_password_value = embedded_passwords[0]
-
-            if embedded_password_found:
-                query_had_password = True
-                scrubbed_query[key] = tuple(scrubbed_values) if isinstance(value, tuple) else scrubbed_values[0]
-            else:
-                scrubbed_query[key] = value
-        else:
-            scrubbed_query[key] = value
-
-    has_password = parsed.password is not None or query_had_password
-    # Use userinfo password for fingerprinting if present, else query-param password
-    fingerprint_source = parsed.password if parsed.password is not None else query_password_value
-
-    if not has_password:
-        return url, None, False
-
-    # Check if we have a fingerprint key
-    from elspeth.core.security import get_fingerprint_key
-
+    cipher = None
     try:
-        get_fingerprint_key()
-        have_key = True
-    except ValueError:
-        have_key = False
+        if sqlcipher:
+            from elspeth.core.landscape.database import LandscapeDB
 
-    # Compute fingerprint if we have a key
-    password_fingerprint = None
-    if have_key and fingerprint_source is not None:
-        from elspeth.core.security import secret_fingerprint
+            cipher = LandscapeDB.sqlcipher_arguments(parsed)
+        sanitized, fingerprint, removed = SanitizedDatabaseUrl.record_fields(parsed, fail_if_no_key=fail_if_no_key, cipher=cipher)
+    except InvalidDatabaseURL as record_err:
+        # A URL the driver cannot use is recorded like a parse refusal.
+        return record_err.reason.marker, None, False
 
-        password_fingerprint = secret_fingerprint(fingerprint_source)
-    elif fail_if_no_key:
-        raise SecretFingerprintError(
-            "Database URL contains a password but ELSPETH_FINGERPRINT_KEY "
-            "is not set. Either set the environment variable or use "
-            "ELSPETH_ALLOW_RAW_SECRETS=true for development "
-            "(not recommended for production)."
-        )
-    # else: dev mode - just remove password without fingerprint
-
-    # Reconstruct URL without password using URL.create()
-    # NOTE: Do NOT use parsed.set(password=None) - it replaces with '***' not removal
-    sanitized = URL.create(
-        drivername=parsed.drivername,
-        username=parsed.username,
-        password=None,
-        host=parsed.host,
-        port=parsed.port,
-        database=parsed.database,
-        query=scrubbed_query,
-    )
-
-    return str(sanitized), password_fingerprint, True
+    # Audit config identifies the primary password. Artifacts fingerprint
+    # the full set of sensitive values. Both use the same public target.
+    if fingerprint is not None:
+        primary = parsed.normalized_query["password"][0] if "password" in parsed.query else parsed.password
+        if primary is None:
+            for key, values in parsed.normalized_query.items():
+                if key.lower() in {"password", "pwd", "passwd", "pass"}:
+                    primary = values[0]
+                    break
+        if primary is not None:
+            fingerprint = secret_fingerprint(primary)
+    return sanitized, fingerprint, removed
 
 
 def _expand_config_templates(
@@ -3093,9 +3052,9 @@ def _reject_file_backed_template_options_for_in_memory_loader(raw_config: Mappin
     source_param="options",
     suppresses=("R5",),
     invariant=(
-        "raises SecretFingerprintError (via _sanitize_dsn) when the DSN carries a password but no "
-        "fingerprint key is available and fail_if_no_key is set; absent or non-string option values are "
-        "left for plugin config validation to classify, never coerced"
+        "stores a sanitized DSN or a category marker and propagates invalid port errors. "
+        "Raises SecretFingerprintError for a parsed password when fail_if_no_key is set and the key "
+        "is unavailable. Plugin validation classifies absent or non-string options."
     ),
     test_ref="tests/unit/core/test_config.py::TestSanitizeDsnOptionBoundary::test_dsn_password_without_key_raises",
     test_fingerprint="5ba780c9d34f540eb1e42cbd8acdecc4d41e1894e216f1dfa4dcb9ef0b6c6f4f",
@@ -3107,6 +3066,7 @@ def _sanitize_dsn_option_for_audit(
     fingerprint_name: str,
     redacted_name: str,
     fail_if_no_key: bool,
+    sqlcipher: bool = False,
 ) -> None:
     """Sanitize a DSN-bearing option in-place for audit persistence.
 
@@ -3123,6 +3083,7 @@ def _sanitize_dsn_option_for_audit(
 
     sanitized_url, password_fp, had_password = _sanitize_dsn(
         value,
+        sqlcipher=sqlcipher,
         fail_if_no_key=fail_if_no_key,
     )
     options[option_name] = sanitized_url
@@ -3131,6 +3092,70 @@ def _sanitize_dsn_option_for_audit(
     elif had_password and not fail_if_no_key:
         # Dev mode: password was removed but not fingerprinted.
         options[redacted_name] = True
+
+
+# Each entry names the option that holds one web address whose query the plugin
+# accepts and records through the shared address cleaner.
+_WEB_ADDRESS_OPTIONS: Mapping[str, str] = MappingProxyType(
+    {"blob_fetch": "url", "dataverse": "environment_url", "llm": "endpoint", "web_scrape": "url"}
+)
+
+
+def _web_address(options: Mapping[str, object], plugin_name: str | None) -> tuple[str, str] | None:
+    """Return the option of a plugin that holds a web address, and the address, if it is set."""
+    if plugin_name is None or plugin_name not in _WEB_ADDRESS_OPTIONS:
+        return None
+    name = _WEB_ADDRESS_OPTIONS[plugin_name]
+    address = options[name] if name in options else None
+    return (name, address) if type(address) is str else None
+
+
+def recorded_web_address(options: Mapping[str, object], plugin_name: str) -> tuple[str, str] | None:
+    """Return the option of a recorded step that holds its web address, and the address as recorded."""
+    return _web_address(options, plugin_name)
+
+
+def recorded_credential(key: str, value: object) -> tuple[str, str | None] | None:
+    """Read one entry of a recorded step: the option whose credential it stands for, and its fingerprint if it has one.
+
+    None means that the entry stands for no credential.
+    """
+    if key == "url_password_redacted" and value is True:
+        return "url", None
+    if type(value) is not str:
+        return None
+    option = key.removesuffix("_fingerprint")
+    if option != key and is_secret_field(option):
+        return option.removesuffix("_password") if option == "url_password" else option, value
+    # Developer mode without a key records the option itself.
+    return (key, None) if is_secret_field(key) else None
+
+
+def _clean_web_address(address: str, instead: Callable[[str, str], str]) -> AuditedURL:
+    try:
+        return clean_url(address, instead, bounded=False)
+    except ValueError:
+        # Not an address that can be read. The plugin refuses it.
+        return NO_ADDRESS
+
+
+def _clean_web_address_for_audit(options: dict[str, object], *, plugin_name: str | None, fail_if_no_key: bool) -> None:
+    """Record the web address of a plugin in the form in which its requests are recorded."""
+    from elspeth.core.security import fingerprint_key_available
+
+    found = _web_address(options, plugin_name)
+    if found is None:
+        return
+    name, address = found
+    has_key = fingerprint_key_available()
+    cleaned = _clean_web_address(address, fingerprint_of_field if has_key else lambda _name, _value: "<redacted>")
+    if cleaned.withheld and not has_key and fail_if_no_key:
+        raise SecretFingerprintError(
+            f"The option '{name}' of plugin '{plugin_name}' has a part that can be a credential, but ELSPETH_FINGERPRINT_KEY "
+            "is not set. Either set the environment variable or use ELSPETH_ALLOW_RAW_SECRETS=true for development "
+            "(not recommended for production)."
+        )
+    options[name] = cleaned.value
 
 
 def sanitize_node_config_for_audit(
@@ -3164,7 +3189,96 @@ def sanitize_node_config_for_audit(
             redacted_name="url_password_redacted",
             fail_if_no_key=not allow_raw,
         )
+    # The node of an aggregation or collector holds the options of its plugin one level down.
+    for options in (sanitized, sanitized["options"] if "options" in sanitized else None):
+        if type(options) is dict:
+            _clean_web_address_for_audit(options, plugin_name=plugin_name, fail_if_no_key=not allow_raw)
     return sanitized
+
+
+def _without_credentials(options: Mapping[str, object]) -> dict[str, object]:
+    """Replace the value of each secret field, whatever its type, by a marker that it is there."""
+
+    def cleaned(value: object) -> object:
+        if type(value) is dict:
+            return _without_credentials(value)
+        return [cleaned(item) for item in value] if type(value) is list else value
+
+    result: dict[str, object] = {}
+    for key, value in options.items():
+        if not is_secret_field(key) or value in (None, "", {}, []):
+            result[key] = cleaned(value)
+        else:
+            result[f"{key}_redacted"] = True
+    return result
+
+
+def _clean_addresses(result: dict[str, object], options: Mapping[str, object], *, plugin_name: str | None, fingerprint: bool) -> None:
+    """Clean each address in ``result`` that holds its credential.
+
+    The rest of the address stays: the host, the database and the user, or
+    the storage account.
+    """
+    from elspeth.contracts.azure_storage import storage_endpoint
+    from elspeth.contracts.database_url import DatabaseURLRejection
+    from elspeth.core.security import secret_fingerprint
+
+    if plugin_name == "database" and "url" in options:
+        url = options["url"]
+        if type(url) is str:
+            address, _password_fingerprint, had_password = _sanitize_dsn(url, fail_if_no_key=False)
+            if had_password or address in {reason.marker for reason in DatabaseURLRejection}:
+                result["url"] = address
+                if fingerprint:
+                    result["url_fingerprint"] = secret_fingerprint(url)
+                elif had_password:
+                    result["url_password_redacted"] = True
+    if plugin_name == "azure_blob" and "connection_string" in options:
+        connection_string = options["connection_string"]
+        if type(connection_string) is str:
+            result["connection_string_account"] = storage_endpoint(connection_string)
+    # The node of an aggregation or collector holds the options of its plugin one level down.
+    for place in (result, result["options"] if "options" in result else None):
+        if type(place) is dict:
+            found = _web_address(place, plugin_name)
+            if found is not None:
+                name, address = found
+                cleaned = _clean_web_address(address, lambda _name, _value: "<redacted>")
+                place[name] = cleaned.value
+                if fingerprint and cleaned.hidden:
+                    place[f"{name}_fingerprint"] = secret_fingerprint(address)
+
+
+def sink_effect_target_config(options: Mapping[str, object], *, plugin_name: str) -> dict[str, object]:
+    """Return the options of an output as the identity of its effects reads them.
+
+    The identity says which target a write belongs to. It reads neither a
+    credential nor its fingerprint, so it is the same under each fingerprint
+    key. The node of the output records the fingerprint.
+    """
+    result = _without_credentials(deep_thaw(options))
+    _clean_addresses(result, options, plugin_name=plugin_name, fingerprint=False)
+    return result
+
+
+def node_identity_config(config: Mapping[str, object], *, plugin_name: str | None) -> dict[str, object]:
+    """Return the config of a node as its id and the hashes of a run read it.
+
+    It reads each option as the node record reads it. In developer mode without
+    a fingerprint key, credential-named options remain in the identity, while a
+    database URL records only that its password is present; changing only that
+    password is therefore not noticed during resume.
+    """
+    from elspeth.core.security import fingerprint_key_available
+
+    has_key = fingerprint_key_available()
+    result = _recurse(deep_thaw(config), have_key=has_key, fail_if_no_key=False)
+    _clean_addresses(result, config, plugin_name=plugin_name, fingerprint=has_key)
+    return result
+
+
+def _plugin_of(component: Mapping[str, Any]) -> str | None:
+    return component["plugin"] if "plugin" in component else None
 
 
 def _fingerprint_config_for_audit(
@@ -3228,6 +3342,7 @@ def _fingerprint_config_for_audit(
         _sanitize_dsn_option_for_audit(
             config["landscape"],
             option_name="url",
+            sqlcipher="backend" in config["landscape"] and config["landscape"]["backend"] == "sqlcipher",
             fingerprint_name="url_password_fingerprint",
             redacted_name="url_password_redacted",
             fail_if_no_key=fail_if_no_key,
@@ -3241,6 +3356,7 @@ def _fingerprint_config_for_audit(
                     source["options"],
                     fail_if_no_key=fail_if_no_key or ("plugin" in source and source["plugin"] == "power_automate"),
                 )
+                _clean_web_address_for_audit(source["options"], plugin_name=_plugin_of(source), fail_if_no_key=fail_if_no_key)
 
     # === Sink options ===
     if "sinks" in config and type(config["sinks"]) is dict:
@@ -3260,6 +3376,7 @@ def _fingerprint_config_for_audit(
                         redacted_name="url_password_redacted",
                         fail_if_no_key=fail_if_no_key,
                     )
+                _clean_web_address_for_audit(options, plugin_name=_plugin_of(sink), fail_if_no_key=fail_if_no_key)
                 sink["options"] = options
 
     # === Transform plugin options ===
@@ -3267,6 +3384,7 @@ def _fingerprint_config_for_audit(
         for plugin in config["transforms"]:
             if type(plugin) is dict and "options" in plugin and type(plugin["options"]) is dict:
                 plugin["options"] = _fingerprint_secrets(plugin["options"], fail_if_no_key=fail_if_no_key)
+                _clean_web_address_for_audit(plugin["options"], plugin_name=_plugin_of(plugin), fail_if_no_key=fail_if_no_key)
 
     # === Collector plugin options ===
     # Collectors reuse the batch-transform plugin contract, so their options
@@ -3275,12 +3393,14 @@ def _fingerprint_config_for_audit(
         for collector in config["collectors"]:
             if type(collector) is dict and "options" in collector and type(collector["options"]) is dict:
                 collector["options"] = _fingerprint_secrets(collector["options"], fail_if_no_key=fail_if_no_key)
+                _clean_web_address_for_audit(collector["options"], plugin_name=_plugin_of(collector), fail_if_no_key=fail_if_no_key)
 
     # === Aggregation options ===
     if "aggregations" in config and type(config["aggregations"]) is list:
         for agg in config["aggregations"]:
             if type(agg) is dict and "options" in agg and type(agg["options"]) is dict:
                 agg["options"] = _fingerprint_secrets(agg["options"], fail_if_no_key=fail_if_no_key)
+                _clean_web_address_for_audit(agg["options"], plugin_name=_plugin_of(agg), fail_if_no_key=fail_if_no_key)
 
     # === Telemetry exporter options ===
     if "telemetry" in config and type(config["telemetry"]) is dict:

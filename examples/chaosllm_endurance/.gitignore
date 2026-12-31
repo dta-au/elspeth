@@ -3,5 +3,7 @@ input.csv
 input.*.csv
 
 # Run artifacts
-runs/
-output/
+runs/*
+!runs/.gitkeep
+output/*
+!output/.gitkeep

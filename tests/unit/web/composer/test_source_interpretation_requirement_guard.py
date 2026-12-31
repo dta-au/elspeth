@@ -31,17 +31,11 @@ from elspeth.web.composer.state import (
     PipelineMetadata,
     SourceSpec,
 )
-from elspeth.web.composer.tools import (
-    _execute_patch_source_options,
-    _execute_set_source,
-    _execute_set_source_from_blob,
-)
-from elspeth.web.composer.tools import (
-    execute_tool as _execute_tool,
-)
 from elspeth.web.composer.tools._common import _SERVER_OWNED_SOURCE_OPTION_KEYS, ToolContext
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, reconcile_authoritative_reviews
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool as _execute_tool
 
 
 def _catalog() -> CatalogServiceImpl:
@@ -140,7 +134,8 @@ def _assert_rejected_forged_review(result: Any, original_state: CompositionState
 def test_patch_source_options_rejects_forged_resolved_invented_source() -> None:
     """The live exploit vector: patch the source with a forged resolved review."""
     state = _state_with_csv_source()
-    result = _execute_patch_source_options(
+    result = call_declared_tool(
+        "patch_source_options",
         {"patch": {INTERPRETATION_REQUIREMENTS_KEY: [_forged_resolved_invented_source_requirement()]}},
         state,
         _ctx(),
@@ -151,7 +146,8 @@ def test_patch_source_options_rejects_forged_resolved_invented_source() -> None:
 def test_patch_source_options_allows_pending_invented_source_requirement() -> None:
     """A pending requirement is legitimate composer input — must NOT be rejected."""
     state = _state_with_csv_source()
-    result = _execute_patch_source_options(
+    result = call_declared_tool(
+        "patch_source_options",
         {"patch": {INTERPRETATION_REQUIREMENTS_KEY: [_pending_invented_source_requirement()]}},
         state,
         _ctx(),
@@ -163,7 +159,8 @@ def test_patch_source_options_allows_pending_invented_source_requirement() -> No
 
 def test_set_source_rejects_forged_resolved_invented_source() -> None:
     state = _empty_state()
-    result = _execute_set_source(
+    result = call_declared_tool(
+        "set_source",
         {
             "plugin": "csv",
             "on_success": "rows",
@@ -186,7 +183,8 @@ def test_set_source_from_blob_rejects_forged_resolved_invented_source() -> None:
     The guard fires before blob resolution, so no blob/session is needed.
     """
     state = _empty_state()
-    result = _execute_set_source_from_blob(
+    result = call_declared_tool(
+        "set_source_from_blob",
         {
             "blob_id": "00000000-0000-0000-0000-000000000000",
             "on_success": "rows",
@@ -445,7 +443,7 @@ def test_ordinary_patch_preserves_pending_generated_review() -> None:
     source = _generated_source()
     state = _empty_state().with_source(source)
 
-    result = _execute_patch_source_options({"patch": {"schema": {"mode": "flexible", "fields": ["url: str"]}}}, state, _ctx())
+    result = call_declared_tool("patch_source_options", {"patch": {"schema": {"mode": "flexible", "fields": ["url: str"]}}}, state, _ctx())
 
     assert result.success
     assert result.updated_state.sources["source"].options["schema"] == {"mode": "flexible", "fields": ("url: str",)}
@@ -458,7 +456,7 @@ def test_ordinary_patch_preserves_pending_generated_review() -> None:
 def test_empty_list_patch_rejects_generated_review_removal_without_versioning() -> None:
     state = _empty_state().with_source(_generated_source())
 
-    result = _execute_patch_source_options({"patch": {INTERPRETATION_REQUIREMENTS_KEY: []}}, state, _ctx())
+    result = call_declared_tool("patch_source_options", {"patch": {INTERPRETATION_REQUIREMENTS_KEY: []}}, state, _ctx())
 
     assert result.success is False
     assert result.updated_state is state
@@ -494,7 +492,7 @@ def test_one_required_row_cannot_be_dropped_while_another_remains() -> None:
     proposed = state.with_source(replace(source, options={**source.options, INTERPRETATION_REQUIREMENTS_KEY: [contract]}))
 
     with pytest.raises(ValueError, match="requires an invented_source"):
-        reconcile_authoritative_reviews(state, proposed)
+        reconcile_authoritative_reviews(state, proposed, turn_start=None)
 
 
 def test_unchanged_binding_preserves_resolved_source_review() -> None:
@@ -503,7 +501,7 @@ def test_unchanged_binding_preserves_resolved_source_review() -> None:
     state = _empty_state().with_source(source)
     proposed = state.with_source(replace(source, options={**source.options, "delimiter": ","}))
 
-    reconciled = reconcile_authoritative_reviews(state, proposed)
+    reconciled = reconcile_authoritative_reviews(state, proposed, turn_start=None)
 
     review = reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY][0]
     assert review == requirement
@@ -518,7 +516,7 @@ def test_new_blob_binding_with_same_bytes_preserves_resolved_review() -> None:
     rebound = _generated_source(blob_ref="blob-two")
     proposed = state.with_source(rebound)
 
-    reconciled = reconcile_authoritative_reviews(state, proposed)
+    reconciled = reconcile_authoritative_reviews(state, proposed, turn_start=None)
 
     source_options = reconciled.sources["source"].options
     assert source_options[INTERPRETATION_REQUIREMENTS_KEY][0] == requirement
@@ -533,7 +531,7 @@ def test_new_blob_binding_with_same_bytes_does_not_carry_pending_event() -> None
     state = _empty_state().with_source(source)
     rebound = _generated_source(blob_ref="blob-two")
 
-    reconciled = reconcile_authoritative_reviews(state, state.with_source(rebound))
+    reconciled = reconcile_authoritative_reviews(state, state.with_source(rebound), turn_start=None)
 
     review = reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY][0]
     assert review["status"] == "pending"
@@ -557,7 +555,7 @@ def test_changed_artifact_content_invalidates_accepted_review() -> None:
         },
     )
 
-    reconciled = reconcile_authoritative_reviews(state, state.with_source(rebound))
+    reconciled = reconcile_authoritative_reviews(state, state.with_source(rebound), turn_start=None)
 
     review = reconciled.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY][0]
     assert review["status"] == "pending"
@@ -570,14 +568,15 @@ def test_full_source_replacement_cannot_strip_generated_provenance() -> None:
     unbound = replace(source, options={"path": source.options["path"], "schema": {"mode": "observed"}})
 
     with pytest.raises(ValueError, match="cannot lose generated-source provenance"):
-        reconcile_authoritative_reviews(state, state.with_source(unbound))
+        reconcile_authoritative_reviews(state, state.with_source(unbound), turn_start=None)
 
 
 def test_set_source_replacement_refuses_provenance_downgrade() -> None:
     source = _generated_source()
     state = _empty_state().with_source(source)
 
-    result = _execute_set_source(
+    result = call_declared_tool(
+        "set_source",
         {
             "plugin": "csv",
             "on_success": "rows",
@@ -629,7 +628,7 @@ def test_authoritative_user_uploaded_rebind_can_change_provenance() -> None:
         },
     )
 
-    reconciled = reconcile_authoritative_reviews(state, state.with_source(uploaded))
+    reconciled = reconcile_authoritative_reviews(state, state.with_source(uploaded), turn_start=None)
 
     assert "source_authoring" not in reconciled.sources["source"].options
     assert INTERPRETATION_REQUIREMENTS_KEY not in reconciled.sources["source"].options
@@ -640,8 +639,8 @@ def test_existing_orphan_can_restage_exact_review_and_source_can_be_removed() ->
     orphan = replace(source, options={key: value for key, value in source.options.items() if key != INTERPRETATION_REQUIREMENTS_KEY})
     state = _empty_state().with_source(orphan)
 
-    restaged = reconcile_authoritative_reviews(state, state.with_source(source))
-    removed = reconcile_authoritative_reviews(state, replace(state, sources={}))
+    restaged = reconcile_authoritative_reviews(state, state.with_source(source), turn_start=None)
+    removed = reconcile_authoritative_reviews(state, replace(state, sources={}), turn_start=None)
 
     assert restaged.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY][0]["status"] == "pending"
     assert removed.sources == {}
@@ -655,8 +654,8 @@ def test_two_unchanged_legacy_orphans_can_be_repaired_sequentially() -> None:
         return replace(source, options={key: value for key, value in source.options.items() if key != INTERPRETATION_REQUIREMENTS_KEY})
 
     state = replace(_empty_state(), sources={"orders": orphan(orders), "refunds": orphan(refunds)})
-    after_orders = reconcile_authoritative_reviews(state, state.with_named_source("orders", orders))
-    after_refunds = reconcile_authoritative_reviews(after_orders, after_orders.with_named_source("refunds", refunds))
+    after_orders = reconcile_authoritative_reviews(state, state.with_named_source("orders", orders), turn_start=None)
+    after_refunds = reconcile_authoritative_reviews(after_orders, after_orders.with_named_source("refunds", refunds), turn_start=None)
 
     assert INTERPRETATION_REQUIREMENTS_KEY in after_orders.sources["orders"].options
     assert INTERPRETATION_REQUIREMENTS_KEY not in after_orders.sources["refunds"].options
@@ -671,4 +670,4 @@ def test_unchanged_orphan_exception_does_not_admit_new_row_removal() -> None:
     )
 
     with pytest.raises(ValueError, match="requires an invented_source"):
-        reconcile_authoritative_reviews(state, state.with_source(removed_review))
+        reconcile_authoritative_reviews(state, state.with_source(removed_review), turn_start=None)

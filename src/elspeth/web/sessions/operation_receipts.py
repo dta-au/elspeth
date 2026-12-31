@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timedelta
-from typing import Any
+from typing import Any, Final
 from uuid import UUID
 
 from pydantic import BaseModel
@@ -13,6 +13,7 @@ from sqlalchemy.engine import RowMapping
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.sessions.models import session_operation_receipt_events_table, session_operation_receipts_table, sessions_table
 from elspeth.web.sessions.operation_codec import session_operation_request_hash, strict_response_hash
 from elspeth.web.sessions.protocol import (
@@ -34,6 +35,9 @@ from elspeth.web.sessions.protocol import (
 )
 from elspeth.web.sessions.time_normalization import restore_utc
 
+_OPERATION_RECEIPT_KINDS: Final = literal_values(OperationReceiptKind)
+_OPERATION_RECEIPT_FAILURE_CODES: Final = literal_values(OperationReceiptFailureCode)
+
 
 def operation_receipt_request_hash(*, session_id: UUID, kind: OperationReceiptKind, request: BaseModel) -> str:
     """Bind normalized request semantics, excluding transport retry identity."""
@@ -48,7 +52,7 @@ def operation_receipt_response_hash(response: BaseModel) -> str:
 def _validate_identity(*, operation_id: str, kind: OperationReceiptKind, request_hash: str) -> None:
     if type(operation_id) is not str or not 1 <= len(operation_id) <= 128:
         raise ValueError("Operation receipt id must be a bounded non-empty string")
-    if kind not in ("session_fork", "state_revert"):
+    if kind not in _OPERATION_RECEIPT_KINDS:
         raise ValueError("Unsupported operation receipt kind")
     if not is_lower_sha256_hex(request_hash):
         raise ValueError("Operation receipt request_hash must be lowercase SHA-256")
@@ -118,16 +122,7 @@ def _validate_row(row: RowMapping, *, session_id: str, operation_id: str) -> Non
             row["response_hash"] is not None
             or row["result_state_id"] is not None
             or row["result_session_id"] is not None
-            or row["failure_code"]
-            not in (
-                "stale_conflict",
-                "integrity_error",
-                "custody_error",
-                "quota_exceeded",
-                "storage_accounting_unavailable",
-                "operation_failed",
-                "request_cancelled",
-            )
+            or row["failure_code"] not in _OPERATION_RECEIPT_FAILURE_CODES
             or type(row["failure_diagnostics"]) not in (list, type(None))
         ):
             raise AuditIntegrityError("Tier 1: operation receipt failed bundle is invalid")
@@ -462,15 +457,7 @@ def settle_operation_receipt(
         terminal = OperationReceiptCompleted(result=result, response_hash=response_hash)
         values = {**locator_values, "response_hash": response_hash, "failure_code": None, "failure_diagnostics": None}
     else:
-        if response_hash is not None or failure_code not in (
-            "stale_conflict",
-            "integrity_error",
-            "custody_error",
-            "quota_exceeded",
-            "storage_accounting_unavailable",
-            "operation_failed",
-            "request_cancelled",
-        ):
+        if response_hash is not None or failure_code is None or failure_code not in _OPERATION_RECEIPT_FAILURE_CODES:
             raise ValueError("Failed receipt requires a closed failure code and no response hash")
         if (
             type(failure_diagnostics) is not tuple

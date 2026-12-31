@@ -486,10 +486,11 @@ def test_checkpoint_corrupted_decimal_envelope_wrong_value_type_raises() -> None
 # The write side rejects non-finite values twice (``_reject_nan_infinity`` then
 # ``json.dumps(allow_nan=False)``). The read side must be symmetric: a corrupted
 # or tampered Tier-1 checkpoint must NOT silently restore a live NaN/Infinity.
-# Two distinct paths reach ``checkpoint_loads``:
+# Three distinct paths reach ``checkpoint_loads``:
 #   1. Decimal surfaces through an envelope arm — Decimal("NaN") constructs fine.
 #   2. float surfaces as a bare JSON literal — json.loads accepts NaN/Infinity
 #      by default (a Python extension to strict JSON).
+#   3. A valid JSON number can overflow the float range on conversion.
 
 
 @pytest.mark.parametrize("bad", ["NaN", "Infinity", "-Infinity", "sNaN"])
@@ -518,6 +519,20 @@ def test_non_finite_float_literal_in_checkpoint_raises(literal: str) -> None:
     corrupted = '{"x": ' + literal + "}"
     with pytest.raises(AuditIntegrityError, match="non-finite"):
         checkpoint_loads(corrupted)
+
+
+@pytest.mark.parametrize("literal", ["1e999", "-1e999", "1.7976931348623159e308"])
+def test_checkpoint_rejects_float_overflow_inside_rows(literal: str) -> None:
+    with pytest.raises(AuditIntegrityError, match="non-finite"):
+        checkpoint_loads('{"rows":[{"value":' + literal + "}]}")
+
+
+def test_checkpoint_preserves_largest_finite_float_and_unbounded_integers() -> None:
+    values = [float.fromhex("0x1.fffffffffffffp+1023"), -(10**50)]
+    restored = checkpoint_loads(checkpoint_dumps(values))
+    assert restored == values
+    assert type(restored[0]) is float
+    assert type(restored[1]) is int
 
 
 def test_checkpoint_numpy_scalar_normalizes_to_primitive() -> None:

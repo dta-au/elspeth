@@ -13,9 +13,9 @@ def approved_prompt_artifact_hash(
 
     This node artifact is distinct from each rendered query's template hash.
     A fallback that no query uses contributes nothing to the artifact.
-    Query names are canonicalized because YAML and execution-envelope writers
-    may reorder mapping keys. Call ordering belongs to execution provenance,
-    not the identity of this approved collection of named prompt templates.
+    Queries are sorted by name because this identity does not depend on their
+    order: approval covers a collection of named prompt templates. The order of
+    the calls belongs to execution provenance.
     """
     effective_queries: list[tuple[str | None, str]] = []
     entries = tuple(sorted(queries, key=lambda query: query[0])) if queries is not None else ((None, prompt_template),)

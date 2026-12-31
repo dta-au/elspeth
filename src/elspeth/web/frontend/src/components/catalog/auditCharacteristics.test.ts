@@ -25,6 +25,13 @@ describe("auditCharacteristics metadata", () => {
     expect(meta?.tooltip).toMatch(/external|network/i);
   });
 
+  it("distinguishes plugin retention settings from unavailable payload cleanup", () => {
+    const tooltip = lookupAuditCharacteristic("retention")?.tooltip;
+    expect(tooltip).toContain("configured retention settings");
+    expect(tooltip).toContain("Payload cleanup is unavailable");
+    expect(tooltip).not.toContain("purge");
+  });
+
   it("exposes provenance / retention / quarantine / coerce / signed", () => {
     expect(lookupAuditCharacteristic("provenance")).not.toBeNull();
     expect(lookupAuditCharacteristic("retention")).not.toBeNull();

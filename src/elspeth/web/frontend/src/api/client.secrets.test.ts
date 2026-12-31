@@ -5,11 +5,12 @@ import {
   deleteSecret,
   PLUGIN_CATALOG_INVALIDATED_EVENT,
 } from "./client";
+import { signThisPageIn } from "@/test/signedInPage";
 
 describe("api/client secret catalog invalidation", () => {
   beforeEach(() => {
     globalThis.fetch = vi.fn();
-    localStorage.setItem("auth_token", "test-token");
+    signThisPageIn("test-token");
   });
 
   it("emits catalog invalidation after a successful create or update", async () => {

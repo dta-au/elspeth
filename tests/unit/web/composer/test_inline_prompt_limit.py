@@ -7,12 +7,15 @@ import re
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
+from types import MappingProxyType
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
 from sqlalchemy import func, select
 
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.blobs_inline import BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_counts, new_long_inline_prompt
@@ -26,16 +29,20 @@ from elspeth.web.composer.pipeline_planner import PlannerCustodyConfig
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import SourceSpec
 from elspeth.web.composer.tool_batch import _finalize_complete_set_pipeline_candidate
-from elspeth.web.composer.tools import _execute_set_pipeline, build_set_pipeline_candidate, execute_tool
+from elspeth.web.composer.tools import build_set_pipeline_candidate
+from elspeth.web.composer.tools import sessions as sessions_tools
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.models import blobs_table
 from elspeth.web.sessions.prompt_file_review import resolve_prompt_review_snapshot
+from tests.helpers.composer_effect_origins import composer_origin
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool, open_call
 from tests.unit.web.composer import _helpers as composer_helpers
 from tests.unit.web.composer._helpers import _make_settings
 from tests.unit.web.composer.conftest import _fake_llm_response, _FakeComposeLLM
-from tests.unit.web.composer.test_pipeline_planner import _plan, _response, _ScriptedCompletion, _session_context
+from tests.unit.web.composer.test_pipeline_planner import _plan, _response, _response_with_call_id, _ScriptedCompletion, _session_context
 from tests.unit.web.composer.test_set_pipeline_candidate import (
     _empty_state,
     _linear_args,
@@ -205,8 +212,14 @@ def test_set_pipeline_directly_creates_and_binds_prompt_file(tmp_path: Path) -> 
         user_message_id=message_id,
         user_message_content=content,
     )
-    with fenced_operation_context(engine, session_id) as operation:
-        result = _execute_set_pipeline(
+    with (
+        fenced_operation_context(engine, session_id) as operation,
+        patch.object(sessions_tools, "_build_set_pipeline_candidate", wraps=sessions_tools._build_set_pipeline_candidate) as builds,
+        patch.object(sessions_tools, "build_set_pipeline_candidate", wraps=sessions_tools.build_set_pipeline_candidate) as rebuilds,
+        patch.object(sessions_tools, "_prevalidate_sink", wraps=sessions_tools._prevalidate_sink) as sink_prevalidation,
+    ):
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             replace(
@@ -216,6 +229,19 @@ def test_set_pipeline_directly_creates_and_binds_prompt_file(tmp_path: Path) -> 
             ),
         )
     assert result.success and result.validation.is_valid
+    assert builds.call_count == 2
+    # The direct call is admitted once at dispatch; only the custody retry re-admits, from its frozen rewrite.
+    assert rebuilds.call_count == 1
+    custody = rebuilds.call_args.args[0]
+    assert type(custody["outputs"]) is tuple and type(custody["outputs"][0]) is MappingProxyType
+    assert "options" in custody["outputs"][0]
+    assert deep_thaw(custody["outputs"]) == args["outputs"]
+    original_model, custody_model = [call.args[0] for call in builds.call_args_list]
+    assert "options" in original_model.outputs[0].model_fields_set and "options" in custody_model.outputs[0].model_fields_set
+    assert custody_model.outputs == original_model.outputs
+    # Revalidation of the frozen retry retains supplied options, so the
+    # omitted-options hint path never prevalidates either build an extra time.
+    assert sink_prevalidation.call_count == 2
     marker = result.updated_state.nodes[0].options["prompt_template"]
     assert marker["mode"] == "inline_content"
     with engine.begin() as conn:
@@ -249,7 +275,8 @@ def test_direct_multi_file_custody_reuses_deterministic_ids(tmp_path: Path, firs
     for quota in (first_quota, 1_200):
         with fenced_operation_context(engine, session_id) as operation:
             results.append(
-                _execute_set_pipeline(
+                call_declared_tool(
+                    "set_pipeline",
                     args,
                     _empty_state(),
                     replace(
@@ -299,7 +326,8 @@ def test_direct_changed_call_resends_same_prompt_file_with_new_identity(tmp_path
     ids = []
     for current in (args, {**args, "metadata": {"name": "renamed"}}, args):
         with fenced_operation_context(engine, session_id) as operation:
-            result = _execute_set_pipeline(
+            result = call_declared_tool(
+                "set_pipeline",
                 current,
                 _empty_state(),
                 replace(
@@ -334,7 +362,8 @@ def test_source_multibyte_csv_keeps_existing_byte_boundary(tmp_path: Path, size:
     )
     assert build_set_pipeline_candidate(args, _empty_state(), context).acceptable
     with fenced_operation_context(engine, session_id) as operation:
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             replace(
@@ -361,7 +390,8 @@ def test_complete_source_inline_blob_returns_original_envelope(tmp_path: Path) -
         user_message_content="name,score\nada,42\n",
     )
     with fenced_operation_context(engine, session_id) as operation:
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             replace(context, session_operation_context=operation, session_operation_authority=SQLiteLocalSessionOperationAuthority(engine)),
@@ -393,7 +423,8 @@ def test_source_and_prompt_member_keep_source_envelope(tmp_path: Path) -> None:
         tool_arguments_hash="b" * 64,
     )
     with fenced_operation_context(engine, session_id) as operation:
-        result = _execute_set_pipeline(
+        result = call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             replace(context, session_operation_context=operation, session_operation_authority=SQLiteLocalSessionOperationAuthority(engine)),
@@ -435,7 +466,8 @@ def _mixed_prompt_call(tmp_path: Path, *, two_prompts: bool = False):
 
 def _run_mixed_prompt(engine, session_id: str, args: dict, context, *, quota: int):
     with fenced_operation_context(engine, session_id) as operation:
-        return _execute_set_pipeline(
+        return call_declared_tool(
+            "set_pipeline",
             args,
             _empty_state(),
             replace(
@@ -525,8 +557,21 @@ def test_mixed_source_inline_field_changes_prompt_identity_and_creating_hash(tmp
     changed["source"]["inline_blob"][field] = replacement
     prompt_ids = []
     creating_hashes = []
+    hash_original = sessions_tools.prompt_call_arguments_hash
+    rewrite_original = sessions_tools._custody_arguments
     for call in (args, changed, args):
-        result = _run_mixed_prompt(engine, session_id, call, context, quota=5_000)
+        with (
+            patch.object(sessions_tools, "prompt_call_arguments_hash", wraps=hash_original) as hash_input,
+            patch.object(sessions_tools, "_custody_arguments", wraps=rewrite_original) as rewrite_input,
+        ):
+            result = _run_mixed_prompt(engine, session_id, call, context, quota=5_000)
+        hash_input.assert_called_once()
+        rewrite_input.assert_called_once()
+        received, prepared_source = hash_input.call_args.args
+        # One fresh copy of the received arguments feeds both the hash and the custody rewrite; it is the
+        # received JSON object exactly, never a model dump.
+        assert received is rewrite_input.call_args.args[0]
+        assert received is not call and type(received) is dict and received == call
         assert result.success, result.validation.errors
         prompt_id = result.updated_state.nodes[0].options["prompt_template"]["blob_ref"]
         prompt_ids.append(prompt_id)
@@ -534,6 +579,7 @@ def test_mixed_source_inline_field_changes_prompt_identity_and_creating_hash(tmp
             creating_hashes.append(
                 connection.execute(select(blobs_table.c.creating_arguments_hash).where(blobs_table.c.id == prompt_id)).scalar_one()
             )
+        assert creating_hashes[-1] == hash_original(call, prepared_source)
     assert prompt_ids[1] != prompt_ids[0]
     assert creating_hashes[1] != creating_hashes[0]
     assert prompt_ids[2] == prompt_ids[0]
@@ -582,6 +628,8 @@ def test_multiple_prompt_members_settle_and_bind(tmp_path: Path) -> None:
         with fenced_operation_context(engine, session_id) as operation:
             await finalize_pipeline_custody(
                 preparation,
+                origin=composer_origin(engine, operation, "set_pipeline", preparation.request.created_from_message_id),
+                effect_arguments=preparation.arguments_digest,
                 engine=engine,
                 data_dir=tmp_path,
                 max_storage_per_session=1_000_000,
@@ -625,6 +673,7 @@ async def test_approval_candidate_finalization_refuses_long_prompt(tmp_path: Pat
         context,
         plugin_snapshot=context.plugin_snapshot,
         policy_catalog=context.catalog,
+        admission=open_call("set_pipeline", _empty_state(), context),
     )
     assert not finalized.candidate.acceptable
     assert any(error.error_code == "inline_prompt_too_long" for error in finalized.candidate.result.validation.errors)
@@ -724,11 +773,11 @@ async def test_planner_changed_call_resends_same_prompt_file_with_new_identity(t
         "inline_blob": {"filename": "planner-prompt.txt", "mime_type": "text/plain", "content": "generated prompt " * 60}
     }
     ids = []
-    for current in (args, {**args, "metadata": {"name": "renamed"}}, args):
+    for index, current in enumerate((args, {**args, "metadata": {"name": "renamed"}}, args)):
         proposal = await _plan(
             tmp_path=tmp_path,
             tool_context=_trained_context(data_dir=tmp_path),
-            completion=_ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": current}))),
+            completion=_ScriptedCompletion(_response_with_call_id(f"prompt-{index}", "emit_pipeline_proposal", {"pipeline": current})),
             originating_message=origin,
             custody_config=PlannerCustodyConfig(
                 data_dir=str(tmp_path),

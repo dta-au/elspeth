@@ -24,6 +24,7 @@ from pathlib import Path
 from tests.fixtures.base_classes import create_observed_contract, inject_write_failure
 from tests.fixtures.factories import make_context
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
+from tests.fixtures.sink_effects import required_fields_promised_to
 
 from elspeth.contracts import NodeType, PendingOutcome, TokenInfo
 from elspeth.contracts.enums import NodeStateStatus, TerminalOutcome, TerminalPath
@@ -103,6 +104,7 @@ class TestCSVSinkExecutorAuditChain:
             run_id=setup.run_id,
             factory=setup.factory,
             coordination_token=leader_coordination_token(setup.factory, setup.run_id),
+            declared_input_proof=required_fields_promised_to(sink),
         )
 
         # ── Drive the production path ──
@@ -119,6 +121,7 @@ class TestCSVSinkExecutorAuditChain:
                 ),
                 effect_mode="write",
                 join_group_id_by_token={token.token_id: None},
+                error_hash_by_token={token.token_id: None},
             )
         finally:
             sink.close()

@@ -341,40 +341,6 @@
       },
       "proposal_summary": "Edit prompt text on node \"classify\" \u2014 2 exact edits."
     },
-    "change_substring_blob_target": {
-      "tool": "change_substring",
-      "arguments": {
-        "target": {
-          "kind": "blob",
-          "blob_id": "11111111-2222-4333-8444-555555555555"
-        },
-        "expected_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "expected_state_id": null,
-        "edits": [
-          {
-            "old": "v1",
-            "replacement": "v2",
-            "replace_all": false
-          }
-        ]
-      },
-      "redacted": {
-        "target": {
-          "kind": "blob",
-          "blob_id": "11111111-2222-4333-8444-555555555555"
-        },
-        "expected_sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
-        "expected_state_id": null,
-        "edits": [
-          {
-            "old": "<inline-blob:2-bytes>",
-            "replacement": "<inline-blob:2-bytes>",
-            "replace_all": false
-          }
-        ]
-      },
-      "proposal_summary": "Edit prompt text on session file \"11111111-2222-4333-8444-555555555555\" \u2014 1 exact edit."
-    },
     "patch_output_options_one_scalar": {
       "tool": "patch_output_options",
       "arguments": {

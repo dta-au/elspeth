@@ -1,4 +1,6 @@
-"""The two shipped edit plans, executed end to end against a Composer that does exactly what each edit asks.
+"""The mixed edit plan, executed end to end against a Composer that does exactly what each edit asks, and rules for every shipped plan.
+
+The 50-edit plan itself runs against the real app and tools in ``test_gold_plan_real_server.py``.
 
 The simulated Composer reads each resolved edit's expectations and makes
 precisely that change and nothing else (new prompt files for file-held
@@ -311,12 +313,9 @@ def _password(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TEST_BATTERY_PASSWORD", "pw")
 
 
-@pytest.mark.parametrize(("plan_path", "inline"), [(DEFAULT_PLAN, False), (MIXED_PLAN, True)])
 @pytest.mark.parametrize("optional_roles", [False, True])
-def test_a_shipped_plan_can_be_gold_and_leaves_the_graph_as_found(
-    tmp_path: Path, plan_path: Path, inline: bool, optional_roles: bool
-) -> None:
-    summary, baseline, run, fake = run_plan(tmp_path, plan_path, inline=inline, optional_roles=optional_roles)
+def test_the_mixed_plan_can_be_gold_and_leaves_the_graph_as_found(tmp_path: Path, optional_roles: bool) -> None:
+    summary, baseline, run, fake = run_plan(tmp_path, MIXED_PLAN, inline=True, optional_roles=optional_roles)
     checkpoint = run.store.read(run.name)
     assert checkpoint is not None
     failed = [(result["id"], result["findings"]) for result in checkpoint["results"] if "passed" in result and not result["passed"]]
@@ -343,7 +342,7 @@ def test_the_all_files_plan_has_no_inline_prompt_role_and_the_mixed_plan_has_one
     gold, mixed = load_plan(DEFAULT_PLAN), load_plan(MIXED_PLAN)
     assert "llm_inline" not in gold.targets
     assert mixed.targets["llm_inline"] == {"kind": "llm_node", "prompt": "inline"}
-    assert sum(1 for edit in json.loads(DEFAULT_PLAN.read_text())["edits"] if "approve" in edit) == 5
+    assert sum(1 for edit in json.loads(DEFAULT_PLAN.read_text())["edits"] if "approve" in edit) == 6
 
 
 @pytest.mark.parametrize("plan_path", [DEFAULT_PLAN, MIXED_PLAN])
@@ -373,26 +372,59 @@ def test_every_shipped_plan_loads_and_no_message_names_a_tool(name: str) -> None
 
 @pytest.mark.parametrize("plan_path", [DEFAULT_PLAN, MIXED_PLAN])
 def test_every_new_output_edit_allows_the_collision_policy_set_output_requires(plan_path: Path) -> None:
-    outputs = [expectation for edit in load_plan(plan_path).edits for expectation in edit["expect"] if "new_output" in expectation]
+    outputs = [
+        expectation
+        for edit in load_plan(plan_path).edits
+        for expectation in edit["expect"]
+        if "new_output" in expectation and expectation["fields"]["plugin"] == "json"
+    ]
     assert outputs
     assert all("collision_policy" in expectation["option_keys"] for expectation in outputs)
 
 
-@pytest.mark.parametrize("plan_path", [DEFAULT_PLAN, MIXED_PLAN])
-def test_on_the_acceptance_shape_profile_owned_edits_are_skipped_and_gold_stays_in_reach(plan_path: Path) -> None:
-    """The acceptance fixture's shape: every LLM step bound to an operator profile, a csv source, no secret reference.
-
-    The profile owns max_tokens and temperature, so those eight edits are skipped (``profile_owned``).
-    Gold needs GOLD_MINIMUM_EDITS applicable edits; the plan keeps a margin of 2 so that a later
-    plan change cannot silently put gold out of reach on this graph.
-    """
-    plan = load_plan(plan_path)
-    state, _ = graph(inline=plan_path == MIXED_PLAN, optional_roles=True)
+def acceptance_shape(*, inline: bool) -> State:
+    """The acceptance fixture's shape: every LLM step bound to an operator profile, a csv source, no secret reference."""
+    state, _ = graph(inline=inline, optional_roles=True)
     for item in state["nodes"]:
         if item["plugin"] == "llm":
             item["options"]["profile"] = "task-role"
             if "api_key" in item["options"]:
                 del item["options"]["api_key"]
+    return state
+
+
+def test_on_the_acceptance_shape_only_the_secret_edits_of_the_all_files_plan_are_skipped() -> None:
+    """Three edits need the names of two server secrets; every other edit applies, so gold stays in reach without them."""
+    plan, state = load_plan(DEFAULT_PLAN), acceptance_shape(inline=False)
+    edits = resolve_edits(plan, resolve_targets(plan, state, {}), state)
+    assert [edit["id"] for edit in edits if not edit["applicable"]] == ["add-database", "switch-secret", "remove-database"]
+    assert len(edits) - 3 >= battery.GOLD_MINIMUM_EDITS + 2
+    named = {"first_secret": "SECRET_ONE", "second_secret": "SECRET_TWO"}
+    assert all(edit["applicable"] for edit in resolve_edits(plan, resolve_targets(plan, state, named), state))
+
+
+def test_the_all_files_plan_covers_every_editing_tool_but_the_one_it_forbids() -> None:
+    """A tool the Composer gains, or an edit that is dropped, fails here until the plan asks for that tool's work."""
+    coverage = battery.plan_coverage(load_plan(DEFAULT_PLAN))
+    assert coverage["not_exercised"] == coverage["forbidden"] == ["set_pipeline"]
+    # A right change can also be made with another tool, so a gold run may leave these unused; its summary says which it used.
+    assert coverage["another_tool_also_passes"] == [
+        "change_substring",
+        "patch_node_options",
+        "patch_output_options",
+        "patch_source_options",
+        "splice_transform",
+        "wire_secret_ref",
+    ]
+    assert sorted([*coverage["an_edit_needs_it"], *coverage["another_tool_also_passes"], "set_pipeline"]) == sorted(battery.EDITING_TOOLS)
+
+
+def test_on_the_acceptance_shape_profile_owned_edits_of_the_mixed_plan_are_skipped_and_gold_stays_in_reach() -> None:
+    """The profile owns max_tokens and temperature, so those eight edits are skipped (``profile_owned``).
+    Gold needs GOLD_MINIMUM_EDITS applicable edits; the plan keeps a margin of 2 so that a later
+    plan change cannot silently put gold out of reach on this graph.
+    """
+    plan, state = load_plan(MIXED_PLAN), acceptance_shape(inline=True)
     edits = resolve_edits(plan, resolve_targets(plan, state, {}), state)
     owned = [edit["id"] for edit in edits if "profile_owned" in edit]
     assert owned == [

@@ -13,7 +13,10 @@ from sqlalchemy import and_, case, func, or_, select
 from elspeth.contracts.audit import _TERMINAL_PAIR_FIELD_CONSTRAINTS, DISCARD_SINK_NAME
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, _NON_TERMINAL_PATHS, TerminalOutcome, TerminalPath
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.rejected_rows import discarded_by_source, refused_failed_rows
+from elspeth.core.landscape.run_status_projection import cut_short_sources
 from elspeth.core.landscape.schema import (
     rows_table,
     run_sources_table,
@@ -24,7 +27,7 @@ from elspeth.core.landscape.schema import (
 )
 from elspeth.core.landscape.terminal_transform_failures import failed_collector_groups
 from elspeth.web.config import WebSettings
-from elspeth.web.execution.discard_summary import DISCARD_DESTINATION, _sqlite_database_file_missing, _unique_run_ids
+from elspeth.web.execution.discard_summary import _sqlite_database_file_missing, _unique_run_ids
 from elspeth.web.execution.schemas import (
     RunAccounting,
     RunAccountingCorruption,
@@ -345,8 +348,7 @@ def load_run_accounting_map_from_db(
                     ),
                 )
             )
-            .where(validation_errors_table.c.run_id.in_(present_run_ids))
-            .where(validation_errors_table.c.destination == DISCARD_DESTINATION)
+            .where(discarded_by_source(present_run_ids))
             .group_by(validation_errors_table.c.run_id, rejected_source_name)
         )
         for run_id, rejected_source, count in conn.execute(rejected_stmt):
@@ -357,6 +359,13 @@ def load_run_accounting_map_from_db(
                 rejected_unattributed[str(run_id)] += int(count)
             else:
                 rejected_rows_by_source[str(run_id)][str(rejected_source)] = int(count)
+
+        sources_cut_short: dict[str, list[str]] = {run_id: [] for run_id in present_run_ids}
+        for run_id, name, reason in conn.execute(cut_short_sources(present_run_ids)):
+            if not reason:
+                violations_by_run[run_id].append("a source was cut short without a recorded reason")
+                continue
+            sources_cut_short[run_id].append(SourceCutShort(source_name=name, reason=reason).sentence)
 
         emitted_stmt = (
             select(tokens_table.c.run_id, func.count().label("count"))
@@ -410,6 +419,24 @@ def load_run_accounting_map_from_db(
                 path in (TerminalPath.SINK_DISCARDED.value, TerminalPath.GATE_ERROR_DISCARDED.value) or sink_name == DISCARD_SINK_NAME
             ):
                 discarded[run_id] += value
+
+        # The stored outcome of a row that its output refused does not say that
+        # it had failed before, at its source or at a step; the run totals count
+        # such a row as failed, and as quarantined if its source rejected it,
+        # from this same query. A discarded one is failed and discarded already:
+        # ``quarantined`` and ``discarded`` are two subsets of the failed tokens
+        # that can hold the same row, so they are never added.
+        refused = refused_failed_rows(present_run_ids).subquery("refused_failed_rows")
+        refused_stmt = select(refused.c.run_id, refused.c.outcome, refused.c.rejected_by_source, func.count().label("count")).group_by(
+            refused.c.run_id, refused.c.outcome, refused.c.rejected_by_source
+        )
+        for run_id_value, outcome, rejected_by_source, count in conn.execute(refused_stmt):
+            run_id, value = str(run_id_value), int(count)
+            if rejected_by_source:
+                quarantined[run_id] += value
+            if outcome == TerminalOutcome.TRANSIENT.value:
+                structural_tokens[run_id] -= value
+                failed_tokens[run_id] += value
 
         # Per-token decision census, grouped over token_outcomes ALONE. The
         # admitted set is completed rows plus ADR-038 (NULL, ABANDONED) rows;
@@ -559,6 +586,7 @@ def load_run_accounting_map_from_db(
                     discarded=discarded[run_id],
                 ),
                 collector_groups_failed=collector_groups_failed[run_id],
+                sources_cut_short=sources_cut_short[run_id],
                 integrity=RunAccountingIntegrity(
                     closure=closure,
                     missing_terminal_outcomes=missing_terminal_outcomes[run_id],

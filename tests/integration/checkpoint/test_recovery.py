@@ -24,13 +24,15 @@ from elspeth.contracts.barrier_scalars import BarrierScalars
 from elspeth.contracts.contract_records import ContractAuditRecord
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.hashing import CANONICAL_VERSION
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import insert_crashed_leader_seat, leader_coordination_token, leader_token_for, make_factory
-from tests.helpers.checkpoint import create_checkpoint
+from tests.helpers.checkpoint import create_checkpoint, current_run_manifest_json
 
 
 def _create_test_schema_contract() -> tuple[str, str, SchemaContract]:
@@ -260,7 +262,10 @@ class TestCheckpointRecoveryIntegration:
                     started_at=now,
                     config_hash=fake_sha256("test"),
                     settings_json="{}",
+                    payload_mode=PayloadRunMode.AUDIT_ONLY,
+                    rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                     canonical_version=CANONICAL_VERSION,
+                    runtime_val_manifest_json=current_run_manifest_json(),
                     status=RunStatus.FAILED,
                     openrouter_catalog_sha256="0" * 64,
                     openrouter_catalog_source="bundled",
@@ -307,7 +312,7 @@ class TestCheckpointRecoveryIntegration:
                     source_node_id=source_node_id,
                     source_name="primary",
                     plugin_name="test_source",
-                    lifecycle_state="loaded",
+                    lifecycle_state="exhausted",
                     config_hash=fake_sha256("src_x"),
                     schema_json="{}",
                     schema_contract_json=contract_json,

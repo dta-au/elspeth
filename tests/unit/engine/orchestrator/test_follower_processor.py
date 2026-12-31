@@ -49,8 +49,11 @@ from typing import Any
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.exc import DisconnectionError, InterfaceError
 from sqlalchemy.exc import IntegrityError as SQLAIntegrityError
 from sqlalchemy.exc import OperationalError as SQLAOperationalError
+from sqlalchemy.exc import TimeoutError as SQLATimeoutError
 
 from elspeth.contracts.coordination import (
     LeaderInfo,
@@ -58,8 +61,11 @@ from elspeth.contracts.coordination import (
 )
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, FollowerSeatDeadError, RunMembershipLostError, RunWorkerEvictedError
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_capabilities import WebConfigAuthority
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
+from elspeth.core.landscape.held_locks import HeldLockWait
 from elspeth.engine.orchestrator.follower import FollowerProcessor, _SeatDeadError
 
 # ---------------------------------------------------------------------------
@@ -184,7 +190,7 @@ class _UncalledBatchTransform:
         return None
 
     @classmethod
-    def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[str, ...]:
+    def get_post_call_hints(cls, *, tool_name: str, config_snapshot: Any) -> tuple[ComposerHint, ...]:
         return ()
 
 
@@ -268,6 +274,10 @@ class _StubRunCoordRepo:
             seat_live=self._seat_live,
         )
 
+    def leader_gone(self, *, run_id: str) -> bool:
+        holder = self.seat_holder(run_id=run_id)
+        return holder is None or not holder.seat_live
+
     def depart_worker(self, *, member_token: WorkerMembershipToken) -> None:
         self.depart_calls.append({"worker_id": member_token.worker_id})
         if self._lifecycle_events is not None:
@@ -310,6 +320,7 @@ class _StubFactory:
 
     def __init__(self, *, running: bool = True) -> None:
         self.run_lifecycle = _StubRunLifecycle(running=running)
+        self.payload_store = None
 
 
 class _CountingDrainProcessor:
@@ -389,6 +400,47 @@ def _ctx() -> PluginContext:
     return PluginContext(run_id=RUN_ID, config={}, landscape=None)
 
 
+def test_heartbeat_start_failure_departs_admitted_follower() -> None:
+    follower, processor, coord_repo, _, heartbeat = _make_follower()
+    failure = RuntimeError("could not start heartbeat")
+    with (
+        patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=heartbeat),
+        patch.object(heartbeat, "start", side_effect=failure),
+        pytest.raises(RuntimeError) as raised,
+    ):
+        follower.run(_ctx())
+
+    assert raised.value is failure
+    assert coord_repo.depart_calls == [{"worker_id": WORKER_ID}]
+    assert processor.drain_calls == []
+
+
+def test_the_work_waits_for_a_held_lock_without_a_limit_and_the_departure_does_not() -> None:
+    """The run may be over when the worker departs, and its command must end."""
+    engine = create_engine("sqlite://")
+    follower, processor, coord_repo, _, heartbeat = _make_follower()
+    follower._engine = engine
+    waits_on: list[tuple[str, bool]] = []
+    drain, depart = processor.drain_follower_ready_work, coord_repo.depart_worker
+
+    def draining(*args: Any, **kwargs: Any) -> list[Any]:
+        waits_on.append(("work", HeldLockWait(engine, "a lock").may_repeat()))
+        return drain(*args, **kwargs)
+
+    def departing(**kwargs: Any) -> None:
+        waits_on.append(("departure", HeldLockWait(engine, "a lock").may_repeat()))
+        depart(**kwargs)
+
+    with (
+        patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=heartbeat),
+        patch.object(processor, "drain_follower_ready_work", draining),
+        patch.object(coord_repo, "depart_worker", departing),
+    ):
+        follower.run(_ctx())
+
+    assert waits_on == [("work", True), ("departure", False)]
+
+
 # ---------------------------------------------------------------------------
 # Tests: stop condition — run terminal
 # ---------------------------------------------------------------------------
@@ -458,6 +510,65 @@ class TestFollowerTerminalRun:
 
         # depart called once
         assert len(coord_repo.depart_calls) == 1
+
+
+class TestFollowerRegistersStagedPayloads:
+    """A follower registers what it staged while it still can: when idle in a RUNNING run, and before it departs."""
+
+    def test_idle_registers_before_the_wait_and_departure_registers_before_the_depart(self) -> None:
+        events: list[str] = []
+        coord_repo: Any = _StubRunCoordRepo(lifecycle_events=events)
+        factory: Any = _StubFactory(running=True)
+
+        def _wait(seconds: float) -> None:
+            events.append("wait")
+            factory.run_lifecycle._running = False
+
+        def settle(seen: object, *, run_id: str) -> None:
+            assert seen is factory and run_id == RUN_ID
+            events.append("settle:" + ("running" if factory.run_lifecycle._running else "terminal"))
+
+        follower = FollowerProcessor(
+            processor=_CountingDrainProcessor(),
+            member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id=WORKER_ID),
+            run_coordination=coord_repo,
+            factory=factory,
+            wait_fn=_wait,
+        )
+        with (
+            patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=_StubHeartbeat()),
+            patch("elspeth.engine.orchestrator.follower.settle_staged_payloads", side_effect=settle),
+        ):
+            follower.run(ctx=_ctx())
+        assert events == ["settle:running", "wait", "settle:terminal", "worker_depart"]
+
+    def test_a_pass_that_found_work_registers_nothing_until_the_follower_is_idle(self) -> None:
+        events: list[str] = []
+        coord_repo: Any = _StubRunCoordRepo()
+        factory: Any = _StubFactory(running=True)
+
+        class _WorkThenIdle(_CountingDrainProcessor):
+            def drain_follower_ready_work(self, ctx: PluginContext, *, before_claim: Any = None) -> list[Any]:
+                events.append("drain")
+                return [object()] if events.count("drain") < 3 else []
+
+        def _wait(seconds: float) -> None:
+            events.append("wait")
+            factory.run_lifecycle._running = False
+
+        follower = FollowerProcessor(
+            processor=_WorkThenIdle(),
+            member_token=WorkerMembershipToken(run_id=RUN_ID, worker_id=WORKER_ID),
+            run_coordination=coord_repo,
+            factory=factory,
+            wait_fn=_wait,
+        )
+        with (
+            patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=_StubHeartbeat()),
+            patch("elspeth.engine.orchestrator.follower.settle_staged_payloads", side_effect=lambda *a, **k: events.append("settle")),
+        ):
+            follower.run(ctx=_ctx())
+        assert events == ["drain", "drain", "drain", "settle", "wait", "settle"]
 
 
 # ---------------------------------------------------------------------------
@@ -1825,7 +1936,7 @@ class TestSeatDeadError:
 
     def test_seat_dead_error_message_contains_resume_hint(self) -> None:
         err = _SeatDeadError(WORKER_ID, RUN_ID)
-        assert "elspeth resume" in str(err)
+        assert "the dry run of `elspeth resume` says whether the run can be taken over" in str(err)
         assert err.worker_id == WORKER_ID
         assert err.run_id == RUN_ID
 
@@ -1917,6 +2028,7 @@ class TestFollowerBarrierNodeIds:
             run_id=run_id,
             source_node_id=source_node_id,
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=traversal,
             aggregation_settings={},  # follower: empty — no trigger evaluation
             follower_barrier_node_ids=frozenset({agg_node_id}),  # the fix
@@ -1925,6 +2037,8 @@ class TestFollowerBarrierNodeIds:
             member_token=member,
             mode=ProcessorMode.FOLLOWER,
             scheduler_lease_owner=member.worker_id,
+            check_coordination_latch=None,
+            stop_cause=None,
         )
 
         from elspeth.testing import make_token_info
@@ -1986,6 +2100,7 @@ class TestFollowerBarrierNodeIds:
         # the follower_barrier_node_ids frozenset is stored correctly and that
         # a node NOT in the set returns None from _barrier_key_for_blocked_item.
         processor = object.__new__(RowProcessor)
+        processor._group_bindings = GroupBindingRegistry(bindings=())
         processor._aggregation_settings = {}
         processor._follower_barrier_node_ids = frozenset({agg_node})
 
@@ -2041,12 +2156,15 @@ class TestFollowerBarrierNodeIds:
             run_id=run_id,
             source_node_id=source_node_id,
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=traversal,
             aggregation_settings={},  # follower: empty
             follower_barrier_node_ids=frozenset({agg_node_id}),
             sink_names=frozenset({"default"}),
             scheduler=stub_scheduler,
             coordination_token=leader_coordination_token(factory, run_id),
+            check_coordination_latch=None,
+            stop_cause=None,
         )
 
         token = make_token_info(data={"v": 1}, token_id="tok-bk-1")
@@ -2080,6 +2198,48 @@ class _RaisingDepartRepo(_StubRunCoordRepo):
 class TestBestEffortDepartContainment:
     """Depart contains ONLY transient DB failures — recorded at WARNING —
     and every other exception (plugin bug, Tier-1 audit error) propagates."""
+
+    @pytest.mark.parametrize("startup_error", [RuntimeError, AuditIntegrityError])
+    @pytest.mark.parametrize(
+        "departure_error",
+        [
+            InterfaceError("stmt", None, Exception("connection closed")),
+            SQLATimeoutError("pool exhausted"),
+            DisconnectionError("connection lost"),
+        ],
+        ids=["driver-interface", "pool-timeout", "disconnect"],
+    )
+    def test_connection_failure_preserves_startup_error(
+        self, startup_error: type[Exception], departure_error: Exception, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        repo = _RaisingDepartRepo(departure_error)
+        follower, _, _, _, heartbeat = _make_follower(coord_repo=repo)
+        primary = startup_error("heartbeat startup failed")
+        with (
+            patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=heartbeat),
+            patch.object(heartbeat, "start", side_effect=primary),
+            pytest.raises(startup_error) as raised,
+        ):
+            follower.run(_ctx())
+
+        assert raised.value is primary
+        assert repo.depart_calls == [{"worker_id": WORKER_ID}]
+        assert any(record.exc_info and record.exc_info[1] is departure_error for record in caplog.records)
+
+    def test_departure_corruption_propagates_with_startup_failure_as_context(self) -> None:
+        corruption = AuditIntegrityError("coordination ledger corrupt")
+        repo = _RaisingDepartRepo(corruption)
+        follower, _, _, _, heartbeat = _make_follower(coord_repo=repo)
+        startup_failure = RuntimeError("heartbeat startup failed")
+        with (
+            patch("elspeth.engine.orchestrator.follower.RunHeartbeatThread", return_value=heartbeat),
+            patch.object(heartbeat, "start", side_effect=startup_failure),
+            pytest.raises(AuditIntegrityError) as raised,
+        ):
+            follower.run(_ctx())
+
+        assert raised.value is corruption
+        assert raised.value.__context__ is startup_failure
 
     def test_operational_error_is_contained_and_recorded(self, caplog: pytest.LogCaptureFixture) -> None:
         repo = _RaisingDepartRepo(SQLAOperationalError("stmt", None, Exception("locked")))

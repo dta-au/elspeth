@@ -529,9 +529,11 @@ def _aggregate_cached_prompt_tokens(outcomes: Sequence[ReauditOutcome]) -> int |
 # carved out.
 _EXCLUDED_FROM_REAUDIT: frozenset[str] = frozenset(
     {
+        "audit_evidence.bounded_transform",  # Expression policy with no suppressible sites or allowlist entries.
         "audit_evidence.nominal_base",
         "meta.no-new-bespoke-cicd-enforcer",
         "masquerade.attribute-probes",
+        "supply_chain.dependency-licence-allowlist",  # Project-policy gate with distribution-level findings.
     }
 )
 

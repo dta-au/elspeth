@@ -216,6 +216,77 @@ def test_inline_only_card_with_no_bindings_is_verified_against_the_source(tmp_pa
     assert resolves(fake) == []
 
 
+def with_ordered_queries(fake: FakeDeployment, *, target_field: str) -> None:
+    """One query behind both sessions' node, whose variable reads ``target_field`` in the target."""
+    for session, field in ((SOURCE, "review"), (TARGET, target_field)):
+        fake.sessions[session].state["nodes"][0]["options"] = {
+            "queries": [{"name": "first", "input_fields": {"text": field}, "template": "Rate {{ row.text }}"}],
+            "query_input_mode": "ordered",
+        }
+    target_options = fake.sessions[TARGET].state["nodes"][0]["options"]
+    fake.sessions[TARGET].reviews["event-1"]["snapshot"].update(authored_surface=dict(target_options), bindings=[])
+
+
+def test_the_settings_beside_the_queries_are_shown(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    fake = deployment()
+    with_ordered_queries(fake, target_field="review")
+    shown: list[repair.ReviewEvidence] = []
+    run(fake, tmp_path, shown=shown)
+    assert [(slot["field_path"], slot["form"], slot["text"]) for slot in shown[0].slots] == [
+        ("queries.0.template", "inline", "Rate {{ row.text }}"),
+        ("query_input_mode", "setting", '"ordered"'),
+        ("queries.0.input_fields", "setting", '{"text": "review"}'),
+    ]
+    assert len(resolves(fake)) == 1
+    repair.show_review(shown[0])
+    assert '--- queries.0.input_fields  setting\n{"text": "review"}\n' in capsys.readouterr().err
+
+
+def test_a_query_that_reads_another_field_than_the_source_node_is_never_resolved(tmp_path: Path) -> None:
+    fake = deployment()
+    with_ordered_queries(fake, target_field="other")
+    with pytest.raises(OperationFailed, match="not byte-for-byte"):
+        run(fake, tmp_path)
+    assert resolves(fake) == []
+
+
+LOOKUP_LINE = 'Lookup data the prompt can use: "scale" (file t-scale, SHA-256 abc).'
+
+
+def with_lookup(fake: FakeDeployment, *, target_sha256: str) -> None:
+    """Both sessions' node reads one lookup file, whose bytes in the target are those of ``target_sha256``."""
+    for session, blob_id, sha256 in ((SOURCE, "s-scale", "abc"), (TARGET, "t-scale", target_sha256)):
+        fake.sessions[session].state["nodes"][0]["options"] = {
+            "prompt_template": "Rate it by {{ lookup.scale }}.",
+            "lookup": {"scale": {"blob_ref": blob_id, "mode": "inline_content", "sha256": sha256}},
+        }
+    surface = {
+        "prompt_template": "Rate it by {{ lookup.scale }}.",
+        "prompt_request": [{"name": "lookup", "content_hash": "c" * 64, "line": LOOKUP_LINE}],
+    }
+    fake.sessions[TARGET].reviews["event-1"]["snapshot"].update(authored_surface=surface, bindings=[])
+
+
+def test_what_is_sent_beside_the_prompt_text_is_shown(tmp_path: Path) -> None:
+    fake = deployment()
+    with_lookup(fake, target_sha256="abc")
+    shown: list[repair.ReviewEvidence] = []
+    run(fake, tmp_path, shown=shown)
+    assert [(slot["field_path"], slot["form"], slot["text"]) for slot in shown[0].slots] == [
+        ("prompt_template", "inline", "Rate it by {{ lookup.scale }}."),
+        ("prompt_request.lookup", "setting", LOOKUP_LINE),
+    ]
+    assert len(resolves(fake)) == 1
+
+
+def test_other_lookup_data_than_the_source_node_is_never_resolved(tmp_path: Path) -> None:
+    fake = deployment()
+    with_lookup(fake, target_sha256="def")
+    with pytest.raises(OperationFailed, match="covers other options beside the prompt"):
+        run(fake, tmp_path)
+    assert resolves(fake) == []
+
+
 def test_files_swapped_between_slots_are_refused(tmp_path: Path) -> None:
     fake = deployment()
     source_options = fake.sessions[SOURCE].state["nodes"][0]["options"]

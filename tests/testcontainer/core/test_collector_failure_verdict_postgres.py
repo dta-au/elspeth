@@ -13,6 +13,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+from tests.helpers.group_loss_facts import group_loss_facts
 from tests.helpers.postgres_target import postgres_test_target
 from tests.integration.pipeline.test_barrier_hold_payload import build_pipeline, resume_pipeline, run_pipeline, terminal_counts
 from tests.integration.pipeline.test_collector_failure_verdict import (
@@ -60,6 +61,10 @@ def test_resume_completes_a_recorded_collector_verdict_on_postgres(tmp_path: Pat
             assert len(calls) == 1
             assert resumed.status is RunStatus.FAILED
             assert terminal_counts(db) == terminal_counts(control_db)
+            with db.connection() as resumed_conn, control_db.connection() as control_conn:
+                resumed_losses = group_loss_facts(resumed_conn)
+                control_losses = group_loss_facts(control_conn)
+            assert resumed_losses == control_losses
         finally:
             db.close()
             control_db.close()

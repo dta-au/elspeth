@@ -161,7 +161,7 @@ Run the focused helper and family tests while authoring:
 ```bash
 PYTHONPATH=src .venv/bin/pytest \
   tests/unit/plugins/test_catalog_reference_testkit.py \
-  tests/unit/plugins/<family>/test_<family>_catalogue_metadata.py -q
+  tests/unit/plugins/*/test_*_catalogue_metadata.py -q
 ```
 
 Then run the global repository gate:

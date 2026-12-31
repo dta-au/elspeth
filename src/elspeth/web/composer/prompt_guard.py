@@ -15,13 +15,14 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any, Literal, TypedDict
+from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 from uuid import UUID, uuid4
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.hashing import is_lower_sha256_hex
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_MAX_TEXT_CHARACTERS,
     PromptGuardCall,
@@ -53,6 +54,7 @@ if TYPE_CHECKING:
     from elspeth.web.prompt_guard_config import PromptGuardSettings
 
 _USER_PROMPT: ContextVar[str | None] = ContextVar("composer_prompt_guard_user", default=None)
+_PROMPT_GUARD_MODES: Final = literal_values(PromptGuardMode)
 
 
 class _GuardAuditCheck(TypedDict):
@@ -177,7 +179,8 @@ class PromptGuardRefused(Exception):
         return {
             "error_type": "prompt_guard_blocked" if blocked else "prompt_guard_unavailable",
             "detail": (
-                "The configured prompt guard blocked this authoring request. Review the input before resubmitting."
+                "The content check blocked this request. To carry on in the chat, change your last message with its pencil button "
+                "('Edit and fork from this message'), which continues in a new branch. If the chat stays blocked, start a new session."
                 if blocked
                 else "The configured prompt guard could not check this authoring request. Contact the deployment operator."
             ),
@@ -362,12 +365,15 @@ def _request(
         if index in trusted_message_indexes:
             continue
         parts = partitions[index]
+        content = message["content"] if "content" in message else None
+        # A plain text is one unit of its own; the message's other fields are another.
+        plain_text = content if parts is None and index != genuine_index and type(content) is str else None
         argument_entries = argument_partitions[index]
         thinking_entry = thinking_partitions[index]
         shadow = dict(message)
         if index == genuine_index:
             shadow = {key: value for key, value in shadow.items() if key not in ("role", "content")}
-        elif parts is not None:
+        elif parts is not None or plain_text is not None:
             shadow.pop("content")
         if thinking_entry is not None:
             shadow.pop("thinking_blocks")
@@ -380,29 +386,32 @@ def _request(
         if shadow:
             documents.append(json.dumps(shadow, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False))
             inspected.append(documents[-1])
+        if plain_text is not None:
+            documents.append(_labelled_unit(f"Message {index}, content part 0", plain_text, limit=pack_characters))
+            inspected.append(plain_text)
         if parts is not None and index != genuine_index:
             for part_index, part in enumerate(parts):
                 if part.trust is not None:
                     continue
                 text = part.text if part.inspection_text is None else part.inspection_text
                 require_no_credential_material(text, surface="composer_prompt_guard_request")
-                documents.append(f"Message {index}, content part {part_index}:\n{text}")
+                documents.append(_labelled_unit(f"Message {index}, content part {part_index}", text, limit=pack_characters))
                 inspected.append(text)
         if argument_entries:
             for entry in argument_entries:
                 for part_index, part in enumerate(entry.parts):
                     text = part.text if part.inspection_text is None else part.inspection_text
                     require_no_credential_material(text, surface="composer_prompt_guard_request")
-                    documents.append(f"Message {index}, tool call {entry.tool_call_index}, argument part {part_index}:\n{text}")
+                    label = f"Message {index}, tool call {entry.tool_call_index}, argument part {part_index}"
+                    documents.append(_labelled_unit(label, text, limit=pack_characters))
                     inspected.append(text)
         if thinking_entry is not None:
             for part_index, part in enumerate(thinking_entry.parts):
                 text = part.text if part.inspection_text is None else part.inspection_text
-                documents.append(f"Message {index}, provider thinking part {part_index}:\n{text}")
+                documents.append(_labelled_unit(f"Message {index}, provider thinking part {part_index}", text, limit=pack_characters))
                 inspected.append(text)
         if parts is not None or index == genuine_index:
             continue
-        content = message["content"] if "content" in message else None
         if content is not None and type(content) is not str:
             if not isinstance(content, (list, tuple)):
                 supported = False
@@ -437,6 +446,12 @@ def _request(
         and bool(user or any(packed))
     )
     return PromptGuardRequest(role, user, packed, request_hash), supported
+
+
+def _labelled_unit(label: str, text: str, *, limit: int) -> str:
+    """One text under its position label, or the text alone where only the label would pass ``limit``."""
+    labelled = f"{label}:\n{text}"
+    return labelled if len(labelled) <= limit or len(text) > limit else text
 
 
 def _pack_documents(units: Sequence[str], *, limit: int = PROMPT_GUARD_MAX_TEXT_CHARACTERS) -> tuple[str, ...]:
@@ -858,7 +873,7 @@ async def enforce_prompt_guard(
     thinking_parts: tuple[PromptGuardThinkingParts | None, ...] | None = None,
 ) -> None:
     """Audit a complete check before any protected model admission or dispatch."""
-    if mode not in ("required", "debug-when-unconfigured"):
+    if mode not in _PROMPT_GUARD_MODES:
         raise AuditIntegrityError("Prompt guard mode is outside its closed vocabulary")
     if (mount is not None and type(mount) is not PromptGuardMount) or type(provider_custody) is not ProviderCallCustody:
         raise AuditIntegrityError("Configured prompt guard requires exact mount and fenced invocation custody")

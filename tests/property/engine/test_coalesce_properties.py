@@ -24,6 +24,7 @@ or produce incorrect audit trails.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -36,7 +37,7 @@ from elspeth.contracts import TokenInfo
 from elspeth.contracts.coalesce_enums import CoalescePolicy, MergeStrategy
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import FrameKind
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, CoalesceFailureReason
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.contracts.types import NodeID
@@ -90,6 +91,17 @@ class _FakeExecutionRepository:
     def complete_node_state(self, *, member_token: WorkerMembershipToken, **_: Any) -> None:
         assert member_token == _COORDINATION_TOKEN.membership
         return None
+
+    def complete_coalesce_failure(
+        self,
+        *,
+        coordination_token: CoordinationToken,
+        member_holds: Sequence[tuple[str, str, float]],
+        error: CoalesceFailureReason,
+        **_: Any,
+    ) -> None:
+        assert coordination_token is _COORDINATION_TOKEN
+        assert len({state_id for _, state_id, _ in member_holds}) == len(member_holds) == len(error.branches_arrived)
 
     def has_completed_group_for_node(self, **_: Any) -> bool:
         return False
@@ -211,7 +223,7 @@ def make_mock_executor(clock: MockClock | None = None) -> _TestCoalesceExecutor:
 
 
 class TestCoalesceAuditCleanupFailures:
-    def test_merge_failure_cleanup_audit_error_leaves_pending_for_recovery(self) -> None:
+    def test_merge_failure_cleanup_audit_error_leaves_pending_for_recovery(self, monkeypatch: pytest.MonkeyPatch) -> None:
         executor = make_mock_executor()
         assert executor._data_flow is not None
         assert isinstance(executor._data_flow, _FakeDataFlowRepository)
@@ -231,7 +243,7 @@ class TestCoalesceAuditCleanupFailures:
             del args, kwargs
             raise RuntimeError("merge blew up")
 
-        executor._merge_data = fail_merge_data
+        monkeypatch.setattr("elspeth.engine.coalesce_executor._merge_data", fail_merge_data)
 
         token_a = make_token(
             token_id="token-a",

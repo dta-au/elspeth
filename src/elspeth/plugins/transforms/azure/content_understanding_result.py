@@ -17,6 +17,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from elspeth.contracts.malformed_response import MalformedResponseReason
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.plugins.transforms.azure.analyze_result import facet_list, flatten_fields
 from elspeth.plugins.transforms.azure.errors import MalformedResponseError
@@ -28,13 +29,11 @@ _MAX_PAGE_NUMBER = 1_000_000
 class ResultContents:
     """The validated ``result.contents`` of one row's analysis.
 
-    A per-row parse product that never leaves ``_build_enriched_result``.
-    ``items`` are the provider's own content objects, held as parsed and passed
-    through to the row as Azure sent them. It is deliberately not frozen: a
-    deep freeze would copy a result of up to ``max_response_body_bytes`` once to
-    freeze and again per configured output to thaw, for a value nothing else
-    can reach. ``markdown_parts`` and ``page_count`` were validated at the
-    parse boundary.
+    This intermediate stays inside ``_project_result``. The final projection
+    freezes only the configured outputs. Keeping the provider's content
+    objects here avoids a second deep copy of a result of up to
+    ``max_response_body_bytes``. The parse boundary validates
+    ``markdown_parts`` and ``page_count``.
     """
 
     items: list[Mapping[str, Any]]
@@ -88,35 +87,51 @@ class ResultContents:
 def parse_result_contents(result: Mapping[str, Any]) -> ResultContents:
     """Validate ``result.contents`` and construct the owned ``ResultContents``."""
     if "contents" not in result:
-        raise MalformedResponseError("result.contents is required")
+        raise MalformedResponseError("result.contents is required", reason=MalformedResponseReason.CU_CONTENTS_MISSING)
     contents = result["contents"]
     if not isinstance(contents, list):
-        raise MalformedResponseError(f"result.contents must be list, got {type(contents).__name__}")
+        raise MalformedResponseError(
+            f"result.contents must be list, got {type(contents).__name__}", reason=MalformedResponseReason.CU_CONTENTS_NOT_LIST
+        )
     items: list[Mapping[str, Any]] = []
     markdown_parts: list[str] = []
     page_count = 0
     for content in contents:
         if not isinstance(content, Mapping):
-            raise MalformedResponseError(f"result.contents entries must be objects, got {type(content).__name__}")
+            raise MalformedResponseError(
+                f"result.contents entries must be objects, got {type(content).__name__}",
+                reason=MalformedResponseReason.CU_CONTENT_NOT_OBJECT,
+            )
         items.append(content)
         markdown = content.get("markdown")
         if markdown is not None:
             if not isinstance(markdown, str):
-                raise MalformedResponseError(f"contents[].markdown must be str, got {type(markdown).__name__}")
+                raise MalformedResponseError(
+                    f"contents[].markdown must be str, got {type(markdown).__name__}", reason=MalformedResponseReason.CU_MARKDOWN_NOT_STR
+                )
             markdown_parts.append(markdown)
         if "kind" not in content:
-            raise MalformedResponseError("contents[].kind must be document or audioVisual, got missing")
+            raise MalformedResponseError(
+                "contents[].kind must be document or audioVisual, got missing", reason=MalformedResponseReason.CU_KIND_MISSING
+            )
         kind = content["kind"]
         # Report the type or a fixed reason, never the provider's value: the
         # message lands in audit error records and the value is unbounded.
         if not isinstance(kind, str):
-            raise MalformedResponseError(f"contents[].kind must be str, got {type(kind).__name__}")
+            raise MalformedResponseError(
+                f"contents[].kind must be str, got {type(kind).__name__}", reason=MalformedResponseReason.CU_KIND_NOT_STR
+            )
         if kind not in {"document", "audioVisual"}:
-            raise MalformedResponseError("contents[].kind must be document or audioVisual, got an unknown kind")
+            raise MalformedResponseError(
+                "contents[].kind must be document or audioVisual, got an unknown kind", reason=MalformedResponseReason.CU_KIND_UNKNOWN
+            )
         if kind == "document":
             start = content.get("startPageNumber")
             end = content.get("endPageNumber")
             if type(start) is not int or type(end) is not int or not 1 <= start <= end <= _MAX_PAGE_NUMBER:
-                raise MalformedResponseError("document contents require integer 1 <= startPageNumber <= endPageNumber")
+                raise MalformedResponseError(
+                    "document contents require integer 1 <= startPageNumber <= endPageNumber",
+                    reason=MalformedResponseReason.CU_PAGE_RANGE_INVALID,
+                )
             page_count += end - start + 1
     return ResultContents(items=items, markdown_parts=markdown_parts, page_count=page_count)

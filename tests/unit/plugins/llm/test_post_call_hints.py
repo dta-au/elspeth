@@ -25,9 +25,11 @@ class TestLLMPostCallHints:
         )
 
         assert len(hints) == 1
-        assert "analysis_usage" in hints[0]
-        assert "analysis_model" in hints[0]
-        assert "schema.fields" in hints[0]
+        assert hints[0].requires_tools == frozenset()
+        # The hint states the rule in fixed text and never echoes the field names the author wrote.
+        assert "_usage" in hints[0].text
+        assert "_model" in hints[0].text
+        assert "analysis" not in hints[0].text
 
     def test_manual_usage_model_fields_absent_for_schema_alias_has_no_warning(self) -> None:
         hints = LLMTransform.get_post_call_hints(

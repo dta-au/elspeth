@@ -1,7 +1,7 @@
 # What ELSPETH Guarantees
 
 > **LAYERED ASSURANCE APPENDIX — RC-3 contract language with RC-5.2, RC-6, and AWS ECS context.**
-> §1 through §6 preserve the RC-3 guarantees as originally drafted (3 March 2026) because downstream engineering and audit references cite that wording. §7 has been amended to reflect that the **no-multi-user / no-access-control** disclaimer is no longer true as of RC-4 and RC-5. §11 through §14 document RC-5.2 guarantees for authentication, secret references, multi-user sessions, and composer authoring. §15 documents RC-6 guarantees for multi-source execution and durable token scheduling; §7.1's "single-threaded in RC-3" statement is amended to scope it to RC-3 history. §16 adds the 0.7.1 AWS ECS operator-telemetry authority and outage boundary. §1.2, §11 and §13 carry 0.8.0 amendments covering the two-axis terminal model, the five-provider identity surface, and the session principal key. Read this as a versioned assurance appendix, not as marketing copy.
+> §1 through §6 build on the RC-3 guarantees as originally drafted (3 March 2026) because downstream engineering and audit references cite that wording. §7 has been amended to reflect that the **no-multi-user / no-access-control** disclaimer is no longer true as of RC-4 and RC-5. §11 through §14 document RC-5.2 guarantees for authentication, secret references, multi-user sessions, and composer authoring. §15 documents RC-6 guarantees for multi-source execution and durable token scheduling; §7.1's "single-threaded in RC-3" statement is amended to scope it to RC-3 history. §16 adds the 0.7.1 AWS ECS operator-telemetry authority and outage boundary. §1.2, §11 and §13 carry 0.8.0 amendments covering the two-axis terminal model, the five-provider identity surface, and the session principal key. Read this as a versioned assurance appendix, not as marketing copy.
 
 **Versions:** RC-3 (§1–§10) + RC-5.2 additions (§11–§14) + RC-6 additions (§15) + AWS ECS operator telemetry (§16) + 0.7.0 context + 0.8.0 amendments (§1.2, §11, §13)
 **Original date:** 3 March 2026 (§1–§10)
@@ -12,6 +12,8 @@
 ## Document scope
 
 This document defines the promises ELSPETH makes to its users and to anyone evaluating the audit trail. These are not aspirational features — they are assurance guarantees that the system must uphold. A violation of any clause here is a release-blocking bug.
+
+**Known exceptions in 0.8.21:** This document is the standard ELSPETH is held to. Release 0.8.21 does not yet meet every promise in full. The known exceptions are tracked as bugs, and the promises stay in force until the code meets them.
 
 This document is **not** a roadmap, a feature list, or a marketing surface. For
 the inventory of what has shipped, see the root [`CHANGELOG.md`](../../CHANGELOG.md).
@@ -98,7 +100,7 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 - Same data → same hash (deterministic)
 - Hash algorithm versioned (`sha256-rfc8785-v2`)
 - NaN/Infinity strictly rejected (not silently converted)
-- Integers beyond ±(2**53-1) strictly rejected; a source quarantines a row that carries one
+- Integers beyond ±(2**53-1) strictly rejected; sources handle such rows under their validation failure policy
 - Stored canonical JSON reads back to the value that was hashed (a double printed in integer notation stays a double)
 - Payload store verifies hash on read
 
@@ -106,11 +108,15 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 
 **Promise:** Hashes survive payload deletion.
 
-When retention policies purge old payloads:
+When a stored payload is no longer there:
 - Metadata remains (who, what, when)
 - Hashes remain (integrity verification)
 - `explain()` reports "payload no longer available"
 - Audit trail integrity preserved
+
+Row and call readers report `missing` when a referenced file is absent.
+**Not yet met in 0.8.21:** `explain()` says that the content is not available, but not why.
+Replay requires the original content. See [payload storage and capacity](../runbooks/database-maintenance.md#payload-retention).
 
 ---
 
@@ -169,10 +175,11 @@ When a row forks to parallel paths:
 
 **Promise:** Invalid source data doesn't crash the pipeline.
 
-- Malformed rows quarantined
+- Malformed rows quarantined, or left out where the pipeline is set to `discard`; the validation failure is recorded in either case
 - Original data preserved in quarantine
 - Valid rows continue processing
 - Quarantine reason recorded
+- If parsing stops early, the run reports the source and reason
 
 ### 3.2 Schema Contracts
 
@@ -198,15 +205,18 @@ When a row forks to parallel paths:
 
 ### 4.1 Call Recording
 
-**Promise:** External calls are fully recorded.
+**Promise:** External calls are fully recorded. A missing file, a hash-only
+record and a call with no recorded response have distinct states.
 
 | Recorded | Details |
 |----------|---------|
 | Request | Full payload, hash, timestamp |
 | Response | Full payload, hash, timestamp |
-| Latency | Milliseconds |
-| Status | HTTP status code or error type |
+| Latency | Provider time in milliseconds, null when unmeasured |
+| Limiter wait | Time acquiring capacity in milliseconds, null when unmeasured |
+| Status | `success` or `error`, with the HTTP status code or error type |
 | Provider | Service identifier |
+| Call type | Kind of external call |
 
 ### 4.2 Rate Limiting
 
@@ -214,6 +224,7 @@ When a row forks to parallel paths:
 
 LLM plugins include built-in rate limiting:
 - Configurable requests per minute (`rate_limit.default_requests_per_minute`, with per-service overrides under `rate_limit.services`)
+- Optional wait cap in seconds, with no cap by default. A refusal occurs before dispatch and follows the configured error route for transforms.
 - Automatic backoff on 429 responses
 - No silent failures from rate exhaustion
 
@@ -225,8 +236,12 @@ LLM plugins include built-in rate limiting:
 
 **Promise:** Interrupted runs can resume.
 
+**Not yet met in 0.8.21:** some sources and outputs cannot continue an interrupted run, and it has to be started again.
+
 - Checkpoints created at processing boundaries
-- `elspeth resume` continues from last checkpoint
+- `elspeth resume <run_id> --execute` continues from the last checkpoint and processes the rows that are not finished
+- A web server continues the running runs that a web server started;
+  `elspeth resume` takes such a run only after it has ended
 - Already-processed rows not reprocessed
 - Aggregation state restored
 
@@ -237,6 +252,9 @@ LLM plugins include built-in rate limiting:
 - Idempotency keys provided to sinks
 - Same key = same operation (for idempotent sinks)
 - Non-idempotent sinks explicitly flagged
+- Recovery checks the recorded output operation against the target before repeating an uncertain write. If the result remains unknown, publication stops.
+
+**Not yet met in 0.8.21:** a new run of the same pipeline is a new operation and writes its output again, and some outputs do not support recovery.
 
 ---
 
@@ -362,7 +380,7 @@ def test_attributability(factory: RecorderFactory, run_id: str, token_id: str):
 
     # Source exists
     assert lineage.source_row is not None
-    assert lineage.source_row.data_hash is not None
+    assert lineage.source_row.source_data_hash is not None
 
     # Processing recorded
     assert len(lineage.node_states) > 0
@@ -400,7 +418,7 @@ If this test fails for any output that ELSPETH produced, the contract is broken.
 > changed in 0.8.0 and govern instead.
 >
 > **§11.1 — five providers, not three.** `local`, `oidc`, `entra`, `vanguard`
-> and `google` (`src/elspeth/contracts/auth.py:10`). The two added profiles
+> and `google` (`src/elspeth/contracts/auth.py:14`). The two added profiles
 > validate on the same surface as `oidc` with their own issuer derivation.
 >
 > **§11.1 — the bearer access-token path is deleted.** The legacy browser path
@@ -413,19 +431,17 @@ If this test fails for any output that ELSPETH produced, the contract is broken.
 > does not read IdP group or role claims
 > (`src/elspeth/web/auth/claims.py:65-107`).
 >
-> **§11.4 — one authorisation decision is now enforced.** The boundary below
-> still holds for organisational policy, with one exception: identity
-> administration requires the caller to hold an active deployment-wide `admin`
-> role, checked against the store per request and re-proved inside every
-> mutation's transaction (`src/elspeth/web/auth/identity_admin_routes.py:318-330`).
-> Separately, token issuance is gated on access state: `active` is the only
-> state a token is issued to, `pending` and `disabled` are refused, and an
-> unrecognised state is a refusal rather than a pass
-> (`src/elspeth/web/auth/sso.py:1136-1150`). The remaining `IdentityRole`
-> values (`approver`, `reviewer`, `user`, `curator`, and the rest of the
-> seven-value vocabulary) are **recorded, not enforced** — no code path gates
-> on them. ELSPETH still does not enforce general organisational authorisation
-> policy.
+> **§11.4 — role checks in 0.8.21.** Token issuance requires an active
+> identity (`src/elspeth/web/auth/sso.py:1298`): `pending` and `disabled` are
+> refused, and an unrecognised state is a refusal rather than a pass. Identity
+> administration requires a live deployment-wide `admin` grant, checked against
+> the store per request and again inside every mutation's transaction, with one
+> delegated action:
+> an approver can appoint a curator for a direct report under workflow
+> governance (`src/elspeth/web/auth/identity_admin_routes.py:667-706`).
+> The `user`, `approver`, `reviewer` and `curator` roles govern pipeline
+> work, approvals, attestations and library curation respectively.
+> `auditor` and `oversight` remain reserved (`src/elspeth/contracts/auth.py:39-55`).
 
 ### 11.1 Provider Coverage
 
@@ -439,7 +455,7 @@ If this test fails for any output that ELSPETH produced, the contract is broken.
 | Vanguard | Federated identity against a Vanguard IdP profile | The `oidc` surface with its own issuer derivation |
 | Google | Federated identity against Google as IdP | The `oidc` surface with its own issuer derivation |
 
-The closed discriminator is `AuthProviderType` (`src/elspeth/contracts/auth.py:10`).
+The closed discriminator is `AuthProviderType` (`src/elspeth/contracts/auth.py:14`).
 Per the §11 amendment above, the bearer access-token path and the Entra
 optional group-claim assertion no longer exist.
 
@@ -507,7 +523,7 @@ The HMAC fingerprint allows an auditor to verify that the same value was used ac
 
 - A session created by principal A is not visible to principal B
 - Preference state is keyed on the principal ID
-- The session database enforces the principal-key boundary at the schema level: `user_id` is `NOT NULL` and indexed on every session-scoped table. The principal identifier originates from an external auth provider (`local`, `oidc`, `entra`, `vanguard` or `google`) and is carried as an `identities.identity_id`. No foreign key is declared, but the reason is cost, not impossibility: as of 0.8.0 the session store creates the `identities` table on the same metadata, so an FK is available and is deferred because adding one is a table-shape change that must ride an epoch window already being paid for. The contract today is integrity-by-not-null-plus-index, not by referential constraint.
+- `sessions.user_id` is required, indexed and linked by a foreign key to `identities.identity_id`. Session records such as chat messages refer to their session.
 
 ### 13.2 Session State Is Persisted
 
@@ -568,8 +584,9 @@ This is the audit-primacy rule from §7 applied to the session subsystem: a muta
 
 **Promise:** Sources are iterated one at a time, in configuration declaration order.
 
-- Declaration order is the determinism anchor: the same configuration ingests rows in the same global order on every run
+- With the same source emissions in the same order, declaration order fixes the global ingest order
 - A later source's rows are not admitted until the previous source is exhausted
+  **Not yet met in 0.8.21:** when a source is cut short, the next source still starts.
 - This is a deliberate design property, not a limitation pending removal; concurrent source iteration would require a new architecture decision (ADR-025, ADR-026)
 
 ### 15.3 Per-Source Schema Contracts

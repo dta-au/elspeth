@@ -23,8 +23,10 @@ from elspeth.web.coordination.library_authority import (
     LibraryAuthorityRefusal,
     LibraryCompartmentNotConfigured,
     LibraryCurated,
+    LibraryCurationAction,
     LibraryCuratorIsPublisher,
     LibraryEntryAlreadyCurated,
+    LibraryEntryNeedsInlineText,
     LibraryEntryNeedsProfileBoundSource,
     LibraryEntryNotForkable,
     LibraryEntryNotFound,
@@ -36,32 +38,52 @@ from elspeth.web.coordination.library_authority import (
     LibraryPublished,
     LibraryPublisherNotActive,
     LibraryRejectionNoteRequired,
+    LibraryReservedOption,
     RepositoryLibraryAuthority,
 )
 from elspeth.web.coordination.lifecycle import SessionOperationLease
-from elspeth.web.coordination.repository import SessionOperationConflictError
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.credential_guard import require_no_credential_material_in_state
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.execution.errors import interpretation_review_http_detail
+from elspeth.web.execution.http_errors import interpretation_review_http_exception
+from elspeth.web.interpretation_state import (
+    InterpretationReviewCapacityError,
+    InterpretationReviewIntegrityError,
+    InterpretationReviewPending,
+    materialize_state_for_execution,
+    refuse_unregistered_stored_decision_reviews,
+)
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.creation import create_session_with_cancellation_cleanup
+from elspeth.web.sessions.http_group_reduction import (
+    http_route_template,
+    preserve_http_exception_context,
+    reduce_for_http,
+    route_session_operation,
+)
 from elspeth.web.sessions.protocol import SessionRecord, SessionServiceProtocol
 from elspeth.web.sessions.routes._helpers import _verify_session_ownership
-from elspeth.web.sessions.routes.composer.state import ComposerSeedMetaUpdates, ImportStateYamlRequest
+from elspeth.web.sessions.routes.composer.state import ComposerSeedMetaUpdates, ImportStateYamlRequest, require_draft_that_can_be_opened
 from elspeth.web.sessions.schemas import CompositionStateResponse
+from elspeth.web.sessions.telemetry import record_import_archive_failed
+from elspeth.web.shareable_reviews.importer import ImportArchiveFailed
 from elspeth.web.validation import reject_credential_material
 
 LibraryView = Literal["accepted", "queue", "mine"]
-LibraryAction = Literal["accepted", "rejected", "deprecated", "recalled"]
 
 
 class LibraryErrorDetail(TypedDict):
     error_type: str
     detail: str
     sources: NotRequired[list[str]]
+    options: NotRequired[dict[str, list[str]]]
     current_state: NotRequired[LibraryEntryState]
 
 
 _ERROR_TYPES: dict[type[LibraryAuthorityRefusal], str] = {
     LibraryCompartmentNotConfigured: "compartment_not_configured",
+    LibraryEntryNeedsInlineText: "library_entry_needs_inline_text",
+    LibraryReservedOption: "library_reserved_option",
     LibraryEntryNeedsProfileBoundSource: "library_entry_needs_profile_bound_source",
     LibraryPublisherNotActive: "library_publisher_not_active",
     LibraryForkerNotActive: "library_forker_not_active",
@@ -219,9 +241,11 @@ def _refused(exc: LibraryAuthorityRefusal) -> HTTPException:
     if type(exc) is LibraryEntryNotFound:
         return HTTPException(status_code=404, detail={"error_type": "library_entry_not_found", "detail": str(exc)})
     detail: LibraryErrorDetail = {"error_type": _ERROR_TYPES[type(exc)], "detail": str(exc)}
-    if isinstance(exc, LibraryEntryNeedsProfileBoundSource):
+    if type(exc) is LibraryEntryNeedsProfileBoundSource:
         detail["sources"] = list(exc.source_names)
-    if isinstance(exc, (LibraryEntryAlreadyCurated, LibraryEntryNotForkable)):
+    elif type(exc) is LibraryEntryNeedsInlineText:
+        detail["options"] = exc.options
+    elif type(exc) is LibraryEntryAlreadyCurated or type(exc) is LibraryEntryNotForkable:
         detail["current_state"] = exc.current_state
     return HTTPException(status_code=409, detail=detail)
 
@@ -259,7 +283,7 @@ async def _curate(
     entry_id: str,
     curator: UserIdentity,
     note: str | None,
-    action: LibraryAction,
+    action: LibraryCurationAction,
 ) -> LibraryEntryView:
     recorder = _recorder(request)
     authority = _authority(request)
@@ -334,18 +358,36 @@ def create_library_router() -> APIRouter:
                 owner_instance_id=service.session_operation_owner_instance_id,
                 lease_seconds=service.session_operation_lease_seconds,
             )
+        except SessionOperationRecordDamagedError:
+            # Nobody is changing the session: its record is damaged, and the answer says so.
+            raise
         except SessionOperationConflictError as exc:
             raise HTTPException(
                 status_code=409,
                 detail={"error_type": "session_operation_conflict", "detail": "The session is being changed"},
             ) from exc
-        async with lease:
+        async with route_session_operation(
+            lease,
+            method=request.method,
+            route=http_route_template(request),
+        ):
             # The exclusive COMPOSE fence keeps the state current until the
             # exact public projection is stored and its audit callback runs.
             state_record = await service.get_current_state(session.id)
             if state_record is None:
                 raise HTTPException(status_code=404, detail="No composition state exists")
-            state = state_from_record(state_record)
+            state = state_from_committed_record(state_record)
+            # Check stored decisions before the public projection drops review rows.
+            refuse_unregistered_stored_decision_reviews(state)
+            try:
+                materialized = materialize_state_for_execution(state)
+            except (InterpretationReviewCapacityError, InterpretationReviewIntegrityError) as exc:
+                raise interpretation_review_http_exception(exc, operation="publish") from exc
+            if isinstance(materialized, InterpretationReviewPending):
+                raise HTTPException(
+                    status_code=422,
+                    detail=interpretation_review_http_detail(materialized.sites, retry="publish"),
+                )
             try:
                 entry = await run_sync_in_worker(
                     _authority(request).publish,
@@ -448,7 +490,7 @@ def create_library_router() -> APIRouter:
         except LibraryAuthorityRefusal as exc:
             raise _refused(exc) from exc
         try:
-            source_state = composition_state_from_runtime_yaml(source.payload_yaml)
+            source_state = await run_sync_in_worker(composition_state_from_runtime_yaml, source.payload_yaml)
         except RuntimeYamlImportError as exc:
             raise HTTPException(
                 status_code=400,
@@ -458,10 +500,17 @@ def create_library_router() -> APIRouter:
         env_ref_names = (
             frozenset(item.name for item in secret_service.list_refs(user.user_id)) if secret_service is not None else frozenset()
         )
-        require_no_credential_material_in_state(
+        await run_sync_in_worker(
+            require_no_credential_material_in_state,
             source_state,
             surface="composer_library_fork_state",
             env_ref_names=env_ref_names,
+        )
+        await run_sync_in_worker(
+            require_draft_that_can_be_opened,
+            source_state,
+            dialect=request.app.state.session_engine.dialect,
+            remedy="Ask its publisher to correct the pipeline and publish it again.",
         )
         # The app supplies the ordinary YAML importer as a typed seam. Resolve
         # it before creating a session, so incomplete wiring cannot strand one.
@@ -494,13 +543,29 @@ def create_library_router() -> APIRouter:
             )
         except BaseException as seed_exc:
             # A failed import must not leave a live, empty session behind.
-            # Preserve the original failure even if cleanup also fails.
+            # Preserve the original failure even if cleanup also fails. A
+            # cancellation or exit raised while archiving propagates unchanged.
             try:
-                await service.archive_session(session.id)
-            except BaseException as archive_exc:
-                raise seed_exc from archive_exc
-            raise
-        _uncacheable(response)
-        return LibraryForkResponse(session_id=session.id, state_id=seeded.id)
+                try:
+                    await service.archive_session(session.id)
+                except Exception as archive_exc:
+                    archive_failure = ImportArchiveFailed(archive_exc)
+                    record_import_archive_failed(
+                        request.app.state.sessions_telemetry,
+                        route=http_route_template(request),
+                        archive_error=archive_failure.archive_error,
+                    )
+                    raise seed_exc from archive_failure
+                raise
+            except BaseExceptionGroup as group:
+                # Only the seeder's group belongs to this presentation step.
+                if group is not seed_exc:
+                    raise
+                seed_group = group
+        else:
+            _uncacheable(response)
+            return LibraryForkResponse(session_id=session.id, state_id=seeded.id)
+        with preserve_http_exception_context(seed_group):
+            raise reduce_for_http(seed_group, method=request.method, route=http_route_template(request))
 
     return router

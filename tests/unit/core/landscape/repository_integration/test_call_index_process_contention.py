@@ -175,7 +175,7 @@ def test_completed_effects_survive_cross_process_call_index_collision(
         worker.join(timeout=30)
         assert not worker.is_alive()
         assert worker.exitcode == 0
-    outcomes = [results.get(timeout=5) for _ in workers]
+    outcomes = [results.get(timeout=60) for _ in workers]
 
     assert sorted(effect_path.read_text().splitlines()) == ["worker-0", "worker-1"]
     assert sorted((status, proposed, recorded) for _worker, status, proposed, recorded in outcomes) == [

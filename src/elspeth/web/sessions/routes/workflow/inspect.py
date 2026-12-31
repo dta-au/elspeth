@@ -15,7 +15,7 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.yaml_generator import generate_public_composition_dict, generate_public_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.review_authority import RepositoryReviewAuthority
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.protocol import AuditAccessLogAuthority, AuditAccessLogWriteError, SessionServiceProtocol, WorkflowInspectDenied
 from elspeth.web.sessions.routes.workflow.reviews import ReviewAttestationView
 from elspeth.web.shareable_reviews.models import CompositionStateResponse as PublicCompositionStateResponse
@@ -66,7 +66,7 @@ def create_workflow_inspect_router() -> APIRouter:
 
         service: SessionServiceProtocol = request.app.state.session_service
         record = await service.get_state_in_session(state_id, session_id)
-        state = state_from_record(record)
+        state = state_from_committed_record(record)
         reviews: RepositoryReviewAuthority = request.app.state.review_authority
         attestations = await run_sync_in_worker(reviews.attestations_for, session_id=str(session_id), state_id=str(state_id))
 

@@ -53,6 +53,8 @@ _PLUGIN_BASE_CLASS_NAMES = frozenset(
         # The Azure analyze transforms (Document Intelligence, Content
         # Understanding) share an abstract submit/poll core the same way.
         "AzureAnalyzeTransform",
+        "RetrievalTransformBase",
+        "BedrockGuardrailTransformBase",
     }
 )
 

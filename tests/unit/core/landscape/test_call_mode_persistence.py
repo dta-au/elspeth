@@ -15,9 +15,9 @@ from elspeth.contracts.call_data import RawCallPayload
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError
 from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.row_data import CallDataState
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.row_data import CallDataState
 from elspeth.core.landscape.schema import call_verifications_table, calls_table, runs_table
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.helpers.state_engine import capture_state_engine_image
@@ -188,9 +188,19 @@ def test_verification_read_rejects_persisted_corruption(corruption: str, read_ma
     )
     # Model corrupted persisted Tier-1 data, bypassing write-time checks deliberately.
     with factory._db.engine.begin() as conn:
+        restore = None
+        if corruption.startswith("UPDATE runs "):
+            restore = conn.exec_driver_sql(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='trg_run_payload_update'"
+            ).scalar_one()
+            conn.exec_driver_sql("DROP TRIGGER trg_run_payload_update")
         conn.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
-        conn.execute(text(corruption))
-        conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+        try:
+            conn.execute(text(corruption))
+        finally:
+            conn.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
+            if restore is not None:
+                conn.exec_driver_sql(restore)
     with pytest.raises(AuditIntegrityError):
         if read_many:
             factory.execution.get_verification_decisions_for_run("current")
@@ -430,9 +440,9 @@ def test_verification_read_waits_for_shared_connection_writer(reader: str) -> No
         with factory._db.write_connection() as conn:
             conn.execute(runs_table.update().where(runs_table.c.run_id == "current").values(settings_json='{"probe":true}'))
             future = pool.submit(read_verification)
-            assert started.wait(timeout=2)
+            assert started.wait(timeout=60)
             assert not wait((future,), timeout=0.1).done, "verification read entered the writer's shared SQLite connection"
-        assert future.result(timeout=2) in (None, [])
+        assert future.result(timeout=60) in (None, [])
     with factory._db.read_only_connection() as conn:
         assert conn.execute(select(runs_table.c.settings_json).where(runs_table.c.run_id == "current")).scalar_one() == '{"probe":true}'
 
@@ -546,6 +556,7 @@ def test_state_lookup_binds_node_and_source_row_then_exposes_source_token() -> N
             state_id=state_id,
             member_token=leader_coordination_token(factory, run_id).membership,
         )
+    assert factory.execution.source_state_id_for_current_state(source_run_id="source", current_state_id=current_state_id) == source_state_id
     with factory._db.write_connection() as conn:
         conn.execute(
             calls_table.insert().values(

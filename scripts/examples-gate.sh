@@ -8,7 +8,9 @@
 # (tests/e2e/examples/test_shipped_examples.py).
 #
 # DRY-RUN BY DEFAULT: validates the case data file against the tree and prints
-# the plan. --execute runs it.
+# the plan. --execute runs it. In a checkout the dry run reads tracked files
+# only (`git ls-files`), the same set `git archive` exports for --execute, so
+# untracked leftovers never turn it red.
 #
 # What it does with --execute
 #   1. Exports the tree under test with `git archive <ref>` (or takes --tree, an
@@ -216,7 +218,7 @@ if [ "$EXECUTE" -eq 0 ]; then
     if [ -n "$TREE" ]; then
         "${HELPER[@]}" validate --cases "$CASES" --tree "$TREE"
     else
-        echo "  (validating checkout; --execute validates the exported commit)"
+        echo "  (validating the checkout's tracked files; --execute validates the exported commit)"
         "${HELPER[@]}" validate --cases "$CASES" --tree "$ROOT"
     fi
     echo "cases:"
@@ -560,7 +562,7 @@ for line in "${CASE_LINES[@]}"; do
     "${HELPER[@]}" reset-audit --cases "$CASES" --root "$root" --case "$id" > "$case_dir/reset-audit.log"
     dir="$root"
     while :; do
-        { [ -e "$dir/.env" ] || [ -L "$dir/.env" ]; } && refuse "$dir/.env exists; the elspeth CLI loads the nearest .env above its cwd"
+        { [ -e "$dir/.env" ] || [ -L "$dir/.env" ]; } && refuse "$dir/.env exists; a case runs with no .env in or above the folder it starts in"
         [ "$dir" = "/" ] && break
         dir="$(dirname "$dir")"
     done

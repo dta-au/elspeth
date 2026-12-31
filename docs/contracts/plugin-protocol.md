@@ -1,7 +1,7 @@
 # ELSPETH Plugin Protocol Contract
 
-> **Status:** FINAL (v1.12)
-> **Last Updated:** 2026-05-07
+> **Status:** ELSPETH 0.8.21
+> **Last Updated:** 2026-12-28
 > **Authority:** This document is the master reference for all plugin interactions.
 
 ## Overview
@@ -36,7 +36,7 @@ These are **config-driven** infrastructure provided by the ELSPETH engine:
 | Operation | Purpose | Config Example |
 |-----------|---------|----------------|
 | **Gate** | Route tokens based on conditions | `condition: "row['score'] > 0.8"` |
-| **Aggregation** | Batch tokens until trigger | `trigger: "count >= 100"` |
+| **Aggregation** | Batch tokens until trigger | `trigger: {count: 100}` |
 | **Fork** | Split token to parallel paths | Routing action |
 | **Coalesce** | Merge tokens from parallel paths | `policy: require_all` |
 
@@ -76,55 +76,67 @@ ELSPETH uses a three-tier trust model that determines how exceptions should be h
 | Tier | Trust Level | Coercion | Exception Handling |
 |------|-------------|----------|-------------------|
 | **External Data** (Source input or transform-side external response) | Zero trust | ✅ Allowed at that external boundary | Validate, coerce, quarantine/return error failures |
-| **Pipeline Data** (Post-source rows) | Elevated ("probably ok") | ❌ Forbidden | Types trusted, wrap VALUE operations |
+| **Pipeline Data** (Post-source rows) | Elevated ("probably ok") | ❌ Forbidden | Check untyped fields and wrap value operations |
 | **Our Code** (Plugin internals) | Full trust | ❌ N/A | Let it crash - bugs must surface |
 
 #### The Key Insight: Type-Safe ≠ Operation-Safe
 
-Data that passed source validation has correct **types**, but **values** can still cause operation failures:
+Even when a source validates the **types**, **values** can still cause operation failures. Check the type of any untyped field before use.
 
 ```python
+from datetime import datetime
+
+from elspeth.plugins.infrastructure.results import TransformResult
+
 # Pipeline data is type-valid (int), but operation fails
 row = {"divisor": 0}  # Passed source validation ✓
-result = 100 / row["divisor"]  # 💥 ZeroDivisionError - WRAP THIS
+try:
+    result = 100 / row["divisor"]
+except ZeroDivisionError:
+    result = TransformResult.error({"reason": "invalid_input", "field": "divisor"})
 
 # Pipeline data is type-valid (str), but content is problematic
 row = {"date": "not-a-date"}  # Passed as str ✓
-parsed = datetime.fromisoformat(row["date"])  # 💥 ValueError - WRAP THIS
+try:
+    parsed = datetime.fromisoformat(row["date"])
+except ValueError:
+    parsed = TransformResult.error({"reason": "invalid_input", "field": "date"})
 ```
 
 #### The Divide-By-Zero Test
 
 ```python
+from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.contract_propagation import propagate_contract
 from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.plugins.infrastructure.results import TransformResult
 
 
 # THEIR DATA value caused the error → WRAP AND HANDLE
-def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
     try:
         result = row["value"] / row["divisor"]  # User's divisor=0
     except ZeroDivisionError:
         return TransformResult.error(
-            {"reason": "division_by_zero", "field": "divisor"},
+            {"reason": "invalid_input", "error_type": "division_by_zero", "field": "divisor"},
             retryable=False,
         )
     output = {**row.to_dict(), "result": result}
     output_contract = propagate_contract(row.contract, output, transform_adds_fields=True)
     return TransformResult.success(
         PipelineRow(output, output_contract),
-        success_reason={"action": "calculated"},
+        success_reason={"action": "transformed"},
     )
 
 # OUR CODE caused the error → LET IT CRASH
-def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+def process_with_bug(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
     # If _batch_count is 0, that's MY bug - I should have initialized it
     average = self._total / self._batch_count  # Let it crash!
     output = {**row.to_dict(), "average": average}
     output_contract = propagate_contract(row.contract, output, transform_adds_fields=True)
     return TransformResult.success(
         PipelineRow(output, output_contract),
-        success_reason={"action": "averaged"},
+        success_reason={"action": "transformed"},
     )
 ```
 
@@ -134,9 +146,9 @@ def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
 |-------------|-------------------|-----|
 | **Source** | ✅ Yes | Normalizes external data at ingestion boundary (`"42"` → `42`) |
 | **Transform** | ❌ No for pipeline rows; ✅ only for new external responses fetched by the transform | Pipeline data is validated; external API/LLM/DB/file responses are fresh Tier 3 boundaries |
-| **Sink** | ❌ No | Receives validated data; wrong types = upstream bug |
+| **Sink** | ❌ No | A wrong type is refused, not converted: the row goes the sink's `on_write_failure` way |
 
-If a transform receives `"42"` when its `input_schema` says `int`, that's a bug in the source or upstream transform. The correct fix is to fix the upstream plugin, NOT to coerce in the transform. If the same transform calls an external service and receives `"42"` in that response, that response is Tier 3 and must be validated/coerced immediately at the call boundary before being merged into the pipeline row.
+If a transform receives `"42"` when its `input_schema` says `int`, the row is rejected through its `on_error`. If a source or an upstream transform promised an `int`, the correct fix is to fix that plugin, NOT to coerce in the transform. If the same transform calls an external service and receives `"42"` in that response, that response is Tier 3 and must be validated/coerced immediately at the call boundary before being merged into the pipeline row.
 
 #### The Boundary
 
@@ -147,11 +159,11 @@ If a transform receives `"42"` when its `input_schema` says `int`, that's a bug 
 │                                                                      │
 │  THEIR DATA VALUES (row field values, external responses)           │
 │  ─────────────────────────────────────────────────────────          │
-│  • Types are trusted (source validated them)                        │
+│  • Check types the schema leaves unspecified                        │
 │  • Values may still cause operation failures                        │
 │  • Wrap OPERATIONS in try/catch                                     │
 │  • Return error result on failure                                    │
-│  • Row gets quarantined, pipeline continues                          │
+│  • Follow the configured error route                                  │
 │                                                                      │
 │  Examples:                                                           │
 │  • row["value"] / row["divisor"] → catch ZeroDivisionError          │
@@ -189,10 +201,10 @@ If a transform receives `"42"` when its `input_schema` says `int`, that's a bug 
 
 | Zone | On Error | Plugin Action | ELSPETH Action |
 |------|----------|---------------|----------------|
-| **Their Data Values** | Row value causes operation error | Catch, return error result | Quarantine row, continue |
+| **Their Data Values** | Row value causes operation error | Catch, return error result | Follow `on_error`, continue |
 | **Their Data Types** | Wrong type at Source boundary | Coerce if possible, else error | Quarantine row, continue |
 | **Their Data Types** | Wrong type in a row a Transform receives | Do not coerce; return `TransformResult.error(...)` naming the field, expected and found type (never the value) | Route the row via the transform's `on_error`, continue. At a batch node the whole batch fails ([Aggregation](#aggregation-token-batching)) |
-| **Their Data Types** | Wrong type at Sink | — | This is an upstream bug, should crash |
+| **Their Data Types** | Wrong type, null or missing field in a row a Sink receives | None: the engine checks the row before the sink sees it | Refuse the row, send it the sink's `on_write_failure` way, continue |
 | **Our Code** | Internal state causes error | Let it crash | Record in audit, halt pipeline |
 | **Lifecycle** | `on_start`/`on_complete`/`close` fails | Let it crash | Halt pipeline (config/code bug) |
 
@@ -208,6 +220,8 @@ If a transform receives `"42"` when its `input_schema` says `int`, that's a bug 
 All lifecycle hooks are REQUIRED in the protocol, even if implementation is `pass`.
 
 **Why:** The audit trail records every lifecycle event. Even an empty `on_start()` produces an audit record: "plugin started at timestamp X". This is defensible under audit.
+
+For plugins whose `on_start()` succeeded, the engine calls `on_complete()` during cleanup even on error, then `close()`. Overrides must call `super().on_start(ctx)` and `super().on_complete(ctx)` respectively. Resume and replay skip source lifecycle hooks, and only live runs start sinks.
 
 ### 5. Built-In Discovery Is Dynamic
 
@@ -225,7 +239,9 @@ new built-in plugins.
 
 ### Source
 
-**Purpose:** Load data into the pipeline. Exactly one source per run.
+**Purpose:** Load data into the pipeline. A pipeline has one or more named sources.
+A [preparation run](../../examples/prepare_payloads.py) that registers files
+for a later CLI run processes no rows.
 
 **Data Flow:** Produces rows on its own schedule.
 
@@ -240,6 +256,10 @@ determinism: Determinism           # See Determinism Declaration section for all
 plugin_version: str                # Semantic version for reproducibility
 source_file_hash: str | None       # Entry-point module hash for audit identity
 declared_guaranteed_fields: frozenset[str]  # Runtime producer guarantee surface (ADR-016)
+observed_value_type: ClassVar[str | None]
+_output_schema_config: SchemaConfig | None
+_on_validation_failure: str
+on_success: str | None
 ```
 
 `declared_guaranteed_fields` is the runtime declaration surface used by the
@@ -247,6 +267,13 @@ source boundary contract. Sources derive it from their effective
 `SchemaConfig` after any source-specific schema rewrite. For example, the text
 source's observed-mode column heuristic must be reflected here, not only in the
 raw config dict.
+
+A source passes this set to `admit_source_row`, which rejects a row that lacks
+one of the fields; the row follows `on_validation_failure`. It also passes
+`source_written_fields`, the fields that the plugin writes itself. Their absence
+is a fault in the plugin code: such a row reaches the engine's boundary check,
+which ends the run. A source whose rows can only have the fields it writes calls
+`refuse_unmeetable_guarantees` when its configuration is validated.
 
 `field_renames: SourceFieldRenames` (a property; `BaseSource` provides it from
 the `_field_mapping` and `_field_mapping_keys` a mapping-bearing source sets at
@@ -265,27 +292,26 @@ renames must expose its renames here, keyed exactly as its own
 ```yaml
 sources:
   my_source:
-    type: csv_source
-    path: data/input.csv
-    schema:
-      mode: fixed
-      fields:
-        name: {type: string}
-        age: {type: integer}
-    # REQUIRED: Where do non-conformant rows go?
-    on_validation_failure: quarantine_sink  # Sink name, or "discard"
+    plugin: csv
+    on_success: validated
+    options:
+      path: data/input.csv
+      schema:
+        mode: fixed
+        fields: ["name: str", "age: int"]
+      on_validation_failure: quarantine_sink  # Sink name, or "discard"
 ```
 
 **`on_validation_failure`** (REQUIRED):
 - Specifies destination for rows that fail schema validation/coercion
 - Value must be a sink name or `"discard"` for explicit drop
 - Cannot be omitted, empty, or null - operator must acknowledge bad data handling
-- Even when `"discard"`, a `QuarantineEvent` is recorded in the audit trail
+- Even when `"discard"`, a `validation_errors` row is recorded in the audit trail
 
 **Quarantine behavior:**
 1. Source attempts to validate/coerce row against `output_schema`
 2. If validation fails:
-   - `QuarantineEvent` recorded (always, even for discard)
+   - `validation_errors` row recorded (always, even for discard)
    - Row routed to configured sink OR dropped if `"discard"`
    - Row does NOT enter the pipeline
 3. If validation succeeds:
@@ -301,32 +327,28 @@ def __init__(self, config: dict[str, Any]) -> None:
     Validate config here - fail fast if misconfigured.
     """
 
-def load(self, ctx: PluginContext) -> Iterator[SourceRow]:
+def load(self, ctx: SourceContext) -> Iterator[SourceRow]:
     """Yield rows from the source.
 
     MAY BLOCK internally waiting for data (satellite downlink, API polling).
     Yields rows on source's own schedule.
     Iterator exhausts when source has no more data.
 
+    If the rest of the input cannot be read, the source records why with
+    ctx.record_validation_error() as its LAST record, locks its contract and
+    raises SourceNotReadToEndError(reason, error_id=token.error_id,
+    last_row=...) with the same text and the ID from the token of that
+    record. last_row is the SourceRow.quarantined() of that refusal, or None
+    if it is discarded. It is not yielded before: a stop of the run between
+    the two would lose the end. Returning instead would say that the input
+    was read to its end. The reason is shown to the user: it names the place
+    and the cause, and no value from the input.
+
     Returns:
         Iterator yielding SourceRow instances - either SourceRow.valid() for
         valid rows or SourceRow.quarantined() for invalid rows.
 
-    Example:
-        try:
-            validated = self._schema_contract.validate(row)
-            yield SourceRow.valid(
-                validated,
-                contract=self.require_schema_contract(),
-                source_row_index=source_row_index,
-            )
-        except ValidationError as e:
-            if self._on_validation_failure != "discard":
-                yield SourceRow.quarantined(
-                    row=row,
-                    error=str(e),
-                    destination=self._on_validation_failure,
-                )
+    See the source example in PLUGIN.md for schema admission and error recording.
     """
 
 def close(self) -> None:
@@ -340,7 +362,7 @@ def close(self) -> None:
 #### Required Lifecycle Hooks
 
 ```python
-def on_start(self, ctx: PluginContext) -> None:
+def on_start(self, ctx: LifecycleContext) -> None:
     """Called before load().
 
     Use for: Opening connections, authenticating, preparing resources.
@@ -349,8 +371,8 @@ def on_start(self, ctx: PluginContext) -> None:
     If this fails, it's a CODE BUG - pipeline crashes.
     """
 
-def on_complete(self, ctx: PluginContext) -> None:
-    """Called after load() exhausts (before close).
+def on_complete(self, ctx: LifecycleContext) -> None:
+    """Called during cleanup, including after SourceNotReadToEndError.
 
     Use for: Finalization, recording completion metrics.
 
@@ -380,71 +402,39 @@ close()                 ← Release resources
 #### SourceRow Contract
 
 ```python
-@dataclass
-class SourceRow:
-    row: Any  # dict for valid rows, Any for quarantined (may be malformed)
-    is_quarantined: bool
-    quarantine_error: str | None
-    quarantine_destination: str | None
-    contract: SchemaContract | None  # Required for valid rows; absent for quarantined rows
+from elspeth.contracts import SourceRow
+```
 
-    @classmethod
-    def valid(cls, row: dict[str, Any], *, contract: SchemaContract) -> SourceRow:
-        """Create a valid source row.
+`SourceRow` is a frozen dataclass. It carries `row`, `is_quarantined`,
+`quarantine_error`, `quarantine_destination`, `contract`, `source_row_index`,
+`validation_error_id`, `quarantine_header_contract` and `quarantine_substitutions`.
+Its factories require a keyword-only source position.
 
-        Args:
-            row: Validated row data
-            contract: Schema contract for the row
-
-        Returns:
-            SourceRow with is_quarantined=False
-        """
-        ...
-
-    @classmethod
-    def quarantined(cls, row: Any, error: str, destination: str) -> SourceRow:
-        """Create a quarantined row result.
-
-        Args:
-            row: The original row data (may be non-dict for malformed data)
-            error: The validation error message
-            destination: The sink name to route this row to
-        """
-        ...
-
-    def to_pipeline_row(self) -> PipelineRow:
-        """Convert to PipelineRow for processing.
-
-        Raises:
-            ValueError: If row is quarantined or has no contract
-        """
-        ...
+```text
+SourceRow.valid(row: dict[str, Any], *, contract: SchemaContract, source_row_index: int) -> SourceRow
+SourceRow.quarantined(row: Any, error: str, destination: str, *, source_row_index: int,
+                      validation_error_id: str | None = None,
+                      header_contract: SchemaContract | None = None) -> SourceRow
+SourceRow.to_pipeline_row(self) -> PipelineRow  # raises ValueError for quarantined rows
 ```
 
 **Usage:**
 - Valid rows: `SourceRow.valid(row_dict, contract=schema_contract, source_row_index=source_row_index)`
-- Invalid rows: `SourceRow.quarantined(row_data, error_message, destination_sink)`
+- Invalid rows: `SourceRow.quarantined(row_data, error_message, destination_sink, source_row_index=source_row_index)`
 - The `contract` parameter is required for valid rows; without it the engine cannot create downstream `PipelineRow` values
 - Quarantined rows never have contracts
 
 #### Audit Records
 
 - `on_start` called timestamp
-- Each row yielded (row_id, content_hash)
 - `on_complete` called timestamp
-- Total rows produced
-- **QuarantineEvent** for each validation failure:
-  - `run_id`, `source_id`, `row_index`
-  - `raw_row` (original data before coercion attempt)
-  - `failure_reason` (why validation failed)
-  - `field_errors` (per-field error details)
-  - `destination` (sink name or "discard")
-  - `timestamp`
+- `run_sources` records the source lifecycle state.
+- `rows` records `row_id`, `source_node_id`, `source_row_index`, `ingest_sequence` and `source_data_hash`.
+- `validation_errors` records the rejection, including `error_id`, `run_id`, `node_id`, `row_hash`, `row_data_json`, `error`, `schema_mode`, `destination` and `created_at`.
 
 #### Source row identity — no fabrication
 
-**Constraint.** Every row a source emits must carry two engine-owned
-identity fields supplied with their authentic values:
+**Constraint.** Each persisted row has two identity fields:
 
 - `source_row_index`: the row's position within *this source's own
   emission stream* (0-indexed, monotone, no gaps the source did not
@@ -452,10 +442,7 @@ identity fields supplied with their authentic values:
 - `ingest_sequence`: a global per-run monotone ordering value the engine
   assigns at the boundary where the source's row enters the orchestrator.
 
-The engine refuses to mint a token without both. `TokenManager` raises
-`OrchestrationInvariantError` and the `DataFlowRepository.create_row`
-write boundary raises `AuditIntegrityError`. Both error sites carry the
-institutional-memory message:
+The orchestrator raises `OrchestrationInvariantError` for a missing source position. `RowTokenRepository.prepare_source_row` rejects either missing field with `AuditIntegrityError`.
 
 > *Do not fabricate source_row_index or ingest_sequence from row_index.*
 
@@ -465,8 +452,7 @@ evidence — see
 §The Three-Tier Trust Model. They are the durable identity primitives
 that resume, replay, and cross-source ordering depend on. Substituting
 an arbitrary value (most commonly: `row_index` — the orchestrator's
-positional count, which is *not* the source's own row index during
-resume) gives the audit trail a confident wrong answer. An auditor
+positional count of yielded rows, which can differ after a discard) gives the audit trail a confident wrong answer. An auditor
 running `elspeth explain` on a row with fabricated identity gets back a
 value the source never actually asserted; the audit story breaks and the
 wrong answer is indistinguishable from a correct one.
@@ -481,29 +467,23 @@ defaulting.
 **What the audit trail looks like under correct identity.**
 
 ```
-rows.source_node_id        = "customer_events"
+rows.source_node_id        = "source_customer_events_012345abcdef"
 rows.source_row_index      = 42          # 43rd row from THIS source
 rows.ingest_sequence       = 1024        # 1025th row from ALL sources in this run
-rows.row_index             = 42          # orchestrator's view (may differ on resume)
+rows.row_index             = 42          # orchestrator's count of yielded rows
 ```
 
-`elspeth explain --row <row_id>` reconstructs the lineage by joining
-`rows.source_node_id` → `run_sources.schema_contract_json`. Resume
-replays rows ordered by `ingest_sequence`, which is the only value that
-remains stable across crash/restart.
+`elspeth explain --run <run_id> --row <row_id> --database <db> --json` shows the row's lineage. Resume uses the durable scheduler journal.
 
 **What the audit trail looks like under fabricated identity.** If a
 source plugin computes `source_row_index = self._counter` where
 `_counter` resets on retry, or — worse — sets `source_row_index =
 row_index` because that field happened to be available, the audit DB
 ends up with rows whose identity values reflect orchestrator state, not
-source state. On resume the engine reads those rows back believing they
-are authentic source emissions; the replay order is wrong, the
-per-source `(run_id, source_node_id, source_row_index)` unique constraint
-collides on second-attempt rows, and the cross-source `ingest_sequence`
-ordering — which the durable scheduler uses as its claim-order primitive
-(ADR-026 §Decision 3) — becomes nondeterministic. The pipeline appears
-to work; the audit trail asserts facts the external system never said.
+source state. Reusing an index for another row from the same source violates the
+`(run_id, source_node_id, source_row_index)` unique constraint. A unique
+but incorrect index misidentifies the source record even when the engine's
+`ingest_sequence` is correct.
 
 **What a source plugin must do.** Track per-source row position
 explicitly inside the plugin (an instance counter, an offset field on
@@ -518,9 +498,8 @@ gap in plugin code.
 
 **Cross-references.**
 
-- Engine refuse points: `src/elspeth/engine/tokens.py:71-92`
-  (`_require_source_row_identity`) and
-  `src/elspeth/core/landscape/data_flow_repository.py:441-446`.
+- Engine checks in `src/elspeth/engine/orchestrator/source_iteration.py` and
+  `src/elspeth/core/landscape/data_flow/tokens.py`.
 - Schema invariants on the persisted columns:
   [Landscape — Per-row source identity](../architecture/landscape.md#per-row-source-identity-adr-025).
 - Why these fields exist and what they mean for cross-source ordering:
@@ -542,6 +521,8 @@ gap in plugin code.
 #### Required Attributes
 
 ```python
+from types import MappingProxyType
+
 name: str
 config_model: type[PluginConfig] | None
 input_schema: type[PluginSchema]
@@ -550,10 +531,24 @@ node_id: str | None
 determinism: Determinism
 plugin_version: str
 source_file_hash: str | None
+on_success: str | None
+on_error: str | None
+requires_runtime_preflight: bool = False
 is_batch_aware: bool = False  # Set True for batch processing at aggregation nodes
+supports_row_mode_when_batch_aware: bool = False
+requires_aggregation_batch_context: bool = False
+requires_complete_source_batch: bool = False
+max_batch_rows: int | None = None
+flush_emits_one_row_per_buffered_row: bool = False
+flush_may_emit_multiple_rows: bool = False
 creates_tokens: bool = False  # Set True for deaggregation (1→N row expansion)
 passes_through_input: bool = False  # Set True only when every emitted row preserves input fields
 can_drop_rows: bool = False  # Set True only when pass-through transform may intentionally emit zero rows
+forwards_input_fields: bool = False
+removed_input_fields: frozenset[str] = frozenset()
+header_spelled_lookups: Mapping[str, str] = MappingProxyType({})
+preserves_input_values: bool = False
+declared_string_input_fields: frozenset[str] = frozenset()
 declared_input_fields: frozenset[str] = frozenset()  # Required input-field declaration (single-row only)
 declared_output_fields: frozenset[str] = frozenset()  # Guaranteed per-emitted-row output fields
 renamed_input_fields: Mapping[str, str] = MappingProxyType({})  # Identity-carrying renames (source spelling -> new name)
@@ -576,16 +571,39 @@ a new name must declare exactly the renames it passes to
 Transforms that expand one row into multiple rows must declare `creates_tokens = True`:
 
 ```python
+from typing import Any
+
+from elspeth.contracts import Determinism
+from elspeth.contracts.contexts import TransformContext
+from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.plugins.infrastructure.base import BaseTransform
+from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.contracts.contract_propagation import propagate_contract
 
 
 class JSONExplode(BaseTransform):
-    name = "json_explode"
+    name = "example_json_explode"
+    plugin_version = "1.0.0"
+    source_file_hash: str | None = "sha256:0000000000000000"  # Replace before CI
+    determinism = Determinism.DETERMINISTIC
     creates_tokens = True  # Engine creates new tokens for each output row
     declared_output_fields = frozenset({"item", "item_index"})
-    # ...
+    config_model = TransformDataConfig
 
-    def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+    def __init__(self, config: dict[str, Any]) -> None:
+        super().__init__(config)
+        cfg = TransformDataConfig.from_dict(config, plugin_name=self.name)
+        self._initialize_declared_input_fields(cfg)
+        self._schema_config = cfg.schema_config
+        self.input_schema, self.output_schema = self._create_schemas(
+            cfg.schema_config, "ExpandItems", adds_fields=True
+        )
+        self._output_schema_config = self._build_output_schema_config(cfg.schema_config)
+
+    def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
+        if "items" not in row:
+            return TransformResult.error({"reason": "missing_field", "field": "items"})
         items = row["items"]
         # Row data the source types `any`: check it, never coerce or raise.
         # PipelineRow deep-freezes a list into a tuple.
@@ -599,23 +617,23 @@ class JSONExplode(BaseTransform):
                 },
                 retryable=False,
             )
-        output_rows = []
-        for i, item in enumerate(items):
-            output = {**row.to_dict(), "item": item, "item_index": i}
-            output_contract = propagate_contract(row.contract, output, transform_adds_fields=True)
-            output_contract = self._apply_declared_output_field_contracts(output_contract)
-            output_contract = self._align_output_contract(output_contract)
-            output_rows.append(PipelineRow(output, output_contract))
+        if not items:
+            return TransformResult.success_empty(success_reason={"action": "filtered"})
+        outputs = [{**row.to_dict(), "item": item, "item_index": i}
+                   for i, item in enumerate(items)]
+        contract = propagate_contract(row.contract, outputs[0], transform_adds_fields=True)
+        contract = self._apply_declared_output_field_contracts(contract)
+        contract = self._align_output_contract(contract)
         return TransformResult.success_multi(
-            output_rows,
-            success_reason={"action": "exploded", "output_count": len(items)},
+            [PipelineRow(output, contract) for output in outputs],
+            success_reason={"action": "split", "metadata": {"output_count": len(items)}},
         )
 ```
 
 **Invariants:**
 - `creates_tokens=True` + `success()` → single output (allowed, like passthrough)
 - `creates_tokens=True` + `success_multi()` → engine creates new tokens per output row
-- `creates_tokens=False` + `success_multi()` → RuntimeError (except in aggregation passthrough mode)
+- `creates_tokens=False` + `success_multi()` → RuntimeError on the single-row transform path. Batch flushes use their own output rules.
 - `success_multi([])` is invalid (no silent drops) - use `success_empty()` for intentional zero emission
 - If `passes_through_input=True` and zero emission is intentional, the transform must also declare `can_drop_rows=True`
 
@@ -634,30 +652,62 @@ the invariant harness itself.
 Transforms that intentionally emit zero rows must use `TransformResult.success_empty(...)`.
 
 - `can_drop_rows=False` (default): zero-emission success is a runtime declaration violation for pass-through transforms
-- `can_drop_rows=True`: pass-through transform may intentionally terminate the row with terminal outcome `DROPPED_BY_FILTER`
+- `can_drop_rows=True`: pass-through transform may intentionally terminate the row with terminal outcome `(success, filter_dropped)`
 - `can_drop_rows` is governance, not batching: it does not permit `success_multi([])`
 
 **Engine semantics:**
-- When a deaggregation transform (`creates_tokens=True`) returns `success_multi()` for a single input token, the engine creates N child tokens via `expand_token()` and the parent token reaches terminal state `EXPANDED` (children continue).
+- When a deaggregation transform (`creates_tokens=True`) returns `success_multi()` for a single input token, the engine creates N child tokens via `expand_token()` and the parent token reaches terminal pair `(transient, expand_parent)` (children continue).
 
 #### Batch-Aware Transforms
 
 Transforms can declare `is_batch_aware = True` to receive batched rows when used at aggregation nodes:
 
 ```python
+from dataclasses import replace
+from typing import Any
+
+from elspeth.contracts import Determinism
+from elspeth.contracts.contexts import TransformContext
+from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.plugins.infrastructure.base import BaseTransform
+from elspeth.plugins.infrastructure.config_base import TransformDataConfig
+from elspeth.plugins.infrastructure.results import TransformResult
+from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.schema_contract_factory import create_contract_from_config
+
+
 class SummaryTransform(BaseTransform):
     name = "summary"
-    is_batch_aware = True  # Engine may pass aggregated data when used at aggregation node
-    # ... set input_schema, output_schema, _output_schema_config, and
-    # self._aggregate_output_contract in __init__ ...
+    plugin_version = "1.0.0"
+    source_file_hash: str | None = "sha256:0000000000000000"  # Replace before CI
+    determinism = Determinism.DETERMINISTIC
+    is_batch_aware = True
+    declared_output_fields = frozenset({"total", "count"})
+    config_model = TransformDataConfig
+
+    def __init__(self, config: dict[str, Any]) -> None:
+        super().__init__(config)
+        cfg = TransformDataConfig.from_dict(config, plugin_name=self.name)
+        self._initialize_declared_input_fields(cfg)
+        required = set(cfg.schema_config.required_fields or ()) | {"value"}
+        self._schema_config = replace(cfg.schema_config, required_fields=tuple(sorted(required)))
+        self.input_schema, self.output_schema = self._create_schemas(
+            self._schema_config, "Summary", adds_fields=True
+        )
+        self._output_schema_config = SchemaConfig.from_dict(
+            {"mode": "fixed", "fields": ["total: float", "count: int"]}
+        )
+        self._aggregate_output_contract = create_contract_from_config(self._output_schema_config)
 
     def process(
         self,
         rows: list[PipelineRow],
-        ctx: PluginContext,
+        ctx: TransformContext,
     ) -> TransformResult:
         values: list[int | float] = []
         for index, row in enumerate(rows):
+            if "value" not in row:
+                return TransformResult.error({"reason": "missing_field", "field": "value"})
             value = row["value"]
             # Row data: never coerced, never raised. `type()`, not isinstance:
             # bool is an int. The reason names the row index, field and type,
@@ -680,7 +730,7 @@ class SummaryTransform(BaseTransform):
                 {"total": float(sum(values)), "count": len(rows)},
                 self._aggregate_output_contract,
             ),
-            success_reason={"action": "aggregated", "batch_size": len(rows)},
+            success_reason={"action": "aggregated", "metadata": {"batch_size": len(rows)}},
         )
 ```
 
@@ -705,6 +755,22 @@ class SummaryTransform(BaseTransform):
 - `is_batch_aware = True`: Transform implements `BatchTransformProtocol`, receives `list[PipelineRow]` at aggregation nodes
 - The engine decides when to batch based on pipeline configuration
 - `declared_input_fields` is a single-row precondition surface; batch-aware transforms must leave it empty. A batch transform states the columns every buffered row must carry through `schema.required_fields` (`schema_required_input_fields()`), and the flush's input check classifies a miss with the per-row rule (ADR-013 Amendment 2026-09-27): a field the build never proved present and the row does not carry fails the batch through `on_error` (`missing_field`); a proven field missing, or one the payload carries while the contract lost it, aborts (Tier 1)
+
+#### Collector output counts
+
+Set `flush_may_emit_multiple_rows` on the configured transform when a
+successful batch flush can produce more than one row. For example, a
+summary that groups by a column can emit one row per distinct group.
+`BaseTransform` defaults this flag to `False`. Plugins implementing the
+protocol directly must supply it. Use `flush_emits_one_row_per_buffered_row`
+for a flush that always returns one row per input in order.
+
+A collector inside another scope or a branch that ends at a coalesce or
+row union must return exactly one row for its enclosing member on success.
+Validation rejects either declaration above in that position. The engine
+also checks the actual count before releasing any rows. To keep a single
+summary, leave `group_by` unset on `batch_stats` and move replication after
+the merge. A top-level collector can emit multiple rows.
 
 #### Error Routing (`on_error`)
 
@@ -734,26 +800,28 @@ transforms:
 | **Transform Bug** | Exception thrown | CRASH immediately |
 
 ```python
+from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.contract_propagation import propagate_contract
 from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.plugins.infrastructure.results import TransformResult
 
 
 # PROCESSING ERROR - legitimate, uses on_error routing
-def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
     if row["quantity"] == 0:
         return TransformResult.error(
-            {"reason": "division_by_zero", "field": "quantity"},
+            {"reason": "invalid_input", "error_type": "division_by_zero", "field": "quantity"},
             retryable=False,
         )
     output = {**row.to_dict(), "unit_price": row["total"] / row["quantity"]}
     output_contract = propagate_contract(row.contract, output, transform_adds_fields=True)
     return TransformResult.success(
         PipelineRow(output, output_contract),
-        success_reason={"action": "calculated_unit_price"},
+        success_reason={"action": "transformed"},
     )
 
 # TRANSFORM BUG - crashes, does NOT use on_error routing
-def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+def process_with_bug(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
     return TransformResult.success(
         PipelineRow({"value": row["nonexistent"]}, row.contract),  # KeyError = BUG
         success_reason={"action": "processed"},
@@ -769,7 +837,7 @@ def __init__(self, config: dict[str, Any]) -> None:
 def process(
     self,
     row: PipelineRow,
-    ctx: PluginContext,
+    ctx: TransformContext,
 ) -> TransformResult:
     """Process a single row.
 
@@ -800,54 +868,32 @@ def close(self) -> None:
 #### Required Lifecycle Hooks
 
 ```python
-def on_start(self, ctx: PluginContext) -> None:
+def runtime_preflight(self, ctx: LifecycleContext) -> None:
+    """Check external readiness when requires_runtime_preflight is True."""
+
+def on_start(self, ctx: LifecycleContext) -> None:
     """Called before any rows are processed."""
 
-def on_complete(self, ctx: PluginContext) -> None:
+def on_complete(self, ctx: LifecycleContext) -> None:
     """Called after all rows are processed."""
 ```
 
 #### TransformResult Contract
 
 ```python
-@dataclass
-class TransformResult:
-    status: Literal["success", "error"]
-    row: PipelineRow | None                            # Single output row (mutually exclusive with rows)
-    rows: tuple[PipelineRow, ...] | None               # Multi-row output (mutually exclusive with row)
-    reason: TransformErrorReason | None                # Error details or None (success)
-    retryable: bool = False                            # Can this operation be retried?
-
-    # Success metadata - REQUIRED for success results, None for error results
-    success_reason: TransformSuccessReason | None
-
-    # Audit fields (set by executor, NOT by plugin)
-    input_hash: str | None
-    output_hash: str | None
-    duration_ms: float | None
-
-    # Context snapshot for audit trail (optional)
-    # Contains operational metadata like pool stats, ordering info
-    context_after: NodeStateContext | None
-
-    @property
-    def is_multi_row(self) -> bool:
-        """True if this result contains multiple output rows."""
-        return self.rows is not None
-
-    @property
-    def has_output_data(self) -> bool:
-        """True if this result has any output data (single or multi-row)."""
-        return self.row is not None or self.rows is not None
-
-    def to_pipeline_row(self) -> PipelineRow:
-        """Convert single-row success result to PipelineRow."""
-        ...
-
-    def to_pipeline_rows(self) -> list[PipelineRow]:
-        """Convert multi-row success result to list of PipelineRows."""
-        ...
+from elspeth.plugins.infrastructure.results import TransformResult
 ```
+
+```text
+TransformResult(status, row, reason, retryable=False, rows=None, success_reason=None,
+                input_hash=None, output_hash=None, duration_ms=None, context_after=None,
+                *, complete_fields=None)
+```
+
+Use `row` for one `PipelineRow` or `rows` for a tuple sharing one contract
+instance. `is_multi_row` tests whether `rows` is set, including the empty
+tuple from `success_empty()`. `has_output_data` tests whether either is set.
+The executor sets the hashes and duration. Errors may include `complete_fields`.
 
 **Invariants:**
 - `status == "success"` requires `has_output_data == True` AND `success_reason is not None`
@@ -858,6 +904,17 @@ class TransformResult:
 **Factory methods:**
 
 ```python
+from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.schema_contract_factory import create_contract_from_config
+from elspeth.plugins.infrastructure.results import TransformResult
+
+output_contract = create_contract_from_config(
+    SchemaConfig.from_dict({"mode": "fixed", "fields": ["value: int"]})
+)
+output_dict = {"value": 3}
+row1, row2 = {"value": 1}, {"value": 2}
+
 # REQUIRED: success_reason parameter (keyword-only)
 TransformResult.success(
     PipelineRow(output_dict, output_contract),
@@ -868,7 +925,7 @@ TransformResult.success(
 output_rows = (PipelineRow(row1, output_contract), PipelineRow(row2, output_contract))
 TransformResult.success_multi(
     output_rows,
-    success_reason={"action": "split", "count": len(output_rows)},
+    success_reason={"action": "split", "metadata": {"count": len(output_rows)}},
     context_after=None,  # Optional operational metadata
 )
 
@@ -887,52 +944,24 @@ TransformResult.error(
 **Multi-row usage:**
 
 ```python
+from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.contract_propagation import propagate_contract
+from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.plugins.infrastructure.results import TransformResult
 
-
-# Deaggregation: 1 input → N outputs
-def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
-    items = row["items"]
-    # Row data the source types `any`: check it, never coerce or raise.
-    # PipelineRow deep-freezes a list into a tuple.
-    if type(items) not in (list, tuple):
-        return TransformResult.error(
-            {
-                "reason": "invalid_input",
-                "field": "items",
-                "error_type": "wrong_type",
-                "error": f"must be a list, got {type(items).__name__}",
-            },
-            retryable=False,
-        )
-    output_rows = []
-    for i, item in enumerate(items):
-        output = {**row.to_dict(), "item": item, "item_index": i}
-        output_contract = propagate_contract(row.contract, output, transform_adds_fields=True)
-        output_contract = self._apply_declared_output_field_contracts(output_contract)
-        output_contract = self._align_output_contract(output_contract)
-        output_rows.append(PipelineRow(output, output_contract))
+# For deaggregation see JSONExplode above.
+# Batch passthrough with flush_emits_one_row_per_buffered_row = True
+def process(self, rows: list[PipelineRow], ctx: TransformContext) -> TransformResult:
+    outputs = [{**row.to_dict(), "batch_size": len(rows)} for row in rows]
+    shared = rows[0].contract
+    for row in rows[1:]:
+        shared = shared.merge_for_batch(row.contract)
+    contract = propagate_contract(shared, outputs[0], transform_adds_fields=True)
+    contract = self._apply_declared_output_field_contracts(contract)
+    contract = self._align_output_contract(contract)
     return TransformResult.success_multi(
-        output_rows,
-        success_reason={"action": "exploded", "output_count": len(items)},
-    )
-
-# Aggregation passthrough: N inputs → N enriched outputs. The class declares
-# flush_emits_one_row_per_buffered_row = True; without it, output_mode:
-# passthrough is refused at validate (see "Output Mode" below).
-def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
-    # When is_batch_aware=True and used in aggregation, engine may pass aggregated data
-    rows = row if isinstance(row, list) else [row]
-    output_rows = []
-    for r in rows:
-        output = {**r.to_dict(), "batch_size": len(rows)}
-        output_contract = propagate_contract(r.contract, output, transform_adds_fields=True)
-        output_contract = self._apply_declared_output_field_contracts(output_contract)
-        output_contract = self._align_output_contract(output_contract)
-        output_rows.append(PipelineRow(output, output_contract))
-    return TransformResult.success_multi(
-        output_rows,
-        success_reason={"action": "batch_enriched", "batch_size": len(rows)},
+        [PipelineRow(output, contract) for output in outputs],
+        success_reason={"action": "enriched", "metadata": {"batch_size": len(rows)}},
     )
 ```
 
@@ -959,13 +988,18 @@ on_complete(ctx)
 close()
 ```
 
+A transform that an aggregation or a collector runs has the same lifecycle.
+The run starts and closes the plugin once, and each `process()` call receives
+one batch or one group. A follower that joins a run never flushes a collector,
+so it does not start the collector's plugin.
+
 #### Audit Records
 
 - Each `process()` call: input_hash, output_hash, duration_ms, status
 - Errors: exception type, message, retryable flag
 - A **`transform_errors` row** for each row failure routed through `on_error`
   (one per buffered token when a batch fails):
-  - `run_id`, `token_id`, `transform_id`
+  - `error_id`, `run_id`, `token_id`, `transform_id`
   - `row_hash` and `row_data_json` (the input row)
   - `error_details_json` (the reason from `TransformResult.error()`)
   - `destination` (sink name or `"discard"`)
@@ -994,6 +1028,9 @@ determinism: Determinism
 plugin_version: str
 source_file_hash: str | None
 declared_required_fields: frozenset[str]
+_on_write_failure: str | None
+effect_call_type: ClassVar[CallType]
+effect_mode_remediation: ClassVar[str | None]
 effect_protocol_version: ClassVar[str]  # Must be "sink-effect-v1"
 supported_effect_modes: ClassVar[frozenset[str]]
 supported_effect_input_kinds: ClassVar[frozenset[SinkEffectInputKind]]
@@ -1004,6 +1041,17 @@ supported_effect_input_kinds: ClassVar[frozenset[SinkEffectInputKind]]
 ```python
 def __init__(self, config: dict[str, Any]) -> None:
     """Initialize with configuration."""
+
+@classmethod
+def _resolve_sink_effect_mode(
+    cls, config: Mapping[str, object], *, purpose: SinkEffectExecutionPurpose
+) -> ResolvedSinkEffectMode | None:
+    """Resolve the mode from validated options."""
+
+def _validate_sink_effect_capability_configuration(
+    self, *, mode: str, required_input_kind: SinkEffectInputKind
+) -> None:
+    """Check the instance configuration for that mode."""
 
 def inspect_effect(
     self,
@@ -1055,22 +1103,14 @@ snapshot reader. An adapter must declare each kind it actually supports.
 #### Required Lifecycle Hooks
 
 ```python
-def on_start(self, ctx: PluginContext) -> None:
+def on_start(self, ctx: LifecycleContext) -> None:
     """Called before any writes.
 
-    Use for: Opening connections, creating output files, initializing queues.
+    Use for setup only. Publish through commit_effect().
     """
 
-def on_complete(self, ctx: PluginContext) -> None:
-    """Called after all writes, before close.
-
-    CRITICAL: This method MAY BLOCK until all queued work is confirmed.
-
-    Use for:
-    - Committing database transactions
-    - Waiting for satellite transmission confirmation
-    - Finalizing multi-part uploads
-    - Any operation that must complete before run is considered done
+def on_complete(self, ctx: LifecycleContext) -> None:
+    """Called during cleanup, before close, including on error.
 
     The run CANNOT complete until on_complete() returns for ALL sinks.
     """
@@ -1095,21 +1135,25 @@ valid only where the adapter does not need target state to prepare an exact
 plan. It does not waive reconciliation after a response-lost commit.
 
 ```python
-@dataclass(frozen=True)
+from dataclasses import dataclass
+from types import MappingProxyType
+from typing import Literal
+
+@dataclass(frozen=True, slots=True)
 class ArtifactDescriptor:
     artifact_type: Literal["file", "database", "webhook"]
     path_or_uri: str              # Where the artifact lives
     content_hash: str             # SHA-256 of content (REQUIRED)
     size_bytes: int               # Size of artifact (REQUIRED)
-    metadata: dict | None = None  # Type-specific metadata
+    metadata: MappingProxyType[str, object] | None = None  # Type-specific metadata
 ```
 
 **Factory methods:**
 
-```python
-ArtifactDescriptor.for_file(path: str, content_hash, size_bytes)
-ArtifactDescriptor.for_database(url: SanitizedDatabaseUrl, table, content_hash, payload_size, row_count)
-ArtifactDescriptor.for_webhook(url: SanitizedWebhookUrl, content_hash, request_size, response_code)
+```text
+ArtifactDescriptor.for_file(path: str, content_hash: str, size_bytes: int) -> ArtifactDescriptor
+ArtifactDescriptor.for_database(url: SanitizedDatabaseUrl, table: str, content_hash: str, payload_size: int, row_count: int) -> ArtifactDescriptor
+ArtifactDescriptor.for_webhook(url: SanitizedWebhookUrl, content_hash: str, request_size: int, response_code: int) -> ArtifactDescriptor
 ```
 
 > **URL sanitization is enforced at the type level.** `for_database()` and `for_webhook()` require pre-sanitized URL types, NOT plain strings. Use `SanitizedDatabaseUrl.from_raw_url(url)` or `SanitizedWebhookUrl.from_raw_url(url)` to strip credentials before passing to the factory. This prevents secrets from entering the audit trail. Both factory methods include `isinstance()` enforcement and raise `TypeError` on plain strings.
@@ -1167,6 +1211,38 @@ Every inspect, commit, and reconcile call records intent before external I/O.
 After a response-lost commit or expired-lease takeover, recovery reuses the
 stored plan and reconciles before it may commit.
 
+Sinks with `MemberSinkEffectCapability` reconcile and commit each member
+separately. For sinks that also opt into `FreshMemberReconcileCapability`, the
+coordinator calls `reconcile_fresh_member_effect()` instead of
+`reconcile_member_effect()` for a member with no recorded commit attempt and no
+recorded reconcile verdict; a recorded verdict is reused as it stands. The
+fresh method returns `NOT_APPLIED` for a single differing record to permit the
+declared first write, returns `APPLIED_WITH_EXACT_DESCRIPTOR` for an exact
+match, and leaves two matching records `UNKNOWN`. An answer that says nothing
+about the member raises `SinkEffectTargetUnavailableError` with `answer`, the
+adapter's own name for it; the next resume asks again. Once a commit
+attempt is recorded, the coordinator uses ordinary member reconciliation when
+a new lookup is needed, with one exception: the record proves that no attempt
+was applied. For that, every commit attempt of the member must either have sent
+nothing or have an HTTP error answer for every request it sent, and
+`write_was_refused(statuses)` of the adapter must confirm that these answers
+mean nothing was applied. The default says no. Confirm only statuses with which
+the target refuses a write before it acts.
+
+A client reports each try of a member's write with `record_member_call_timing`.
+It sets `unsent` only where the failure arose before the request was handed to
+a connection. The attempt is then recorded as not sent. A client that reports
+nothing proves nothing: its failed write counts as possibly applied.
+
+A verdict needs an answer. When the target could not be asked (no connection, a
+timeout, no access, a busy or locked target), reconciliation raises
+`SinkEffectTargetUnavailableError` with the plugin name and the cause. When the
+target was reached but answered with an error that says nothing about the write
+(no such table, no right to read), it adds `answer`. The
+coordinator records the attempt as `response-lost`, the run ends resumable, and
+the next resume asks again. `UNKNOWN` is for an answer that contradicts the plan;
+it is kept.
+
 #### Effect identity and target authority
 
 The deterministic effect ID, plan hash, member effect IDs, and predecessor
@@ -1180,23 +1256,23 @@ data mutation. A timeout is never proof that the target was not changed.
 
 #### Resume Capability
 
-`supports_resume` describes whether a pipeline configuration may reuse an
-existing output target. It is separate from crash recovery, which always uses
-the sink-effect protocol:
+`supports_resume` says whether the command line resumes a run that writes to
+this sink. It is separate from crash recovery, which always uses the
+sink-effect protocol:
 
 ```python
-supports_resume: bool   # Can this sink append to existing output on resume?
+supports_resume: bool   # May the command line resume a run that writes to this sink?
 ```
 
-Sinks that support resume implement three additional methods:
+The CLI uses these methods for sinks that support resume. The `needs_resume_field_resolution` property selects original-header handling.
 
 | Method | Purpose |
 |--------|---------|
-| `configure_for_resume()` | Switch to append mode (called by engine on resume) |
-| `validate_output_target()` | Validate existing output matches configured schema |
-| `set_resume_field_resolution(mapping)` | Set source field resolution mapping before validation |
+| `configure_for_resume()` | Called by the command line before a resume. It must not change the write mode or the collision policy: the run's effect chain already carries the rows it delivered |
+| `validate_output_target()` | Validate existing output matches configured schema (applied on resume to a sink that appends) |
+| `set_resume_field_resolution(resolution_mapping)` | Set source field resolution mapping before validation |
 
-Sinks that don't support resume (`supports_resume=False`) will never have these methods called — the CLI rejects resume before execution.
+The CLI rejects resume before execution for sinks with `supports_resume=False`. Live writes can also require original-header resolution.
 
 #### Audit Records
 
@@ -1257,26 +1333,22 @@ Config expressions provide declarative routing.
 **Configuration:**
 
 ```yaml
-pipeline:
-  - source: csv_input
-
-  - gate: quality_check
+gates:
+  - name: quality_check
+    input: rows
     condition: "row['confidence'] >= 0.85"
     routes:
-      high: continue          # Continue to next node
-      low: review_sink        # Route to named sink
-
-  - transform: enrich_data
-
-  - sink: output
+      "true": qualified         # Input connection for the next transform
+      "false": review_sink
+    on_error: review_sink
 ```
 
 **How It Works:**
 
 1. Engine evaluates `condition` expression against row data
-2. Expression returns a route label (`high`, `low`, etc.)
+2. A boolean result maps to `true` or `false`. A string supplies the route label directly.
 3. Engine looks up route label in `routes` config
-4. Token is routed to destination (`continue` or sink name)
+4. Token is routed to destination (connection, sink, `fork` or `discard`)
 
 #### Expression Language
 
@@ -1310,7 +1382,7 @@ Gate conditions are evaluated using a **restricted expression parser**, NOT Pyth
 - Collections: lists, dicts, tuples, sets (for membership checks)
 
 **NOT Allowed:**
-- Function calls (except `row.get()`)
+- Function calls except `row.get()` and the permitted built-ins `len`, `abs`, `lower`, `upper`, `strip`, `casefold`, `starts_with`, `word_count` and `decimal_within`
 - Imports
 - Attribute access beyond row fields
 - Assignment (including `:=`)
@@ -1327,23 +1399,11 @@ This prevents code injection. An expression like `"__import__('os').system('rm -
 The engine evaluates gate conditions and produces `GateResult` objects internally.
 
 ```python
-@dataclass
-class GateResult:
-    row: dict[str, Any]        # Row data (passed through)
-    action: RoutingAction      # Where the token goes
+from elspeth.contracts.routing import RoutingAction
+from elspeth.contracts.results import GateResult
 
-    # Schema contract for output (optional)
-    # Enables conversion to PipelineRow via to_pipeline_row()
-    contract: SchemaContract | None
-
-    # Audit fields (set by executor, NOT by plugin)
-    input_hash: str | None
-    output_hash: str | None
-    duration_ms: float | None
-
-    def to_pipeline_row(self) -> PipelineRow:
-        """Convert to PipelineRow for downstream processing."""
-        ...
+# GateResult(row, action, contract=None, input_hash=None, output_hash=None, duration_ms=None)
+# Supply a SchemaContract to convert the result with to_pipeline_row().
 
 # RoutingAction options:
 RoutingAction.continue_()              # Continue to next node in pipeline
@@ -1369,26 +1429,15 @@ Gates record:
 #### Configuration
 
 ```yaml
-pipeline:
-  - source: input
-
-  - gate: parallel_analysis
-    condition: "True"  # Always fork
+gates:
+  - name: parallel_analysis
+    input: raw_data
+    condition: "True"
     routes:
-      all: fork         # Special keyword triggers fork
-    fork_to:
-      - sentiment_path
-      - entity_path
-      - summary_path
-
-  # Parallel paths defined separately
-  paths:
-    sentiment_path:
-      - transform: sentiment_analyzer
-    entity_path:
-      - transform: entity_extractor
-    summary_path:
-      - transform: summarizer
+      "true": fork
+      "false": fork
+    fork_to: [sentiment_path, entity_path, summary_path]
+    on_error: discard
 ```
 
 #### How It Works
@@ -1400,7 +1449,7 @@ pipeline:
    - Gets unique `token_id`
    - Records `parent_token_id` for lineage
    - Assigned to specific path/branch
-4. Parent token marked with terminal state `FORKED`
+4. Parent token marked with terminal pair `(transient, fork_parent)`
 5. Child tokens flow through their respective paths
 
 #### Token Lineage
@@ -1408,7 +1457,7 @@ pipeline:
 ```
 Parent Token (T1)
     │ row_id: R1
-    │ status: FORKED
+    │ outcome/path: transient, fork_parent
     │
     ├──► Child Token (T2)
     │    row_id: R1
@@ -1444,35 +1493,27 @@ Parent Token (T1)
 #### Configuration
 
 ```yaml
-pipeline:
-  # ... fork happens earlier ...
-
-  # List format (identity branches — no per-branch transforms):
-  - coalesce: merge_results
-    branches:
-      - sentiment_path
-      - entity_path
-      - summary_path
-    policy: require_all    # Wait for all branches
-    timeout: 5m            # Max wait time
-    merge: union           # How to combine row data
+coalesce:
+  - name: merge_results
+    branches: [sentiment_path, entity_path, summary_path]
+    policy: require_all
+    timeout_seconds: 300
+    merge: union
+    on_success: output
 ```
 
 ```yaml
-pipeline:
-  # ... fork happens earlier, transforms declared with input/on_success ...
-
-  # Dict format (per-branch transforms — ARCH-15):
-  # Keys are branch names (from fork_to), values are the input connections
-  # that feed each branch into the coalesce node.
-  - coalesce: merge_results
+coalesce:
+  - name: merge_results
+    # Branch names map to the output connections of their transform chains.
     branches:
-      sentiment_path: sentiment_output    # branch routes through sentiment transform chain
-      entity_path: entities_output        # branch routes through entity transform chain
-      summary_path: summary_output        # branch routes through summary transform chain
+      sentiment_path: sentiment_output
+      entity_path: entities_output
+      summary_path: summary_output
     policy: require_all
-    timeout: 5m
+    timeout_seconds: 300
     merge: union
+    on_success: output
 ```
 
 > **Note:** List format is syntactic sugar. `branches: [a, b]` normalizes to `branches: {a: a, b: b}` (identity mapping — tokens skip directly to coalesce with no intermediate transforms).
@@ -1483,24 +1524,24 @@ pipeline:
 |--------|----------|
 | `require_all` | Wait for ALL branches, fail if any missing after timeout |
 | `quorum` | Wait for N branches (configurable threshold) |
-| `best_effort` | Wait until timeout, merge whatever arrived |
-| `first` | Take first arrival, discard others |
+| `best_effort` | Merge arrivals when all branches are accounted for, at timeout or on flush |
+| `first` | Merge the first arrival and record late arrivals as failures |
 
 #### Merge Strategies
 
 | Strategy | Behavior |
 |----------|----------|
-| `union` | Combine all fields (later branches overwrite earlier) |
+| `union` | Combine all fields (`union_collision_policy` defaults to `last_wins`) |
 | `nested` | Each branch output becomes nested object: `{branch_name: output}` |
 | `select` | Take output from specific branch only |
 
 #### How It Works
 
-1. Engine tracks arriving tokens by `row_id` and branch
+1. Engine tracks arriving tokens by coalesce name, fork group and branch
 2. When policy is satisfied (all arrived, quorum met, timeout):
    - Creates new merged token
    - Combines row data per merge strategy
-   - Child tokens marked with terminal state `COALESCED`
+   - Child tokens marked with terminal pair `(success, coalesced)`
 3. Merged token continues down pipeline
 
 #### Token Lineage
@@ -1556,7 +1597,7 @@ aggregations:
     trigger:
       count: 100                # Fire after 100 rows
       timeout_seconds: 3600     # Or after 1 hour
-      # condition: "row['type'] == 'flush_signal'"  # Optional: trigger on special row
+      # condition: "row['batch_age_seconds'] >= 60 and row['batch_count'] >= 10"
     options:
       schema: {mode: observed}
       value_field: amount
@@ -1573,7 +1614,13 @@ Aggregation supports two output modes that determine how batch results are handl
 ```yaml
 aggregations:
   - name: event_stats
-    # ... plugin, input, on_success, on_error, options as above ...
+    plugin: batch_stats
+    input: events
+    on_success: stats_out
+    on_error: quarantine
+    options:
+      schema: {mode: observed}
+      value_field: amount
     trigger: { count: 100 }
     output_mode: transform          # default: N inputs → M outputs
     expected_output_count: 1        # optional: validate N→1 cardinality
@@ -1581,24 +1628,22 @@ aggregations:
 
 | Mode | Input → Output | Token Handling | While Buffering | Use Case |
 |------|----------------|----------------|-----------------|----------|
-| `transform` | N → M | New tokens created | `CONSUMED_IN_BATCH` | Aggregation, group-by, splitting |
-| `passthrough` | N → N | Same tokens preserved | `BUFFERED` | Batch enrichment |
+| `transform` | N → M | New tokens created | `(NULL, buffered)` | Aggregation, group-by, splitting |
+| `passthrough` | N → N | Same tokens preserved | `(NULL, buffered)` | Batch enrichment |
 
 **Outcome semantics:**
 
-- **`transform`** (default): Batch transformation. N rows become M rows with new tokens. All input tokens are terminal (`CONSUMED_IN_BATCH`). New tokens are created via `expand_token()` with parent linkage to the triggering token. Use `expected_output_count: 1` for classic N→1 aggregation (sum, count, mean) to validate cardinality.
+- **`transform`** (default): Batch transformation. N rows become M rows with new tokens. A successful non-empty flush records `(transient, batch_consumed)` for contributing inputs. `expand_token()` creates the outputs from a representative input. Use `expected_output_count: 1` for classic N→1 aggregation (sum, count, mean) to validate cardinality.
 
-- **`passthrough`**: Batch enrichment. N rows become N enriched rows with the same token IDs. Buffered tokens get `BUFFERED` (non-terminal) while waiting, then reappear as `COMPLETED` on flush. Transform must return `success_multi()` with exactly N rows.
+- **`passthrough`**: Batch enrichment. N rows become N enriched rows with the same token IDs. Buffered tokens get `(NULL, buffered)` while waiting and continue downstream on a successful flush. Transform must return `success_multi()` with exactly N rows.
 
   Passthrough carries only a plugin that **declares** it: a batch plugin whose
   flush emits exactly one row per buffered row sets the class attribute
   `flush_emits_one_row_per_buffered_row = True`. The default (`False`, on
   `BaseTransform`) is refused by `elspeth validate` and by the web composer
   under `output_mode: passthrough`, with the remedy "Use output_mode:
-  transform". One shipped batch plugin declares `True`: `batch_rank`, which
-  emits every buffered row with its rank annotations (an unranked row with a
-  null rank). Every other shipped batch plugin declares `False`, because each
-  reduces, replicates or skips rows. A plugin that declares `True` and then returns a
+  transform". Both `batch_rank` and
+  `batch_duplicate_annotator` declare `True`. A plugin that declares `True` and then returns a
   different row count, a single-row result, or `quarantined_indices` is a
   plugin bug: every buffered token is recorded as a failure with
   `BatchPassthroughShapeError` evidence, then the run aborts.
@@ -1628,6 +1673,8 @@ and [Collector Group Failures](execution-graph.md#collector-group-failures).
 
 Multiple triggers can be combined (first one to fire wins).
 
+**Not yet met in 0.8.21:** a `condition` can read `row['batch_count']` and `row['batch_age_seconds']` only, not the fields of the arriving row.
+
 #### How It Works (Engine-Level)
 
 1. Tokens arrive at aggregation node
@@ -1635,9 +1682,7 @@ Multiple triggers can be combined (first one to fire wins).
    - Assigns `batch_id`
    - Records batch membership in audit trail
    - Updates trigger evaluator
-   - Token outcome depends on `output_mode`:
-     - `transform`: `CONSUMED_IN_BATCH` (terminal)
-     - `passthrough`: `BUFFERED` (non-terminal, will reappear as `COMPLETED`)
+   - Records `(NULL, buffered)` for both modes
 3. Engine checks trigger conditions
 4. When trigger fires:
    - Engine retrieves buffered rows as `list[PipelineRow]`
@@ -1649,7 +1694,7 @@ Multiple triggers can be combined (first one to fire wins).
    - Buffer is cleared for next batch
 
 **Important:** The engine owns the buffer, not the transform. Transforms simply receive `list[PipelineRow]` and return a result. This enables:
-- Crash recovery (buffers are checkpointed)
+- Crash recovery (the scheduler journal holds the rows)
 - Consistent trigger evaluation
 - Clean audit trail
 
@@ -1671,9 +1716,9 @@ Batch B1 (executing)
 Batch B1 (completed)
     │
     └──► Output Token T4
-         row_data: {count: 3, sum: 150, avg: 50}
+         row_data: {count: 3, sum: 150, batch_size: 3, mean: 50.0}
 
-Input tokens T1, T2, T3 → terminal state: CONSUMED_IN_BATCH
+Input tokens T1, T2, T3 → terminal pair (transient, batch_consumed)
 ```
 
 #### Crash Recovery
@@ -1690,10 +1735,10 @@ This means in-progress batches survive crashes and can be resumed.
 
 #### Audit Trail
 
-- Batch created: batch_id, trigger config, aggregation_node_id
+- Batch created: `batch_id`, `aggregation_node_id`, `created_at`
 - Batch membership: which tokens belong to which batch (ordinal position)
 - Batch state transitions: draft → executing → completed/failed
-- Trigger event: which condition fired, when
+- Trigger event: which condition fired (`trigger_type`, `trigger_reason`), when
 - Transform input/output hashes for the batch call
 
 ---
@@ -1723,9 +1768,9 @@ These operations are engine-level because:
 | `on_start` | CODE BUG → crash |
 | `on_complete` | CODE BUG → crash |
 | `close` | Log error, don't raise |
-| `load` (Source) | Validation failure → quarantine via `on_validation_failure`; Code bug → crash |
+| `load` (Source) | Validation failure → quarantine via `on_validation_failure`; the rest cannot be read → `SourceNotReadToEndError`; Code bug → crash |
 | `process` (Transform) | Processing error → route via `on_error`; Code bug → crash |
-| `write` (Sink) | Data error → return error result; Code bug → raise |
+| Sink input | Refused rows follow `on_write_failure` |
 
 ### Error Routing Summary
 
@@ -1733,7 +1778,7 @@ These operations are engine-level because:
 |-------------|--------------|-----------|---------------------------|
 | **Source** | `on_validation_failure` | Yes | N/A (config validation fails) |
 | **Transform** | `on_error` | Yes (transforms and aggregations) | N/A (settings validation fails) |
-| **Sink** | N/A | N/A | Sinks don't route errors |
+| **Sink** | `on_write_failure` | Yes | Settings validation fails |
 
 ---
 
@@ -1742,6 +1787,8 @@ These operations are engine-level because:
 Plugins declare their determinism level:
 
 ```python
+from enum import StrEnum
+
 class Determinism(StrEnum):
     DETERMINISTIC = "deterministic"          # Same input → same output, always
     SEEDED = "seeded"                        # Same input → same output given captured seed
@@ -1752,7 +1799,9 @@ class Determinism(StrEnum):
 ```
 
 **Implications:**
-- `DETERMINISTIC`: Safe to replay; verify can recompute and compare
+- `DETERMINISTIC`: Safe to replay; verify can recompute and compare.
+  **Not yet met in 0.8.21:** verify reruns the computation and compares calls, source evidence and the rows that
+  reach the outputs. It does not compare the results of the steps in between.
 - `SEEDED`: Capture and replay with same seed
 - `IO_READ`: Capture what was read (inputs/metadata) for replay/verify
 - `IO_WRITE`: Side effects; replay requires care and idempotency. An item-lease
@@ -1785,9 +1834,9 @@ Retry behavior is configured at the engine level, not declared by plugins:
 ```yaml
 retry:
   max_attempts: 3
-  base_delay: 1.0
-  max_delay: 60.0
-  jitter: 1.0
+  initial_delay_seconds: 1.0
+  max_delay_seconds: 60.0
+  exponential_base: 2.0
 ```
 
 Plugins indicate whether errors are `retryable` in their result objects. The engine decides whether and when to retry based on policy.
@@ -1798,11 +1847,18 @@ External call rate limits are engine configuration:
 
 ```yaml
 rate_limit:
-  calls_per_second: 10
-  burst: 20
+  default_requests_per_minute: 120
+  services:
+    openrouter:
+      limiter_wait_seconds: 10
 ```
 
-Plugins make calls; the engine throttles them.
+Use the registry's service limiter through the audited client. Here
+`openrouter` inherits the default rate and waits up to ten seconds for
+capacity. The provider timeout starts separately. If the client raises
+`LimiterWaitExceeded`, return a nonretryable `TransformResult.error` with
+the exception's `to_transform_error_reason()` so the executor can apply
+`on_error`. The refused request was never sent.
 
 ---
 
@@ -1812,7 +1868,7 @@ Plugins make calls; the engine throttles them.
 |---------|------|---------|
 | 1.13 | 2026-09-24 | A wrongly-typed row value at a transform is rejected by a RETURNED error, never a raise (the Contract table no longer tells transforms to "crash"; Sink unchanged); batch-aware example rejects a wrong type instead of summing it; aggregation `on_error` routes the whole failed batch; aggregation config examples brought to the `name`/`plugin`/`input`/`on_error` shape (elspeth-5887fb7928) |
 | 1.12 | 2026-05-07 | Accuracy pass for current runtime contracts — documented required `SourceRow.valid(..., contract=...)`, `TransformResult` `PipelineRow`-only outputs, `SinkWriteResult` sink returns, dynamic built-in discovery, `config_model`/`source_file_hash` identity surfaces, and transform-side external Tier 3 boundaries |
-| 1.11 | 2026-04-20 | Added `declared_input_fields`, `declared_output_fields`, and `can_drop_rows` transform declarations; documented `TransformResult.success_empty()` and `DROPPED_BY_FILTER` zero-emission semantics |
+| 1.11 | 2026-04-20 | Added `declared_input_fields`, `declared_output_fields`, and `can_drop_rows` transform declarations; documented `TransformResult.success_empty()` and `(success, filter_dropped)` zero-emission semantics |
 | 1.10 | 2026-02-13 | RC-3 alignment — Fixed stale "(config OR plugin)" gate description to "(config-driven)" (gate plugins removed 2026-02-11). Corrected gate key property to reflect routing-only behavior (no row modification). |
 | 1.9 | 2026-02-08 | Second accuracy pass — Fixed `Determinism` comment (all 6 levels, not 3), `Enum` → `StrEnum`, `list[dict]` → `list[PipelineRow]` in aggregation section, `invalid_data` → `invalid_input` error category, `RoutingAction.route()` parameter clarification, `BatchTransformProtocol` attribute precision |
 | 1.8 | 2026-02-08 | Accuracy pass — Fixed `RoutingAction.fork()` → `fork_to_paths()`, documented `SanitizedDatabaseUrl`/`SanitizedWebhookUrl` for ArtifactDescriptor factories, documented `BatchTransformProtocol` as separate protocol, added the legacy adds-fields declaration later superseded by `declared_output_fields`, expanded expression language reference, fixed `ctx.run_started_at` reference, documented sink resume capability, noted `CoalesceProtocol` existence |

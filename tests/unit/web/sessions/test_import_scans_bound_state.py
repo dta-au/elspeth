@@ -22,7 +22,6 @@ from elspeth.web import credential_scan
 from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.sessions.converters import state_from_record
 from tests.unit.web.sessions.test_import_source_binding_prompt_file import _Env
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
 NODE = "capacity_probe"
 FIELDS = ("case_text", "case_history", "reviewer_notes")

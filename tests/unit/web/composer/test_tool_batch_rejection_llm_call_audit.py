@@ -16,12 +16,12 @@ from uuid import UUID
 import pytest
 from sqlalchemy import update
 
-from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.protocol import ComposerConvergenceError
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.sessions.models import sessions_table
 from elspeth.web.sessions.routes._helpers import _llm_calls_from_exception
 from tests.unit.web.composer.test_compose_loop_persistence import (
+    _assert_reused_call_id_rejection,
     _blob_deletion_calls,
     _capture_tool_batch_rejection,
     _tool_batch_response,
@@ -95,10 +95,10 @@ async def test_reused_tool_call_id_rejection_carries_llm_calls(
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
         session_id=result_session_id,
+        repeated=True,
         response=_tool_batch_response(("call_reused_for_audit", "set_metadata", {"patch": {"name": "reuse"}})),
     )
 
-    assert type(caught) is AuditIntegrityError
-    assert str(caught) == "Composer tool batch reuses a provider tool-call ID already persisted in this session"
+    _assert_reused_call_id_rejection(caught)
     llm_calls = _llm_calls_from_exception(caught)
-    assert len(llm_calls) == 1
+    assert len(llm_calls) == 3

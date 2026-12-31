@@ -19,6 +19,7 @@ from opentelemetry import metrics
 
 from elspeth.contracts.blobs import BlobNotFoundError, BlobRecord, BlobServiceProtocol
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.errors import carries_audit_integrity_failure
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.core.secrets import collect_secret_ref_marker_sites
@@ -417,10 +418,11 @@ class ComposerPreflight:
                     )
                 )
             local_paths = _resolved_local_paths(state, str(self._settings.data_dir), session_id)
-        except Exception:
-            # Counted by the caller as ``evidence_read_failed``; not raised,
-            # because the base compute performs the same reads next and owns
-            # the failure it meets.
+        except Exception as exc:
+            # The closing evidence read follows validation. No later compute
+            # can be relied on to surface an integrity failure here.
+            if carries_audit_integrity_failure(exc):
+                raise
             return "evidence_read_failed"
         return PreflightEvidence(blobs=tuple(blobs), secret_inventory=secret_inventory, local_paths=local_paths)
 

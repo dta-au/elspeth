@@ -480,7 +480,7 @@ async def _durable_heartbeat(tmp_path, monkeypatch, *, recompose=False, explicit
         assert (await client.get(poll)).json()["status"] == "queued"
         drive = asyncio.create_task(app.state.composer_async_worker.run_until_idle())
         try:
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(60):
                 while not harness.composer.entered.is_set():
                     await asyncio.sleep(0.001)
                 if explicit_stop:

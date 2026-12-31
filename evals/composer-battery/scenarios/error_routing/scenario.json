@@ -65,7 +65,8 @@
         "routes": {
           "true": "high_value",
           "false": "standard"
-        }
+        },
+        "on_error": "quarantine"
       },
       {
         "id": "category_gate",
@@ -75,7 +76,8 @@
         "routes": {
           "true": "enterprise",
           "false": "commercial"
-        }
+        },
+        "on_error": "quarantine"
       }
     ],
     "edges": [],

@@ -692,16 +692,13 @@ export const TOOL_PROJECTORS = {
     if (target === null) return null;
     const kind = asString(target.kind);
     const nodeId = asString(target.node_id);
-    const blobId = asString(target.blob_id);
     const edits = Array.isArray(args.edits) ? args.edits : null;
-    if (edits === null || (nodeId === null && blobId === null)) return null;
+    if (edits === null || nodeId === null) return null;
     const label = kind === "prompt_part"
       ? `${nodeId} prompt part ${String(target.part_index)}`
       : kind === "node_option"
         ? `${nodeId} ${asString(target.option) ?? "prompt"}`
-        : kind === "blob"
-          ? `session file ${blobId}`
-          : null;
+        : null;
     if (label === null) return null;
     return [{
       kind: "changed",

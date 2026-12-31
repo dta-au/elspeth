@@ -15,9 +15,9 @@ A transaction routing pipeline that:
 3. **Records** every routing decision in an audit trail
 
 ```
-input.csv → [threshold gate] → normal.csv (amount ≤ 1000)
-                    ↓
-            high_values.csv (amount > 1000)
+input.csv → [threshold gate] ┬→ normal.csv (amount ≤ 1000)
+                             ├→ high_values.csv (amount > 1000)
+                             └→ gate_errors.csv (no decision)
 ```
 
 By the end, you'll have a complete audit trail showing why Bob's $1500 transaction was routed to `high_values.csv`.
@@ -30,8 +30,8 @@ Choose your environment:
 
 | Environment | Requirements |
 |-------------|--------------|
-| **Local Python** | Python 3.14+, uv package manager |
-| **Web UI** | Python 3.14+, uv, Node.js 24, npm 11, `webui` extra, local auth user |
+| **Local Python** | Python 3.14, uv package manager |
+| **Web UI** | Python 3.14, uv, Node.js 24, npm 11, `webui` extra, local auth user |
 | **Docker** | Docker installed and running |
 
 ---
@@ -64,11 +64,10 @@ ls examples/threshold_gate/
 ```
 README.md       # Notes on what this example shows
 input.csv       # Source data
+output/         # Results
+runs/           # Audit trail storage
 settings.yaml   # Pipeline configuration
 ```
-
-`output/` (where results go) and `runs/` (audit trail storage) are not tracked -
-the first run creates them.
 
 **Input data** (`examples/threshold_gate/input.csv`):
 
@@ -117,9 +116,16 @@ gates:
     routes:
       "true": high_values           # High amounts → high_values sink
       "false": output               # Normal amounts → output sink
+    on_error: gate_errors
 
 # ACT: Where data goes
 sinks:
+  gate_errors:
+    plugin: csv
+    on_write_failure: discard
+    options:
+      path: examples/threshold_gate/output/gate_errors.csv
+      schema: {mode: observed}
   output:
     plugin: csv
     on_write_failure: discard
@@ -148,6 +154,8 @@ sinks:
 # Audit trail
 landscape:
   url: sqlite:///examples/threshold_gate/runs/audit.db
+payload_store:
+  base_path: examples/threshold_gate/runs/payloads
 ```
 
 **Key concepts:**
@@ -158,6 +166,14 @@ landscape:
 | `gates` | **DECIDE** - Route based on condition |
 | `sinks` | **ACT** - Write to output files |
 | `landscape` | **AUDIT** - Record everything |
+| `payload_store` | **AUDIT** - Keep the recorded payloads |
+
+**One payload folder per database:** A payload folder belongs to one audit database. When you write a second pipeline with its own `landscape.url`, give it its own `payload_store.base_path` too. Keep the pair together. See [payload storage](../runbooks/database-maintenance.md#payload-retention).
+
+**Gate errors:** Every gate needs `on_error`. If the comparison fails or the
+result has no matching route, only that row goes to `gate_errors.csv`, with
+its original values. Other rows continue. With some successes the run ends
+`completed_with_failures` (exit 1). All eight rows here have a numeric amount.
 
 **DAG wiring:** Notice `on_success: gate_in` on the source and `input: gate_in` on the gate — these connect pipeline stages by name. Each node declares where it sends rows (`on_success`) and where it receives them (`input`). Sinks require `on_write_failure` to declare what happens if a write fails (`discard` drops the row).
 
@@ -175,6 +191,7 @@ elspeth run --settings examples/threshold_gate/settings.yaml --execute
 
 ```
 [DATABASE] Connecting...
+Rate limits: 60/min default, no wait cap; 0 services configured
 [DATABASE] ✓ Completed in 0.18s
 [GRAPH] Building...
 [GRAPH] ✓ Completed in 0.00s
@@ -228,11 +245,11 @@ This is where ELSPETH shines. Ask "why did Bob's transaction get routed to high_
 at ingest, not the `id` column from the CSV - so look it up first:
 
 ```bash
-# List the row IDs for the run (row_index is zero-based, so Bob is 1)
-sqlite3 examples/threshold_gate/runs/audit.db "SELECT row_id, row_index FROM rows"
+# Look up the second transaction in the latest run (row_index is zero-based)
+ROW_ID=$(sqlite3 examples/threshold_gate/runs/audit.db "SELECT row_id FROM rows WHERE run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) AND row_index = 1")
 
 # Launch the lineage explorer TUI for that row
-elspeth explain --run latest --row <row_id> --database examples/threshold_gate/runs/audit.db
+elspeth explain --run latest --row "$ROW_ID" --database examples/threshold_gate/runs/audit.db --settings examples/threshold_gate/settings.yaml
 ```
 
 This launches an interactive terminal UI where you can explore:
@@ -244,7 +261,7 @@ This launches an interactive terminal UI where you can explore:
 Use arrow keys to navigate the tree, Enter to update the detail panel, `r` to
 refresh, and `q` to quit.
 
-> **Tip:** Use `--no-tui` for plain text output or `--json` for machine-readable output instead of the interactive TUI. Both take the same `--row <row_id>` from the query above. Without `--row` the TUI still opens, but it shows only the pipeline structure - no token or outcome for a particular row.
+> **Tip:** Use `--no-tui` for plain text output or `--json` for machine-readable output instead of the interactive TUI. Both take the same `--row "$ROW_ID"` from the query above. Without `--row` the TUI still opens, but it shows only the pipeline structure - no token or outcome for a particular row.
 
 Every decision is traceable. If an auditor asks "why was this transaction flagged?", you have the answer.
 
@@ -323,7 +340,7 @@ Open <http://127.0.0.1:8451> and sign in with `demo` / `demo12345`.
 
 ### Step 5: Create a Browser-Authored Version
 
-1. Use the session switcher and choose **+ New session**.
+1. Complete or skip the first-run tutorial, then choose **+ New session** in the session switcher.
 2. Open the Composer chat.
 3. Upload `examples/threshold_gate/input.csv` through the **Files** panel with
    **Upload**.
@@ -332,11 +349,12 @@ Open <http://127.0.0.1:8451> and sign in with `demo` / `demo12345`.
    ```text
    Use the uploaded transactions CSV as the source. Build a pipeline that routes
    rows with amount > 1000 to a high_values CSV output and all other rows to a
-   normal CSV output. Validate it before running.
+   normal CSV output. Send rows the gate cannot route to a gate_errors CSV
+   output. Validate it before running.
    ```
 
-5. Review any proposed source, sink, gate, or transform choices before
-   accepting them. If the composer asks for field types, keep the same schema
+5. Review the applied changes, resolve any decision cards and accept or
+   reject any pending proposal. If the composer asks for field types, keep the same schema
    as the CLI example: `id: int`, `name: str`, `amount: int`, `category: str`.
 6. When validation passes, use **Run pipeline**.
 
@@ -380,6 +398,8 @@ Create a working directory with the required structure:
 ```bash
 mkdir -p my-pipeline/{config,input,output,data}
 cd my-pipeline
+# The container writes as UID/GID 1654.
+sudo chown 1654:1654 output data
 ```
 
 ### Step 2: Create Input Data
@@ -426,9 +446,16 @@ gates:
     routes:
       "true": high_values
       "false": output
+    on_error: gate_errors
 
 # ACT: Write to output files
 sinks:
+  gate_errors:
+    plugin: csv
+    on_write_failure: discard
+    options:
+      path: /app/output/gate_errors.csv
+      schema: {mode: observed}
   output:
     plugin: csv
     on_write_failure: discard
@@ -457,10 +484,14 @@ sinks:
 # Audit trail
 landscape:
   url: sqlite:////app/data/audit.db  # Note: 4 slashes for absolute path
+
+# Payloads of that database, on the same volume
+payload_store:
+  base_path: /app/data/payloads
 EOF
 ```
 
-**Important:** Use container paths (`/app/input/...`), not host paths (`./input/...`).
+**Important:** Use paths inside the container (`/app/input/...`).
 
 ### Step 4: Validate the Configuration
 
@@ -479,8 +510,8 @@ docker run --rm \
   Sources: primary=csv
   Transforms: 0
   Aggregations: 0
-  Sinks: output, high_values
-  Graph: 4 nodes, 3 edges
+  Sinks: gate_errors, output, high_values
+  Graph: 5 nodes, 4 edges
 ```
 
 ### Step 5: Run the Pipeline
@@ -499,6 +530,7 @@ docker run --rm \
 
 ```
 [DATABASE] Connecting...
+Rate limits: 60/min default, no wait cap; 0 services configured
 [DATABASE] ✓ Completed in 0.18s
 [GRAPH] Building...
 [GRAPH] ✓ Completed in 0.00s
@@ -526,22 +558,27 @@ cat output/high_values.csv
 
 ### Step 7: Explain a Decision
 
-For Docker environments where TUI isn't available, use non-interactive explain output:
+`--row` takes a Landscape row ID, not the `id` column from the CSV. Look up
+the second transaction in the latest run with SQLite in the container:
+
+```bash
+ROW_ID=$(docker run --rm --entrypoint python -v "$(pwd)/data:/app/data:ro" \
+  ghcr.io/dta-au/elspeth:${IMAGE_TAG} -c '
+import sqlite3
+db = sqlite3.connect("file:/app/data/audit.db?mode=ro", uri=True)
+print(db.execute("SELECT row_id FROM rows WHERE run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) AND source_row_index = 1").fetchone()[0])')
+```
+
+For Docker environments where the TUI is unavailable, use non-interactive output:
 
 ```bash
 docker run --rm \
   -v $(pwd)/data:/app/data:ro \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG} \
-  explain --run latest --row <row_id> --no-tui --database /app/data/audit.db
+  explain --run latest --row "$ROW_ID" --no-tui --database /app/data/audit.db
 ```
 
-`--row` takes a Landscape row ID - a 32-character hexadecimal identifier minted
-at ingest, not the `id` column from the CSV. `--no-tui` and `--json` both
-require one. List the IDs for a run from the mounted audit database:
-
-```bash
-sqlite3 data/audit.db "SELECT row_id, row_index FROM rows"
-```
+`--no-tui` and `--json` both require either `--row` or `--token`.
 
 > **Tip:** Use `--no-tui` for plain text output or `--json` for machine-readable output. The TUI requires an interactive terminal, so use these flags in CI/CD environments.
 
@@ -571,7 +608,11 @@ docker compose run --rm elspeth validate --settings /app/config/pipeline.yaml
 docker compose run --rm elspeth run --settings /app/config/pipeline.yaml --execute
 
 # Explain (interactive TUI)
-docker compose run -it --rm elspeth explain --run latest --row <row_id> --database /app/data/audit.db
+ROW_ID=$(docker compose run --rm -T --entrypoint python elspeth -c '
+import sqlite3
+db = sqlite3.connect("file:/app/data/audit.db?mode=ro", uri=True)
+print(db.execute("SELECT row_id FROM rows WHERE run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) AND source_row_index = 1").fetchone()[0])')
+docker compose run --rm elspeth explain --run latest --row "$ROW_ID" --database /app/data/audit.db
 ```
 
 ---
@@ -586,7 +627,7 @@ The CSV source:
 - Loaded 8 rows from `input.csv`
 - Validated each row against the schema (`id: int`, `amount: int`)
 - Coerced string values to integers (CSV stores everything as strings)
-- Would have routed invalid rows to `on_validation_failure` sink (we used `discard`)
+- Would have recorded and discarded invalid rows (`on_validation_failure: discard`)
 
 ### 2. DECIDE (Gate)
 
@@ -598,10 +639,12 @@ The threshold gate:
 
 ### 3. ACT (Sinks)
 
-Two CSV sinks:
+Three CSV sinks:
 - `output` → wrote 4 normal transactions
 - `high_values` → wrote 4 high-value transactions
-- Each sink computed a content hash for the audit trail
+- `gate_errors` → received no rows
+
+Each output file has a content hash in the audit trail.
 
 ### 4. AUDIT (Landscape)
 
@@ -622,7 +665,10 @@ Edit the gate condition:
 ```yaml
 gates:
   - name: amount_threshold
+    input: gate_in
     condition: "row['amount'] > 500"  # Lower threshold
+    routes: {"true": high_values, "false": output}
+    on_error: gate_errors
 ```
 
 Re-run and see how the routing changes.
@@ -648,6 +694,7 @@ gates:
     routes:
       "true": premium
       "false": high_value_check_in    # Chain to next gate
+    on_error: gate_errors
 
   - name: high_value_check
     input: high_value_check_in
@@ -655,8 +702,11 @@ gates:
     routes:
       "true": high_values
       "false": output
+    on_error: gate_errors
 
 sinks:
+  gate_errors:
+    # ... keep the error sink from the walkthrough
   output:
     # ... normal transactions
   high_values:
@@ -704,6 +754,7 @@ gates:
     routes:
       "true": premium
       "false": output
+    on_error: gate_errors
 ```
 
 The `output` sink from the walkthrough declares `mode: fixed` with exactly four
@@ -779,7 +830,7 @@ Now that you've built your first pipeline:
 ```bash
 elspeth validate --settings path/to/settings.yaml
 elspeth run --settings path/to/settings.yaml --execute
-elspeth explain --run latest --row <row_id> --database examples/threshold_gate/runs/audit.db
+elspeth explain --run latest --row "$ROW_ID" --database examples/threshold_gate/runs/audit.db
 elspeth plugins list
 elspeth plugins list --format json
 elspeth plugins inspect source csv
@@ -811,7 +862,7 @@ elspeth web --host 127.0.0.1 --port 8451
 | `Upload` | Add a session-scoped source file |
 | `Run pipeline` | Execute the validated composition |
 | `Export YAML` | Inspect or download generated YAML |
-| `Share inspect link` | Create a shareable read-only review link when validation passes |
+| `Share inspect link` | Create a review link after validation, completion and readiness checks pass |
 
 ### Docker Commands
 

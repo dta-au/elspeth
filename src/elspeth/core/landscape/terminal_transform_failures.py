@@ -17,7 +17,8 @@ M and G are different units: G counts groups, M counts tokens. A zero-member
 group is in G only, and G is never added to a token total.
 
 The first two are disjoint by terminal path. The transform arm admits only
-``QUARANTINED_AT_SOURCE`` and ``ON_ERROR_ROUTED``; a failed collector group's
+``QUARANTINED_AT_SOURCE``, ``ON_ERROR_ROUTED`` and the two paths of a row that
+its error output refused; a failed collector group's
 members all end ``(FAILURE, UNROUTED)`` (every arm, measured: missing members,
 returned error, contract violation, nested groups). UNROUTED is NOT the
 discriminator, because coalesce, row_union, escalation and unrouted crashes
@@ -70,10 +71,13 @@ when all of these hold:
    per row and per batch since B3) or ``ON_ERROR_ROUTED`` (a named on_error
    sink). ADR-019 pairs each of them only with ``TerminalOutcome.FAILURE``
    and both are terminal (``contracts/enums.py`` ``_LEGAL_TERMINAL_PAIRS``),
-   so the path alone says the token terminally failed. A token whose retry
-   succeeded is SUCCESS or TRANSIENT and contributes nothing. So does one
-   whose later failure happened somewhere a transform error did not decide
-   (a sink discard, an unrouted crash, a gate error).
+   so the path alone says the token terminally failed. If that sink refused
+   the row, the outcome names the fallback or the discard, and the row's
+   handoff to the sink says that it had failed
+   (:func:`~elspeth.core.landscape.rejected_rows.refused_after_failing_at_a_step`).
+   A token whose retry succeeded has no such handoff and contributes nothing.
+   So does one whose later failure happened somewhere a transform error did
+   not decide (a sink discard, an unrouted crash, a gate error).
 2. The row is the token's LATEST ``transform_errors`` row: greatest
    ``created_at``, with ``error_id`` breaking a tie so exactly one row is
    picked. Terminal outcomes carry no node, and members of a failed batch have
@@ -83,10 +87,15 @@ when all of these hold:
    token. So the latest row names the node that decided it and carries that
    attempt's category. A row from an earlier attempt at the same node, or at
    an upstream node the token later got past, is attempt evidence only.
-3. The token never COMPLETED a node state at that row's node. A completed
-   state there proves a later attempt got the token past the node. The latest
-   row alone cannot see that when the terminal FAILURE came from a path that
-   writes no transform error, such as a collector or batch member quarantine.
+3. The token's LAST attempt at that row's node did not complete: its node
+   state there with the greatest ``attempt`` is not a COMPLETED one. A
+   completed last attempt proves the token got past the node afterwards. The
+   latest row alone cannot see that when the terminal FAILURE came from a path
+   that writes no transform error, such as a collector or batch member
+   quarantine. An EARLIER completed attempt proves nothing. A row that passed
+   the node and was then handed back at a stop, or lost with its worker, is
+   driven through the node again under a higher attempt and can fail there.
+   ``(token_id, node_id, attempt)`` is unique, so there is one last attempt.
 
 Ordering by ``created_at`` compares wall clocks across a crash and its
 resume. Those are separate process lifetimes, normally seconds to hours
@@ -127,13 +136,15 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import islice
 
-from sqlalchemy import Select, and_, exists, func, select
+from sqlalchemy import ColumnElement, Select, and_, exists, func, or_, select
 from sqlalchemy.engine import Connection
+from sqlalchemy.sql.selectable import FromClause, ScalarSelect, Subquery
 
 from elspeth.contracts import NodeStateStatus
 from elspeth.contracts.enums import CollectorGroupFailureReason, NodeType, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.landscape.collector_group_failure_holds import parse_collector_group_failure_hold
+from elspeth.core.landscape.rejected_rows import refused_after_failing_at_a_step
 from elspeth.core.landscape.schema import (
     collector_group_failures_table,
     node_states_table,
@@ -155,43 +166,83 @@ def deciding_transform_errors(run_ids: Sequence[str]) -> Select[tuple[str, str, 
     Columns: ``run_id``, ``token_id``, ``transform_id`` (the deciding node),
     ``destination`` (``"discard"`` or the on_error target) and
     ``error_details_json``. See the module docstring for the three conditions.
+
+    Start a query from this list. A query that starts from other rows asks
+    :func:`deciding_error_id` for each of them.
     """
-    errors = transform_errors_table
-    # Rank 1 is the token's latest error row. The window partitions every
-    # error row of the runs, not only the rows the outer filters keep, so a
-    # superseded row can never rank first because the latest row was filtered.
-    ranked = (
-        select(
-            errors.c.run_id,
-            errors.c.token_id,
-            errors.c.transform_id,
-            errors.c.destination,
-            errors.c.error_details_json,
-            func.row_number()
-            .over(
-                partition_by=(errors.c.run_id, errors.c.token_id),
-                order_by=(errors.c.created_at.desc(), errors.c.error_id.desc()),
-            )
-            .label("recency_rank"),
-        )
-        .where(errors.c.run_id.in_(run_ids))
-        .subquery("ranked_attempts")
-    )
-    completed_at_node = exists().where(
-        node_states_table.c.run_id == ranked.c.run_id,
-        node_states_table.c.token_id == ranked.c.token_id,
-        node_states_table.c.node_id == ranked.c.transform_id,
-        node_states_table.c.status == NodeStateStatus.COMPLETED,
-    )
-    return (
+    ranked = _ranked_errors(transform_errors_table.c.run_id.in_(run_ids)).subquery("ranked_attempts")
+    return _only_deciding(
+        ranked,
         select(
             ranked.c.run_id,
             ranked.c.token_id,
             ranked.c.transform_id,
             ranked.c.destination,
             ranked.c.error_details_json,
+        ),
+    )
+
+
+def deciding_error_id(of: FromClause) -> ScalarSelect[str]:
+    """Return the ``error_id`` of the error that decided the token of ``of``, a table of the enclosing query, or NULL.
+
+    It reads the errors of that one token. Joined as a list, SQLite expects one
+    row in it, builds no index for it, and reads all of it for each token. A
+    token belongs to one run. With the run in the condition as well, SQLite
+    can choose to read every error of the run for each token.
+    """
+    ranked = _ranked_errors(transform_errors_table.c.token_id == of.c.token_id).correlate(of).subquery("ranked_attempts")
+    return _only_deciding(ranked, select(ranked.c.error_id)).scalar_subquery()
+
+
+def _ranked_errors(among: ColumnElement[bool]) -> Select[tuple[str, str, str, str, str, str | None, int]]:
+    """Rank the errors of each token. ``among`` takes all errors of a token or none.
+
+    Rank 1 is the token's latest error row. The window partitions every
+    error row, not only the rows the outer filters keep, so a
+    superseded row can never rank first because the latest row was filtered.
+    """
+    errors = transform_errors_table
+    return select(
+        errors.c.error_id,
+        errors.c.run_id,
+        errors.c.token_id,
+        errors.c.transform_id,
+        errors.c.destination,
+        errors.c.error_details_json,
+        func.row_number()
+        .over(
+            partition_by=(errors.c.run_id, errors.c.token_id),
+            order_by=(errors.c.created_at.desc(), errors.c.error_id.desc()),
         )
-        .select_from(
+        .label("recency_rank"),
+    ).where(among)
+
+
+def _only_deciding[*Columns](ranked: Subquery, columns: Select[tuple[*Columns]]) -> Select[tuple[*Columns]]:
+    """Keep the errors that decided their token."""
+    # The token's last attempt at the node completed. Both lookups name the
+    # token and the node, the leading columns of the table's unique
+    # ``(token_id, node_id, attempt)``, so each reads one token's attempts at
+    # one node and nothing that grows with the run.
+    attempts = node_states_table.alias("attempts_at_node")
+    last_attempt = (
+        select(func.max(attempts.c.attempt))
+        .where(
+            attempts.c.token_id == node_states_table.c.token_id,
+            attempts.c.node_id == node_states_table.c.node_id,
+        )
+        .scalar_subquery()
+    )
+    completed_at_last_attempt = exists().where(
+        node_states_table.c.run_id == ranked.c.run_id,
+        node_states_table.c.token_id == ranked.c.token_id,
+        node_states_table.c.node_id == ranked.c.transform_id,
+        node_states_table.c.status == NodeStateStatus.COMPLETED,
+        node_states_table.c.attempt == last_attempt,
+    )
+    return (
+        columns.select_from(
             ranked.join(
                 token_outcomes_table,
                 and_(
@@ -201,8 +252,8 @@ def deciding_transform_errors(run_ids: Sequence[str]) -> Select[tuple[str, str, 
             )
         )
         .where(ranked.c.recency_rank == 1)
-        .where(token_outcomes_table.c.path.in_(TRANSFORM_ERROR_TERMINAL_PATHS))
-        .where(~completed_at_node)
+        .where(or_(token_outcomes_table.c.path.in_(TRANSFORM_ERROR_TERMINAL_PATHS), refused_after_failing_at_a_step()))
+        .where(~completed_at_last_attempt)
     )
 
 

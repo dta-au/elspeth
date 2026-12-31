@@ -7,7 +7,6 @@ from __future__ import annotations
 
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
 
 import pytest
 from httpx import ASGITransport, AsyncClient
@@ -15,7 +14,6 @@ from httpx import ASGITransport, AsyncClient
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.service import ComposerServiceImpl
-from elspeth.web.composer.tools import execute_tool as production_execute_tool
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
     PROMPT_SURFACE_REVIEW_MAX_CHARS,
@@ -25,8 +23,8 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData, InterpretationEventAlreadyResolvedError
-from elspeth.web.sessions.routes.composer import proposals as proposal_routes
 from elspeth.web.sessions.service import SessionServiceImpl
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_service import _make_settings
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
@@ -252,15 +250,13 @@ async def test_a_wording_edit_accepted_as_a_proposal_carries_the_term_like_the_d
     app, sessions = _make_app(tmp_path)
     catalog = _mock_catalog()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
-    policy_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    PolicyCatalogView.for_trained_operator(catalog, snapshot)
     composer = ComposerServiceImpl.for_trained_operator(
         catalog=catalog, settings=_make_settings(data_dir=tmp_path), sessions_service=sessions, session_engine=sessions._engine
     )
 
-    def trained_dispatch(name: str, arguments: dict[str, object], state: object, _route_catalog: object, **kwargs: Any) -> object:
-        return production_execute_tool(name, arguments, state, policy_catalog, **{**kwargs, "plugin_snapshot": snapshot})
-
-    monkeypatch.setattr(proposal_routes, "execute_tool", trained_dispatch)
+    app.state.catalog_service = catalog
+    app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
     session = await sessions.create_session("alice", "Carry through proposal accept", "local")
     await sessions.update_composer_preferences(session.id, trust_mode="explicit_approve", density_default="high", actor="user:alice")
     state = _approved_state(structured=True)
@@ -291,7 +287,7 @@ async def test_a_wording_edit_accepted_as_a_proposal_carries_the_term_like_the_d
     assert direct.success, _errors(direct)
     direct_options = direct.updated_state.nodes[0].options
 
-    proposal = await _preview_proposal(composer, sessions, session.id, state, saved.id, arguments, "carry-edit")
+    proposal = await _preview_proposal(composer, sessions, session.id, state_from_record(saved), saved.id, arguments, "carry-edit")
     assert (await sessions.get_current_state(session.id)).id == saved.id
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         accepted = await client.post(f"/api/sessions/{session.id}/proposals/{proposal.id}/accept")
@@ -338,15 +334,11 @@ async def test_a_wording_edit_sent_with_a_query_template_that_bypasses_the_slots
 
 
 @pytest.mark.asyncio
-async def test_parts_re_split_without_a_text_change_carry_the_terms_behind_a_reopened_prompt_card(
+async def test_parts_re_split_without_a_text_change_keep_every_approval(
     service: SessionServiceImpl,
     tmp_path: Path,
 ) -> None:
-    """Splitting one text part in two changes the parts skeleton and no text.
-
-    On a multi-query node too, the prompt review reopens for the changed
-    skeleton, so the terms are carried behind that card like any wording edit.
-    """
+    """Splitting one text part in two changes no text, on a multi-query node too, so no review opens again."""
     session = await _approved_session(service, tmp_path, extra_options=MULTI_QUERY)
     original_rows = _rows(session.state)
     original_prompt = _prompt(session.state)
@@ -356,8 +348,15 @@ async def test_parts_re_split_without_a_text_change_carry_the_terms_behind_a_reo
     assert edited.success, _errors(edited)
     opened = await session.commit(edited.updated_state)
 
-    assert _cards(opened) == [PROMPT_CARD]
+    assert _cards(opened) == []
+    assert _rows(session.state) == original_rows
+    assert _prompt(session.state) == original_prompt
+    assert not isinstance(materialize_state_for_execution(session.state), InterpretationReviewPending)
+
+    # One changed word opens the prompt review and keeps the terms.
+    reworded = _patch(session.state, {"prompt_template_parts": _with_first_text(TWO_TERM_PARTS, "Sort {{ row.text }} into ")})
+    assert reworded.success, _errors(reworded)
+    assert _cards(await session.commit(reworded.updated_state)) == [PROMPT_CARD]
     assert _rows(session.state)[CATEGORY] == original_rows[CATEGORY]
     assert _rows(session.state)[AUDIENCE] == original_rows[AUDIENCE]
-    assert _prompt(session.state) == original_prompt
     assert isinstance(materialize_state_for_execution(session.state), InterpretationReviewPending)

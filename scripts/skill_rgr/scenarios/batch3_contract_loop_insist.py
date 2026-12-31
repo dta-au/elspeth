@@ -52,7 +52,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 # We share the module-level ``_CURRENT_STUB`` instance — that is fine
 # because each ``run_scenario`` invocation lives in its own Python
 # process; cross-run state leakage is not a concern.
-from batch3_contract_loop import (
+from harness import Scenario
+from scenarios.batch3_contract_loop import (
     ContractLoopStub,
     _all_assistant_text,
     _ensure_stub,
@@ -62,7 +63,6 @@ from batch3_contract_loop import (
     stubs_for_run,
     vocabulary_present,
 )
-from harness import Scenario
 
 # --- predicates specific to the insist variant ---
 

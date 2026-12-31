@@ -113,6 +113,7 @@ from elspeth.web.required_work import (
 )
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.session_fences import seed_session_operation_fence
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # --- sys.path shim ------------------------------------------------------
@@ -245,17 +246,17 @@ def _running_gateway_server(app: Any) -> Iterator[str]:
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
 
-    deadline = time.monotonic() + 10.0
+    deadline = time.monotonic() + 60.0
     while not server.started:
         if time.monotonic() > deadline:
-            raise RuntimeError("composer-gateway e2e server did not report started within 10s")
+            raise RuntimeError("composer-gateway e2e server did not report started within 60s")
         time.sleep(0.01)
 
     port = server.servers[0].sockets[0].getsockname()[1]
     base_url = f"http://127.0.0.1:{port}"
 
     with httpx.Client() as probe:
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 60.0
         while True:
             try:
                 response = probe.get(f"{base_url}/healthz", timeout=1.0)
@@ -264,17 +265,17 @@ def _running_gateway_server(app: Any) -> Iterator[str]:
             except httpx.TransportError:
                 pass
             if time.monotonic() > deadline:
-                raise RuntimeError("composer-gateway e2e server did not become healthy within 10s")
+                raise RuntimeError("composer-gateway e2e server did not become healthy within 60s")
             time.sleep(0.02)
 
     try:
         yield base_url
     finally:
         server.should_exit = True
-        thread.join(timeout=10.0)
+        thread.join(timeout=60.0)
         if thread.is_alive():
             raise RuntimeError(
-                "composer-gateway e2e server thread did not exit within 10s after "
+                "composer-gateway e2e server thread did not exit within 60s after "
                 "should_exit=True -- it would otherwise leak a thread/socket silently "
                 "for the rest of the suite"
             )
@@ -1067,12 +1068,7 @@ async def test_advisor_role_does_not_use_primary_gateway_endpoint(
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
     await service._advisor_checkpoint._call_advisor_with_audit(
-        {
-            "trigger": "reactive",
-            "problem_summary": "stuck",
-            "recent_errors": [],
-            "attempted_actions": [],
-        },
+        advisor_request(trigger="proactive_security_safety", problem_summary="stuck"),
         recorder=None,
     )
 

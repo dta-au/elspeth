@@ -138,6 +138,22 @@ def test_operator_schema_version_examples_match_live_constants() -> None:
     sharing = _text("docs/guides/sharing-pipelines.md")
     assert f"SESSION_SCHEMA_EPOCH={SESSION_SCHEMA_EPOCH}" in sharing
     assert f"SQLITE_SCHEMA_EPOCH={SQLITE_SCHEMA_EPOCH}" in sharing
+    architecture = " ".join(_text("docs/architecture/landscape.md").split())
+    assert f"requires Landscape epoch {SQLITE_SCHEMA_EPOCH} and Sessions epoch {SESSION_SCHEMA_EPOCH}" in architecture
+
+
+def test_retained_rollback_diagnostic_checks_the_live_landscape_epoch() -> None:
+    payload: dict[str, object] = {
+        "schema_facts": receipt_contracts._expected_schema_facts("B"),
+        "backward_compatible": False,
+        "rollback_permitted": False,
+    }
+    query = _rollback_refusal_jq_filter()
+    accepted = _run_jq(query, payload)
+    assert accepted.returncode == 0, accepted.stderr
+    stale = json.loads(json.dumps(payload))
+    stale["schema_facts"]["candidate"]["landscape_epoch"] = SQLITE_SCHEMA_EPOCH - 1
+    assert _run_jq(query, stale).returncode == 1
 
 
 def test_scenario_a_runbook_record_matches_live_new_store_derivation() -> None:

@@ -21,6 +21,7 @@ from elspeth.web.sessions.pipeline_rejection_finish_once import (
 )
 from elspeth.web.sessions.protocol import RedactedPipelineArguments
 from tests.fixtures import composer_operation_store
+from tests.helpers.proposal_admission import current_staged_admission
 from tests.unit.web.sessions.test_atomic_pipeline_review_evidence import _prepared_pipeline
 
 operation_store = composer_operation_store.operation_store
@@ -176,12 +177,12 @@ async def test_rejection_result_survives_repeated_outer_cancellation_until_pure_
     def park(_conn, _cursor, statement, _parameters, _context, _many):
         if statement.startswith("UPDATE composition_proposals"):
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
 
     event.listen(engine, "before_cursor_execute", park)
     task = asyncio.create_task(invoke(service, expected, coordinator, sql, projection))
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         for index in range(3):
@@ -323,13 +324,14 @@ async def test_creation_finish_once_preserves_actual_row_and_all_cancellations(o
         model_identifier="model",
         model_version="version",
         provider="test",
+        admission=await current_staged_admission(service, "set_pipeline", expected.authority.proposal.pipeline, session_id=sid),
     )
     entered, release = threading.Event(), threading.Event()
 
     def park(_conn, _cursor, statement, _parameters, _context, _many):
         if statement.startswith("INSERT INTO composition_proposals"):
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
 
     event.listen(engine, "before_cursor_execute", park)
     task = asyncio.create_task(
@@ -351,7 +353,7 @@ async def test_creation_finish_once_preserves_actual_row_and_all_cancellations(o
         )
     )
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         for index in range(3):

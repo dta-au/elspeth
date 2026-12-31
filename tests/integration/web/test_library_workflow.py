@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -77,13 +78,16 @@ def test_library_round_trip_preserves_frozen_provenance_and_audit(tmp_path: Path
         assert published.status_code == 201, published.text
         entry = published.json()
         assert (entry["state"], entry["compartment_id"]) == ("pending", "local-team")
-        parent_store = client.app.state.payload_store
         digest = entry["payload_digest"]
-        parent_had_publish = parent_store.exists(digest)
+        parent_copy = settings.get_payload_store_path() / digest[:2] / digest
+        assert not parent_copy.exists()
         published_yaml = client.app.state.library_authority._payload_store.retrieve(digest)
-        assert parent_store.store(published_yaml) == digest
-        assert parent_store.delete(digest)
-        assert not parent_store.exists(digest)
+        assert hashlib.sha256(published_yaml).hexdigest() == digest
+        parent_copy.parent.mkdir(exist_ok=True)
+        with parent_copy.open("xb") as target:
+            target.write(published_yaml)
+        parent_copy.unlink()
+        assert not parent_copy.exists()
 
         actor.identity_id = "carol"
         accepted = client.post(f"/api/library/{entry['entry_id']}/accept", json={"note": "reviewed"})
@@ -97,7 +101,6 @@ def test_library_round_trip_preserves_frozen_provenance_and_audit(tmp_path: Path
 
         forked = SyncASGITestClient(client.app, raise_server_exceptions=False).post(f"/api/library/{entry['entry_id']}/fork")
         assert forked.status_code == 201, forked.text
-        assert not parent_had_publish
         assert "library_payload_store" in vars(client.app.state)["_state"]
         assert client.app.state.library_payload_store.retrieve(digest) == published_yaml
         fork_session_id = UUID(forked.json()["session_id"])

@@ -182,6 +182,9 @@ class _BuilderMockSink:
         # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
         return frozenset(self.declared_required_fields)
 
+    def write_target(self) -> None:
+        return None
+
     input_schema = None
     config: ClassVar[dict[str, Any]] = {}
     _on_write_failure: str = "discard"
@@ -248,6 +251,7 @@ def _build_row_union_graph(
                 name="variant_fork",
                 input="routed",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "output"},
                 fork_to=list(branch_transforms),
             )

@@ -111,7 +111,7 @@ class TestJoinSemantics:
 
         assistance = ReferenceJoin.get_agent_assistance()
         assert assistance is not None
-        hints = " ".join(assistance.composer_hints)
+        hints = " ".join(hint.text for hint in assistance.composer_hints)
         assert "CSV cells remain strings" in hints
         assert "JSON numbers retain numeric types" in hints
         assert "type_coerce" in hints
@@ -128,7 +128,7 @@ class TestJoinSemantics:
     def test_composer_assistance_wires_an_existing_upload(self) -> None:
         assistance = ReferenceJoin.get_agent_assistance()
         assert assistance is not None
-        hints = " ".join(assistance.composer_hints)
+        hints = " ".join(hint.text for hint in assistance.composer_hints)
         assert "list_blobs" in hints
         assert "get_blob_metadata" in hints
         assert "node:<node_id>.options.reference_content" in hints

@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 from elspeth.contracts.config import RuntimeConcurrencyConfig
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import ConcurrencySettings, SourceSettings
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.executors import TransformExecutor
 from elspeth.engine.orchestrator import Orchestrator
 from elspeth.engine.processor import DAGTraversalContext, RowProcessor
@@ -28,10 +29,10 @@ if TYPE_CHECKING:
     from elspeth.core.landscape import LandscapeDB
 
 
-def _build_traversal_from_graph() -> tuple[NodeID, str, DAGTraversalContext]:
+def _build_traversal_from_graph() -> tuple[NodeID, str, DAGTraversalContext, GroupBindingRegistry]:
     """Build a DAGTraversalContext from a production-path graph.
 
-    Returns (source_node_id, source_on_success, traversal_context).
+    Returns the source node, its success route, the traversal, and the graph's bindings.
     Uses build_linear_pipeline -> ExecutionGraph.from_plugin_instances()
     to avoid BUG-LINEAGE-01 manual construction.
     """
@@ -50,7 +51,7 @@ def _build_traversal_from_graph() -> tuple[NodeID, str, DAGTraversalContext]:
         coalesce_node_map=graph.get_coalesce_id_map(),
         branch_first_node=graph.get_branch_first_nodes(),
     )
-    return source_node_id, source.on_success, traversal
+    return source_node_id, source.on_success, traversal, graph.get_group_bindings()
 
 
 class TestConcurrencyConfigInOrchestrator:
@@ -86,7 +87,15 @@ class TestConcurrencyConfigInTransformExecutor:
         factory = make_factory(landscape_db)
         span_factory = SpanFactory()
 
-        executor = TransformExecutor(factory.execution, span_factory, lambda node_id: 1, data_flow=factory.data_flow, max_workers=8)
+        executor = TransformExecutor(
+            factory.execution,
+            span_factory,
+            lambda node_id: 1,
+            data_flow=factory.data_flow,
+            max_workers=8,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         assert executor._max_workers == 8
 
     def test_executor_without_max_workers(self, landscape_db: LandscapeDB) -> None:
@@ -94,7 +103,9 @@ class TestConcurrencyConfigInTransformExecutor:
         factory = make_factory(landscape_db)
         span_factory = SpanFactory()
 
-        executor = TransformExecutor(factory.execution, span_factory, lambda node_id: 1, data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution, span_factory, lambda node_id: 1, data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
+        )
         assert executor._max_workers is None
 
 
@@ -106,7 +117,7 @@ class TestConcurrencyConfigInRowProcessor:
         factory = make_factory(landscape_db)
         run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="test-run")
         span_factory = SpanFactory()
-        source_node_id, source_on_success, traversal = _build_traversal_from_graph()
+        source_node_id, source_on_success, traversal, group_bindings = _build_traversal_from_graph()
 
         processor = RowProcessor(
             execution=factory.execution,
@@ -116,9 +127,12 @@ class TestConcurrencyConfigInRowProcessor:
             source_node_id=source_node_id,
             source_on_success=source_on_success,
             traversal=traversal,
+            group_bindings=group_bindings,
             max_workers=4,
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, run.run_id),
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         # Verify max_workers was passed to TransformExecutor
         assert processor._transform_executor._max_workers == 4
@@ -128,7 +142,7 @@ class TestConcurrencyConfigInRowProcessor:
         factory = make_factory(landscape_db)
         run = factory.run_lifecycle.begin_run(config={}, canonical_version="v1", run_id="test-run")
         span_factory = SpanFactory()
-        source_node_id, source_on_success, traversal = _build_traversal_from_graph()
+        source_node_id, source_on_success, traversal, group_bindings = _build_traversal_from_graph()
 
         processor = RowProcessor(
             execution=factory.execution,
@@ -138,8 +152,11 @@ class TestConcurrencyConfigInRowProcessor:
             source_node_id=source_node_id,
             source_on_success=source_on_success,
             traversal=traversal,
+            group_bindings=group_bindings,
             scheduler=factory.scheduler,
             coordination_token=leader_coordination_token(factory, run.run_id),
+            check_coordination_latch=None,
+            stop_cause=None,
         )
         # No max_workers means no cap
         assert processor._transform_executor._max_workers is None

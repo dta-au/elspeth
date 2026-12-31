@@ -2,23 +2,45 @@
 
 from __future__ import annotations
 
-import json
+from collections.abc import Sequence
 
-from sqlalchemy import func, select
+from sqlalchemy import Select, and_, case, func, select
 
 from elspeth.contracts import NodeStateStatus, NodeType
-from elspeth.contracts.enums import FrameKind, GroupSettlementReason
+from elspeth.contracts.enums import FrameKind, GroupSettlementReason, TerminalOutcome
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.core.landscape._database_ops import ReadOnlyDatabaseOps
+from elspeth.core.landscape.data_flow.serialization import decode_recorded_json
+from elspeth.core.landscape.rejected_rows import RefusedFailedRows, discarded_by_source, refused_failed_rows
 from elspeth.core.landscape.schema import (
+    RunSourceLifecycleState,
     node_states_table,
     nodes_table,
+    run_sources_table,
     token_lineage_frames_table,
     token_outcomes_table,
     tokens_table,
+    validation_errors_table,
 )
 from elspeth.core.landscape.terminal_transform_failures import failed_collector_groups
+
+
+def cut_short_sources(run_ids: Sequence[str]) -> Select[tuple[str, str, str | None]]:
+    """Select run, name and reason of every source of these runs that was not read to its end.
+
+    ``run_sources`` names the validation error that ended such a source. The
+    reason is NULL only in a damaged store: the error is missing or belongs to
+    another run or source.
+    """
+    errors, sources = validation_errors_table.c, run_sources_table.c
+    refusal = and_(errors.error_id == sources.cut_short_error_id, errors.run_id == sources.run_id, errors.node_id == sources.source_node_id)
+    return (
+        select(sources.run_id, sources.source_name, errors.error.label("reason"))
+        .select_from(run_sources_table.outerjoin(validation_errors_table, refusal))
+        .where(sources.run_id.in_(run_ids), sources.lifecycle_state == RunSourceLifecycleState.CUT_SHORT.value)
+        .order_by(sources.run_id, sources.source_name)
+    )
 
 
 class AuditRunStatusProjection:
@@ -38,6 +60,31 @@ class AuditRunStatusProjection:
         if row is None:
             raise AuditIntegrityError("count_failed_collector_groups returned no row for a COUNT aggregate")
         return int(row[0])
+
+    def count_refused_failed_rows(self, run_id: str) -> RefusedFailedRows:
+        """Count the rows that had failed before their output refused them."""
+        refused = refused_failed_rows((run_id,)).subquery()
+        on_fallback = case((refused.c.outcome == TerminalOutcome.TRANSIENT.value, 1))
+        rejected_by_source = case((refused.c.rejected_by_source, 1))
+        row = self._ops.execute_fetchone(select(func.count(on_fallback), func.count(rejected_by_source)).select_from(refused))
+        if row is None:
+            raise AuditIntegrityError("count_refused_failed_rows returned no row for a COUNT aggregate")
+        return RefusedFailedRows(on_fallback=int(row[0]), rejected_by_source=int(row[1]))
+
+    def count_rows_discarded_by_source(self, run_id: str) -> int:
+        """Count the rows that a source of this run rejected and discarded; no other count holds them."""
+        row = self._ops.execute_fetchone(select(func.count()).select_from(validation_errors_table).where(discarded_by_source((run_id,))))
+        if row is None:
+            raise AuditIntegrityError("count_rows_discarded_by_source returned no row for a COUNT aggregate")
+        return int(row[0])
+
+    def sources_cut_short(self, run_id: str) -> tuple[SourceCutShort, ...]:
+        """List the sources of this run that were not read to their end, each with its reason."""
+        rows = self._ops.execute_fetchall(cut_short_sources((run_id,)))
+        for row in rows:
+            if not row.reason:
+                raise AuditIntegrityError(f"Run {run_id!r}: source {row.source_name!r} was cut short without a recorded reason")
+        return tuple(SourceCutShort(source_name=row.source_name, reason=row.reason) for row in rows)
 
     def count_distinct_source_rows_with_terminal_outcome(self, run_id: str) -> int:
         """Count the distinct source rows that reached a terminal outcome.
@@ -225,29 +272,12 @@ class AuditRunStatusProjection:
                     f"states, so this is a Tier-1 audit-database integrity violation."
                 )
             try:
-                error_payload = canonical_json_loads(db_row.error_json)
-            except json.JSONDecodeError as exc:
+                error_payload = decode_recorded_json(db_row.error_json)
+            except AuditIntegrityError as exc:
                 raise AuditIntegrityError(
                     f"FAILED barrier node_state for node {db_row.node_id!r} / row {db_row.row_id!r} in run "
-                    f"{run_id!r} has unparseable error_json — Tier-1 audit-database integrity violation: {exc}"
+                    f"{run_id!r} has unparseable or non-object error_json"
                 ) from exc
-            # error_json for a FAILED barrier node_state is polymorphic across
-            # legitimate writers: the barrier executors record a
-            # CoalesceFailureReason or RowUnionFailureReason (a dict WITH a
-            # required failure_reason), and the merge-cleanup handler
-            # records an ExecutionError (a dict WITHOUT failure_reason, keys
-            # {exception,type,phase}) for merge-time exceptions. Both are valid
-            # FAILED barrier rows. A non-dict parsed payload is producible by
-            # NEITHER writer (both .to_dict() to objects), so it is Tier-1 audit
-            # corruption — crash with provenance, consistent with the null /
-            # unparseable guards above.
-            if not isinstance(error_payload, dict):
-                raise AuditIntegrityError(
-                    f"FAILED barrier node_state for node {db_row.node_id!r} / row {db_row.row_id!r} in run "
-                    f"{run_id!r} has a non-object error_json payload (got {type(error_payload).__name__}) — the "
-                    f"write side serializes a barrier failure reason or ExecutionError object, so this is a "
-                    f"Tier-1 audit-database integrity violation."
-                )
             # Exclude benign stragglers arriving after a successful coalesce
             # merge or row_union release. Every other FAILED payload — including
             # ExecutionError shapes with no failure_reason — is a real failed

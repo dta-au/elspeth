@@ -24,16 +24,19 @@ import respx
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.scheduler import TokenWorkItem
+from elspeth.engine.orchestrator.runtime_preflight import _runtime_preflight_is_retryable
+from elspeth.engine.retry import RetryManager
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
 from elspeth.plugins.infrastructure.clients.llm import (
     ContentPolicyError,
     ContextLengthError,
-    EmptyCompletionError,
     LLMClientError,
+    MalformedGenerationError,
     NetworkError,
     RateLimitError,
     ServerError,
@@ -69,13 +72,10 @@ def test_replay_mode_reaches_gateway_completion_and_readyz_transport() -> None:
         telemetry_emit=FakeTelemetryEmit(),
         call_mode_session=session,
     )
-    with (
-        patch("elspeth.plugins.transforms.llm.providers.gateway.AuditedHTTPClient") as transport,
-        patch("elspeth.plugins.transforms.llm.providers.gateway._validate_contract_header"),
-        patch("elspeth.plugins.transforms.llm.providers.gateway._validate_readyz_payload"),
-    ):
+    with patch("elspeth.plugins.transforms.llm.providers.gateway.AuditedHTTPClient", autospec=True) as transport:
+        transport.return_value.get.return_value = _gateway_response(_readyz_body())
         provider._get_http_client(LLMAuditParent.for_operation(operation_id="op-1", coordination_token=_LEADER_TOKEN))
-        provider._check_readyz(operation_id="op-1", model="model", coordination_token=_LEADER_TOKEN)
+        provider._check_readyz(operation_id="op-1", model="standard", coordination_token=_LEADER_TOKEN)
     assert transport.call_args_list[0].kwargs["call_mode_session"] is session
     assert transport.call_args_list[1].kwargs["call_mode_session"] is session
 
@@ -135,7 +135,11 @@ class FakeAuditRecorder:
 
     def record_call(self, **call: Any) -> SimpleNamespace:
         self.calls.append(call)
-        return SimpleNamespace(request_ref=f"request-{len(self.calls)}", response_ref=f"response-{len(self.calls)}")
+        return SimpleNamespace(
+            call_id=call.get("call_id") or f"call-{len(self.calls)}",
+            request_ref=f"request-{len(self.calls)}",
+            response_ref=f"response-{len(self.calls)}",
+        )
 
     def record_operation_call(self, **call: Any) -> SimpleNamespace:
         self.operation_calls.append(call)
@@ -216,6 +220,15 @@ def _gateway_response(
     if contract_header is not None:
         headers[_CONTRACT_HEADER] = contract_header
     return httpx.Response(status_code=status_code, json=body, headers=headers)
+
+
+def test_completion_envelope_requires_a_choice_object() -> None:
+    from elspeth.contracts.malformed_response import MalformedResponseError
+    from elspeth.plugins.transforms.llm.providers.gateway import _gateway_completion_parser
+
+    response = _gateway_response({"choices": [False]})
+    with pytest.raises(MalformedResponseError, match=r"choices\[0\]"):
+        _gateway_completion_parser(contract_major=1).transport(response)
 
 
 def _error_body(code: str, *, message: str = "sanitized", retryable: bool = False, sentinel: bool = False) -> dict[str, Any]:
@@ -425,7 +438,7 @@ class TestExecuteQueryHappyPath:
 
 class TestContractHeader:
     @respx.mock
-    def test_missing_contract_header_rejected_non_retryably(self, provider: GatewayLLMProvider) -> None:
+    def test_missing_contract_header_rejected_for_retry(self, provider: GatewayLLMProvider) -> None:
         respx.post(f"{_ENDPOINT}/chat/completions").mock(return_value=_gateway_response(_completion_body(), contract_header=None))
         with pytest.raises(LLMClientError) as exc_info:
             provider.execute_query(
@@ -440,10 +453,11 @@ class TestContractHeader:
                     token_id="tok-1",
                 ),
             )
-        assert exc_info.value.retryable is False
+        assert isinstance(exc_info.value, MalformedGenerationError)
+        assert exc_info.value.retryable
 
     @respx.mock
-    def test_mismatched_contract_header_rejected_non_retryably(self, provider: GatewayLLMProvider) -> None:
+    def test_mismatched_contract_header_rejected_for_retry(self, provider: GatewayLLMProvider) -> None:
         respx.post(f"{_ENDPOINT}/chat/completions").mock(return_value=_gateway_response(_completion_body(), contract_header="2"))
         with pytest.raises(LLMClientError) as exc_info:
             provider.execute_query(
@@ -458,7 +472,8 @@ class TestContractHeader:
                     token_id="tok-1",
                 ),
             )
-        assert exc_info.value.retryable is False
+        assert isinstance(exc_info.value, MalformedGenerationError)
+        assert exc_info.value.retryable
 
 
 # ---------------------------------------------------------------------------
@@ -671,7 +686,7 @@ class TestSuccessPathLeakGuard:
         must not leak via an f-string embedding the raw value."""
         body = _completion_body(content="   ", finish_reason=_BODY_SENTINEL)
         response = _gateway_response(body)
-        with pytest.raises(EmptyCompletionError) as exc_info:
+        with pytest.raises(LLMClientError) as exc_info:
             _validate_gateway_success_response(response, usage_required=False)
         assert _BODY_SENTINEL not in str(exc_info.value)
 
@@ -705,7 +720,7 @@ class TestSuccessPathLeakGuard:
         execute_query() HTTP path rather than the validator directly."""
         body = _completion_body(content="   ", finish_reason=_BODY_SENTINEL)
         respx.post(f"{_ENDPOINT}/chat/completions").mock(return_value=_gateway_response(body))
-        with pytest.raises(EmptyCompletionError) as exc_info:
+        with pytest.raises(LLMClientError) as exc_info:
             provider.execute_query(
                 messages=[ChatMessage(role="user", content="hi")],
                 model="standard",
@@ -769,7 +784,7 @@ class TestTransportErrors:
 
 class TestUsageHandling:
     @respx.mock
-    def test_usage_required_but_absent_is_non_retryable(self, audit_recorder: FakeAuditRecorder, telemetry_emit: FakeTelemetryEmit) -> None:
+    def test_usage_required_but_absent_is_retryable(self, audit_recorder: FakeAuditRecorder, telemetry_emit: FakeTelemetryEmit) -> None:
         provider = GatewayLLMProvider(
             endpoint=_ENDPOINT,
             api_key="test-bearer-token",
@@ -793,7 +808,8 @@ class TestUsageHandling:
                     token_id="tok-1",
                 ),
             )
-        assert exc_info.value.retryable is False
+        assert isinstance(exc_info.value, MalformedGenerationError)
+        assert exc_info.value.retryable
 
     @respx.mock
     def test_usage_absent_and_not_required_is_unknown_never_zeros(self, provider: GatewayLLMProvider) -> None:
@@ -822,7 +838,7 @@ class TestUsageHandling:
 
 class TestBlankContent:
     @respx.mock
-    def test_blank_content_with_tool_calls_finish_reason_is_non_retryable(self, provider: GatewayLLMProvider) -> None:
+    def test_blank_content_with_tool_calls_finish_reason_is_retryable(self, provider: GatewayLLMProvider) -> None:
         respx.post(f"{_ENDPOINT}/chat/completions").mock(
             return_value=_gateway_response(_completion_body(content="", finish_reason="tool_calls"))
         )
@@ -839,7 +855,8 @@ class TestBlankContent:
                     token_id="tok-1",
                 ),
             )
-        assert exc_info.value.retryable is False
+        assert isinstance(exc_info.value, MalformedGenerationError)
+        assert exc_info.value.retryable
 
     @respx.mock
     def test_blank_content_without_a_refusal_is_not_content_policy(self, provider: GatewayLLMProvider) -> None:
@@ -847,7 +864,7 @@ class TestBlankContent:
         respx.post(f"{_ENDPOINT}/chat/completions").mock(
             return_value=_gateway_response(_completion_body(content="   ", finish_reason="stop"))
         )
-        with pytest.raises(EmptyCompletionError, match="without an explicit refusal"):
+        with pytest.raises(MalformedGenerationError, match="without an explicit refusal"):
             provider.execute_query(
                 messages=[ChatMessage(role="user", content="hi")],
                 model="standard",
@@ -1147,8 +1164,9 @@ class TestRuntimePreflight:
         respx.get(f"{_READYZ_ROOT}/readyz").mock(
             return_value=httpx.Response(200, json=_readyz_body(contract_major=2), headers={_CONTRACT_HEADER: "1"})
         )
-        with pytest.raises(LLMClientError):
+        with pytest.raises(LLMClientError) as caught:
             provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard")
+        assert not caught.value.retryable
 
     @respx.mock
     def test_preflight_fails_when_model_alias_absent(self, provider: GatewayLLMProvider) -> None:
@@ -1210,14 +1228,16 @@ class TestRuntimePreflight:
         respx.get(f"{_READYZ_ROOT}/readyz").mock(return_value=httpx.Response(200, json=_readyz_body()))
         with pytest.raises(LLMClientError) as exc_info:
             provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard")
-        assert exc_info.value.retryable is False
+        assert isinstance(exc_info.value, MalformedGenerationError)
+        assert exc_info.value.retryable
 
     @respx.mock
     def test_preflight_fails_when_readyz_contract_header_mismatched(self, provider: GatewayLLMProvider) -> None:
         respx.get(f"{_READYZ_ROOT}/readyz").mock(return_value=httpx.Response(200, json=_readyz_body(), headers={_CONTRACT_HEADER: "2"}))
         with pytest.raises(LLMClientError) as exc_info:
             provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard")
-        assert exc_info.value.retryable is False
+        assert isinstance(exc_info.value, MalformedGenerationError)
+        assert exc_info.value.retryable
 
     @respx.mock
     def test_preflight_fails_when_capabilities_key_missing(self, provider: GatewayLLMProvider) -> None:
@@ -1230,7 +1250,7 @@ class TestRuntimePreflight:
         respx.get(f"{_READYZ_ROOT}/readyz").mock(return_value=httpx.Response(200, json=body, headers={_CONTRACT_HEADER: "1"}))
         with pytest.raises(LLMClientError) as exc_info:
             provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard")
-        assert exc_info.value.retryable is False
+        assert isinstance(exc_info.value, MalformedGenerationError) and exc_info.value.retryable
 
     @respx.mock
     def test_preflight_fails_when_adapter_block_missing(self, provider: GatewayLLMProvider) -> None:
@@ -1243,7 +1263,7 @@ class TestRuntimePreflight:
         respx.get(f"{_READYZ_ROOT}/readyz").mock(return_value=httpx.Response(200, json=body, headers={_CONTRACT_HEADER: "1"}))
         with pytest.raises(LLMClientError) as exc_info:
             provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard")
-        assert exc_info.value.retryable is False
+        assert isinstance(exc_info.value, MalformedGenerationError) and exc_info.value.retryable
 
     @respx.mock
     @pytest.mark.parametrize(
@@ -1261,7 +1281,7 @@ class TestRuntimePreflight:
         respx.get(f"{_READYZ_ROOT}/readyz").mock(return_value=httpx.Response(200, json=body, headers={_CONTRACT_HEADER: "1"}))
         with pytest.raises(LLMClientError) as exc_info:
             provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard")
-        assert exc_info.value.retryable is False
+        assert isinstance(exc_info.value, MalformedGenerationError) and exc_info.value.retryable
 
     @respx.mock
     def test_preflight_captures_adapter_identity_as_forensic_metadata(self, provider: GatewayLLMProvider) -> None:
@@ -1274,6 +1294,41 @@ class TestRuntimePreflight:
             "adapter_api_major": 1,
             "fingerprint": "abc123",
         }
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [[], {**_readyz_body(), "ready": 1}, {**_readyz_body(), "contract_major": True}, {**_readyz_body(), "adapter": None}],
+    ids=["array", "non-bool-ready", "invalid-contract-shape", "invalid-adapter"],
+)
+@respx.mock
+def test_readiness_document_shape_recovers_through_runtime_retry(
+    provider: GatewayLLMProvider, audit_recorder: FakeAuditRecorder, bad: object
+) -> None:
+    ready = respx.get(f"{_READYZ_ROOT}/readyz").mock(
+        side_effect=[
+            httpx.Response(200, json=bad, headers={_CONTRACT_HEADER: "1"}),
+            httpx.Response(200, json=_readyz_body(), headers={_CONTRACT_HEADER: "1"}),
+        ]
+    )
+    smoke = respx.post(f"{_ENDPOINT}/chat/completions").mock(return_value=_gateway_response(_completion_body(content="ok")))
+    manager = RetryManager(RuntimeRetryConfig(max_attempts=2, base_delay=1.0, max_delay=2.0, jitter=0.0, exponential_base=2.0))
+    retried: list[BaseException] = []
+    manager.execute_with_retry(
+        lambda: provider.runtime_preflight(coordination_token=_LEADER_TOKEN, operation_id="op-1", temperature=0.0, model="standard"),
+        is_retryable=_runtime_preflight_is_retryable,
+        on_retry=lambda index, exc: retried.append(exc),
+        check_coordination_latch=None,
+    )
+    [error] = retried
+    assert isinstance(error, MalformedGenerationError) and error.reason == "malformed_response"
+    assert ready.call_count == 2 and smoke.call_count == 1
+    assert [(call["call_type"], call["status"]) for call in audit_recorder.operation_calls] == [
+        (CallType.HTTP, CallStatus.ERROR),
+        (CallType.HTTP, CallStatus.SUCCESS),
+        (CallType.HTTP, CallStatus.SUCCESS),
+        (CallType.LLM, CallStatus.SUCCESS),
+    ]
 
 
 class TestReadyzPayloadBoundary:
@@ -1289,3 +1344,56 @@ class TestReadyzPayloadBoundary:
         with pytest.raises(LLMClientError) as exc_info:
             _validate_readyz_payload(response, contract_major=1, model="standard", required_capabilities=())
         assert exc_info.value.retryable is False
+
+
+@pytest.mark.parametrize(
+    ("body", "family", "reason"),
+    [
+        pytest.param([], "MalformedResponseError", "readiness.invalid_document", id="non-object"),
+        pytest.param(b"[" * 100_000 + b"]" * 100_000, "ResponseRefusedError", "json.local_limit", id="deep-json"),
+        pytest.param({**_readyz_body(), "ready": 1}, "MalformedResponseError", "readiness.invalid_document", id="ready-type"),
+        pytest.param(
+            {**_readyz_body(), "model_aliases": "standard"}, "MalformedResponseError", "readiness.invalid_document", id="alias-container"
+        ),
+        pytest.param(_readyz_body(ready=False), "ServiceReportedFailureError", "readiness.not_ready", id="not-ready"),
+        pytest.param(_readyz_body(contract_major=2), "ResponseRefusedError", "contract_mismatch", id="contract-mismatch"),
+        pytest.param(_readyz_body(model_aliases=[]), "ResponseRefusedError", "model_not_served", id="model"),
+        pytest.param(_readyz_body(capabilities=[]), "ResponseRefusedError", "capability_missing", id="capability"),
+        pytest.param(_readyz_body(), None, None, id="ready"),
+    ],
+)
+@respx.mock
+def test_readiness_audits_adapter_admission(body: object, family: str | None, reason: str | None) -> None:
+    import json
+    from contextlib import closing
+
+    from tests.fixtures.landscape import make_recorder_with_run
+
+    setup = make_recorder_with_run()
+    with closing(setup.db):
+        op = setup.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+        provider = GatewayLLMProvider(
+            endpoint=_ENDPOINT,
+            api_key="test-key",
+            contract_major=1,
+            required_capabilities=("usage",),
+            recorder=setup.factory.plugin_audit_writer(),
+            run_id=setup.run_id,
+            telemetry_emit=FakeTelemetryEmit(),
+        )
+        content = body if isinstance(body, bytes) else json.dumps(body).encode()
+        respx.get(f"{_READYZ_ROOT}/readyz").respond(200, content=content, headers={_CONTRACT_HEADER: "1"})
+        if reason is None:
+            provider._check_readyz(operation_id=op.operation_id, model="standard", coordination_token=setup.coordination_token)
+            assert provider._last_readyz_adapter_identity == _readyz_body()["adapter"]
+        else:
+            with pytest.raises(LLMClientError) as exc:
+                provider._check_readyz(operation_id=op.operation_id, model="standard", coordination_token=setup.coordination_token)
+            assert exc.value.retryable is (family == "MalformedResponseError")
+            assert isinstance(exc.value, MalformedGenerationError) is (family == "MalformedResponseError")
+            assert provider._last_readyz_adapter_identity is None
+        [call] = setup.execution.get_operation_calls(op.operation_id)
+        assert call.status is (CallStatus.ERROR if reason else CallStatus.SUCCESS)
+        if reason:
+            assert call.error_json is not None
+            assert json.loads(call.error_json) == {"type": family, "reason": reason, "message": reason, "status_code": 200}

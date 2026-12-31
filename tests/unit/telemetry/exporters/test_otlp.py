@@ -272,23 +272,52 @@ class TestOTLPExporterConfiguration:
                 exporter.configure({"endpoint": "http://localhost:4317", "headers": "Authorization: token"})
             assert "headers" in str(exc_info.value)
 
-    def test_non_string_header_key_raises(self) -> None:
-        """Non-string header key raises TelemetryExporterError."""
-        exporter = OTLPExporter()
-        with patch(OTLP_EXPORTER_PATCH) as mock_exporter_class:
-            mock_exporter_class.return_value = _OTLPExporterDouble()
-            with pytest.raises(TelemetryExporterError) as exc_info:
-                exporter.configure({"endpoint": "http://localhost:4317", "headers": {1: "token"}})
-            assert "headers" in str(exc_info.value)
+    @pytest.mark.parametrize(
+        "headers",
+        [
+            {1: "sample"},
+            {"": "sample"},
+            {"x sample": "sample"},
+            {"x!sample": "sample"},
+            {"x-sample\n": "sample"},
+            {"x-sample-\N{KELVIN SIGN}": "sample"},
+            {"x-sample-BIN": "sample"},
+            {"x-sample": "first", "X-Sample": "second"},
+            {"x-sample": 123},
+            {"x-sample": b"sample"},
+            {"x-sample": "samplé"},
+            {"x-sample": "sample\nline"},
+            {"x-sample": "sample\tvalue"},
+            {"x-sample": "sample\x7f"},
+            {"x-sample": " sample"},
+            {"x-sample": "sample "},
+        ],
+    )
+    def test_invalid_headers_rejected_before_sdk_setup(self, headers: dict[object, object]) -> None:
+        with patch(OTLP_EXPORTER_PATCH) as sdk, pytest.raises(TelemetryExporterError, match="headers") as exc_info:
+            OTLPExporter().configure({"endpoint": "http://localhost:4317", "headers": {"x-first": "initial", **headers}})
 
-    def test_non_string_header_value_raises(self) -> None:
-        """Non-string header value raises TelemetryExporterError."""
-        exporter = OTLPExporter()
-        with patch(OTLP_EXPORTER_PATCH) as mock_exporter_class:
-            mock_exporter_class.return_value = _OTLPExporterDouble()
-            with pytest.raises(TelemetryExporterError) as exc_info:
-                exporter.configure({"endpoint": "http://localhost:4317", "headers": {"Authorization": 123}})
-            assert "headers[Authorization]" in str(exc_info.value)
+        sdk.assert_not_called()
+        assert "sample" not in str(exc_info.value).lower()
+        assert "initial" not in str(exc_info.value)
+        assert exc_info.value.__cause__ is None
+        assert exc_info.value.__context__ is None
+
+    def test_shared_value_rule_controls_otlp_sender(self) -> None:
+        """Change only the admission decision for an otherwise valid metadata pair."""
+        endpoint = "http://localhost:4317"
+        config = {"endpoint": endpoint, "headers": {"x-label": "sample"}}
+        with patch(OTLP_EXPORTER_PATCH) as sdk:
+            with (
+                patch("elspeth.telemetry.exporters.otlp.is_admissible_http_header_value", return_value=False) as admit,
+                pytest.raises(TelemetryExporterError, match="headers"),
+            ):
+                OTLPExporter().configure(config)
+            admit.assert_called_once_with("sample")
+            sdk.assert_not_called()
+
+            OTLPExporter().configure(config)
+            sdk.assert_called_once_with(endpoint=endpoint, headers=(("x-label", "sample"),))
 
     def test_non_int_batch_size_raises(self) -> None:
         """Non-integer batch_size raises TelemetryExporterError."""
@@ -309,15 +338,41 @@ class TestOTLPExporterConfiguration:
             exporter.configure(
                 {
                     "endpoint": "http://localhost:4317",
-                    "headers": {"Authorization": "Bearer token123"},
+                    "headers": {"Authorization": "Bearer token123", "x.Example_1": "", "x-label": "A  B~"},
                     "batch_size": 50,
                 }
             )
 
             mock_exporter_class.assert_called_once_with(
                 endpoint="http://localhost:4317",
-                headers=(("Authorization", "Bearer token123"),),
+                headers=(("authorization", "Bearer token123"), ("x.example_1", ""), ("x-label", "A  B~")),
             )
+
+    @pytest.mark.parametrize(
+        ("options", "trace_headers", "expected"),
+        [
+            ({}, "x-name=trace%20value", "trace value"),
+            ({"headers": None}, "x-name=trace%20value", "trace value"),
+            ({"headers": {}}, "", "global"),
+            ({"headers": {"X-Name": "configured"}}, "x-name=trace", "configured"),
+        ],
+    )
+    def test_grpc_header_precedence(
+        self, monkeypatch: pytest.MonkeyPatch, options: dict[str, object], trace_headers: str, expected: str
+    ) -> None:
+        """Check the effective metadata at the SDK's gRPC boundary."""
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-name=global")
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", trace_headers)
+        monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_INSECURE", "true")
+        with patch("opentelemetry.exporter.otlp.proto.grpc.exporter.insecure_channel") as channel:
+            exporter = OTLPExporter()
+            exporter.configure({"endpoint": "http://localhost:4317", **options})
+            exporter.export(RunStarted(timestamp=datetime(2026, 1, 1, tzinfo=UTC), run_id="test", config_hash="hash", source_plugin="csv"))
+            exporter.close()
+
+        send = channel.return_value.unary_unary.return_value
+        send.assert_called_once()
+        assert send.call_args.kwargs["metadata"] == (("x-name", expected),)
 
     def test_default_batch_size(self) -> None:
         """Default batch_size is 100."""

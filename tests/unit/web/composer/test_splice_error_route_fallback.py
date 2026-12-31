@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from elspeth.web.composer.state import OutputSpec
-from elspeth.web.composer.tools._dispatch import execute_tool
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_splice_transform_tool import _arguments, _context, _state
 
 _SKILL = Path(__file__).parents[4] / "src/elspeth/web/composer/skills/pipeline_composer.md"

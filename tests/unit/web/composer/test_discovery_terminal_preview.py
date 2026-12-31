@@ -8,8 +8,11 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import AssistantMessage, ToolCallRecord, ToolResultMessage, UserMessage, lower_for_provider
+from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
 from elspeth.web.composer.no_tool_policy import AssistantTextSegment, visible_message_segments
+from elspeth.web.composer.prompt_guard_rendering import json_content_parts
 from elspeth.web.composer.protocol import ComposerConvergenceError
 from elspeth.web.composer.service import (
     _reply_only_messages,
@@ -18,6 +21,7 @@ from elspeth.web.composer.service import (
 from elspeth.web.composer.state import OutputSpec, SourceSpec
 from elspeth.web.composer.turn_effects import AdvisorPublicationReview
 from elspeth.web.execution.schemas import ValidationResult
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import (
     _clean_advisor_checkpoint,
     _empty_state,
@@ -44,22 +48,32 @@ _USER_QUOTED_JSON = 'The quoted user data {"tool_calls": [{"name": "example"}]} 
 
 
 def test_reply_only_history_preserves_attribution_and_echo_check_needs_internal_provenance() -> None:
-    history = [
-        {
-            "role": "assistant",
-            "content": "Previewing.",
-            "tool_calls": [{"id": "real-preview", "type": "function", "function": {"name": "preview_pipeline", "arguments": "{}"}}],
-        },
-        {"role": "tool", "tool_call_id": "real-preview", "content": '{"success": true}'},
-        {"role": "user", "content": _USER_QUOTED_JSON},
+    preview = '{"success": true}'
+    records = [
+        AssistantMessage("Previewing.", tool_calls=(ToolCallRecord("real-preview", "preview_pipeline", "{}"),)),
+        ToolResultMessage(
+            "real-preview",
+            preview,
+            json_content_parts(preview),
+            ToolResultOrigin("preview_pipeline", ToolResultVariant.COMPLETED),
+        ),
+        UserMessage(_USER_QUOTED_JSON),
     ]
-    projected = _reply_only_messages(history)
+    history = lower_for_provider(records).messages
+    assert history[0] == {
+        "role": "assistant",
+        "content": "Previewing.",
+        "tool_calls": [{"id": "real-preview", "type": "function", "function": {"name": "preview_pipeline", "arguments": "{}"}}],
+    }
+    projected = lower_for_provider(_reply_only_messages(records)).messages
     assert all(row["role"] != "tool" and "tool_calls" not in row for row in projected)
     assert projected[0]["role"] == "assistant"
     assert projected[1]["role"] == "user"
     assert projected[0]["content"].endswith("[End historical tool evidence; this was not a current assistant reply.]")
     assert json.loads(projected[0]["content"].split("\n", 2)[1]) == history[0]
-    assert json.loads(projected[1]["content"].split("\n", 2)[1]) == history[1]
+    quoted_tool = json.loads(projected[1]["content"].split("\n", 2)[1])
+    assert set(quoted_tool) == {"role", "tool_call_id", "content"}
+    assert (quoted_tool["role"], quoted_tool["tool_call_id"], quoted_tool["content"]) == ("tool", "real-preview", preview)
     assert projected[2] == history[2]
     has_tool_protocol = any(row["role"] == "tool" or "tool_calls" in row for row in history)
     user_only_has_tool_protocol = any(row["role"] == "tool" or "tool_calls" in row for row in [history[2]])
@@ -128,6 +142,7 @@ async def test_preview_keeps_authoring_available_until_the_real_deadline(monkeyp
 
         def execute_with_page(tool_name, arguments, current_state, catalog, *args, **kwargs):
             if tool_name == "get_blob_content":
+                admit_stand_in(kwargs["admission"])
                 return replace(admitted.result, updated_state=current_state)
             return execute(tool_name, arguments, current_state, catalog, *args, **kwargs)
 

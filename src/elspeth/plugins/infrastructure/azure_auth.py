@@ -13,17 +13,31 @@ variables, not hardcoded in configuration files.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Literal, Self, cast
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_validator, model_validator
 
+from elspeth.contracts.azure_storage import storage_endpoint
 from elspeth.core.url_validation import validate_credential_safe_https_url
 
 if TYPE_CHECKING:
     from azure.storage.blob import BlobServiceClient
 
 AzureAuthMethod = Literal["connection_string", "sas_token", "managed_identity", "service_principal"]
+_AZURE_BOOL = TypeAdapter(bool)
+
+
+def azure_blob_managed_identity_requested(options: Mapping[str, object]) -> bool:
+    """Identify every authored shape that requests managed identity."""
+    if options.get("auth_mode") == "managed_identity":
+        return True
+    value = options.get("use_managed_identity")
+    try:
+        return value is not None and _AZURE_BOOL.validate_python(value)
+    except ValidationError:
+        return value is not None
 
 
 class AzureAuthConfig(BaseModel):
@@ -35,24 +49,8 @@ class AzureAuthConfig(BaseModel):
     3. use_managed_identity + account_url - Azure Managed Identity
     4. tenant_id + client_id + client_secret + account_url - Service Principal
 
-    Example configurations:
-
-        # Option 1: Connection string (simplest)
-        connection_string: "${AZURE_STORAGE_CONNECTION_STRING}"
-
-        # Option 2: SAS token
-        sas_token: "${AZURE_STORAGE_SAS_TOKEN}"
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-
-        # Option 3: Managed Identity (for Azure-hosted workloads)
-        use_managed_identity: true
-        account_url: "https://mystorageaccount.blob.core.windows.net"
-
-        # Option 4: Service Principal
-        tenant_id: "${AZURE_TENANT_ID}"
-        client_id: "${AZURE_CLIENT_ID}"
-        client_secret: "${AZURE_CLIENT_SECRET}"
-        account_url: "https://mystorageaccount.blob.core.windows.net"
+    For methods that require account_url, use the URL the user supplied
+    for this deployment or ask for it.
     """
 
     # hide_input_in_errors: a refused value can carry a credential (a pasted
@@ -135,10 +133,10 @@ class AzureAuthConfig(BaseModel):
         # Check for partial configurations BEFORE the method-counting logic,
         # so users get specific "missing field X" messages instead of generic "no auth"
         if self.sas_token and not self.account_url:
-            raise ValueError("SAS token auth requires account_url. Example: https://mystorageaccount.blob.core.windows.net")
+            raise ValueError("SAS token auth requires account_url. Supply the URL for this deployment.")
 
         if self.use_managed_identity and not self.account_url:
-            raise ValueError("Managed Identity auth requires account_url. Example: https://mystorageaccount.blob.core.windows.net")
+            raise ValueError("Managed Identity auth requires account_url. Supply the URL for this deployment.")
 
         # Only check SP-specific fields (tenant_id, client_id, client_secret).
         # account_url is shared across SAS, managed identity, and SP auth methods,
@@ -155,7 +153,7 @@ class AzureAuthConfig(BaseModel):
                 missing.append("client_secret")
             raise ValueError(f"Service Principal auth requires all fields. Missing: {', '.join(missing)}")
         if sp_specific_count == 3 and self.account_url is None:
-            raise ValueError("Service Principal auth requires account_url. Example: https://mystorageaccount.blob.core.windows.net")
+            raise ValueError("Service Principal auth requires account_url. Supply the URL for this deployment.")
 
         methods = [has_conn_string, has_sas_token, has_managed_identity, has_service_principal]
         active_count = sum(methods)
@@ -221,7 +219,7 @@ class AzureAuthConfig(BaseModel):
             # Ensure SAS token starts with '?' for URL concatenation
             sas = sas_token if sas_token.startswith("?") else f"?{sas_token}"
             sas_url = f"{account_url.rstrip('/')}{sas}"
-            return BlobServiceClient(sas_url)
+            return BlobServiceClient(sas_url, permit_redirects=False)
 
         elif self.use_managed_identity:
             try:
@@ -234,7 +232,7 @@ class AzureAuthConfig(BaseModel):
             # model_validator guarantees account_url is non-None when use_managed_identity is True
             account_url = cast(str, self.account_url)
             credential = DefaultAzureCredential()
-            return BlobServiceClient(account_url, credential=credential)
+            return BlobServiceClient(account_url, credential=credential, permit_redirects=False)
 
         else:
             # Service principal auth
@@ -255,7 +253,16 @@ class AzureAuthConfig(BaseModel):
                 client_id=client_id,
                 client_secret=client_secret,
             )
-            return BlobServiceClient(account_url, credential=sp_credential)
+            return BlobServiceClient(account_url, credential=sp_credential, permit_redirects=False)
+
+    def storage_endpoint(self) -> str | None:
+        """Host and path of the storage account, without scheme or credential.
+
+        None when a connection string names no account; the client then refuses it.
+        """
+        if not self._is_set(self.connection_string):
+            return cast(str, self.account_url).split("://", 1)[1].rstrip("/").lower()
+        return storage_endpoint(cast(str, self.connection_string))
 
     def close_blob_service_client(self, service_client: BlobServiceClient) -> None:
         """Close a client from ``create_blob_service_client`` and the credential it created.

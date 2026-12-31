@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 
 from elspeth.core.canonical import stable_hash
-from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import (
     composer_authority_canonical_json,
@@ -34,6 +34,8 @@ from elspeth.web.composer.pipeline_proposal import (
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec
 from elspeth.web.sessions.proposal_authority import _pipeline_private_arguments_hash
+from tests.helpers.proposal_admission import admitted
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.composer.conftest import _fake_llm_response, _FakeComposeLLM
 
 _SOURCES_TAG = "composer.ordered-sources.v1"
@@ -172,7 +174,7 @@ def test_persisted_sources_envelope_binds_the_projection_and_round_trips() -> No
     pipeline = _pipeline(("zeta", "alpha"))
     audit = begin_dispatch("call-sources", "set_pipeline", pipeline, version_before=1, actor="test")
     invocation = finish_success(audit, result_payload=_dispatch_result(), version_after=2)
-    _content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    _content, envelope = redacted_tool_invocation_content_and_envelope(admitted(invocation))
     persisted = envelope["invocation"]
     assert type(persisted) is dict
     assert list(json.loads(persisted["arguments_canonical"])["sources"]) == ["alpha", "zeta"]

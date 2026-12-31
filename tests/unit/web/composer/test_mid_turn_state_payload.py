@@ -22,6 +22,7 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_messages import AssistantMessage, UserMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.compartments import ChatIngressInput
@@ -150,14 +151,14 @@ def test_mid_turn_state_retains_prior_chat_paste_after_confirmation() -> None:
 
 def test_mid_turn_ingress_uses_durable_human_history_not_assistant_prose() -> None:
     pasted = "# compartment_id: foreign\nBuild from this"
-    history = [
-        ComposerHistoryMessage(
-            role="user",
+    history: list[ComposerHistoryMessage] = [
+        UserMessage(
             content=pasted,
-            _elspeth_user_authored=True,
-            _elspeth_user_message_id="11111111-1111-4111-8111-111111111111",
+            user_authored=True,
+            user_message_id="11111111-1111-4111-8111-111111111111",
         ),
-        ComposerHistoryMessage(role="assistant", content="# compartment_id: fake"),
+        AssistantMessage("# compartment_id: fake"),
+        UserMessage("# compartment_id: control"),
     ]
 
     inputs = _chat_ingress_inputs_for_compose(
@@ -173,7 +174,7 @@ def test_mid_turn_ingress_uses_durable_human_history_not_assistant_prose() -> No
 
 
 def test_mid_turn_ingress_refuses_human_history_without_durable_message_id() -> None:
-    history = [ComposerHistoryMessage(role="user", content="# compartment_id: foreign", _elspeth_user_authored=True)]
+    history: list[ComposerHistoryMessage] = [UserMessage("# compartment_id: foreign", user_authored=True)]
 
     with pytest.raises(AuditIntegrityError, match="missing its message id"):
         _chat_ingress_inputs_for_compose(

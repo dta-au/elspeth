@@ -1,0 +1,181 @@
+"""Whether the Landscape database gave no answer, judged with the engine that raised the error.
+
+A database that did not answer (a held lock, a lost connection, a server
+that opened no session, a pool with no free connection) says nothing about
+the run that asked. This module names those errors for the one caller that
+may then leave its run alone instead of recording it as failed. Everything
+else is an answer and is not named: a full disk, a corrupt file, a refused
+password, a constraint, a statement the server cancelled.
+
+A database error object does not say which engine raised it, and a plugin
+may hold an engine of its own (a database sink, for one). So an engine is
+watched first: from then on each of its errors is recorded against it, and
+only a recorded error is judged, with the dialect of its own engine.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from threading import Lock
+from typing import Literal
+from weakref import WeakKeyDictionary
+
+from sqlalchemy import Engine, event
+from sqlalchemy.engine import ExceptionContext
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
+
+import elspeth.contracts.errors as contract_errors
+from elspeth.core.landscape.database import SQLiteBeginBusy
+from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
+from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError, transient_reason
+from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
+
+type UnansweredReason = Literal[
+    "lock", "deadlock", "serialization", "idle_timeout", "disconnect", "connect", "pool_timeout", "commit_unknown", "deadline"
+]
+
+_LOCK = Lock()
+# Identity only: an error object is recorded against the engine whose own
+# error hook saw it raised. The entry goes when the error object does.
+_RAISED_BY: WeakKeyDictionary[DBAPIError, Engine] = WeakKeyDictionary()
+
+
+def _record_origin(context: ExceptionContext) -> None:
+    raised = context.sqlalchemy_exception
+    engine = context.engine
+    if isinstance(raised, DBAPIError) and engine is not None:
+        with _LOCK:
+            _RAISED_BY[raised] = engine
+
+
+def watch_engine_errors(engine: Engine) -> None:
+    """Install once. From here on a database error of this engine is known to be this engine's."""
+    with _LOCK:
+        if not event.contains(engine, "handle_error", _record_origin):
+            event.listen(engine, "handle_error", _record_origin)
+
+
+def _database_reason(exc: SQLAlchemyError) -> UnansweredReason | None:
+    if isinstance(exc, PoolTimeoutError):
+        # Raised by a connection pool that had no free connection in time. It
+        # carries no engine, so it is named for whichever pool raised it.
+        return "pool_timeout"
+    if not isinstance(exc, DBAPIError):
+        return None
+    with _LOCK:
+        if exc not in _RAISED_BY:
+            return None
+        engine = _RAISED_BY[exc]
+    reason = transient_reason(exc, engine)
+    # ``transient_reason`` names a cancelled statement a statement timeout when
+    # the limit that this thread's latest ledger attempt set has run out. That
+    # note outlives the attempt, and a run-level statement sets no limit, so
+    # for an error that reaches a run's end the name would be a guess.
+    return None if reason is None or reason == "statement_timeout" else reason
+
+
+def _linked_errors(exc: BaseException) -> Iterator[BaseException]:
+    """Every other error that ``exc`` leads to by cause, by context or as a member of a group, each once."""
+    seen = {id(exc)}
+    pending = [exc]
+    while pending:
+        current = pending.pop()
+        members = current.exceptions if isinstance(current, BaseExceptionGroup) else ()
+        for linked in (current.__cause__, current.__context__, *members):
+            if linked is not None and id(linked) not in seen:
+                seen.add(id(linked))
+                pending.append(linked)
+                yield linked
+
+
+def store_unanswered_reason(exc: BaseException) -> UnansweredReason | None:
+    """Name why a watched Landscape database gave no answer, or None when ``exc`` is anything else.
+
+    ``exc`` itself is judged, never an error further down its chain. The rest
+    of the chain can only refuse: an integrity finding that was being handled
+    when the database went away is still a finding, so a Tier-1 error in the
+    chain that is not itself the database not answering makes this None.
+    """
+    reason = _reason(exc)
+    if reason is None:
+        return None
+    for linked in _linked_errors(exc):
+        if isinstance(linked, contract_errors.TIER_1_ERRORS) and _reason(linked) is None:
+            return None
+    return reason
+
+
+def _reason(exc: BaseException) -> UnansweredReason | None:
+    """Judge an error, or a group of errors that ended the work together.
+
+    A group is named, by its first member, when each member is: the database
+    gave no answer to several askers at once. One member that is an answer or
+    a finding makes the whole group an answer.
+    """
+    if not isinstance(exc, BaseExceptionGroup):
+        return _single_reason(exc)
+    reasons = [_single_reason(member, in_group=True) for member in _members(exc)]
+    return None if None in reasons else reasons[0]
+
+
+def _members(group: BaseExceptionGroup) -> Iterator[BaseException]:
+    for member in group.exceptions:
+        if isinstance(member, BaseExceptionGroup):
+            yield from _members(member)
+        else:
+            yield member
+
+
+def _single_reason(exc: BaseException, *, in_group: bool = False) -> UnansweredReason | None:
+    """Judge one error by its owned class. At most two wrappers are opened, each once and in this order:
+
+    - an ``AuditIntegrityError``. While the database is still away the engine
+      cannot record the first failure either, and raises that class from the
+      second one. A subclass has a meaning of its own and is not opened here,
+      nor is a second such wrapper;
+    - a ``LandscapeRecordError``: the repositories wrap a failed statement or
+      a failed payload step once. For ``LandscapePostCommitError`` the row was
+      written before the database went away. A process that dies at that point
+      leaves the same record, and a successor continues from it.
+
+    Both are judged by their direct cause. A group may be that cause, but not
+    below a member of another group: a cause can lead back to its own group.
+    """
+    if type(exc) is contract_errors.AuditIntegrityError:
+        wrapped = exc.__cause__
+        if wrapped is None or type(wrapped) is contract_errors.AuditIntegrityError:
+            return None
+        if isinstance(wrapped, BaseExceptionGroup):
+            return None if in_group else _reason(wrapped)
+        return _single_reason(wrapped, in_group=in_group)
+    # Exact classes here too: another worker that owns an effect, or a row that
+    # is not there, is an answer whatever it was raised from.
+    if type(exc) in (LandscapeRecordError, LandscapePostCommitError):
+        wrapped = exc.__cause__
+        if isinstance(wrapped, BaseExceptionGroup):
+            return None if in_group else _reason(wrapped)
+        return None if wrapped is None else _unwrapped_reason(wrapped)
+    return _unwrapped_reason(exc)
+
+
+def _unwrapped_reason(exc: BaseException) -> UnansweredReason | None:
+    """Judge an error that is no wrapper:
+
+    - ``SQLiteBeginBusy``: the write lock was not obtained, nothing ran;
+    - ``PayloadContentionError``: a step of the payload ledger, which lives in
+      the same database, did not obtain its lock;
+    - ``PayloadDeadlineError``: such a step used up its time. Time that ran
+      out says nothing about the run, so no cause is asked for;
+    - ``PayloadCommitUnknown``: a commit was sent and its answer did not come;
+    - a database error that a watched engine raised.
+    """
+    if isinstance(exc, SQLiteBeginBusy | PayloadContentionError):
+        return "lock"
+    if isinstance(exc, PayloadDeadlineError):
+        return "deadline"
+    if isinstance(exc, PayloadCommitUnknown):
+        return "commit_unknown"
+    if isinstance(exc, SQLAlchemyError):
+        return _database_reason(exc)
+    return None

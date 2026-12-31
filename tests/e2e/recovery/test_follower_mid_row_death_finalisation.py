@@ -1,19 +1,21 @@
-"""A row whose claim died mid-row is re-driven by resume, never silently lost.
+"""A row whose claim died mid-row is processed again, never silently lost.
 
-RULINGS 2026-09-26 Q2 (q2-systems information gap, measured) and the lane-owner
-decision on E1's needs_ruling (option A2). When a claim raises out of its
-traversal, the drain's exception arm marks the work item FAILED and the worker
-exits; nothing records an outcome for that token. Measured before E1:
-``Orchestrator.resume`` returned ``status=completed`` and the token had no
-``token_outcomes`` row. E1 made ``complete_run`` refuse a success stamp over
-such an item; that alone left the run with no exit (resume and abandon both
-refused, measured).
+When a claim raises out of its traversal, the drain's exception arm marks the
+work item FAILED and the worker exits; nothing records an outcome for that
+token. ``complete_run`` refuses a success stamp over such an item.
 
-Resume now returns each FAILED item whose token has no completed outcome to
-READY through a recorded ``resume_requeue_failed`` scheduler event and
-re-drives it at the collision-free claim base: the row reaches its outcome
-once the cause is fixed, and a resume whose cause is not fixed fails loudly
-again with nothing stamped COMPLETED.
+Who returns the row to READY depends on who failed it and who is left. The
+leader takes back a row that another worker failed: at the end of its input,
+once that worker has left the run
+(``test_continuations_failed_by_another_worker.py``). A row that the leader
+failed itself ends the run with the row's own error. A run that has ended is
+the case tested here: the follower dies in a row and the leader dies too, so
+the resume takes the row back when it starts.
+
+Both record a ``resume_requeue_failed`` scheduler event and process the row
+again at the collision-free claim base. The row reaches its outcome once the
+cause is gone, and a resume whose cause is not fixed fails loudly again with
+nothing stamped COMPLETED.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.tier_registry import FrameworkBugError
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
+from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import (
     node_states_table,
     run_workers_table,
@@ -40,6 +43,8 @@ from elspeth.core.landscape.schema import (
     token_outcomes_table,
     token_work_items_table,
 )
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator.follower import build_follower_processor
 from tests.e2e.recovery import harness
@@ -70,12 +75,16 @@ def _follower_dies_mid_row(tmp_path: Path) -> tuple[_CrashedRun, str]:
 
     config, graph, _sink, _source = _build_pipeline(_SOURCE_ROWS)
     member = member_token_for(crashed.db.engine, run_id=crashed.run_id, worker_id=follower_id)
+    store = member_payload_store(
+        crashed.db, binding=crashed.binding, member_token=member, dependencies=PayloadDependencyPlan.from_graph(graph)
+    )
+    factory = RecorderFactory(crashed.db, payload_store=store)
     follower = build_follower_processor(
-        factory=crashed.factory,
+        factory=factory,
         member_token=member,
         graph=graph,
         config=config,
-        payload_store=crashed.payload_store,
+        payload_store=store,
         clock=clock,
         retry_config=RuntimeRetryConfig(max_attempts=3, base_delay=0.01, max_delay=0.1, jitter=0.0, exponential_base=2.0),
     )
@@ -87,8 +96,8 @@ def _follower_dies_mid_row(tmp_path: Path) -> tuple[_CrashedRun, str]:
     ctx = PluginContext(
         run_id=crashed.run_id,
         config={},
-        landscape=crashed.factory.plugin_audit_writer(),
-        payload_store=crashed.payload_store,
+        landscape=factory.plugin_audit_writer(),
+        payload_store=store,
         member_token=member,
     )
     transform.on_start(ctx)

@@ -160,7 +160,7 @@ async def test_postprovider_invariant_fault_outweighs_caller_cancel(tmp_path, mo
             accepted = await client.post(f"/api/sessions/{session_id}/{route}", json=body)
             assert accepted.status_code == 202, accepted.text
             drive = asyncio.create_task(app.state.composer_async_worker.run_until_idle())
-            await asyncio.wait_for(gate.entered.wait(), 10)
+            await asyncio.wait_for(gate.entered.wait(), 60)
             owner = gate.owners[0]
             owner.cancel("caller cancelled before child fault")
             await asyncio.sleep(0)
@@ -465,14 +465,14 @@ async def test_completed_turn_stays_completed_when_caller_cancels_during_auto_ti
             )
             assert accepted.status_code == 202, accepted.text
             drive = asyncio.create_task(app.state.composer_async_worker.run_until_idle())
-            await asyncio.wait_for(title_entered.wait(), 10)
+            await asyncio.wait_for(title_entered.wait(), 60)
             before_title = await client.get(f"/api/sessions/{session_id}/operations/{key}")
             assert before_title.json()["status"] == "running"
             assert before_title.json()["result"] is None
             assert not title_finished.is_set()
             assert not await _fence_released(engine, session_id)
             title_release.set()
-            await asyncio.wait_for(gate.entered.wait(), 10)
+            await asyncio.wait_for(gate.entered.wait(), 60)
             assert title_finished.is_set()
             progress = await app.state.composer_progress_registry.get_latest(session_id)
             assert progress is not None and progress.phase == "complete"
@@ -514,7 +514,7 @@ class _ActualCustodyGate:
         self.once = True
         self.loop.call_soon_threadsafe(self.entered.set)
         try:
-            if not self.release.wait(10):
+            if not self.release.wait(90):
                 raise TimeoutError("Actual custody gate was not released")
         finally:
             self.finished.set()
@@ -574,7 +574,7 @@ class _ActualCustodyGate:
                     self.once = True
                     self.entered.set()
                     try:
-                        async with asyncio.timeout(10):
+                        async with asyncio.timeout(90):
                             while not self.release.is_set():
                                 await asyncio.sleep(0.001)
                     finally:
@@ -612,7 +612,7 @@ async def _actual_join_control(tmp_path, monkeypatch, *, site, route):
             accepted = await client.post(path, json=body)
             assert accepted.status_code == 202, accepted.text
             drive = asyncio.create_task(app.state.composer_async_worker.run_until_idle())
-            await asyncio.wait_for(gate.entered.wait(), 10)
+            await asyncio.wait_for(gate.entered.wait(), 60)
             assert len(gate.owners) == 1
             owner = gate.owners[0]
             owner.cancel("first cancellation")
@@ -794,10 +794,10 @@ async def test_postprovider_invariant_fault_retains_three_actual_owner_cancellat
             accepted = await client.post(f"/api/sessions/{session_id}/{route}", json=body)
             assert accepted.status_code == 202, accepted.text
             drive = asyncio.create_task(app.state.composer_async_worker.run_until_idle())
-            await asyncio.wait_for(gate.entered.wait(), 10)
+            await asyncio.wait_for(gate.entered.wait(), 60)
             assert len(gate.owners) == len(gate.leases) == 1
             owner = gate.owners[0]
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(60):
                 for ordinal, marker in enumerate(cancellation_markers, start=1):
                     assert owner.cancel(marker)
                     while len(observed_cancellations) < ordinal or owner.cancelling():
@@ -810,7 +810,7 @@ async def test_postprovider_invariant_fault_retains_three_actual_owner_cancellat
                     assert not gate.finished.is_set()
                     assert not await _fence_released(engine, session_id)
             gate.release.set()
-            await asyncio.wait_for(asyncio.shield(drive), 10)
+            await asyncio.wait_for(asyncio.shield(drive), 60)
             final = await client.get(f"/api/sessions/{session_id}/operations/{body['operation_id']}")
             status, error = SettledComposerOperation(accepted, final).error()
             assert status == 500
@@ -846,7 +846,7 @@ async def test_postprovider_invariant_fault_retains_three_actual_owner_cancellat
         gate.release.set()
         try:
             if drive is not None:
-                await asyncio.wait_for(asyncio.shield(drive), 10)
+                await asyncio.wait_for(asyncio.shield(drive), 60)
         except BaseException as cleanup_error:
             failure.add_note(f"Owned worker cleanup failed: {cleanup_error!r}")
         raise

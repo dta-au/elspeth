@@ -128,7 +128,7 @@ async def test_mounted_actual_manual_boundary_preserves_original_http_outside_du
 
     @app.get("/_tests/manual-original-boundary")
     async def actual_manual_boundary():
-        raise_required_proposal_failure(coordinator, root, lease=lease)
+        raise_required_proposal_failure(coordinator, root, lease=lease, method="GET", route="/_tests/manual-original-boundary")
 
     _place_test_route_before_spa(app, "/_tests/manual-original-boundary")
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
@@ -145,7 +145,9 @@ async def test_manual_http_outside_dto_domain_keeps_complete_group_unresolved(op
     originals = (HTTPException(204, "controlled bodiless original"), HTTPException(409, "controlled ordinary conflict"))
     lease, coordinator, root = await actual_completed_manual_projection(operation_store, originals)
     with pytest.raises(BaseExceptionGroup) as caught:
-        raise_required_proposal_failure(coordinator, root, lease=lease)
+        raise_required_proposal_failure(
+            coordinator, root, lease=lease, method="POST", route="/api/sessions/{session_id}/proposals/{proposal_id}/accept"
+        )
     assert caught.value is root
     assert all(any(leaf is original for leaf in root.exceptions) for original in originals)
     assert coordinator._manual_proposal_carrier is None

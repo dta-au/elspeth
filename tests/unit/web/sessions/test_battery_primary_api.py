@@ -20,6 +20,7 @@ from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.routes._helpers import _message_response
 from elspeth.web.sessions.routes.messages import register_message_routes
 from tests.fixtures import persist_compose_service
+from tests.fixtures.listed_tool_invocation import listed_tool_row
 from tests.unit.evals.composer_battery import threadgen as tg
 
 _make_session = persist_compose_service._make_session
@@ -103,31 +104,12 @@ def test_real_primary_writer_stamps_only_applied_call(service):
     captured_tools = [r for r in cap.messages if r["role"] == "tool"]
     for r in captured_tools:
         r["composition_state_id"] = state_ids[0]
-    captured_tools[0]["tool_calls"] = [
-        {
-            "_kind": "audit",
-            "invocation": {
-                "tool_call_id": "applied",
-                "tool_name": "set_source",
-                "status": "success",
-                "version_before": 0,
-                "version_after": 1,
-            },
-        }
-    ]
-    captured_tools[1]["tool_calls"] = [
-        {
-            "_kind": "audit",
-            "invocation": {
-                "tool_call_id": "pending",
-                "tool_name": "upsert_node",
-                "status": "success",
-                "version_before": 1,
-                "version_after": 1,
-            },
-        }
-    ]
+    source_args = {"plugin": "csv", "on_success": "rows", "options": {"path": "source.csv"}}
+    node_args = {"id": "summary", "node_type": "transform", "input": "rows", "plugin": "batch_stats", "options": {}}
+    captured_tools[0]["tool_calls"] = listed_tool_row("applied", "set_source", source_args, before=1, after=2)["tool_calls"]
+    captured_tools[1]["tool_calls"] = listed_tool_row("pending", "upsert_node", node_args, before=1, after=1)["tool_calls"]
     del captured_tools[2]["tool_calls"]
+    assert tool_outcomes(cap) == {"applied": "applied", "pending": "completed", "unknown": "unknown"}
     mixed = score_path(cap)
     assert (mixed.applied_mutation_calls, mixed.approval_pending_calls, mixed.approval_unknown_calls) == (1, 1, 1)
     print("MIXED_SHARED_STATE_COUNTS", 1, 1, 1)

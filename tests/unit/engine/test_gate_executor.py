@@ -12,15 +12,19 @@ import pytest
 from elspeth.contracts import (
     TokenInfo,
 )
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.enums import (
     NodeStateStatus,
     RoutingKind,
     RoutingMode,
 )
 from elspeth.contracts.errors import (
+    ExecutionError,
     OrchestrationInvariantError,
+    SchedulerLeaseLostError,
 )
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanName, EngineSpanStatus
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.results import GateResult
 from elspeth.contracts.routing import RouteDestination, RoutingAction
 from elspeth.contracts.schema_contract import PipelineRow
@@ -209,7 +213,9 @@ class TestGateExecutor:
             _make_step_resolver(),
             route_resolution_map={(NodeID("cg_1"), "true"): RouteDestination.discard()},
         )
-        config = GateSettings(name="my_gate", input="in_conn", condition="True", routes={"true": "discard", "false": "discard"})
+        config = GateSettings(
+            name="my_gate", input="in_conn", condition="True", routes={"true": "discard", "false": "discard"}, on_error="discard"
+        )
         token = _make_token(contract=_make_contract())
         token = TokenInfo(
             row_id=token.row_id,
@@ -221,7 +227,7 @@ class TestGateExecutor:
 
         executor.execute_config_gate(config, "cg_1", token, make_context(), attempt_offset=claim_offset)
 
-        assert factory.execution.begin_node_state.call_args.kwargs["attempt"] == expected_attempt
+        assert factory.execution.begin_node_state.call_args.kwargs["attempt"] == NodeAttempt.begins_claim(expected_attempt)
         assert factory.execution.begin_node_state.call_args.kwargs["resume_checkpoint_id"] == checkpoint_id
 
     @pytest.mark.parametrize("handled_error", [False, True], ids=["routed", "handled_error"])
@@ -254,8 +260,11 @@ class TestGateExecutor:
             resume_checkpoint_id="cp-recovery",
         )
 
-        outcome = executor.execute_config_gate(config, "cg_1", token, make_context(), attempt_offset=0)
+        ctx = make_context()
+        previous_contract = ctx.contract
+        outcome = executor.execute_config_gate(config, "cg_1", token, ctx, attempt_offset=0)
 
+        assert ctx.contract is previous_contract
         assert outcome.updated_token is token
         assert outcome.updated_token.resume_attempt_offset == 3
         assert outcome.updated_token.resume_checkpoint_id == "cp-recovery"
@@ -277,6 +286,7 @@ class TestGateExecutor:
             route_resolution_map=route_map,
         )
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="True",
@@ -324,6 +334,7 @@ class TestGateExecutor:
             route_resolution_map=route_map,
         )
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="True",
@@ -357,6 +368,7 @@ class TestGateExecutor:
             route_resolution_map=route_map,
         )
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="False",
@@ -388,6 +400,7 @@ class TestGateExecutor:
             route_resolution_map=route_map,
         )
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="False",
@@ -423,6 +436,7 @@ class TestGateExecutor:
             route_resolution_map=route_map,
         )
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="'high'",
@@ -456,6 +470,7 @@ class TestGateExecutor:
             route_resolution_map=route_map,
         )
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="'high'",
@@ -476,58 +491,39 @@ class TestGateExecutor:
         assert outcome.sink_name is None
         assert outcome.next_node_id == NodeID("transform_2")
 
-    def test_config_gate_unknown_route_label_raises_value_error(self) -> None:
-        """Unknown route label raises ValueError with FAILED state recorded."""
-        factory = _make_factory()
-        executor = GateExecutor(factory.execution, _make_span_factory(), _make_step_resolver())
-        config = GateSettings(
-            name="my_gate",
-            input="in_conn",
-            condition="'unknown_label'",
-            routes={"high": "next_conn", "low": "error_sink"},
-        )
-        contract = _make_contract()
-        token = _make_token(contract=contract)
-        ctx = make_context()
-
-        with pytest.raises(ValueError, match=r"unconfigured route label \(type=str, length=13\).*Expression: 'unknown_label'"):
-            executor.execute_config_gate(
-                config,
-                "cg_1",
-                token,
-                ctx,
-                attempt_offset=0,
-            )
-
-        failed_kwargs = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)
-        assert failed_kwargs["error"].phase == "gate_evaluation_routing"
-
-    def test_post_evaluation_route_failure_marks_gate_span_error(self) -> None:
-        """The gate span stays open through route admission and guard failure audit."""
-        events: list[EngineSpanCompleted] = []
-        spans = SpanFactory(telemetry_emit=events.append)
-        factory = _make_factory()
-        executor = GateExecutor(factory.execution, spans, _make_step_resolver())
-        config = GateSettings(
-            name="my_gate",
-            input="in_conn",
-            condition="'unknown_label'",
-            routes={"known": "next_conn"},
-        )
-
-        with (
-            spans.trace_scope("run_1", datetime.now(UTC)),
-            pytest.raises(ValueError, match=r"unconfigured route label \(type=str, length=13\).*Expression: 'unknown_label'"),
-        ):
-            executor.execute_config_gate(config, "cg_1", _make_token(), make_context(run_id="run_1"), attempt_offset=0)
-
-        assert len(events) == 1
-        assert events[0].name is EngineSpanName.GATE
-        assert events[0].status is EngineSpanStatus.ERROR
-        assert events[0].exception_type == "ValueError"
-
-    def test_handled_gate_expression_error_marks_gate_span_error(self) -> None:
-        """A configured expression-error route remains a failed gate operation."""
+    @pytest.mark.parametrize("on_error", ["discard", "gate_errors"])
+    @pytest.mark.parametrize(
+        ("condition", "row", "reason"),
+        [
+            pytest.param("'unknown_label'", {}, "the result is not one of the gate's routes", id="unknown_label"),
+            pytest.param("'unknown_route'", {}, "the result is not one of the gate's routes", id="unknown_route"),
+            pytest.param(
+                "row['route_label']",
+                {"route_label": "CUSTOMER_PRIVATE_739"},
+                "the result is not one of the gate's routes",
+                id="short_label",
+            ),
+            pytest.param(
+                "row['route_label']",
+                {"route_label": "sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + ("x" * 100)},
+                "the result is not one of the gate's routes",
+                id="long_label",
+            ),
+            pytest.param("None", {}, "the result is neither a boolean nor a text", id="none"),
+            pytest.param("row['a'] + row['b']", {"a": 40, "b": 2}, "the result is neither a boolean nor a text", id="integer"),
+            pytest.param(
+                "row['route_payload']",
+                {"route_payload": {"secret": "sk-or-v1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" + ("y" * 100)}},  # secret-scan: allow-this-line
+                "the result is neither a boolean nor a text",
+                id="mapping",
+            ),
+            pytest.param("row['nonexistent_field'] > 0", {}, "missing key", id="missing_key"),
+            pytest.param("row['missing'] > 0", {}, "missing key", id="missing_field"),
+        ],
+    )
+    def test_config_gate_row_failure_records_value_free_error_and_marks_span(
+        self, condition: str, row: dict[str, object], reason: str, on_error: str
+    ) -> None:
         events: list[EngineSpanCompleted] = []
         spans = SpanFactory(telemetry_emit=events.append)
         factory = _make_factory()
@@ -540,57 +536,58 @@ class TestGateExecutor:
         config = GateSettings(
             name="my_gate",
             input="in_conn",
-            condition="row['missing'] > 0",
+            condition=condition,
             routes={"true": "next_conn", "false": "error_sink"},
-            on_error="discard",
+            on_error=on_error,
         )
-
+        token = _make_token(data={"value": "test", **row}, contract=_make_contract())
+        ctx = make_context(run_id="run_1")
         with spans.trace_scope("run_1", datetime.now(UTC)):
-            outcome = executor.execute_config_gate(config, "cg_1", _make_token(), make_context(run_id="run_1"), attempt_offset=0)
+            outcome = executor.execute_config_gate(config, "cg_1", token, ctx, attempt_offset=0)
 
-        assert outcome.discarded is True
+        message = f"gate expression evaluation failed: {reason}"
+        assert outcome.error is not None
+        assert outcome.error.exception_type == "ExpressionEvaluationError"
+        assert outcome.error.message == message
+        assert outcome.result.action.mode == RoutingMode.DIVERT
+        expected_reason = {"condition": condition, "error_type": "ExpressionEvaluationError", "error": message}
+        assert outcome.result.action.reason == expected_reason
+        failed = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)
+        error = failed["error"]
+        assert isinstance(error, ExecutionError)
+        assert error.exception_type == "ExpressionEvaluationError"
+        assert error.to_dict() == {"type": "ExpressionEvaluationError", "exception": message}
+        for key, value in row.items():
+            assert str(value) not in error.exception
+            if key == "route_payload":
+                assert "secret" not in error.exception
+                assert isinstance(value, dict)
+                assert value["secret"] not in error.exception
+
         assert len(events) == 1
+        assert events[0].name is EngineSpanName.GATE
         assert events[0].status is EngineSpanStatus.ERROR
         assert events[0].exception_type == "ExpressionEvaluationError"
+        if on_error == "discard":
+            assert outcome.discarded is True
+            assert outcome.sink_name is None
+            assert outcome.pending_decision is None
+            factory.execution.record_routing_event.assert_not_called()
+        else:
+            assert outcome.discarded is False
+            assert outcome.sink_name == on_error
+            assert outcome.pending_decision == PendingDecisionRef(PendingDecisionKind.GATE_DIVERT, "event_001")
+            factory.execution.record_routing_event.assert_called_once_with(
+                member_token=ctx.require_member_token(),
+                state_id="state_001",
+                edge_id="edge_gate_error",
+                mode=RoutingMode.DIVERT,
+                reason=expected_reason,
+            )
 
-    @pytest.mark.parametrize(
-        "secret_label",
-        [
-            # short: the retired 80-char bounded preview printed it whole (C3 fix round 1)
-            "CUSTOMER_PRIVATE_739",
-            "sk-or-v1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + ("x" * 100),
-        ],
-    )
-    def test_config_gate_unknown_route_label_error_redacts_row_derived_value(self, secret_label: str) -> None:
-        """Unknown row-derived route labels must not leak raw values (nor a digest of them) to audit text."""
-        from elspeth.contracts.errors import ExecutionError
-
-        factory = _make_factory()
-        executor = GateExecutor(factory.execution, _make_span_factory(), _make_step_resolver())
-        config = GateSettings(
-            name="my_gate",
-            input="in_conn",
-            condition="row['route_label']",
-            routes={"known": "next_conn"},
-        )
-        token = _make_token(data={"value": "test", "route_label": secret_label}, contract=_make_contract())
-        ctx = make_context()
-
-        with pytest.raises(ValueError) as exc_info:
-            executor.execute_config_gate(config, "cg_1", token, ctx, attempt_offset=0)
-
-        assert str(exc_info.value) == (
-            f"Gate 'my_gate' condition returned unconfigured route label (type=str, length={len(secret_label)}); "
-            "configured routes: ['known']. Expression: row['route_label']"
-        )
-
-        failed_kwargs = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)
-        error_obj = failed_kwargs.get("error")
-        assert isinstance(error_obj, ExecutionError)
-        assert secret_label not in error_obj.exception
-
-    def test_config_gate_fork_destination_creates_children(self) -> None:
-        """Config gate with 'fork' destination creates child tokens."""
+    @pytest.mark.parametrize("lease_loss", [None, "fork", "routing"])
+    def test_config_gate_fork_destination_creates_children(self, lease_loss: str | None) -> None:
+        """An item-fenced refusal leaves the gate attempt for its next owner."""
         factory = _make_factory()
         edge_map = {
             (NodeID("cg_1"), "path_a"): "edge_a",
@@ -607,6 +604,7 @@ class TestGateExecutor:
         )
         # Boolean condition requires both true and false routes
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="True",
@@ -621,6 +619,19 @@ class TestGateExecutor:
         contract = _make_contract()
         token = _make_token(contract=contract)
         ctx = make_context()
+
+        if lease_loss is not None:
+            refusal = SchedulerLeaseLostError(work_item_id="old", lease_owner="worker", run_id=ctx.run_id)
+            if lease_loss == "fork":
+                token_manager.fork_token.side_effect = refusal
+            else:
+                factory.execution.record_routing_events.side_effect = refusal
+            with pytest.raises(SchedulerLeaseLostError) as caught:
+                executor.execute_config_gate(config, "cg_1", token, ctx, token_manager=token_manager, attempt_offset=0)
+            assert caught.value is refusal
+            factory.execution.begin_node_state.assert_called_once()
+            factory.execution.complete_node_state.assert_not_called()
+            return
 
         outcome = executor.execute_config_gate(
             config,
@@ -655,6 +666,7 @@ class TestGateExecutor:
             route_resolution_map=route_map,
         )
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="True",
@@ -682,6 +694,7 @@ class TestGateExecutor:
         edge_map = {(NodeID("cg_1"), "continue"): "edge_cont"}
         executor = GateExecutor(factory.execution, _make_span_factory(), _make_step_resolver(), edge_map=edge_map)
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="'high'",
@@ -702,39 +715,26 @@ class TestGateExecutor:
 
         _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)
 
-    def test_config_gate_exception_records_failed_and_reraises(self) -> None:
-        """Exception during config gate eval records FAILED and re-raises.
+    def test_config_gate_evaluator_type_error_records_failed_and_reraises(self) -> None:
+        def broken_evaluate(context: PipelineRow) -> bool:
+            raise TypeError("evaluator fault")
 
-        Note: GateSettings validates condition syntax at construction, so we
-        use a condition that is syntactically valid but raises at evaluation time
-        (e.g., accessing a non-existent field on the row data via a runtime error).
-        """
         factory = _make_factory()
         executor = GateExecutor(factory.execution, _make_span_factory(), _make_step_resolver())
-        # Syntactically valid but references a key that will cause evaluation error
         config = GateSettings(
             name="my_gate",
             input="in_conn",
-            condition="row['nonexistent_field'] > 0",
+            condition="row['value'] == 'test'",
             routes={"true": "next_conn", "false": "error_sink"},
+            on_error="discard",
         )
-        contract = _make_contract()
-        token = _make_token(contract=contract)
-        ctx = make_context()
-
-        from elspeth.core.expression_parser import ExpressionEvaluationError
-
-        with pytest.raises(ExpressionEvaluationError):
-            executor.execute_config_gate(
-                config,
-                "cg_1",
-                token,
-                ctx,
-                attempt_offset=0,
-            )
+        parser = executor._get_condition_parser(gate_config=config, node_id="cg_1")
+        with patch.object(parser, "evaluate", broken_evaluate), pytest.raises(TypeError, match="evaluator fault"):
+            executor.execute_config_gate(config, "cg_1", _make_token(), make_context(), attempt_offset=0)
 
         failed_kwargs = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)
         assert failed_kwargs["error"].phase == "gate_evaluation_routing"
+        factory.execution.record_routing_event.assert_not_called()
 
     def test_config_gate_expression_error_routes_one_row_with_divert_evidence(self) -> None:
         """A configured expression failure returns a per-row failure outcome."""
@@ -764,6 +764,7 @@ class TestGateExecutor:
 
         assert outcome.sink_name == "gate_errors"
         assert outcome.discarded is False
+        assert outcome.pending_decision == PendingDecisionRef(PendingDecisionKind.GATE_DIVERT, "event_001")
         assert outcome.error is not None
         assert outcome.error.exception_type == "ExpressionEvaluationError"
         assert outcome.result.action.mode == RoutingMode.DIVERT
@@ -847,14 +848,15 @@ class TestGateExecutor:
 
         assert set(_HANDLED_GATE_EVALUATION_ERRORS) == set(get_args(ExpressionEvaluationKind))
 
-    def test_config_gate_error_route_without_divert_edge_fails_closed(self) -> None:
+    @pytest.mark.parametrize("condition", ["row['nonexistent_field'] > 0", "'unknown_route'", "None"])
+    def test_config_gate_error_route_without_divert_edge_fails_closed(self, condition: str) -> None:
         """Missing structural audit evidence must not silently route the row."""
         factory = _make_factory()
         executor = GateExecutor(factory.execution, _make_span_factory(), _make_step_resolver())
         config = GateSettings(
             name="my_gate",
             input="in_conn",
-            condition="row['nonexistent_field'] > 0",
+            condition=condition,
             routes={"true": "next_conn", "false": "error_sink"},
             on_error="gate_errors",
         )
@@ -897,6 +899,7 @@ class TestGateExecutor:
             route_resolution_map=route_map,
         )
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="True",
@@ -923,83 +926,6 @@ class TestGateExecutor:
         failed_kwargs = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)
         assert failed_kwargs["error"].phase == "gate_evaluation_routing"
 
-    # --- Error routing edge cases (exd audit) ---
-
-    def test_config_gate_none_result_raises_type_error(self) -> None:
-        """Expression returning None raises TypeError — only bool/str are valid."""
-        factory = _make_factory()
-        executor = GateExecutor(factory.execution, _make_span_factory(), _make_step_resolver())
-        config = GateSettings(
-            name="my_gate",
-            input="in_conn",
-            condition="None",
-            routes={"true": "next_conn", "false": "error_sink"},
-        )
-        contract = _make_contract()
-        token = _make_token(contract=contract)
-        ctx = make_context()
-
-        with pytest.raises(TypeError, match="NoneType"):
-            executor.execute_config_gate(config, "cg_1", token, ctx, attempt_offset=0)
-
-    def test_config_gate_int_result_raises_type_error(self) -> None:
-        """Expression returning int at runtime raises TypeError — only bool/str are valid.
-
-        Provably-numeric conditions (e.g. "40 + 2") are now rejected at config time by
-        GateSettings (elspeth-f78e84f509), so this exercises a statically-ambiguous
-        condition that only resolves to int once row values are known — confirming the
-        executor's runtime type guard remains live.
-        """
-        factory = _make_factory()
-        executor = GateExecutor(factory.execution, _make_span_factory(), _make_step_resolver())
-        config = GateSettings(
-            name="my_gate",
-            input="in_conn",
-            condition="row['a'] + row['b']",
-            routes={"true": "next_conn", "false": "error_sink"},
-        )
-        contract = _make_contract()
-        token = _make_token(data={"value": "test", "a": 40, "b": 2}, contract=contract)
-        ctx = make_context()
-
-        with pytest.raises(TypeError, match="int"):
-            executor.execute_config_gate(config, "cg_1", token, ctx, attempt_offset=0)
-
-    def test_config_gate_type_error_redacts_untrusted_eval_result(self) -> None:
-        """Unsupported route values must be described with bounded metadata."""
-        from elspeth.contracts.errors import ExecutionError
-
-        secret_value = "sk-or-v1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb" + ("y" * 100)
-        factory = _make_factory()
-        executor = GateExecutor(factory.execution, _make_span_factory(), _make_step_resolver())
-        config = GateSettings(
-            name="my_gate",
-            input="in_conn",
-            condition="row['route_payload']",
-            routes={"true": "next_conn", "false": "error_sink"},
-        )
-        token = _make_token(
-            data={"value": "test", "route_payload": {"secret": secret_value}},
-            contract=_make_contract(),
-        )
-        ctx = make_context()
-
-        with pytest.raises(TypeError) as exc_info:
-            executor.execute_config_gate(config, "cg_1", token, ctx, attempt_offset=0)
-
-        message = str(exc_info.value)
-        assert secret_value not in message
-        assert "secret" not in message  # the row-derived KEY is not printed either
-        assert message == (
-            "Gate 'my_gate' expression returned unsupported route value (type=mappingproxy), "
-            "expected bool or str. Expression: row['route_payload']"
-        )
-
-        failed_kwargs = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)
-        error_obj = failed_kwargs.get("error")
-        assert isinstance(error_obj, ExecutionError)
-        assert secret_value not in error_obj.exception
-
     # --- context_after wiring ---
 
     def test_config_gate_records_context_after(self) -> None:
@@ -1015,6 +941,7 @@ class TestGateExecutor:
             route_resolution_map=route_map,
         )
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="True",
@@ -1047,6 +974,7 @@ class TestGateExecutor:
             _make_step_resolver(),
         )
         config = GateSettings(
+            on_error="discard",
             name="my_gate",
             input="in_conn",
             condition="True",
@@ -1069,7 +997,7 @@ class TestGateExecutor:
     # this test covered (output_hash computation failure) can no longer occur.
     # NodeStateGuard behavior for actual gate failures is tested by:
     # - test_config_gate_missing_token_manager_records_failed_state
-    # - test_config_gate_exception_records_failed_and_reraises
+    # - test_config_gate_evaluator_type_error_records_failed_and_reraises
     # - test_config_gate_runtime_error_in_dispatch_records_failed_state
 
 
@@ -1331,94 +1259,3 @@ class TestDispatchResolvedDestinationPerVariant:
         assert len(outcome.child_tokens) == 2
         # fork_token must have been called (not skipped by hitting CONTINUE branch)
         tm.fork_token.assert_called_once()
-
-
-# =============================================================================
-# Gap #6: GateExecutor ExecutionError field rename integration
-# =============================================================================
-
-
-class TestGateExecutorExecutionErrorFieldRename:
-    """Integration test: ExecutionError 'exception_type' serializes as 'type' in audit trail.
-
-    The ExecutionError dataclass has field ``exception_type`` but serializes as
-    ``"type"`` in ``to_dict()`` for hash stability. This test verifies the full
-    path: gate expression error -> ExecutionError -> execution repo -> serialized dict
-    has the correct key name.
-    """
-
-    def test_gate_error_records_type_not_exception_type_in_audit(self) -> None:
-        """Gate execution error should record 'type' (not 'exception_type') in the error dict.
-
-        Exercises the full path: GateExecutor catches expression evaluation error,
-        creates ExecutionError, passes it to factory.execution.complete_node_state(error=...),
-        and the serialized form uses 'type' as the key name.
-        """
-        from elspeth.contracts.errors import ExecutionError
-        from elspeth.core.expression_parser import ExpressionEvaluationError
-
-        factory = _make_factory()
-        executor = GateExecutor(factory.execution, _make_span_factory(), _make_step_resolver())
-        config = GateSettings(
-            name="my_gate",
-            input="in_conn",
-            condition="row['nonexistent_field'] > 0",
-            routes={"true": "next_conn", "false": "error_sink"},
-        )
-        contract = _make_contract()
-        token = _make_token(contract=contract)
-        ctx = make_context()
-
-        # Trigger an expression evaluation error
-        with pytest.raises(ExpressionEvaluationError):
-            executor.execute_config_gate(config, "cg_1", token, ctx, attempt_offset=0)
-
-        failed_kwargs = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)
-
-        # Extract the error argument — it should be an ExecutionError
-        error_obj = failed_kwargs.get("error")
-        assert error_obj is not None, "error kwarg should be set on FAILED state"
-        assert isinstance(error_obj, ExecutionError)
-
-        # Verify the dataclass field is 'exception_type' (internal name)
-        assert error_obj.exception_type == "ExpressionEvaluationError"
-
-        # Verify to_dict() serializes as 'type' (audit trail key)
-        error_dict = error_obj.to_dict()
-        assert "type" in error_dict, "Serialized error should use 'type' key, not 'exception_type'"
-        assert "exception_type" not in error_dict, "Serialized error should NOT contain 'exception_type' key"
-        assert error_dict["type"] == "ExpressionEvaluationError"
-
-    def test_gate_route_label_error_serializes_type_correctly(self) -> None:
-        """Route label mismatch error also serializes 'exception_type' as 'type'.
-
-        This tests the second error path in execute_config_gate: when the route
-        label is not in the routes config.
-        """
-        from elspeth.contracts.errors import ExecutionError
-
-        factory = _make_factory()
-        executor = GateExecutor(factory.execution, _make_span_factory(), _make_step_resolver())
-        config = GateSettings(
-            name="my_gate",
-            input="in_conn",
-            condition="'unknown_route'",  # Evaluates to str not in routes
-            routes={"true": "next_conn", "false": "error_sink"},
-        )
-        contract = _make_contract()
-        token = _make_token(contract=contract)
-        ctx = make_context()
-
-        # "unknown_route" is not in routes, so this raises ValueError
-        with pytest.raises(ValueError, match=r"unconfigured route label \(type=str, length=13\).*Expression: 'unknown_route'"):
-            executor.execute_config_gate(config, "cg_1", token, ctx, attempt_offset=0)
-
-        failed_kwargs = _single_complete_node_state_kwargs(factory, status=NodeStateStatus.FAILED)
-
-        error_obj = failed_kwargs.get("error")
-        assert isinstance(error_obj, ExecutionError)
-
-        # Verify serialization: 'type' key with value 'ValueError'
-        error_dict = error_obj.to_dict()
-        assert error_dict["type"] == "ValueError"
-        assert "exception_type" not in error_dict

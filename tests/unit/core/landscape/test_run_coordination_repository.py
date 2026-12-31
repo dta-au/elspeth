@@ -49,7 +49,10 @@ from elspeth.contracts.errors import (
     RunLeadershipLostError,
     WriteLockHeldError,
 )
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.checkpoint.recovery import NonResumableRunError
+from elspeth.core.landscape import database
 from elspeth.core.landscape import run_coordination_repository as coordination_module
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine, begin_write
 from elspeth.core.landscape.database_clock import read_landscape_decision_time, read_landscape_transaction_time
@@ -62,13 +65,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     record_coordination_events,
     verify_and_extend_leader_fence,
 )
-from elspeth.core.landscape.schema import (
-    metadata,
-    run_coordination_events_table,
-    run_coordination_table,
-    run_workers_table,
-    runs_table,
-)
+from elspeth.core.landscape.schema import metadata, run_coordination_events_table, run_coordination_table, run_workers_table, runs_table
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import (
     assert_deadline_within,
@@ -134,9 +131,11 @@ def _seed_run(engine: Tier1Engine, *, run_id: str = RUN_ID, status: str = "runni
         conn.execute(
             insert(runs_table).values(
                 run_id=run_id,
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
                 started_at=NOW,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=status,
                 openrouter_catalog_sha256="0" * 64,
@@ -860,7 +859,7 @@ class TestWriteLockHeld:
         assert caught.value is failure
 
     def test_acquire_raises_write_lock_held_with_structured_worker_forensics(
-        self, engines: tuple[Tier1Engine, Tier1Engine], repo: RunCoordinationRepository
+        self, engines: tuple[Tier1Engine, Tier1Engine], repo: RunCoordinationRepository, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         engine, holder_engine = engines
         _seed_run(engine, status="failed")
@@ -868,7 +867,10 @@ class TestWriteLockHeld:
         register_run_leader(repo, run_id=RUN_ID, worker_id=leader_a, window_seconds=WINDOW)
 
         # Shrink busy_timeout for the repo engine's FUTURE connections so the
-        # BEGIN IMMEDIATE poll fails fast instead of taking the full 5000 ms.
+        # BEGIN IMMEDIATE poll fails fast instead of taking the full 5000 ms,
+        # and the window for which the takeover asks again.
+        monkeypatch.setattr(database, "DEFAULT_RUN_LIVENESS_WINDOW_SECONDS", 0.2)
+
         @event.listens_for(engine, "connect")
         def _shrink_busy_timeout(dbapi_connection: object, _record: object) -> None:
             cursor = dbapi_connection.cursor()  # type: ignore[attr-defined]
@@ -1064,6 +1066,18 @@ class TestReleaseSeatAndSeatHolder:
 
         repo.release_seat(token=token)
         assert repo.seat_holder(run_id=RUN_ID) is None  # vacant
+
+    def test_require_seat_refuses_only_a_run_without_a_seat(self, engine: Tier1Engine, repo: RunCoordinationRepository) -> None:
+        _seed_run(engine)
+        with pytest.raises(AuditIntegrityError, match="no coordination seat"):
+            repo.require_seat(run_id=RUN_ID)
+
+        token = register_run_leader(repo, run_id=RUN_ID, worker_id=mint_worker_id(RUN_ID), window_seconds=WINDOW)
+        repo.require_seat(run_id=RUN_ID)
+        _expire_seat(engine)
+        repo.require_seat(run_id=RUN_ID)
+        repo.release_seat(token=token)
+        repo.require_seat(run_id=RUN_ID)  # a vacant seat is still the run's seat
 
     def test_live_leader_returns_only_a_live_seat(self, engine: Tier1Engine, repo: RunCoordinationRepository) -> None:
         # live_leader is the liveness read: a lapsed seat's incumbent is not a live leader.

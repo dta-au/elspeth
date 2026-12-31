@@ -16,6 +16,7 @@ import structlog
 from sqlalchemy import func, select
 
 from elspeth.contracts.blobs import BlobReplacementPlan
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash
@@ -63,7 +64,8 @@ def _die_during_replacement(database_url: str, storage_root: str, blob_id: UUID,
             content=b"new",
             context=context,
             max_storage_per_session=1000,
-            accepting_proposal_id=None,
+            origin=UserRequest(),
+            effect_arguments=EffectArgumentsDigest.empty(),
         )
     raise AssertionError("replacement missed the requested process-death phase")
 
@@ -85,8 +87,12 @@ def test_process_death_keeps_exact_version_recoverable(tmp_path: Path, phase: st
         lease_seconds=120,
     )
     service = BlobServiceImpl(engine, tmp_path, session_operation_authority=authority)
-    old = asyncio.run(service.create_blob(session.id, "content.txt", b"old", "text/plain", session_operation_context=context))
-    neighbor = asyncio.run(service.create_blob(session.id, "neighbor.txt", b"safe", "text/plain", session_operation_context=context))
+    old = asyncio.run(
+        service.create_blob(session.id, "content.txt", b"old", "text/plain", session_operation_context=context, origin=UserRequest())
+    )
+    neighbor = asyncio.run(
+        service.create_blob(session.id, "neighbor.txt", b"safe", "text/plain", session_operation_context=context, origin=UserRequest())
+    )
     process = multiprocessing.get_context("spawn").Process(
         target=_die_during_replacement,
         args=(database_url, str(tmp_path), old.id, context, phase),

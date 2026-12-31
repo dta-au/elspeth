@@ -14,6 +14,13 @@ from elspeth.plugins.sources.field_normalization import ExternalHeaderError, Fie
 class TestNormalizeFieldName:
     """Unit tests for normalize_field_name function."""
 
+    def test_invalid_original_spelling_is_refused_before_normalization(self) -> None:
+        from elspeth.plugins.sources.field_normalization import normalize_field_name
+
+        assert normalize_field_name("plain header") == "plain_header"
+        with pytest.raises(ExternalHeaderError, match=r"^Header is not valid UTF-8$"):
+            normalize_field_name("plain\ud800header")
+
     def test_basic_normalization_spaces_to_underscore(self) -> None:
         """Spaces are replaced with underscores."""
         from elspeth.plugins.sources.field_normalization import normalize_field_name

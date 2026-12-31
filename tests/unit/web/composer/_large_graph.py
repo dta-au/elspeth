@@ -95,7 +95,7 @@ def _node(index: int, kind: str, entries: int, repeats: int) -> dict[str, Any]:
             "node_type": "gate",
             "plugin": None,
             "on_success": None,
-            "on_error": None,
+            "on_error": "discard",
             "options": {},
             "condition": f"row['field_{index:03d}_000'] is not None",
             "routes": {"true": f"conn_{index + 1:03d}", "false": "review"},
@@ -151,5 +151,5 @@ def state_bytes(state: CompositionState) -> int:
 
 def default_scan_finding(state: CompositionState) -> str | None:
     """What the scanner's DEFAULT bounds say about the whole state, as a category or ``None``."""
-    finding = find_credential_material(state.to_dict(), CredentialTraversalPolicy(), purpose="admission")
+    finding = find_credential_material(state.to_dict(), CredentialTraversalPolicy())
     return None if finding is None else finding.category

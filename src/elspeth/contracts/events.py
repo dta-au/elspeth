@@ -26,7 +26,9 @@ from elspeth.contracts.enums import (
     TerminalPath,
 )
 from elspeth.contracts.freeze import freeze_fields, require_bool, require_int
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY, RateLimitPolicy
 from elspeth.contracts.secret_scrub import scrub_text_for_audit
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.contracts.token_usage import TokenUsage
 
 _PHASE_ERROR_MESSAGE_MAX_CHARS = 500
@@ -201,6 +203,12 @@ class RunSummary:
     - routed_destinations: Count per destination sink {sink_name: count}; the per-sink
       breakdown is not split by routing intent — see ADR-004 for rationale.
 
+    ``succeeded``, ``failed`` and ``sent_to_fallback`` do not overlap: together
+    they are the rows processed, less the rows still in work when a run stopped.
+    ``quarantined`` is a part of ``failed``. ``rows_split_or_combined`` says that
+    one row gave several results or several rows one; the three counts are then
+    results, whose sum differs from the rows processed.
+
     ``outcome_counts_known`` is False when the durable outcome counts could not
     be read (a FAILED run whose audit summary derive failed). The outcome and
     routing fields are then placeholders that must be zero, and formatters
@@ -223,8 +231,12 @@ class RunSummary:
     routed_failure: int = 0  # Rows routed via transform/config-gate/aggregation on_error (DIVERT)
     routed_destinations: tuple[tuple[str, int], ...] = ()  # (sink_name, count) pairs
     collector_groups_failed: int = 0  # Structural group failures, separate from failed rows
+    sent_to_fallback: int = 0  # Rows an output refused that its fallback took: neither succeeded nor failed
+    rows_split_or_combined: bool = False  # True: the outcome counts are results, not rows processed
+    discarded_by_source: int = 0  # Rows a source rejected and discarded, over the whole run: in none of the other counts
     outcome_counts_known: bool = True  # False: outcome counts unavailable, not zero
     total_rows_known: bool = True  # False: rows processed unavailable, not zero
+    sources_cut_short: tuple[SourceCutShort, ...] = ()  # Sources that stopped before the end of their input
 
     def __post_init__(self) -> None:
         require_int(self.total_rows, "total_rows", min_value=0)
@@ -235,6 +247,9 @@ class RunSummary:
         require_int(self.routed_success, "routed_success", min_value=0)
         require_int(self.routed_failure, "routed_failure", min_value=0)
         require_int(self.collector_groups_failed, "collector_groups_failed", min_value=0)
+        require_int(self.sent_to_fallback, "sent_to_fallback", min_value=0)
+        require_int(self.discarded_by_source, "discarded_by_source", min_value=0)
+        require_bool(self.rows_split_or_combined, "rows_split_or_combined")
         require_bool(self.outcome_counts_known, "outcome_counts_known")
         if not self.outcome_counts_known and (
             self.succeeded
@@ -244,6 +259,8 @@ class RunSummary:
             or self.routed_failure
             or self.routed_destinations
             or self.collector_groups_failed
+            or self.sent_to_fallback
+            or self.discarded_by_source
         ):
             raise ValueError("RunSummary with unknown outcome counts must carry no outcome or routing counts")
         require_bool(self.total_rows_known, "total_rows_known")
@@ -608,16 +625,64 @@ class TokenCompleted(TelemetryEvent):
 
 
 @dataclass(frozen=True, slots=True)
+class ServiceRateLimitSummary:
+    name: str
+    requests_per_minute: int
+    limiter_wait_seconds: float | None
+
+
+@dataclass(frozen=True, slots=True)
+class RateLimitSummary:
+    """Bound both dimensions without abbreviating a name into another identity."""
+
+    MAX_SERVICES: ClassVar[int] = 16
+    MAX_NAME_CHARS: ClassVar[int] = 96
+
+    enabled: bool
+    default_requests_per_minute: int
+    default_limiter_wait_seconds: float | None
+    service_count: int
+    services: tuple[ServiceRateLimitSummary, ...]
+    truncated: bool
+
+    def __post_init__(self) -> None:
+        require_int(self.service_count, "service_count", min_value=len(self.services))
+        if len(self.services) > self.MAX_SERVICES or any(len(service.name) > self.MAX_NAME_CHARS for service in self.services):
+            raise ValueError("Rate limit summary exceeds the service or name bound")
+        if self.truncated is not (self.service_count > len(self.services)):
+            raise ValueError("Rate limit summary truncation disagrees with service count")
+
+    @classmethod
+    def from_policy(cls, policy: RateLimitPolicy) -> "RateLimitSummary":
+        services = tuple(
+            ServiceRateLimitSummary(entry.name, entry.requests_per_minute, entry.limiter_wait_seconds)
+            for entry in policy.services[: cls.MAX_SERVICES]
+            if len(entry.name) <= cls.MAX_NAME_CHARS
+        )
+        count = len(policy.services)
+        return cls(
+            enabled=policy.enabled,
+            default_requests_per_minute=policy.default_requests_per_minute,
+            default_limiter_wait_seconds=policy.default_limiter_wait_seconds,
+            service_count=count,
+            services=services,
+            truncated=count != len(services),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class RunStarted(TelemetryEvent):
     """Emitted when a pipeline run begins.
 
     Attributes:
         config_hash: Hash of the pipeline configuration for change detection
         source_plugin: Name of the source plugin being used
+        rate_limit_policy: Bounded summary of the policy written to the run header
     """
 
     config_hash: str
     source_plugin: str
+    rate_limit_policy: RateLimitSummary = dataclasses.field(default_factory=lambda: RateLimitSummary.from_policy(NO_RATE_LIMIT_REGISTRY))
 
 
 @dataclass(frozen=True, slots=True)
@@ -731,7 +796,8 @@ class ExternalCallCompleted(TelemetryEvent):
         call_type: Type of external call (llm, http, sql, filesystem)
         provider: Service provider (e.g., "azure-openai", "anthropic")
         status: Call result (success, error)
-        latency_ms: Call duration in milliseconds, or None when unmeasured
+        latency_ms: Provider duration in milliseconds, or None when not measured
+        limiter_wait_ms: Acquisition duration in milliseconds, or None when no acquisition was measured
         request_hash: Hash of request payload for debugging (optional)
         response_hash: Hash of response payload for debugging (optional)
         request_payload: Full request data for observability (optional).
@@ -755,6 +821,7 @@ class ExternalCallCompleted(TelemetryEvent):
     request_payload: CallPayload | None = None
     response_payload: CallPayload | None = None
     token_usage: TokenUsage | None = None
+    limiter_wait_ms: float | None = None
 
     def __post_init__(self) -> None:
         """Validate XOR constraint.

@@ -7,7 +7,7 @@ import hashlib
 import json
 import threading
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,18 +21,24 @@ import yaml
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import insert
+from sqlalchemy import insert, null, select, update
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobServiceProtocol
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.secrets import DeferredSecretValueValidation, SecretInventoryItem
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.yaml_generator import PUBLIC_EXPORT_REBIND_GUIDANCE, PUBLIC_EXPORT_REDACTION_HEADER
+from elspeth.web.composer.yaml_generator import (
+    PUBLIC_EXPORT_FILE_REBIND_GUIDANCE,
+    PUBLIC_EXPORT_REBIND_GUIDANCE,
+    PUBLIC_EXPORT_REDACTION_HEADER,
+)
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.execution.schemas import ValidationError
@@ -40,14 +46,23 @@ from elspeth.web.middleware.rate_limit import ComposerRateLimiter
 from elspeth.web.plugin_policy.models import PluginId
 from elspeth.web.provider_config_policy import AWS_S3_ENDPOINT_URL_POLICY_ERROR
 from elspeth.web.sessions.engine import create_session_engine
-from elspeth.web.sessions.models import blobs_table
+from elspeth.web.sessions.models import (
+    blobs_table,
+    chat_messages_table,
+    composer_completion_events_table,
+    composition_states_table,
+    interpretation_events_table,
+    session_operation_receipts_table,
+)
 from elspeth.web.sessions.protocol import CompositionStateData, CompositionStateRecord
 from elspeth.web.sessions.routes import create_session_router
 from elspeth.web.sessions.schema import initialize_session_schema
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
 from tests.helpers.async_rendezvous import RENDEZVOUS_HANG_GUARD_SECONDS, wait_for_event_or_producer
 from tests.helpers.prompt_review import accept_body
+from tests.helpers.stage_entry import require_mock_calls, require_stage_entry
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer import test_file_inject_upload_only_tool_parity as _file_inject_tool_parity
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -55,11 +70,11 @@ from tests.unit.web.sessions.test_routes import (
     ValidationResult,
     _compose_session_operation_context,
     _install_restricted_plugin_policy,
+    _install_stored_review_handlers,
     _make_app,
     _ready_blob_record,
     _save_test_composition_state,
 )
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
 
 class TestStateRoutes:
@@ -106,7 +121,7 @@ class TestRevertEndpoint:
         target = await _save_test_composition_state(
             service,
             session.id,
-            CompositionStateData(is_valid=True),
+            CompositionStateData(metadata_={"name": "Draft", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
         await _save_test_composition_state(
@@ -121,9 +136,9 @@ class TestRevertEndpoint:
         original_reserve = service.reserve_operation_receipt
         original_revert = service.revert_state_for_operation_receipt
 
-        async def observed_get_state(state_id):
+        async def observed_get_state(state_id, *, visible_session_id=None):
             lock_observations.append(("target", compose_lock.locked()))
-            return await original_get_state(state_id)
+            return await original_get_state(state_id, visible_session_id=visible_session_id)
 
         async def observed_reserve(*args, **kwargs):
             lock_observations.append(("reserve", compose_lock.locked()))
@@ -158,13 +173,13 @@ class TestRevertEndpoint:
         target = await _save_test_composition_state(
             service,
             session.id,
-            CompositionStateData(is_valid=True),
+            CompositionStateData(metadata_={"name": "Pipeline", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
         await _save_test_composition_state(
             service,
             session.id,
-            CompositionStateData(is_valid=True),
+            CompositionStateData(metadata_={"name": "Pipeline", "description": ""}, is_valid=True),
             provenance="session_seed",
         )
         operation_id = str(uuid.uuid4())
@@ -219,7 +234,9 @@ class TestRevertEndpoint:
         assert session_fence.released_at is not None
 
     @pytest.mark.asyncio
-    async def test_revert_creates_new_version(self, tmp_path) -> None:
+    @pytest.mark.parametrize("head_damage", ["none", "null_metadata"])
+    async def test_revert_creates_new_version(self, tmp_path, head_damage: str) -> None:
+        """For a NULL head, pins current behaviour: unhandled corruption on the version being replaced."""
         app, service = _make_app(tmp_path)
         client = TestClient(app)
 
@@ -235,7 +252,7 @@ class TestRevertEndpoint:
             ),
             provenance="session_seed",
         )
-        await _save_test_composition_state(
+        v2 = await _save_test_composition_state(
             service,
             session.id,
             CompositionStateData(
@@ -245,6 +262,9 @@ class TestRevertEndpoint:
             ),
             provenance="session_seed",
         )
+        if head_damage == "null_metadata":
+            with service._engine.begin() as conn:
+                conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(v2.id)).values(metadata_=null()))
 
         # Revert to v1
         operation_id = str(uuid.uuid4())
@@ -268,8 +288,88 @@ class TestRevertEndpoint:
         assert replay.json() == body
         versions = await service.get_state_versions(session.id)
         assert [state.version for state in versions] == [1, 2, 3]
+        if head_damage == "null_metadata":
+            assert versions[1].metadata_ is None
+            assert versions[2].metadata_ == v1.metadata_
+            with service._engine.connect() as conn:
+                receipt = conn.execute(select(session_operation_receipts_table)).one()
+            assert (receipt.operation_id, receipt.status, receipt.result_state_id) == (
+                operation_id,
+                "completed",
+                str(versions[2].id),
+            )
         messages = await service.get_messages(session.id, limit=None)
-        assert [message.content for message in messages] == ["Pipeline reverted to version 1."]
+        assert [message.content for message in messages] == [
+            f"Pipeline reverted to version 1. Replaced version 2 ({v2.id}) remains in history."
+        ]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "columns",
+        [
+            pytest.param({"sources": envelope_state_column({"primary": {"plugin": "csv"}})}, id="malformed-source"),
+            pytest.param({"edges": envelope_state_column({})}, id="object-instead-of-edge-list"),
+            # A checkpoint with no saved metadata cannot be restored, so revert refuses it too.
+            pytest.param({"metadata_": None}, id="null-metadata"),
+        ],
+    )
+    async def test_revert_does_not_copy_an_unreadable_checkpoint(self, tmp_path: Path, columns: dict[str, object]) -> None:
+        app, service = _make_app(tmp_path)
+        client = TestClient(app)
+        session = await service.create_session("alice", "Pipeline", "local")
+        data = CompositionStateData(metadata_={"name": "Draft", "description": ""})
+        prior = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+        current = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+        # An unreadable sibling is carried if the revert copies raw columns
+        # without first checking the exact stored draft it intends to publish.
+        with service._engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(prior.id)).values(**columns))
+        versions = await service.get_state_versions(session.id)
+        messages = await service.get_messages(session.id, limit=None)
+
+        with pytest.raises(AuditIntegrityError, match="Saved composition state cannot be restored"):
+            client.post(
+                f"/api/sessions/{session.id}/state/revert",
+                json={"operation_id": str(uuid.uuid4()), "state_id": str(prior.id)},
+            )
+
+        assert await service.get_current_state(session.id) == current
+        assert await service.get_state_versions(session.id) == versions
+        assert await service.get_messages(session.id, limit=None) == messages
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "envelope",
+        [
+            pytest.param({"_version": True, "data": []}, id="boolean-version"),
+            pytest.param({"_version": 1.0, "data": []}, id="float-version"),
+            pytest.param({"_version": 1, "data": [], "extra": None}, id="extra-field"),
+            pytest.param({"_version": 1, "data": None}, id="wrapped-null"),
+        ],
+    )
+    async def test_revert_refuses_a_noncanonical_state_envelope_without_writes(self, tmp_path: Path, envelope: object) -> None:
+        app, service = _make_app(tmp_path)
+        client = TestClient(app)
+        session = await service.create_session("alice", "Pipeline", "local")
+        data = CompositionStateData(metadata_={"name": "Draft", "description": ""})
+        prior = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+        current = await _save_test_composition_state(service, session.id, data, provenance="session_seed")
+        with service._engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(prior.id)).values(edges=envelope))
+
+        tables = (composition_states_table, chat_messages_table, interpretation_events_table)
+        with service._engine.connect() as conn:
+            before = tuple(conn.execute(select(table).order_by(table.c.id)).all() for table in tables)
+
+        with pytest.raises(AuditIntegrityError, match="Saved composition state column has"):
+            client.post(
+                f"/api/sessions/{session.id}/state/revert",
+                json={"operation_id": str(uuid.uuid4()), "state_id": str(prior.id)},
+            )
+
+        assert await service.get_current_state(session.id) == current
+        with service._engine.connect() as conn:
+            assert tuple(conn.execute(select(table).order_by(table.c.id)).all() for table in tables) == before
 
     @pytest.mark.asyncio
     async def test_revert_replay_is_stable_after_plugin_policy_changes(self, tmp_path) -> None:
@@ -433,9 +533,12 @@ transforms:
             assert resolved.status_code == 200, resolved.text
         operation_id = str(uuid.uuid4())
 
-        with patch(
-            "elspeth.web.sessions.routes.composer.state._surface_reverted_interpretation_reviews",
-            side_effect=RuntimeError("surface interrupted"),
+        with (
+            patch(
+                "elspeth.web.sessions.routes.composer.state._surface_reverted_interpretation_reviews",
+                side_effect=RuntimeError("surface interrupted"),
+            ) as surface,
+            require_mock_calls(surface),
         ):
             first = client.post(
                 f"/api/sessions/{session.id}/state/revert",
@@ -547,7 +650,8 @@ transforms:
                 state_module,
                 "_surface_reverted_interpretation_reviews",
                 side_effect=_crash_between_settlement_and_surfacing,
-            ),
+            ) as surface,
+            require_mock_calls(surface),
             pytest.raises(_SurfacingWorkerCrash),
         ):
             client.post(f"/api/sessions/{session.id}/state/revert", json=revert_body)
@@ -666,8 +770,13 @@ transforms:
         client = TestClient(app)
 
         session = await service.create_session("alice", "Pipeline", "local")
-        v1 = await _save_test_composition_state(service, session.id, CompositionStateData(is_valid=True), provenance="session_seed")
-        await _save_test_composition_state(service, session.id, CompositionStateData(is_valid=True), provenance="session_seed")
+        v1 = await _save_test_composition_state(
+            service,
+            session.id,
+            CompositionStateData(metadata_={"name": "Draft", "description": ""}, is_valid=True),
+            provenance="session_seed",
+        )
+        head = await _save_test_composition_state(service, session.id, CompositionStateData(is_valid=True), provenance="session_seed")
 
         client.post(
             f"/api/sessions/{session.id}/state/revert",
@@ -679,7 +788,7 @@ transforms:
         messages = msgs_resp.json()
         system_msgs = [m for m in messages if m["role"] == "system"]
         assert len(system_msgs) == 1
-        assert system_msgs[0]["content"] == "Pipeline reverted to version 1."
+        assert system_msgs[0]["content"] == f"Pipeline reverted to version 1. Replaced version 2 ({head.id}) remains in history."
 
     @pytest.mark.asyncio
     async def test_revert_idor_protection(self, tmp_path) -> None:
@@ -795,7 +904,8 @@ transforms:
             patch(
                 "elspeth.web.sessions.routes.composer.state._surface_reverted_interpretation_reviews",
                 side_effect=RuntimeError("post-commit review publication interrupted"),
-            ),
+            ) as surface,
+            require_mock_calls(surface),
             pytest.raises(RuntimeError, match="post-commit review publication interrupted"),
         ):
             client.post(f"/api/sessions/{session.id}/state/revert", json=body)
@@ -813,8 +923,7 @@ transforms:
         )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("metadata", [None, {"name": "No review sites", "description": ""}])
-    async def test_no_site_replay_keeps_unrelated_writer_and_stored_response(self, tmp_path: Path, metadata: dict[str, str] | None) -> None:
+    async def test_no_site_replay_keeps_unrelated_writer_and_stored_response(self, tmp_path: Path) -> None:
         from elspeth.web.composer import interpretation_surfacing
         from elspeth.web.sessions.routes.composer import state as state_routes
 
@@ -822,7 +931,10 @@ transforms:
         client = TestClient(app)
         session = await service.create_session("alice", "No review replay", "local")
         target = await _save_test_composition_state(
-            service, session.id, CompositionStateData(metadata_=metadata, is_valid=True), provenance="session_seed"
+            service,
+            session.id,
+            CompositionStateData(metadata_={"name": "No review sites", "description": ""}, is_valid=True),
+            provenance="session_seed",
         )
         body = {"operation_id": str(uuid.uuid4()), "state_id": str(target.id)}
         first = client.post(f"/api/sessions/{session.id}/state/revert", json=body)
@@ -849,12 +961,8 @@ transforms:
             assert replay.status_code == 200, replay.text
             assert replay.content == first.content
             acquisition.assert_not_called()
-            if metadata is None:
-                query.assert_not_called()
-                hydrate.assert_not_called()
-            else:
-                query.assert_called_once()
-                hydrate.assert_called_once()
+            query.assert_called_once()
+            hydrate.assert_called_once()
             authority.compare_and_swap(writer)
             assert await self._snapshot(service, session.id) == before
             # A different operation is a fresh revert and still needs authority.
@@ -1100,6 +1208,74 @@ transforms:
         repaired = client.post(f"/api/sessions/{session.id}/state/revert", json=body)
         assert repaired.status_code == 200 and repaired.json()["id"] == str(record.id)
         assert len(await service.list_interpretation_events(session.id, composition_state_id=record.id)) == 2
+
+    @pytest.mark.asyncio
+    async def test_repairing_an_earlier_release_revert_result_refuses_before_any_surfacing(self, tmp_path: Path) -> None:
+        # The replay repair reads the revert's stored result and writes review
+        # cards from it. A result an earlier release stored holds a decision
+        # review this release does not register: the repair refuses it as an
+        # earlier release's session before it computes any debt, takes any
+        # writer authority or writes any event.
+        from elspeth.web.composer import interpretation_surfacing
+        from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+        from elspeth.web.sessions.routes.composer import state as state_routes
+        from tests.helpers.earlier_release_reviews import earlier_release_state_dict
+
+        _app, service = _make_app(tmp_path)
+        session = await service.create_session("alice", "Earlier release revert", "local")
+        data = earlier_release_state_dict()
+        stored = await _save_test_composition_state(
+            service,
+            session.id,
+            CompositionStateData(
+                sources=data["sources"],
+                nodes=data["nodes"],
+                edges=data["edges"],
+                outputs=data["outputs"],
+                metadata_=data["metadata"],
+                is_valid=False,
+            ),
+            provenance="session_seed",
+        )
+        before = await self._snapshot(service, session.id)
+        authority = service.session_operation_authority
+        with (
+            patch.object(authority, "acquire", wraps=authority.acquire) as acquisition,
+            patch.object(
+                interpretation_surfacing,
+                "has_pending_interpretation_review_surfacing_debt",
+                wraps=interpretation_surfacing.has_pending_interpretation_review_surfacing_debt,
+            ) as query,
+            pytest.raises(UnregisteredStoredDecisionReviewError),
+        ):
+            await state_routes._surface_reverted_interpretation_reviews(service, session_id=session.id, state_record=stored)
+        query.assert_not_called()
+        acquisition.assert_not_called()
+        assert await self._snapshot(service, session.id) == before
+
+
+_UNREADABLE_YAML_VALUE = (
+    "YAML parse failed: a date, time or number in the document cannot be read, for example a date that does not exist "
+    "or a number with thousands of digits. Correct it, or put it in quotes if it is text"
+)
+_TOO_DEEP = "YAML nesting depth exceeds the 64 level limit"
+
+
+def _yaml_with_note(value: str) -> str:
+    return f"""
+sources:
+  source:
+    plugin: csv
+    on_success: main
+    options:
+      on_validation_failure: discard
+      schema: {{mode: observed}}
+      note: {value}
+sinks:
+  main:
+    plugin: csv
+    on_write_failure: discard
+"""
 
 
 class TestYamlEndpoint:
@@ -1429,9 +1605,10 @@ sinks:
         assert response.json() == {
             "detail": {
                 "error_type": "composition_state_unavailable",
-                "detail": "The saved graph is unavailable. You can ask Composer to recover a saved draft.",
+                "detail": "This saved graph cannot be opened. Revert to a usable checkpoint or start an empty draft. Your session history will be kept.",
                 "state_id": str(corrupt.id),
                 "version": corrupt.version,
+                "revert_target": {"state_id": baseline.json()["id"], "version": baseline.json()["version"]},
             }
         }
         assert await service.get_state_versions(session.id) == versions_before
@@ -1483,8 +1660,8 @@ sinks:
         body = response.json()
         assert [n["id"] for n in body["nodes"] if n["node_type"] == "collector"] == ["page_stitcher"]
 
-    def test_plugin_policy_projection_preserves_legacy_source_and_node_variants(self, tmp_path: Path) -> None:
-        """The legacy source bridge is explicit; structural nodes are not plugins."""
+    def test_plugin_policy_projection_covers_named_sources_and_node_variants(self, tmp_path: Path) -> None:
+        """Named sources participate in policy; structural nodes are not plugins."""
         from elspeth.web.catalog.policy_view import PolicyCatalogView
         from elspeth.web.sessions.routes._helpers import _plugin_policy_findings
 
@@ -1499,8 +1676,7 @@ sinks:
             id=uuid.uuid4(),
             session_id=uuid.uuid4(),
             version=1,
-            source={"plugin": "missing_source"},
-            sources=None,
+            sources={"primary": {"plugin": "missing_source"}},
             nodes=[
                 {"id": "transform_node", "node_type": "transform", "plugin": "missing_transform"},
                 {"id": "aggregation_node", "node_type": "aggregation", "plugin": "missing_aggregation"},
@@ -1527,12 +1703,20 @@ sinks:
         findings = _plugin_policy_findings(state, catalog)
 
         assert [(finding.component_id, finding.plugin_id, finding.reason_code) for finding in findings] == [
-            ("source", "source:missing_source", "plugin_not_installed"),
+            ("primary", "source:missing_source", "plugin_not_installed"),
             ("transform_node", "transform:missing_transform", "plugin_not_installed"),
             ("aggregation_node", "transform:missing_aggregation", "plugin_not_installed"),
             ("collector_node", "transform:missing_collector", "plugin_not_installed"),
             ("missing_output", "sink:missing_sink", "plugin_not_installed"),
         ]
+
+        for invalid in (17, [], ["plugin"]):
+            with pytest.raises(AuditIntegrityError, match="persisted plugin policy source 'invalid' must be a mapping"):
+                _plugin_policy_findings(replace(state, sources={"invalid": invalid}), catalog)
+        with pytest.raises(AuditIntegrityError, match="persisted plugin policy source 'invalid' has no plugin"):
+            _plugin_policy_findings(replace(state, sources={"invalid": {}}), catalog)
+        with pytest.raises(AuditIntegrityError, match="persisted plugin policy source 'invalid' plugin must be a non-empty string"):
+            _plugin_policy_findings(replace(state, sources={"invalid": {"plugin": 17}}), catalog)
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("invalid_component", ["source", "sink"])
@@ -1964,6 +2148,10 @@ sinks:
         failure: Exception,
     ) -> None:
         """The state and every review card are one durability cohort."""
+        from elspeth.contracts.composer_interpretation import InterpretationEventRecord
+        from elspeth.web.coordination.repository import _RepositoryInterpretationMutations
+        from elspeth.web.sessions.protocol import SessionPendingInterpretationCommand, SessionPendingInterpretationValidator
+
         app, service = _make_app(tmp_path)
         client = TestClient(app, raise_server_exceptions=False)
         session = await service.create_session("alice", "Atomic import", "local")
@@ -1978,28 +2166,28 @@ transforms:
     model: anthropic/claude-haiku-4.5
     prompt_template: 'Score this: {{ row.value }}'
 """
-        original_prepare = service._prepare_or_create_pending_interpretation_event
-        prepared_count = 0
+        original_writer = _RepositoryInterpretationMutations.create_or_reconcile_pending
+        writer_calls = 0
 
-        async def _inject_second_writer_failure(*args, **kwargs):
-            nonlocal prepared_count
-            writer = await original_prepare(*args, **kwargs)
-            prepared_count += 1
-            if prepared_count != 2:
-                return writer
-
-            def _fail(_connection):
+        def _inject_second_writer_failure(
+            mutations: _RepositoryInterpretationMutations,
+            command: SessionPendingInterpretationCommand,
+            validator: SessionPendingInterpretationValidator,
+        ) -> InterpretationEventRecord:
+            nonlocal writer_calls
+            writer_calls += 1
+            if writer_calls == 2:
+                entered()
                 raise failure
+            return original_writer(mutations, command, validator)
 
-            return _fail
-
-        with patch.object(
-            service,
-            "_prepare_or_create_pending_interpretation_event",
-            side_effect=_inject_second_writer_failure,
+        with (
+            patch.object(_RepositoryInterpretationMutations, "create_or_reconcile_pending", _inject_second_writer_failure),
+            require_stage_entry("create_or_reconcile_pending call 2") as entered,
         ):
             response = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": yaml_text})
 
+        assert writer_calls == 2
         assert response.status_code == 500
         assert await service.get_current_state(session.id) is None
         assert await service.list_interpretation_events(session.id, status="all") == []
@@ -2141,7 +2329,7 @@ transforms:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize(
-        "yaml_text",
+        ("yaml_text", "expected_detail"),
         [
             pytest.param(
                 """
@@ -2152,7 +2340,7 @@ transforms:
   on_success: main
   on_error: discard
   options:
-    prompt_template: [not, a, string]
+    prompt_template: [malformed-prompt-value, a, string]
     interpretation_requirements:
     - id: prompt:score
       kind: llm_prompt_template
@@ -2160,6 +2348,9 @@ transforms:
       status: pending
       draft: a draft
 """,
+                "Imported YAML contains pending interpretation review site(s) that cannot be surfaced: score:llm_prompt_template. "
+                "Every prompt of such a step must be text, and a hand-written interpretation_requirements entry must fit its step. "
+                "Repair the step and import again.",
                 id="malformed-prompt-template",
             ),
             pytest.param(
@@ -2173,6 +2364,7 @@ sources:
       source_authoring:
         content_hash: abc123
 """,
+                "Imported YAML contains malformed interpretation review metadata.",
                 id="malformed-source-authoring",
             ),
         ],
@@ -2181,6 +2373,7 @@ sources:
         self,
         tmp_path: Path,
         yaml_text: str,
+        expected_detail: str,
     ) -> None:
         """Untrusted review metadata is a named 400, never an invariant 500."""
         app, service = _make_app(tmp_path)
@@ -2190,7 +2383,8 @@ sources:
         response = client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": yaml_text})
 
         assert response.status_code == 400, response.text
-        assert response.json()["detail"] == "Imported YAML contains malformed interpretation review metadata."
+        assert response.json()["detail"] == expected_detail
+        assert "malformed-prompt-value" not in response.text
         assert await service.get_current_state(session.id) is None
         assert await service.list_interpretation_events(session.id, status="all") == []
 
@@ -2767,6 +2961,50 @@ sinks:
         assert await service.get_current_state(session.id) is None
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("value", "detail"),
+        [
+            pytest.param("2024-13-45", _UNREADABLE_YAML_VALUE, id="date that does not exist"),
+            pytest.param("2024-01-31 25:00:00", _UNREADABLE_YAML_VALUE, id="time that does not exist"),
+            pytest.param("1" * 5_000, _UNREADABLE_YAML_VALUE, id="number of 5,000 digits"),
+            pytest.param("1" + ":59" * 400 + ".5", _UNREADABLE_YAML_VALUE, id="number with 400 colons"),
+            pytest.param("0x" + "f" * 5_000, _UNREADABLE_YAML_VALUE, id="hexadecimal number of 5,000 digits"),
+            pytest.param("{? 0x" + "f" * 5_000 + " : 1}", _UNREADABLE_YAML_VALUE, id="hexadecimal key"),
+            pytest.param("!!bool perhaps", _UNREADABLE_YAML_VALUE, id="truth value that is none"),
+            pytest.param("!!timestamp soon", _UNREADABLE_YAML_VALUE, id="time that is a word"),
+            pytest.param("!!int ''", _UNREADABLE_YAML_VALUE, id="number that is empty"),
+            pytest.param("!!timestamp {=: '2024-01-31'}", "YAML parse failed: ConstructorError", id="time that is a mapping"),
+            pytest.param("!!set [a]", "YAML parse failed: ConstructorError", id="set that is a list"),
+            pytest.param("2024-01-31", "sources.source.options.note must be a JSON value, got date", id="date that exists"),
+            pytest.param("[" * 60 + "1" + "]" * 60, _TOO_DEEP, id="lists nested too deeply"),
+            pytest.param("{a: " * 260 + "1" + "}" * 260, _TOO_DEEP, id="mappings nested too deeply"),
+        ],
+    )
+    async def test_post_state_yaml_refuses_a_value_it_cannot_store_or_show(self, tmp_path, value: str, detail: str) -> None:
+        app, service = _make_app(tmp_path)
+        session = await service.create_session("alice", "Replay", "local")
+
+        resp = TestClient(app).post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": _yaml_with_note(value)})
+
+        assert (resp.status_code, resp.json()["detail"]) == (400, detail)
+        assert await service.get_current_state(session.id) is None
+
+    @pytest.mark.asyncio
+    async def test_the_deepest_pipeline_that_the_import_takes_can_be_opened_and_listed(self, tmp_path) -> None:
+        app, service = _make_app(tmp_path)
+        client = TestClient(app)
+        session = await service.create_session("alice", "Replay", "local")
+        yaml_text = _yaml_with_note("[" * 59 + "1" + "]" * 59)
+
+        for method, path, body in (
+            ("POST", "state/yaml", {"yaml": yaml_text}),
+            ("GET", "state", None),
+            ("GET", "state/versions", None),
+        ):
+            resp = client.request(method, f"/api/sessions/{session.id}/{path}", json=body)
+            assert resp.status_code == 200, (method, path, resp.text[:300])
+
+    @pytest.mark.asyncio
     async def test_post_state_yaml_rejects_aliased_yaml(self, tmp_path) -> None:
         """Hardening (T-1): anchors/aliases are rejected outright (billion-laughs
         defense) rather than silently expanded server-side."""
@@ -2835,7 +3073,7 @@ sinks:
                 ),
                 "category": "credential_field",
                 "surface": "composer_yaml_import",
-                "detector_version": "2",
+                "detector_version": "3",
             },
             "request_id": None,
         }
@@ -2856,7 +3094,12 @@ sinks:
         app.state.blob_service = blobs
         with fenced_operation_context(service._engine, str(session.id), operation_kind=SessionOperationKind.CREATE) as upload_context:
             blob = await blobs.create_blob(
-                session.id, "customers.csv", b"customer_key\nC1\n", "text/csv", session_operation_context=upload_context
+                session.id,
+                "customers.csv",
+                b"customer_key\nC1\n",
+                "text/csv",
+                session_operation_context=upload_context,
+                origin=UserRequest(),
             )
         yaml_text = """
 sources:
@@ -2938,7 +3181,7 @@ sinks:
                 ),
                 "category": "credential_field",
                 "surface": "composer_yaml_import",
-                "detector_version": "2",
+                "detector_version": "3",
             },
             "request_id": None,
         }
@@ -2982,6 +3225,32 @@ sinks:
         body = resp.json()
         assert "yaml" in body
         assert "csv" in body["yaml"]
+
+    @pytest.mark.asyncio
+    async def test_yaml_export_on_a_null_metadata_head(self, tmp_path: Path) -> None:
+        """Refuse a damaged graph before YAML export records completion."""
+        from tests.helpers.earlier_release_reviews import assert_checkpoint_integrity_body
+
+        app, service = _make_app(tmp_path)
+        _install_stored_review_handlers(app, tmp_path)
+        session = await service.create_session("alice", "Pipeline", "local")
+        head = await _save_test_composition_state(
+            service, session.id, CompositionStateData(metadata_={"name": "Draft", "description": ""}), provenance="session_seed"
+        )
+        with service._engine.begin() as conn:
+            conn.execute(update(composition_states_table).where(composition_states_table.c.id == str(head.id)).values(metadata_=null()))
+        history = await service.get_state_versions(session.id)
+
+        url = f"/api/sessions/{session.id}/state/yaml"
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            response = await client.get(url)
+
+        assert response.status_code == 500, response.text
+        assert_checkpoint_integrity_body(response.json())
+        assert await service.get_state_versions(session.id) == history
+        assert await service.get_messages(session.id, limit=None) == []
+        with service._engine.connect() as conn:
+            assert conn.execute(select(composer_completion_events_table)).first() is None
 
     @pytest.mark.asyncio
     async def test_yaml_response_omits_source_blob_identity_sidecar(self, tmp_path) -> None:
@@ -3141,7 +3410,7 @@ sinks:
             "stripped_node_options": {"lookup": ["tables.t.reference_content"]},
             "stripped_output_options": {},
             "blob_linked_sources": [],
-            "rebind_guidance": PUBLIC_EXPORT_REBIND_GUIDANCE,
+            "rebind_guidance": PUBLIC_EXPORT_FILE_REBIND_GUIDANCE,
         }
         assert body["yaml"].startswith(PUBLIC_EXPORT_REDACTION_HEADER)
 
@@ -3242,12 +3511,6 @@ sinks:
                             "schema": {"mode": "observed", "guaranteed_fields": ["text"], "required_fields": ["text"]},
                             "mapping": {"text": "body"},
                         },
-                        "condition": None,
-                        "routes": None,
-                        "fork_to": None,
-                        "branches": None,
-                        "policy": None,
-                        "merge": None,
                     },
                 ],
                 edges=[],
@@ -3301,14 +3564,11 @@ sinks:
                         "plugin": None,
                         "input": "gate_in",
                         "on_success": None,
-                        "on_error": None,
+                        "on_error": "discard",
                         "options": {},
                         "condition": "True",
                         "routes": {},
                         "fork_to": ["path_a", "path_b"],
-                        "branches": None,
-                        "policy": None,
-                        "merge": None,
                     },
                     {
                         "id": "merge_point",
@@ -3318,9 +3578,6 @@ sinks:
                         "on_success": "main",
                         "on_error": None,
                         "options": {},
-                        "condition": None,
-                        "routes": None,
-                        "fork_to": None,
                         "branches": ["path_a", "path_b"],
                         "policy": "require_all",
                         "merge": "nested",
@@ -3657,7 +3914,13 @@ sinks:
         resolved_secret = "__RESOLVED_SECRET_CANARY_DO_NOT_EXPORT__"  # secret-scan: allow-this-line
 
         class FakeResolvedSecretService:
+            """Names only: a call for a value fails the export."""
+
             resolved_value = resolved_secret
+
+            def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+                assert user_id == "alice"
+                return [SecretInventoryItem(name="OPENAI_API_KEY", scope="user", available=True)]
 
         app.state.scoped_secret_resolver = FakeResolvedSecretService()
         session = await service.create_session("alice", "Pipeline", "local")
@@ -3689,8 +3952,11 @@ sinks:
             provenance="session_seed",
         )
 
-        async def fake_runtime_preflight(state, *, settings, secret_service, user_id, session_id, **_policy_context):
+        async def fake_runtime_preflight(
+            state, *, settings, secret_service, user_id, session_id, deferred_secret_values, **_policy_context
+        ):
             assert secret_service is None
+            assert deferred_secret_values == DeferredSecretValueValidation(secret_names=frozenset({"OPENAI_API_KEY"}))
             # YAML export preflight must not receive the scoped resolver. It only
             # serializes the original state snapshot with the secret_ref marker.
             assert state.to_dict()["sources"]["source"]["options"]["api_key"] == {"secret_ref": "OPENAI_API_KEY"}
@@ -3909,6 +4175,7 @@ gates:
   - name: threshold
     input: gate_in
     condition: row['amount'] > 500
+    on_error: discard
     routes:
       true: high
       false: standard
@@ -3996,7 +4263,17 @@ def _blob_service_for(*blobs: Any) -> SimpleNamespace:
             raise BlobNotFoundError(str(blob_id))
         return by_id[blob_id]
 
-    return SimpleNamespace(get_blob=AsyncMock(spec=BlobServiceProtocol.get_blob, side_effect=_get_blob))
+    def _get_blobs_sync(blob_ids: Iterable[uuid.UUID], context: SessionOperationContext) -> tuple[Any, ...]:
+        ordered = sorted(set(blob_ids))
+        for blob_id in ordered:
+            if blob_id not in by_id:
+                raise BlobNotFoundError(str(blob_id))
+        return tuple(by_id[blob_id] for blob_id in ordered)
+
+    return SimpleNamespace(
+        get_blob=AsyncMock(spec=BlobServiceProtocol.get_blob, side_effect=_get_blob),
+        get_blobs_sync=MagicMock(spec=BlobServiceProtocol.get_blobs_sync, side_effect=_get_blobs_sync),
+    )
 
 
 def _install_import_prompt_blob_read(service: Any, blob: Any, content: bytes) -> None:
@@ -4345,8 +4622,8 @@ class TestImportRebindsSharedFiles:
         app, service = _make_app(tmp_path)
         client = TestClient(app)
         session = await service.create_session("alice", "Rebind", "local")
-        first = _hashed_blob(blob_id=uuid.uuid4(), session_id=session.id, content_hash=_REBIND_DIGEST_A, filename="a.csv")
-        second = _hashed_blob(blob_id=uuid.uuid4(), session_id=session.id, content_hash=_REBIND_DIGEST_B, filename="b.csv")
+        first = _hashed_blob(blob_id=uuid.UUID(int=1), session_id=session.id, content_hash=_REBIND_DIGEST_A, filename="a.csv")
+        second = _hashed_blob(blob_id=uuid.UUID(int=2), session_id=session.id, content_hash=_REBIND_DIGEST_B, filename="b.csv")
         app.state.blob_service = _blob_service_for(first, second)
         # Tom's graph, projected exactly as the public export projects it: the
         # blobs list is removed whole and the export marker names the source.
@@ -4383,6 +4660,11 @@ class TestImportRebindsSharedFiles:
             )
 
         assert resp.status_code == 200, resp.text
+        app.state.blob_service.get_blob.assert_not_awaited()
+        app.state.blob_service.get_blobs_sync.assert_called_once()
+        ids, context = app.state.blob_service.get_blobs_sync.call_args.args
+        assert set(ids) == {first.id, second.id}
+        assert context.fence.session_id == str(session.id)
         record = await service.get_current_state(session.id)
         assert record is not None
         from elspeth.contracts.freeze import deep_thaw
@@ -4391,6 +4673,23 @@ class TestImportRebindsSharedFiles:
             {"blob_id": str(second.id), "payload_ref": _REBIND_DIGEST_B, "filename": "b.csv", "mime_type": "text/csv", "size_bytes": 17},
             {"blob_id": str(first.id), "payload_ref": _REBIND_DIGEST_A, "filename": "a.csv", "mime_type": "text/csv", "size_bytes": 17},
         ]
+
+    @pytest.mark.asyncio
+    async def test_import_blob_rows_checks_readiness_in_request_order(self, tmp_path: Path) -> None:
+        app, service = _make_app(tmp_path)
+        session = await service.create_session("alice", "Rebind", "local")
+        pending = _hashed_blob(blob_id=uuid.UUID(int=2), session_id=session.id, content_hash=_REBIND_DIGEST_A, status="pending")
+        app.state.blob_service = _blob_service_for(pending)
+        ids = [str(pending.id), str(uuid.UUID(int=1))]
+        resp = TestClient(app).post(
+            f"/api/sessions/{session.id}/state/yaml",
+            json={"yaml": _BLOB_ROWS_YAML, "source_blob_rows": {"source": {"blob_ids": ids}}},
+        )
+        assert resp.status_code == 409
+        assert resp.json()["detail"] == "Blob is not ready"
+        app.state.blob_service.get_blobs_sync.assert_called_once()
+        app.state.blob_service.get_blob.assert_awaited_once()
+        assert app.state.blob_service.get_blob.await_args.args == (pending.id,)
 
     @pytest.mark.asyncio
     async def test_import_blob_rows_binding_refuses_non_blob_rows_source(self, tmp_path: Path) -> None:
@@ -4848,7 +5147,7 @@ transforms:
         assert resp.status_code == 400, resp.text
         detail = resp.json()["detail"]
         assert detail.startswith("Imported YAML: file_inject node 'inject' option 'default_content' is refused: ")
-        assert "Remove default_content from the YAML and use on_miss: null or on_miss: fail, then import again." in detail
+        assert 'Remove default_content from the YAML and use on_miss: "null" (that string) or on_miss: "fail", then import again.' in detail
         assert "Hand-written fallback" not in detail
         assert await service.get_current_state(session.id) is None
 
@@ -4884,28 +5183,86 @@ transforms:
 
     @pytest.mark.asyncio
     async def test_seed_records_shared_import_meta(self, tmp_path: Path) -> None:
+        from datetime import timedelta
+
         from starlette.requests import Request as StarletteRequest
 
         from elspeth.contracts.freeze import deep_thaw
+        from elspeth.contracts.payload_identity import ImportAcceptance, ShareGrant
+        from elspeth.web.sessions.protocol import SessionNotFoundError
         from elspeth.web.sessions.routes.composer.state import (
             ImportStateYamlRequest,
             SharedImportMetaUpdates,
             seed_state_from_runtime_yaml,
         )
+        from elspeth.web.sessions.shared_imports import CopyManifest, ImportRequest, ImportStatus, PreparedImport, SessionImportRepository
 
         app, service = _make_app(tmp_path)
-        # The fixture's provisioned identity stands in for Chris.
-        session = await service.create_session("alice", "Copy of Tom's pipeline", "local")
-        blob = _hashed_blob(blob_id=uuid.uuid4(), session_id=session.id, content_hash=_REBIND_DIGEST_A)
+        field_path = "node:lookup.options.tables.t.reference_content"
+        content = b"location\nPerth\n"
+        digest = hashlib.sha256(content).hexdigest()
+        snapshot = json.dumps(
+            {
+                "pipeline_metadata": {},
+                "composition_snapshot": {},
+                "yaml": _REBIND_NODE_YAML,
+                "audit_readiness": {},
+                "created_by_user_id": "tom",
+                "created_by_username": "Tom",
+                "compartment_id": None,
+                "import_allowed": True,
+                "sink_paths": [],
+                "files": [
+                    {
+                        "sha256": digest,
+                        "size_bytes": len(content),
+                        "filename": "reference.csv",
+                        "mime_type": "text/csv",
+                        "bindings": [
+                            {
+                                "kind": "inline_content",
+                                "source_name": None,
+                                "row_index": None,
+                                "field_path": field_path,
+                                "encoding": "utf-8",
+                            }
+                        ],
+                    }
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+        now = datetime.now(UTC)
+        grant = ShareGrant(
+            "shares",
+            "share",
+            "import",
+            hashlib.sha256(snapshot).hexdigest(),
+            now + timedelta(hours=1),
+        )
+        key = ImportRequest("alice", "local", uuid.uuid4(), hashlib.sha256(b"link").hexdigest(), keyed=True)
+        manifest = CopyManifest(key, uuid.uuid4().hex, uuid.uuid4(), grant, uuid.uuid4(), uuid.uuid4(), 1, len(snapshot) + len(content))
+        imports = SessionImportRepository(
+            app.state.session_engine, private_file_limit=app.state.settings.max_blob_storage_per_session_bytes
+        )
+        imports.prepare(PreparedImport(manifest, snapshot, (content,)))
+        receipt = ImportAcceptance(manifest.import_id, grant.grant_id, str(manifest.destination_id), manifest.manifest_hash, now)
+        accepted = imports.accept(manifest, receipt)
+        session = await service.create_session("alice", "Copy of Tom's pipeline", "local", shared_import=accepted)
+        with pytest.raises(SessionNotFoundError):
+            await service.get_session(session.id)
+        blob = replace(_hashed_blob(blob_id=uuid.uuid4(), session_id=session.id, content_hash=digest), size_bytes=len(content))
+        _install_import_prompt_blob_read(service, blob, content)
         app.state.blob_service = _blob_service_for(blob)
         facts: SharedImportMetaUpdates = {
             "shared_import": {
-                "payload_digest": "c3" * 32,
+                "payload_digest": "sha256:" + grant.grant_hash,
                 "shared_by_user_id": "tom",
                 "shared_by_username": "Tom",
-                "shared_from_session_id": str(uuid.uuid4()),
-                "shared_from_state_id": str(uuid.uuid4()),
-                "files": [{"sha256": _REBIND_DIGEST_A, "blob_id": str(blob.id)}],
+                "shared_from_session_id": str(manifest.source_session_id),
+                "shared_from_state_id": str(manifest.source_state_id),
+                "files": [{"sha256": digest, "blob_id": str(blob.id)}],
             }
         }
 
@@ -4914,7 +5271,7 @@ transforms:
                 session=session,
                 body=ImportStateYamlRequest(
                     yaml=_REBIND_NODE_YAML,
-                    inline_blob_bindings={"node:lookup.options.tables.t.reference_content": {"blob_id": str(blob.id)}},
+                    inline_blob_bindings={field_path: {"blob_id": str(blob.id)}},
                 ),
                 request=StarletteRequest({"type": "http", "app": app}),
                 user=UserIdentity(user_id="alice", username="alice"),
@@ -4923,6 +5280,8 @@ transforms:
 
         record = await service.get_current_state(session.id)
         assert record is not None and record.composer_meta is not None and response.id == str(record.id)
+        assert (await service.get_session(session.id)).id == session.id
+        assert imports.lookup(key) == replace(accepted, status=ImportStatus.PUBLISHED, session_id=session.id, state_id=record.id)
         assert deep_thaw(record.composer_meta["shared_import"]) == facts["shared_import"]
         assert "ingress" in record.composer_meta
         assert record.nodes[0]["options"]["tables"]["t"]["reference_content"]["blob_ref"] == str(blob.id)

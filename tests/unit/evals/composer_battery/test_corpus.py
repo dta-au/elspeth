@@ -76,9 +76,9 @@ def test_corpus_and_scenarios_cover_the_same_cases() -> None:
 
 
 @pytest.mark.parametrize("case", _present_cases())
-def test_scenario_is_sound(case: str) -> None:
+def test_scenario_is_sound(case: str, tool_context) -> None:
     sc = load_scenario(SCENARIOS_DIR / case / "scenario.json")
-    validate_canonical_arguments(sc.canonical_arguments)
+    validate_canonical_arguments(sc.canonical_arguments, catalog=tool_context.catalog)
     derived = topology_from_pipeline(sc.canonical_arguments)
     assert topology_to_dict(derived) == sc.expected_topology, f"{case}: expected_topology is stale — regenerate"
     assert topology_from_dict(sc.expected_topology) == derived

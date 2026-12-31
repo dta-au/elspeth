@@ -29,6 +29,7 @@ from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginAvailability, PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from elspeth.web.sessions.protocol import SessionServiceProtocol
+from tests.unit.web.composer._helpers import with_loop_offer
 from tests.unit.web.execution.test_validate_blob_inline import BLOB_ID, _ready_blob_record, _state_with_reference_join
 
 from .conftest import _fake_llm_response, _make_settings
@@ -112,7 +113,7 @@ async def _preview(
         _fake_llm_response(tool_calls=({"id": "preview-call", "name": "preview_pipeline", "arguments": {}},))
     )
     outcome, _advisor_calls = await service._dispatch_tool_batch(
-        call_model=_CallModelOutcome(completion=completion),
+        call_model=_CallModelOutcome(completion=with_loop_offer(completion)),
         state=state,
         last_validation=None,
         last_runtime_preflight=None,

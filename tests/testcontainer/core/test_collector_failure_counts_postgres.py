@@ -70,9 +70,15 @@ def test_collector_member_counts_are_per_run_and_arm_exact_on_postgres(
 ) -> None:
     """A clean run, a failed run and a lost-members run into one database: each counts only its own members."""
     _flip_first_call(monkeypatch, "returned_error")  # only the first flush fails
-    failed = run_pipeline(build_pipeline(tmp_path / "failed", _COLLECTOR_PIPELINE, _DOCS, db=postgres_db))
-    clean = run_pipeline(build_pipeline(tmp_path / "clean", _COLLECTOR_PIPELINE, _DOCS, db=postgres_db))
-    lossy = run_pipeline(build_pipeline(tmp_path / "lossy", _LOSSY_PIPELINE, _LOSSY_DOCS, db=postgres_db))
+    first = build_pipeline(tmp_path / "failed", _COLLECTOR_PIPELINE, _DOCS, db=postgres_db)
+    failed = run_pipeline(first)
+    # Only the payload store belongs to the shared Landscape. Each run keeps its own input and sinks.
+    second = build_pipeline(tmp_path / "clean", _COLLECTOR_PIPELINE, _DOCS, db=postgres_db)
+    second["payload_store"] = first["payload_store"]
+    clean = run_pipeline(second)
+    third = build_pipeline(tmp_path / "lossy", _LOSSY_PIPELINE, _LOSSY_DOCS, db=postgres_db)
+    third["payload_store"] = first["payload_store"]
+    lossy = run_pipeline(third)
     assert (failed.status, clean.status) == (RunStatus.FAILED, RunStatus.COMPLETED)
     node = _collector_node(postgres_db, failed.run_id)
     assert _collector_node(postgres_db, clean.run_id) == node, "control: the runs share the collector node id"
@@ -127,8 +133,11 @@ def test_the_member_query_reaches_node_states_by_token_on_postgres(
 ) -> None:
     """With sequential scans off, the member query's node_states access is a token index, never the node index."""
     _flip_first_call(monkeypatch, "returned_error")
-    failed = run_pipeline(build_pipeline(tmp_path / "failed", _COLLECTOR_PIPELINE, _DOCS, db=postgres_db))
-    run_pipeline(build_pipeline(tmp_path / "prior", _COLLECTOR_PIPELINE, _DOCS, db=postgres_db))
+    first = build_pipeline(tmp_path / "failed", _COLLECTOR_PIPELINE, _DOCS, db=postgres_db)
+    failed = run_pipeline(first)
+    prior = build_pipeline(tmp_path / "prior", _COLLECTOR_PIPELINE, _DOCS, db=postgres_db)
+    prior["payload_store"] = first["payload_store"]
+    run_pipeline(prior)
     sent: list[tuple[str, Any]] = []
 
     def capture(_conn: Any, _cursor: Any, statement: str, parameters: Any, _context: Any, _executemany: bool) -> None:

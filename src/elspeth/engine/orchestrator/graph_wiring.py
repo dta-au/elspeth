@@ -134,6 +134,20 @@ def assign_plugin_node_ids(
         sink.node_id = sink_id_map[sink_name_typed]
 
 
+def collector_transforms(graph: ExecutionGraph) -> tuple[RowPlugin, ...]:
+    """Return the plugins that close expanded groups, each with its graph node ID.
+
+    A collector's plugin is a transform instance that the graph holds. It is
+    not in ``PipelineConfig.transforms``, because no row is routed to it by
+    position. The run still owes it the lifecycle of any other transform.
+    """
+    node_ids = graph.get_collector_id_map()
+    transforms = graph.get_collector_transform_map()
+    for name, transform in transforms.items():
+        transform.node_id = node_ids[name]
+    return tuple(transforms.values())
+
+
 def build_source_id_map(graph: ExecutionGraph) -> dict[str, NodeID]:
     """Source-name -> source-node-id map from the graph's source nodes.
 
@@ -186,7 +200,10 @@ def build_dag_traversal_context(
         node_to_plugin[NodeID(node_id_raw)] = transform
 
     for gate in config.gates:
-        gate_node_id = config_gate_id_map[GateName(gate.name)]
+        try:
+            gate_node_id = config_gate_id_map[GateName(gate.name)]
+        except KeyError as exc:
+            raise OrchestrationInvariantError(f"Configured gate {gate.name!r} has no graph node ID") from exc
         node_to_plugin[gate_node_id] = gate
 
     node_to_next: dict[NodeID, NodeID | None] = {}
@@ -201,12 +218,8 @@ def build_dag_traversal_context(
     for collector_node_id in graph.get_collector_id_map().values():
         node_to_next[collector_node_id] = graph.get_next_node(collector_node_id)
 
-    # Structural nodes are the explicit closed set of node types that carry no
-    # plugin: sources (traversal origins), queues (ADR-025 fan-in primitives),
-    # and coalesce points. Anything else in node_to_next must be plugin-bearing
-    # — a transform/gate missing from node_to_plugin means the graph and the
-    # config have drifted, and skipping it would bypass whatever that node
-    # enforced (elspeth-c522931bd1).
+    # These node types have dedicated traversal handling. Every other node in
+    # node_to_next requires a transform or gate entry in node_to_plugin.
     structural_node_ids = frozenset(
         node_id for node_id in node_to_next if graph.get_node_info(node_id).node_type in _TRAVERSAL_INERT_NODE_TYPES
     )

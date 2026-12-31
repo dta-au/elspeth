@@ -2,6 +2,7 @@
 
 import json
 import threading
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, create_autospec
@@ -41,7 +42,13 @@ def client(monkeypatch: pytest.MonkeyPatch) -> Mock:
 
 
 def responses(client: Mock, *bodies: bytes) -> None:
-    client.post_json.side_effect = [SinkEffectHTTPPostResponse(200, "application/json", b, "call", "a" * 64, "b" * 64) for b in bodies]
+    pages = iter(bodies)
+
+    def post(body: object, *, parse_response: Callable[[bytes], object]) -> SinkEffectHTTPPostResponse:
+        data = next(pages)
+        return SinkEffectHTTPPostResponse(200, "application/json", data, "call", "a" * 64, "b" * 64, parse_response(data))
+
+    client.post_json.side_effect = post
 
 
 def context() -> PluginContext:
@@ -428,3 +435,98 @@ def test_operation_cleanup_preserves_engine_owned_lifecycle(client: Mock, termin
     src.close()
     assert src._closed is True
     client.close.assert_called_once()
+
+
+@pytest.mark.parametrize("limit", ["page_limit", "row_limit"])
+def test_cumulative_limit_keeps_delivered_calls_successful(limit: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import closing
+
+    import httpx
+    import respx
+
+    from elspeth.contracts import CallStatus, CallType
+    from elspeth.plugins.sources.power_automate import PowerAutomateSourceError
+    from tests.fixtures.landscape import make_recorder_with_run
+    from tests.unit.plugins.infrastructure.clients.test_power_automate_client import IP, offline_identity
+
+    offline_identity(monkeypatch)
+    setup = make_recorder_with_run()
+    with closing(setup.db), respx.mock:
+        op = setup.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+        ctx = PluginContext(
+            config={},
+            landscape=setup.factory.plugin_audit_writer(),
+            run_id=setup.run_id,
+            operation_id=op.operation_id,
+            node_id=setup.source_node_id,
+            shutdown_event=threading.Event(),
+            coordination_token=setup.coordination_token,
+        )
+        respx.post(f"https://{IP}:443/read?api-version=1").mock(
+            side_effect=[
+                httpx.Response(200, content=page([{"id": index}], cursor), headers={"content-type": "application/json"})
+                for index, cursor in [(1, "second"), (2, "third")]
+            ]
+        )
+        src = source(max_pages=2) if limit == "page_limit" else source(max_rows=2)
+        try:
+            rows = src.load(ctx)
+            assert next(rows).row == {"id": 1}
+            with pytest.raises(PowerAutomateSourceError) as caught:
+                next(rows)
+            assert caught.value.code == limit
+        finally:
+            src.close()
+        calls = setup.execution.get_operation_calls(op.operation_id)
+        assert len(calls) == 2
+        assert all(c.call_type is CallType.HTTP and c.status is CallStatus.SUCCESS and c.error_json is None for c in calls)
+
+
+@pytest.mark.parametrize("usable", [False, True], ids=["not-a-page", "page"])
+def test_read_call_requires_an_admitted_page(usable: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import closing
+
+    import respx
+
+    from elspeth.contracts import CallStatus, CallType
+    from elspeth.contracts.results import SourceRow
+    from elspeth.plugins.infrastructure.power_automate import PowerAutomateProtocolError
+    from tests.fixtures.landscape import make_recorder_with_run
+    from tests.unit.plugins.infrastructure.clients.test_power_automate_client import IP, offline_identity
+
+    offline_identity(monkeypatch)
+    setup = make_recorder_with_run()
+    with closing(setup.db), respx.mock:
+        op = setup.execution.begin_operation(setup.source_node_id, "source_load", coordination_token=setup.coordination_token)
+        ctx = PluginContext(
+            config={},
+            landscape=setup.factory.plugin_audit_writer(),
+            run_id=setup.run_id,
+            operation_id=op.operation_id,
+            node_id=setup.source_node_id,
+            shutdown_event=threading.Event(),
+            coordination_token=setup.coordination_token,
+        )
+        respx.post(f"https://{IP}:443/read?api-version=1").respond(
+            200, content=page([{"id": 1}]) if usable else b"[]", headers={"content-type": "application/json"}
+        )
+        rows: list[SourceRow] = []
+        src = source()
+        try:
+            if usable:
+                rows.extend(src.load(ctx))
+                assert [r.row for r in rows] == [{"id": 1}]
+            else:
+                with pytest.raises(PowerAutomateProtocolError):
+                    rows.extend(src.load(ctx))
+                assert rows == []
+        finally:
+            src.close()
+        [call] = setup.execution.get_operation_calls(op.operation_id)
+        assert call.call_type is CallType.HTTP
+        if usable:
+            assert call.status is CallStatus.SUCCESS
+        else:
+            assert call.status is CallStatus.ERROR and call.error_json is not None
+            error = json.loads(call.error_json)
+            assert (error["type"], error["reason"], error["status_code"]) == ("MalformedResponseError", "flow.invalid_page", 200)

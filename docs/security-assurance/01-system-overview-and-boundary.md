@@ -1,8 +1,8 @@
 # 01 — System overview and boundary
 
 **Status:** product baseline complete; Deployment record required ·
-**Product source reviewed against:** `release/0.8.1` @
-`487ac85a377f135e012bb206e3769cd65f6fadb8` (2026-10-01) ·
+**Product source compared with:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
 **Owner:** DTA Cloud Engineering
 
 This document fixes the public product boundary inherited by the rest of the
@@ -18,7 +18,7 @@ other deployment facts to this public baseline.
 
 The target of this public baseline is the ELSPETH product/release surface:
 
-- the source tree at the reviewed commit;
+- the source tree at the baseline commit;
 - official container and release artefacts built from that source; and
 - deployment bundles shipped in `deploy/`.
 
@@ -33,7 +33,7 @@ system [EV-003], [EV-626], [EV-627].
 
 | Item | Value |
 |---|---|
-| Product baseline release | `0.8.1` |
+| Product baseline release | `0.8.21` |
 | Assessed or deployed product release | DEPLOYMENT-TODO: record the assessed release and reconcile it with the product baseline above |
 | Deployed source commit | DEPLOYMENT-TODO: pin the deployed commit |
 | Container or release artefact | DEPLOYMENT-TODO: record the immutable digest or release identifier and verification result |
@@ -70,7 +70,7 @@ and Landscape audit model
 | Component | Product function | Product scope | Named-deployment rule | Evidence |
 |---|---|---|---|---|
 | Pipeline engine | Builds and executes graphs; handles retries, checkpoints, resume and durable sink effects | In | Always present when pipelines run | [EV-002], [EV-003] |
-| Command-line tool (`elspeth`) | Validates, runs, resumes, explains, purges and administers local/operator workflows | In | Host access is deployment-controlled | [EV-003] |
+| Command-line tool (`elspeth`) | Validates, runs, resumes, explains and administers local/operator workflows | In | Host access is deployment-controlled | [EV-003] |
 | Web application and frontend | FastAPI API plus the React/TypeScript single-page application | In | Present when the web service is deployed | [EV-003], [EV-010] |
 | Web Composer | Planner/advisor tool loop, proposals, review and execution admission | In | Present with the web service | [EV-402], [EV-403], [EV-504] |
 | Registered plugins | Source, transform and sink implementations | In | The deployment exposes only its enabled policy subset | [EV-009], [EV-013] |
@@ -85,17 +85,17 @@ and Landscape audit model
 
 ### 3.1 Registered plugins
 
-The live product registry at the reviewed commit contains 9 sources, 39
+The live product registry at the baseline commit contains 10 sources, 41
 transforms and 9 sinks. The web plugin policy further limits what web authors
 may select, so a deployment exposes a subset [EV-009], [EV-013].
 
 | Kind | Count | Registered plugins that can reach outside the process |
 |---|---:|---|
-| Sources | 9 | `aws_s3`, `azure_blob`, `dataverse`, `llm` |
-| Transforms | 39 | `llm`, `blob_fetch`, `web_scrape`, `azure_ai_search`, `azure_content_safety`, `azure_prompt_shield`, `azure_document_intelligence`, `azure_content_understanding`, `aws_bedrock_content_safety`, `aws_bedrock_prompt_shield`, `aws_textract_document_analysis`, `aws_textract_inline_analysis` |
-| Sinks | 9 | `aws_s3`, `azure_blob`, `database`, `dataverse` |
+| Sources | 10 | `aws_s3`, `azure_blob`, `dataverse`, `llm`, `power_automate` |
+| Transforms | 41 | `llm`, `blob_fetch`, `web_scrape`, `azure_ai_search`, `azure_content_safety`, `azure_prompt_shield`, `azure_document_intelligence`, `azure_content_understanding`, `aws_bedrock_content_safety`, `aws_bedrock_prompt_shield`, `aws_textract_document_analysis`, `aws_textract_inline_analysis` |
+| Sinks | 9 | `aws_s3`, `azure_blob`, `database`, `dataverse`, `power_automate` |
 
-The counts are those of the reviewed commit. Two plugins registered there,
+The counts are those of the baseline commit. Two plugins registered there,
 the `rag_retrieval` transform and the `chroma_sink` sink, were removed in
 0.8.18 with the chromadb dependency and are omitted from the lists above.
 
@@ -105,9 +105,9 @@ corresponding boundary crossings.
 
 ### 3.2 Technology baseline
 
-| Layer | Product baseline at the reviewed commit | Evidence |
+| Layer | Product baseline at the baseline commit | Evidence |
 |---|---|---|
-| Language and runtime | Python 3.14+ from source; CPython 3.14, shipped with the application, on the distroless `cc-debian13` container runtime | [EV-627] |
+| Language and runtime | Python 3.14 from source; CPython 3.14, shipped with the application, on the distroless `cc-debian13` container runtime | [EV-627] |
 | Web | FastAPI served by uvicorn; React and TypeScript frontend built with Vite | [EV-003] |
 | Data access | SQLAlchemy Core | [EV-003] |
 | Databases | SQLite, with optional SQLCipher for the Landscape, for single-host use; PostgreSQL 16 for external-state deployment profiles | [EV-003], [EV-320] |
@@ -154,7 +154,7 @@ The product creates or writes the following stores [EV-010], [EV-103],
 | Store | Product content | Location setting | Product boundary |
 |---|---|---|---|
 | Landscape audit database | Runs, rows, tokens, node states, external calls, routing, outcomes, authentication events and secret-resolution fingerprints | `landscape_url`; otherwise SQLite under `data_dir` | Authoritative audit record; optional SQLCipher passphrase for SQLite |
-| Payload store | Retained row and call payloads referenced from Landscape; share snapshots and frozen files in `shares/`; published library YAML in `library/` | `payload_store_path`; otherwise under `data_dir` | Run payloads have default retention 90 days and purge removes eligible hashes while audit hashes remain [EV-325], [EV-326]; run purge pointed at the parent store does not enter `shares/` or `library/` (never point purge at either subtree). Back up both. Pre-change share bytes in the parent store remain purge-exposed when identical to run bytes; pre-change library entries require republication |
+| Payload store | Retained row and call payloads referenced from Landscape; share snapshots and frozen files in `shares/`; published library YAML in `library/` | `payload_store_path`; otherwise under `data_dir` | Stored payload files cannot currently be removed [EV-325], [EV-326]. Include `shares/` and `library/` in the same recovery set as run data. Old links and library entries do not carry over at upgrade |
 | Sessions database | Composer sessions/messages/state, web run records, identities, local roles, SSO handoffs, quotas, preferences and encrypted user secrets | `session_db_url`; otherwise SQLite under `data_dir` | Separate from the Landscape; user secrets are encrypted and scoped [EV-212], [EV-306] |
 | Local credential store (`auth.db`) | Local bcrypt password hashes, hashed verification tokens and durable verification-delivery intents | Under `data_dir` | Local authentication only; owner-only regular file [EV-103], [EV-018] |
 | Email-verification delivery outbox | Email address, local user ID, delivery ID, one-time token and verification URL awaiting a deployment delivery process | `email-verifications.jsonl` under `data_dir` | Optional; owner-only file. ELSPETH does not deliver email [EV-018] |
@@ -239,11 +239,11 @@ unknown fields and hides input values in validation errors [EV-010].
 | HTTP `allowed_origins`, `allowed_hosts`, headers and fetch limits | No exact-origin list; `public_only`; response 10 MiB; POST request 1 MiB; 30 s | Origin/address/DNS/redirect policy constrains public fetches; web-authored values cannot exceed 10 MiB request/response and 30 s [EV-011], [EV-020] | DEPLOYMENT-TODO: |
 | Planner/advisor models, endpoints and same-model override | `gpt-5.5`; `anthropic/claude-sonnet-4-6`; endpoints unset; same model refused | Operator controls both destinations; endpoint and credential fields are paired; independent models are required unless explicitly overridden [EV-504] | DEPLOYMENT-TODO: |
 | Composer turn/time/rate settings | Composition turns, discovery turns, timeout and per-user rate are required; no implicit values | Bounds must fit the declared transport idle ceiling; provider errors are hidden by default [EV-504] | DEPLOYMENT-TODO: |
-| Planner/advisor resource budgets | Planner: 75 provider calls, 960 KiB request, 16,384 completion tokens, USD 5 cumulative cost, 2 repairs; advisor: 4 calls, 2 checkpoint passes, 4,000-unit input proxy / 16,384 completion tokens, 180 s | Limits resource consumption and review loops; checkpoint and ordinary advisor budgets are separate; see the 0.8.9 input-scope change below [EV-504] | DEPLOYMENT-TODO: |
+| Planner/advisor resource budgets | Planner: 75 provider calls, request bytes set explicitly or derived as eight times the required context-token cap, 16,384 completion tokens, USD 5 cumulative cost, 2 repairs; advisor: 4 calls, 2 checkpoint passes, 4,000-unit input proxy / 16,384 completion tokens, 180 s | Limits resource consumption and review loops; checkpoint and ordinary advisor budgets are separate; see the 0.8.9 input-scope change below [EV-504] | DEPLOYMENT-TODO: |
 | `execution_rate_limit` | 60 calls/minute per unconfigured service | Operator-owned limit for external calls made by web-executed runs | DEPLOYMENT-TODO: |
 | Pipeline and operator telemetry | Pipeline telemetry disabled, `lifecycle`, blocking backpressure; web operator mode `prometheus`, pipeline granularity `lifecycle` | `full` pipeline telemetry can export prompts, completions and HTTP bodies; AWS web mode permits only `lifecycle` or `rows` [EV-322], [EV-324] | DEPLOYMENT-TODO: |
 | `classification_banner` | None | No banner is shown until the operator declares a supported ceiling; the banner does not classify content [EV-016] | DEPLOYMENT-TODO: |
-| `payload_store_retention_days` | 90 | Informational retention period; the product does not schedule purge automatically [EV-325], [EV-326] | DEPLOYMENT-TODO: record purge schedule and legal hold |
+| [Payload storage](../runbooks/database-maintenance.md#payload-retention) | No age limit | No removal of stored files is available [EV-325], [EV-326] | DEPLOYMENT-TODO: record payload storage capacity and legal hold |
 
 **0.8.9 Advisor input-scope change.** The existing input setting multiplies its
 value by four to obtain a character allowance. Public hints count their full
@@ -266,8 +266,8 @@ subject to major change.
 An assessor should account for these product constraints:
 
 - **Schema boundaries.** Crossing a sessions or Landscape schema boundary
-  requires an archive/export decision and store recreation; the product does
-  not provide general in-place migration or safe rollback over a newer store
+  requires preserving the old stores and provisioning fresh targets. The product
+  does not provide general in-place migration or safe rollback over a newer store
   ([Platform Architecture § Operational Boundaries](../release/platform-architecture.md#operational-boundaries))
   [EV-003].
 - **Support window.** Security fixes target the current release branch and

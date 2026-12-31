@@ -18,12 +18,14 @@ from dataclasses import dataclass, field
 import pytest
 
 from elspeth.contracts.audit import (
+    NodeStateFailed,
     RowLineage,
     Token,
     TokenOutcome,
     TokenParent,
+    TransformErrorRecord,
 )
-from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import FrameKind, NodeStateStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.identity import LineageFrame
 from elspeth.core.landscape.lineage import LineageIntegrityValidator, LineageResult, explain
@@ -276,6 +278,47 @@ class TestExplainValidation:
 
 class TestExplainByTokenId:
     """Tests for explain() with direct token_id."""
+
+    @pytest.mark.parametrize("corrupt", ["node", "transform", None], ids=["node", "transform", "valid"])
+    def test_explain_validates_raw_failure_records_before_serialization(self, corrupt: str | None) -> None:
+        token = _make_token()
+        state_text = '{"exception":"failed", "type":"ValueError", "phase":"transform_execution"}'
+        verdict_text = '{"reason":"test_error", "message":"failed"}'
+        invalid = '{"reason":"test_error","__non_canonical__":true}'
+        state = NodeStateFailed(
+            state_id="state-1",
+            token_id=token.token_id,
+            node_id="node-1",
+            step_index=1,
+            attempt=0,
+            claim_first_attempt=0,
+            status=NodeStateStatus.FAILED,
+            input_hash="input",
+            started_at=token.created_at,
+            completed_at=token.created_at,
+            duration_ms=0.0,
+            error_json=invalid if corrupt == "node" else state_text,
+        )
+        error = TransformErrorRecord(
+            error_id="error-1",
+            run_id="run-1",
+            token_id=token.token_id,
+            transform_id=state.node_id,
+            row_hash="hash-1",
+            destination="discard",
+            created_at=token.created_at,
+            error_details_json=invalid if corrupt == "transform" else verdict_text,
+        )
+        factory = _make_factory(token=token, row_lineage=_make_row_lineage(), node_states=[state], transform_errors=[error])
+        if corrupt is not None:
+            with pytest.raises(AuditIntegrityError):
+                explain(factory.query, factory.data_flow, "run-1", token_id=token.token_id)
+            return
+
+        result = explain(factory.query, factory.data_flow, "run-1", token_id=token.token_id)
+        assert result is not None
+        assert result.node_states == (state,)
+        assert result.transform_errors == (error,)
 
     def test_returns_lineage_for_known_token(self) -> None:
         token = _make_token()

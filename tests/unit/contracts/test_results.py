@@ -23,7 +23,7 @@ import pytest
 
 from elspeth.contracts import RoutingAction, TokenInfo, TransformErrorReason
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import ConfigGateReason, MaxRetriesExceeded, OrchestrationInvariantError
+from elspeth.contracts.errors import AuditIntegrityError, ConfigGateReason, MaxRetriesExceeded, OrchestrationInvariantError
 from elspeth.contracts.results import (
     ArtifactDescriptor,
     FailureInfo,
@@ -31,6 +31,7 @@ from elspeth.contracts.results import (
     RowResult,
     TransformResult,
     failed_barrier_group_results,
+    require_recorded_database_location,
 )
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.url import SanitizedDatabaseUrl, SanitizedWebhookUrl
@@ -588,7 +589,7 @@ class TestArtifactDescriptor:
         """Field is named artifact_type, not kind - matches DB schema."""
         descriptor = ArtifactDescriptor(
             artifact_type="database",
-            path_or_uri="db://table@url",
+            path_or_uri="db://table@sqlite:///output.db",
             content_hash="def456",
             size_bytes=500,
         )
@@ -634,7 +635,7 @@ class TestArtifactDescriptor:
         """metadata can be set with type-specific info."""
         descriptor = ArtifactDescriptor(
             artifact_type="database",
-            path_or_uri="db://table@url",
+            path_or_uri="db://table@sqlite:///output.db",
             content_hash="abc123",
             size_bytes=100,
             metadata=MappingProxyType({"table": "results", "row_count": 50}),
@@ -663,7 +664,7 @@ class TestArtifactDescriptor:
         original = {"table": "results", "row_count": 50}
         descriptor = ArtifactDescriptor(
             artifact_type="database",
-            path_or_uri="db://table@url",
+            path_or_uri="db://table@sqlite:///output.db",
             content_hash="abc123",
             size_bytes=100,
             metadata=MappingProxyType(original),
@@ -696,6 +697,28 @@ class TestArtifactDescriptor:
 
 class TestArtifactDescriptorAuditInvariants:
     """Direct construction must enforce the same audit invariants as factories."""
+
+    @pytest.mark.parametrize(
+        "prefix",
+        [
+            "db://sales@2026",
+            "db://sales/2026",
+            "db://sales%402026",
+            "db+quoted://sales",
+            "db+quoted://sales%",
+            "db+quoted://sales%XX",
+            "db+quoted://sales%FF",
+            "db+quoted://sales%2f",
+            "db+quoted://%73ales",
+            "db+quoted://%20",
+        ],
+    )
+    def test_database_table_segment_must_be_canonical(self, prefix: str) -> None:
+        location = f"{prefix}@postgresql://role@host/audit"
+        with pytest.raises(ValueError):
+            ArtifactDescriptor(artifact_type="database", path_or_uri=location, content_hash="ab", size_bytes=1)
+        with pytest.raises(AuditIntegrityError):
+            require_recorded_database_location("database", location)
 
     @pytest.mark.parametrize(
         "overrides",
@@ -732,6 +755,8 @@ class TestArtifactDescriptorAuditInvariants:
             "webhook://https://api.example.com/hook?token=redacted",
             "webhook://https://hooks.slack.com/services/T00000000/B00000000/opaque_path_segment_value",
             "db://results@postgresql://user:" + "redacted" + "@db/app",
+            "db+quoted://sales%402026@postgresql://user:" + "redacted" + "@db/app",
+            "db://results@postgresql://role:prefix/SyntheticTailQ729@host/db",  # secret-scan: allow-this-line
             "file:///tmp/output.csv?api_key=redacted",
         ],
     )
@@ -792,6 +817,22 @@ class TestArtifactDescriptorFactories:
         assert descriptor.metadata is not None
         assert descriptor.metadata["table"] == "results"
         assert descriptor.metadata["row_count"] == 100
+
+    @pytest.mark.parametrize(
+        ("table", "encoded"),
+        [
+            ("sales@2026", "db+quoted://sales%402026"),
+            ("sales%402026", "db+quoted://sales%25402026"),
+            ("20% off/#é?", "db+quoted://20%25%20off%2F%23%C3%A9%3F"),
+            ("sales_2026", "db://sales_2026"),
+        ],
+    )
+    def test_for_database_encodes_only_the_table_segment(self, table: str, encoded: str) -> None:
+        url = SanitizedDatabaseUrl.from_raw_url("postgresql://role@host/audit")
+        descriptor = ArtifactDescriptor.for_database(url, table, "ab", 1, 1)
+        assert descriptor.path_or_uri == f"{encoded}@postgresql://role@host/audit"
+        assert descriptor.metadata == {"table": table, "row_count": 1}
+        require_recorded_database_location("database", descriptor.path_or_uri)
 
     def test_for_webhook(self) -> None:
         """for_webhook creates webhook artifact with webhook:// URI scheme."""
@@ -990,6 +1031,18 @@ class TestFailureInfo:
         assert info.message == "Max retries (3) exceeded: Connection refused"
         assert info.attempts == 3
         assert info.last_error == "Connection refused"
+
+    def test_retry_failure_retains_unrenderable_provider_error(self) -> None:
+        class UnrenderableTimeout(TimeoutError):
+            def __str__(self) -> str:
+                raise ValueError("bad provider error formatter")
+
+        error = UnrenderableTimeout()
+        exhausted = MaxRetriesExceeded(attempts=2, last_error=error)
+        info = FailureInfo.from_max_retries_exceeded(exhausted)
+        assert exhausted.last_error is error
+        assert info.message == "Max retries (2) exceeded: UnrenderableTimeout"
+        assert info.last_error == "UnrenderableTimeout"
 
     def test_from_max_retries_exceeded_factory(self) -> None:
         """from_max_retries_exceeded creates FailureInfo from exception."""

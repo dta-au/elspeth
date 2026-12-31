@@ -407,7 +407,7 @@
 
 .error-boundary-icon {
   font-size: var(--font-size-2xl);
-  color: var(--color-warning);
+  color: var(--color-error);
   line-height: 1;
 }
 

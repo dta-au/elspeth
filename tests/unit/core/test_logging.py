@@ -344,6 +344,40 @@ class TestRouteElspethLogsToStderr:
         assert "late_swap_probe" in first.err
         assert first.out == ""
 
+    def test_json_lines_render_every_record_as_one_object_with_a_level(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """A second routing without the argument, as each command callback makes, keeps the rendering."""
+        import json
+
+        import structlog
+
+        from elspeth.core.logging import configure_logging, route_elspeth_logs_to_stderr
+
+        configure_logging(json_output=False)
+        route_elspeth_logs_to_stderr(json_lines=True)
+        route_elspeth_logs_to_stderr()
+        logging.getLogger("probe").warning("stdlib %s", "record")
+        try:
+            raise ValueError("first\nsecond")
+        except ValueError:
+            structlog.get_logger("probe").error("structlog record", level="shadowed", exc_info=True)
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        lines = [json.loads(line) for line in captured.err.splitlines()]
+        assert [(line["event"], line["level"]) for line in lines] == [("stdlib record", "warning"), ("structlog record", "error")]
+        assert "ValueError: first\nsecond" in lines[1]["exception"]
+
+    def test_routing_alone_keeps_text_records(self, capsys: pytest.CaptureFixture[str]) -> None:
+        """A ``--json`` report must stay the only JSON line where both streams are merged."""
+        import structlog
+
+        from elspeth.core.logging import configure_logging, route_elspeth_logs_to_stderr
+
+        configure_logging(json_output=False, color_output=False)
+        route_elspeth_logs_to_stderr()
+        structlog.get_logger("probe").warning("text_probe")
+        (line,) = capsys.readouterr().err.splitlines()
+        assert "[warning" in line and "text_probe" in line
+
     def test_route_elspeth_logs_to_stderr_requires_a_configured_handler(self) -> None:
         """Fail closed: with no ELSPETH handler installed there is nothing governing the log channel."""
         from elspeth.core.logging import _elspeth_handler_ids, route_elspeth_logs_to_stderr

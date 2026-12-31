@@ -15,7 +15,8 @@ from uuid import UUID, uuid4
 from sqlalchemy import Connection, Engine
 
 from elspeth.contracts.blobs import BlobRecord, BlobReplacementPlan
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin
+from elspeth.contracts.errors import AuditIntegrityError, carries_audit_integrity_failure
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.blobs.service import (
@@ -105,18 +106,18 @@ class BlobReplacementCoordinator:
         return True
 
     @classmethod
-    def _read_bytes(cls, path: Path, directory_fd: _CustodyDirectory) -> bytes | None:
+    def _read_bytes(cls, path: Path, directory_fd: _CustodyDirectory, max_bytes: int) -> bytes | None:
         if not cls._regular_or_absent(path, directory_fd):
             return None
         fd = os.open(path.name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd.session_fd)
         with os.fdopen(fd, "rb") as source:
             if not stat.S_ISREG(os.fstat(source.fileno()).st_mode):
                 raise AuditIntegrityError("blob replacement artifact changed to a nonregular file")
-            return source.read()
+            return source.read(max_bytes + 1)
 
     @classmethod
     def _evidence(cls, path: Path, plan: BlobReplacementPlan, directory_fd: _CustodyDirectory) -> _Evidence:
-        data = cls._read_bytes(path, directory_fd)
+        data = cls._read_bytes(path, directory_fd, max(plan.old_blob.size_bytes, plan.replacement_blob.size_bytes))
         if data is None:
             return "absent"
         digest = content_hash(data)
@@ -139,7 +140,7 @@ class BlobReplacementCoordinator:
         storage = session_dir / f"{expected.id}_{expected.filename}"
         if storage.parent != session_dir or Path(expected.storage_path) != storage:
             raise AuditIntegrityError("blob replacement storage escaped exact custody")
-        old_data = self._read_bytes(storage, directory_fd)
+        old_data = self._read_bytes(storage, directory_fd, expected.size_bytes)
         if old_data is None or expected.content_hash is None:
             raise AuditIntegrityError("replacement requires existing canonical content with a hash")
         digest = content_hash(old_data)
@@ -172,6 +173,8 @@ class BlobReplacementCoordinator:
         try:
             return self._read_plan(context, blob_id)
         except Exception as observation_error:
+            if carries_audit_integrity_failure(observation_error):
+                raise
             primary.add_note(f"Replacement outcome remains uncertain: {type(observation_error).__name__}")
             raise primary from observation_error
 
@@ -250,17 +253,17 @@ class BlobReplacementCoordinator:
         content: bytes,
         context: SessionOperationContext,
         max_storage_per_session: int,
-        accepting_proposal_id: UUID | None,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
         on_metadata_commit: Callable[[Connection, bytes, SessionOperationMutationTransaction], None] | None = None,
     ) -> BlobRecord:
+        from elspeth.web.sessions.composer_effect_receipts import validate_effect_origin
+
         _require_blob_operation_context(context, allowed_kinds=_REPLACE_KINDS)
         if type(expected) is not BlobRecord or type(replacement) is not BlobRecord or type(content) is not bytes:
             raise TypeError("replacement requires exact blob records and bytes")
-        if context.operation_kind is SessionOperationKind.PROPOSAL:
-            if type(accepting_proposal_id) is not UUID:
-                raise AuditIntegrityError("proposal replacement requires an exact accepting proposal identity")
-        elif accepting_proposal_id is not None:
-            raise AuditIntegrityError("non-proposal replacement cannot exclude proposal retention")
+        with self._engine.connect() as connection:
+            validate_effect_origin(connection, context, origin)
         if (
             expected.id != replacement.id
             or expected.session_id != replacement.session_id
@@ -301,7 +304,7 @@ class BlobReplacementCoordinator:
                             staging_path=str(staging),
                             backup_path=str(backup),
                             max_storage_per_session=max_storage_per_session,
-                            accepting_proposal_id=accepting_proposal_id,
+                            origin=origin,
                         ),
                     )
                 except Exception as exc:
@@ -326,7 +329,7 @@ class BlobReplacementCoordinator:
                     plan = self._authority.mutate(context, lambda transaction: transaction.blobs.mark_blob_replacement_staged(plan=plan))
                     self._rename(storage, backup, directory_fd, context)
                     self._rename(staging, storage, directory_fd, context)
-                    stored_bytes = self._read_bytes(storage, directory_fd)
+                    stored_bytes = self._read_bytes(storage, directory_fd, replacement.size_bytes)
                     if stored_bytes is None or content_hash(stored_bytes) != replacement.content_hash:
                         raise AuditIntegrityError("stored replacement bytes differ from proposed metadata")
                     self._authority.compare_and_swap(context)
@@ -335,7 +338,8 @@ class BlobReplacementCoordinator:
                         return transaction.blobs.commit_blob_replacement(
                             plan=plan,
                             max_storage_per_session=max_storage_per_session,
-                            accepting_proposal_id=accepting_proposal_id,
+                            origin=origin,
+                            effect_arguments=effect_arguments,
                             on_metadata_commit=(
                                 (lambda conn: on_metadata_commit(conn, stored_bytes, transaction))
                                 if on_metadata_commit is not None

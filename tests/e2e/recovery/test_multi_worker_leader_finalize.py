@@ -14,17 +14,15 @@ deadline is reached in a handful of iterations without any real wall-clock wait.
 
 Contracts pinned (each FAILS under the pre-fix code):
 
-  H1-7  Wedged-but-alive peer: an unexpired, never-resolving peer lease must NOT
-        hang the leader forever — the bounded wait times out (logging the still-
-        leased peer) and falls through to the unresolved-work invariant raise.
-        Pre-fix: ``while has_peer_active_leases(): time.sleep(0.5)`` → infinite.
+  H1-7  Slow-but-alive peer: the leader waits for a peer that is a member of the
+        run and holds its lease, however long that takes. It names the peer in a
+        warning, and only a stop ends the wait.
   H1-8  Deposed leader during wait: ``check_coordination_latch`` raising
         ``RunWorkerEvictedError`` inside the wait must break the leader out
         (INTERRUPTED ceremony), not spin. Pre-fix: the latch was ignored.
-  H1-9  Dead peer mid-lease: a peer's EXPIRED lease with a dead registry row is
-        actively reaped to READY by the in-loop ``reap_expired_peer_leases``
-        within the liveness window (not the 300s item TTL). Pre-fix: no reap in
-        the wait; only natural lease expiry.
+  H1-9  Peer that dies during the wait: the in-loop ``reap_expired_peer_leases``
+        evicts it and returns its row to READY, while the leader goes on waiting
+        for a peer that lives.
   M3-5  Late PENDING_SINK: a follower PENDING_SINK row present at finalize is
         DRAINED to the sink by the looped 4b (exactly once), so the run COMPLETEs
         with the follower's row written — never a silent lost row.
@@ -35,6 +33,7 @@ Contracts pinned (each FAILS under the pre-fix code):
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -45,9 +44,10 @@ from sqlalchemy import select, update
 
 from elspeth.contracts import Determinism, PipelineRow, PluginSchema, RunStatus
 from elspeth.contracts.coordination import DEFAULT_ITEM_STALL_BUDGET_SECONDS, DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, WorkerMembershipToken
-from elspeth.contracts.errors import OrchestrationInvariantError, RunWorkerEvictedError
+from elspeth.contracts.errors import GracefulShutdownError, RunWorkerEvictedError
+from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.contracts.results import SourceRow
-from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.contracts.scheduler import TokenWorkItem, TokenWorkStatus
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.core.config import QueueSettings, SourceSettings, TransformSettings
 from elspeth.core.dag import ExecutionGraph
@@ -63,32 +63,38 @@ from elspeth.core.landscape.schema import (
     scheduler_events_table,
     token_work_items_table,
 )
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.results import TransformResult
 from tests.fixtures.base_classes import _TestSourceBase, as_sink, as_source, as_transform
-from tests.fixtures.landscape import leader_token_for, member_token_for
+from tests.fixtures.landscape import expire_lease, expire_worker, leader_token_for, member_token_for
 from tests.fixtures.plugins import CollectSink
 
 PEER_OWNER = "follower-peer"
+DYING_PEER_OWNER = "follower-that-dies"
 
 
-def _admit_peer(factory: RecorderFactory, run_id: str) -> WorkerMembershipToken:
+def _admit_peer(factory: RecorderFactory, run_id: str, binding: PayloadBinding, worker_id: str = PEER_OWNER) -> WorkerMembershipToken:
     """Keep the peer's durable membership available to every injected continuation."""
     with factory._db.engine.connect() as conn:
         existing = conn.execute(
-            select(run_workers_table.c.worker_id).where(run_workers_table.c.worker_id == PEER_OWNER)
+            select(run_workers_table.c.worker_id).where(run_workers_table.c.worker_id == worker_id)
         ).scalar_one_or_none()
         config_hash = conn.execute(select(runs_table.c.config_hash).where(runs_table.c.run_id == run_id)).scalar_one()
     if existing is not None:
-        return member_token_for(factory._db.engine, run_id=run_id, worker_id=PEER_OWNER)
+        return member_token_for(factory._db.engine, run_id=run_id, worker_id=worker_id)
     return factory.run_coordination.admit_follower(
         run_id=run_id,
-        worker_id=PEER_OWNER,
+        worker_id=worker_id,
         config_hash=config_hash,
         window_seconds=300,
+        payload_binding=binding,
     )
 
 
@@ -178,10 +184,8 @@ def _build(rows: list[dict[str, Any]], seed_cb: Any) -> tuple[PipelineConfig, Ex
 class _FastMonotonic:
     """Scripted monotonic clock: every call advances by ``step`` seconds.
 
-    Patched over ``leader_drain.time.monotonic`` so the 3x liveness deadline is crossed
-    after a few iterations — no real wall-clock wait. ``step`` defaults to a
-    fraction of the liveness window so a handful of iterations exhausts the
-    240s budget.
+    Patched over ``leader_drain.time.monotonic`` so that a long wait passes in a
+    few iterations, without real wall-clock time.
     """
 
     def __init__(self, step: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS) -> None:
@@ -194,68 +198,98 @@ class _FastMonotonic:
         return cur
 
 
+def _leader_payload(db: LandscapeDB, root: FilesystemPayloadStore, run_id: str, graph: ExecutionGraph) -> RunPayloadStore:
+    return RunPayloadStore.resume(
+        db,
+        binding=require_ready_payload_root(db, root.base_path),
+        token=leader_token_for(db, run_id),
+        dependencies=PayloadDependencyPlan.from_graph(graph),
+    )
+
+
+def _counted_source_row(db: LandscapeDB, run_id: str) -> tuple[str, int]:
+    """The first source row that the leader has read and counted: its row_id and its ingest_sequence.
+
+    A peer works on tokens of such rows, never on a source row that no source
+    delivered. The child's scheduler cursor must carry the ingest_sequence of
+    its row (enqueue_ready enforces that they belong together).
+    """
+    from elspeth.core.landscape.schema import rows_table
+
+    with db.engine.connect() as conn:
+        row = conn.execute(
+            select(rows_table.c.row_id, rows_table.c.ingest_sequence)
+            .where(rows_table.c.run_id == run_id)
+            .order_by(rows_table.c.ingest_sequence)
+            .limit(1)
+        ).one()
+    return str(row.row_id), int(row.ingest_sequence)
+
+
 def _seed_peer_leased_row(
     db: LandscapeDB,
     payload_store: FilesystemPayloadStore,
     run_id: str,
+    graph: ExecutionGraph,
     *,
-    ingest_sequence: int,
-    lease_expires_offset: float,
     source_node_id: str,
-) -> str:
-    """Craft a peer-owned LEASED row directly. Returns its token_id.
+    lease_owner: str = PEER_OWNER,
+) -> TokenWorkItem:
+    """Craft a LEASED token of a peer that lives. Returns its work item.
 
-    A real row+token+READY enqueue via production writers, then a direct SQL flip
-    to LEASED under ``PEER_OWNER`` with the chosen expiry (positive=unexpired,
-    negative=already expired). The admitted peer's registry row is departed,
-    so the leader's liveness-aware reaper treats the owner as dead.
+    A real token and READY enqueue via production writers, then a direct SQL
+    flip to LEASED. The peer is an ``active`` member of the run whose heartbeat
+    and lease have time left, so the leader may only wait for it: the lease of a
+    worker that left the run ends at once, whatever time is left on it.
     """
     from datetime import timedelta
 
-    factory = RecorderFactory(db, payload_store=payload_store)
-    repo = TokenSchedulerRepository(db.engine)
-    peer_token = _admit_peer(factory, run_id)
-    data = {"id": 1000 + ingest_sequence, "value": ingest_sequence}
-    row, token = factory.data_flow.create_row_with_token(
-        source_node_id=source_node_id,
-        row_index=1000 + ingest_sequence,
-        data=data,
-        source_row_index=1000 + ingest_sequence,
-        ingest_sequence=1000 + ingest_sequence,
-        coordination_token=leader_token_for(factory._db, run_id),
-    )
-    item = repo.enqueue_ready(
+    leader = _leader_payload(db, payload_store, run_id, graph)
+    factory = RecorderFactory(db, payload_store=leader)
+    _admit_peer(factory, run_id, leader.binding, lease_owner)
+    row_id, ingest_sequence = _counted_source_row(db, run_id)
+    data = {"id": 1000, "value": 0}
+    token = factory.data_flow.create_token(row_id=row_id, coordination_token=leader_token_for(db, run_id))
+    item = factory.scheduler.enqueue_ready(
         token_id=token.token_id,
-        row_id=row.row_id,
+        row_id=row_id,
         node_id=source_node_id,
         step_index=0,
-        ingest_sequence=1000 + ingest_sequence,
+        ingest_sequence=ingest_sequence,
         row_payload_json=TokenSchedulerRepository.serialize_row_payload(PipelineRow(data, _observed_contract(data))),
         member_token=leader_token_for(db, run_id).membership,
     )
     with db.engine.begin() as conn:
         conn.execute(
-            update(run_workers_table)
-            .where(run_workers_table.c.worker_id == peer_token.worker_id)
-            .values(status="departed", departed_at=read_landscape_transaction_time(conn))
-        )
-        conn.execute(
             update(token_work_items_table)
             .where(token_work_items_table.c.work_item_id == item.work_item_id)
             .values(
                 status=TokenWorkStatus.LEASED.value,
-                lease_owner=PEER_OWNER,
+                lease_owner=lease_owner,
                 # Relative to the Landscape database clock (ADR-047).
-                lease_expires_at=read_landscape_transaction_time(conn) + timedelta(seconds=lease_expires_offset),
+                lease_expires_at=read_landscape_transaction_time(conn) + timedelta(seconds=10_000),
             )
         )
-    return token.token_id
+    return item
+
+
+def _claim_and_owner_status(db: LandscapeDB, claim: TokenWorkItem, worker_id: str) -> tuple[str, int, str]:
+    """The status and attempt of a token's work, and the status of a worker. A new attempt is a new work item."""
+    with db.engine.connect() as conn:
+        item = conn.execute(
+            select(token_work_items_table.c.status, token_work_items_table.c.attempt).where(
+                token_work_items_table.c.token_id == claim.token_id
+            )
+        ).one()
+        worker = conn.execute(select(run_workers_table.c.status).where(run_workers_table.c.worker_id == worker_id)).scalar_one()
+    return item.status, item.attempt, worker
 
 
 def _seed_follower_pending_sink_row(
     db: LandscapeDB,
     payload_store: FilesystemPayloadStore,
     run_id: str,
+    graph: ExecutionGraph,
     *,
     ingest_sequence: int,
     source_node_id: str,
@@ -276,37 +310,20 @@ def _seed_follower_pending_sink_row(
     follower processes continuations of journaled source rows, never phantom new
     source rows.
     """
-    from datetime import UTC, datetime, timedelta
+    from datetime import timedelta
 
-    from elspeth.core.landscape.schema import rows_table
-
-    factory = RecorderFactory(db, payload_store=payload_store)
-    repo = TokenSchedulerRepository(db.engine)
-    peer_token = _admit_peer(factory, run_id)
-    datetime.now(UTC)
-    # Reuse an existing leader source row (a continuation child), not a new row.
-    # The child's scheduler cursor MUST carry the parent row's ingest_sequence
-    # (enqueue_ready enforces row_id↔ingest_sequence ownership).
-    with db.engine.connect() as conn:
-        existing = (
-            conn.execute(
-                select(rows_table.c.row_id, rows_table.c.ingest_sequence)
-                .where(rows_table.c.run_id == run_id)
-                .order_by(rows_table.c.ingest_sequence)
-                .limit(1)
-            )
-            .mappings()
-            .one()
-        )
-    row_id = str(existing["row_id"])
-    row_ingest_sequence = int(existing["ingest_sequence"])
+    leader = _leader_payload(db, payload_store, run_id, graph)
+    factory = RecorderFactory(db, payload_store=leader)
+    peer_token = _admit_peer(factory, run_id, leader.binding)
+    follower = member_payload_store(db, binding=leader.binding, member_token=peer_token, dependencies=leader.dependencies)
+    row_id, row_ingest_sequence = _counted_source_row(db, run_id)
     data = {"id": 2000 + ingest_sequence, "value": value if value is not None else ingest_sequence}
     token = factory.data_flow.create_token(
         row_id=row_id,
         coordination_token=leader_token_for(factory._db, run_id),
     )
     payload = TokenSchedulerRepository.serialize_row_payload(PipelineRow(data, _observed_contract(data)))
-    item = repo.enqueue_ready(
+    item = factory.scheduler.enqueue_ready(
         token_id=token.token_id,
         row_id=row_id,
         node_id=source_node_id,
@@ -326,7 +343,7 @@ def _seed_follower_pending_sink_row(
                 lease_expires_at=read_landscape_transaction_time(conn) + timedelta(seconds=300),
             )
         )
-    repo.mark_pending_sink(
+    TokenSchedulerRepository(db.engine, payload_store=follower).mark_pending_sink(
         work_item_id=item.work_item_id,
         row_payload_json=payload,
         sink_name=sink_name,
@@ -374,48 +391,52 @@ def test_no_peer_state_run_completes_normally(tmp_path: Path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# H1-7  Wedged-but-alive peer → bounded timeout, not infinite hang.
+# H1-7  Slow-but-alive peer → the leader waits and says so.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.timeout(60)
-def test_wedged_alive_peer_bounded_wait_times_out_then_raises(tmp_path: Path) -> None:
-    """An unexpired, never-resolving peer lease must NOT hang the leader.
+def test_a_long_wait_for_a_peer_is_reported_and_does_not_end_the_run(tmp_path: Path) -> None:
+    """A peer lease that lasts far beyond every limit must not fail the run.
 
-    The bounded 4b-pre wait times out (the fast monotonic crosses the
-    item-lease plus stall-budget deadline) and falls through to
-    has_unresolved_scheduler_work(), which raises naming the still-leased peer.
-    Pre-fix this loop is unbounded and the test would hang (guarded by the
-    60s timeout).
+    The leader keeps waiting on a clock that runs fast, and warns, until the
+    run is stopped. The peer lives, so it keeps its row all that time.
     """
     orch, db, payload_store = _make_orch(tmp_path)
+    claims: list[TokenWorkItem] = []
+    held: list[tuple[str, int, str]] = []
 
     def _seed(run_id: str) -> None:
-        # Unexpired lease, far in the future → reaper can never recover it.
-        _seed_peer_leased_row(
-            db, payload_store, run_id, ingest_sequence=0, lease_expires_offset=10_000.0, source_node_id=_source_node_id(db, run_id)
-        )
+        claims.append(_seed_peer_leased_row(db, payload_store, run_id, graph, source_node_id=_source_node_id(db, run_id)))
 
     config, graph, _sink, _source = _build([{"id": 1, "value": 10}], _seed)
 
     import structlog.testing
 
+    stop = threading.Event()
+    pauses = 0
+
+    def _stop_after_a_long_wait(_seconds: float) -> None:
+        nonlocal pauses
+        pauses += 1
+        if pauses == 100:
+            held.append(_claim_and_owner_status(db, claims[0], PEER_OWNER))
+            stop.set()
+
     with (
         structlog.testing.capture_logs() as captured,
-        patch("elspeth.engine.orchestrator.leader_drain.time.sleep", lambda _s: None),
+        patch("elspeth.engine.orchestrator.leader_drain.time.sleep", _stop_after_a_long_wait),
         patch("elspeth.engine.orchestrator.leader_drain.time.monotonic", _FastMonotonic()),
-        pytest.raises(OrchestrationInvariantError) as exc_info,
+        pytest.raises(GracefulShutdownError),
     ):
-        orch.run(config, graph=graph, payload_store=payload_store)
+        orch.run(config, graph=graph, payload_store=payload_store, shutdown_event=stop)
 
-    # The bounded wait fired (did not hang) and named the still-leased peer.
-    timeout_logs = [e for e in captured if str(e.get("event", "")).startswith("Bounded peer-lease wait timed out")]
-    assert timeout_logs, "the bounded peer-lease wait must time out and log (not hang)"
-    assert PEER_OWNER in timeout_logs[0]["still_leased_peers"]
-    assert timeout_logs[0]["waited_seconds"] == pytest.approx(300.0 + DEFAULT_ITEM_STALL_BUDGET_SECONDS)
-    # And it fell through to the SPECIFIC unresolved-work invariant raise in
-    # core.py (the LEASED row is unresolved) — not some other OrchestrationInvariantError.
-    assert "non-terminal scheduler work" in str(exc_info.value).lower()
+    assert pauses == 100
+    assert held == [(TokenWorkStatus.LEASED.value, 1, "active")]
+    warnings = [e for e in captured if str(e.get("event", "")).startswith("The run waits for other workers")]
+    assert warnings
+    assert all(entry["still_leased_peers"] == [PEER_OWNER] for entry in warnings)
+    assert warnings[-1]["waited_seconds"] > 300.0 + DEFAULT_ITEM_STALL_BUDGET_SECONDS
     db.close()
 
 
@@ -436,9 +457,7 @@ def test_deposed_leader_during_wait_breaks_out_via_latch(tmp_path: Path) -> None
     orch, db, payload_store = _make_orch(tmp_path)
 
     def _seed(run_id: str) -> None:
-        _seed_peer_leased_row(
-            db, payload_store, run_id, ingest_sequence=0, lease_expires_offset=10_000.0, source_node_id=_source_node_id(db, run_id)
-        )
+        _seed_peer_leased_row(db, payload_store, run_id, graph, source_node_id=_source_node_id(db, run_id))
 
     config, graph, _sink, _source = _build([{"id": 1, "value": 10}], _seed)
 
@@ -473,75 +492,57 @@ def test_deposed_leader_during_wait_breaks_out_via_latch(tmp_path: Path) -> None
 
 
 # ---------------------------------------------------------------------------
-# H1-9  Dead peer mid-lease → reaped to READY within the liveness window.
+# H1-9  Peer that dies during the wait → its row comes back in the loop.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.timeout(60)
-def test_dead_peer_expired_lease_reaped_to_ready_in_loop(tmp_path: Path) -> None:
-    """A dead peer's EXPIRED lease is actively reaped to READY by the in-loop
-    reap_expired_peer_leases — within the liveness window, not the 300s item TTL.
+def test_the_row_of_a_peer_that_dies_during_the_wait_comes_back_in_the_loop(tmp_path: Path) -> None:
+    """The leader's wait itself takes back the row of a peer that dies while it waits.
 
-    Two peer leases are seeded: a still-ALIVE one (unexpired, keeps the bounded
-    wait loop running) and a DEAD one (already-expired lease, departed run_workers
-    registry row → owner_registry_dead). Each loop iteration drives
-    reap_expired_peer_leases, which recovers the dead one to READY (attempt
-    bumped) while leaving the live one LEASED. Pre-fix the wait loop performed NO
-    reap, so the dead peer's row would sit LEASED until its natural TTL.
+    Two peers live and hold one row each when the wait begins, so the leader
+    waits for both. In the first pause one of them dies: its heartbeat and its
+    lease run out. The next round evicts it and returns its row to READY with the
+    next attempt. The other peer keeps the leader waiting, so nobody processes
+    the row before that peer has finished; in this test the run is stopped first.
 
-    The live peer never resolves, so the bounded wait times out and the run
-    raises — but the dead peer's row has already been reaped to READY (the
-    contract under test).
-
-    NOTE on "within the liveness window": the dead peer here is seeded with an
-    ALREADY-expired lease AND a departed run_workers registry row, so it is
-    owner_registry_dead and immediately reapable on the FIRST in-loop iteration —
-    no real wall-clock wait is needed to demonstrate the reap. The "within the
-    liveness window, not the 300s item TTL" claim is the GENERAL slice-4
-    liveness-aware reap guarantee (a peer whose heartbeat stops is reaped once its
-    lease expires within the liveness window); this test pins that the in-loop
-    reaper actually FIRES, using the simplest already-reapable fixture.
+    A worker that has ``departed`` would not show this. Its lease ends with its
+    membership, so the leader takes the row before it waits at all.
     """
     orch, db, payload_store = _make_orch(tmp_path)
-    dead_token: dict[str, str] = {}
-    live_token: dict[str, str] = {}
+    claims: dict[str, TokenWorkItem] = {}
+    stop = threading.Event()
+    seen: list[tuple[tuple[str, int, str], tuple[str, int, str]]] = []
 
     def _seed(run_id: str) -> None:
-        src = _source_node_id(db, run_id)
-        # Live peer (unexpired) keeps has_peer_active_leases() True → loop runs.
-        live_token["id"] = _seed_peer_leased_row(
-            db, payload_store, run_id, ingest_sequence=0, lease_expires_offset=10_000.0, source_node_id=src
-        )
-        # Dead peer (expired lease, no registry row) → reapable each iteration.
-        dead_token["id"] = _seed_peer_leased_row(
-            db, payload_store, run_id, ingest_sequence=1, lease_expires_offset=-1.0, source_node_id=src
-        )
+        for owner in (PEER_OWNER, DYING_PEER_OWNER):
+            claims[owner] = _seed_peer_leased_row(
+                db, payload_store, run_id, graph, source_node_id=_source_node_id(db, run_id), lease_owner=owner
+            )
 
     config, graph, _sink, _source = _build([{"id": 1, "value": 10}], _seed)
 
-    with (
-        patch("elspeth.engine.orchestrator.leader_drain.time.sleep", lambda _s: None),
-        patch("elspeth.engine.orchestrator.leader_drain.time.monotonic", _FastMonotonic()),
-        pytest.raises(OrchestrationInvariantError),
-    ):
-        orch.run(config, graph=graph, payload_store=payload_store)
+    def _pause(_seconds: float) -> None:
+        seen.append(
+            (
+                _claim_and_owner_status(db, claims[DYING_PEER_OWNER], DYING_PEER_OWNER),
+                _claim_and_owner_status(db, claims[PEER_OWNER], PEER_OWNER),
+            )
+        )
+        if len(seen) == 1:
+            expire_worker(db.engine, DYING_PEER_OWNER, seconds_ago=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS + 1)
+            expire_lease(db.engine, claims[DYING_PEER_OWNER].work_item_id)
+        else:
+            stop.set()
 
-    with db.engine.connect() as conn:
-        rows = {
-            r["token_id"]: dict(r)
-            for r in conn.execute(
-                select(
-                    token_work_items_table.c.token_id,
-                    token_work_items_table.c.status,
-                    token_work_items_table.c.attempt,
-                ).where(token_work_items_table.c.token_id.in_([dead_token["id"], live_token["id"]]))
-            ).mappings()
-        }
-    # Dead peer's expired lease was REAPED to READY (attempt bumped) in-loop.
-    assert rows[dead_token["id"]]["status"] == TokenWorkStatus.READY.value, "dead peer's expired lease must be reaped to READY in-loop"
-    assert rows[dead_token["id"]]["attempt"] == 2, "reaper bumps attempt on recovery"
-    # Live peer's unexpired lease was LEFT LEASED (liveness gate protected it).
-    assert rows[live_token["id"]]["status"] == TokenWorkStatus.LEASED.value, "a live peer's unexpired lease must NOT be reaped"
+    with (
+        patch("elspeth.engine.orchestrator.leader_drain.time.sleep", _pause),
+        pytest.raises(GracefulShutdownError),
+    ):
+        orch.run(config, graph=graph, payload_store=payload_store, shutdown_event=stop)
+
+    living = (TokenWorkStatus.LEASED.value, 1, "active")
+    assert seen == [(living, living), ((TokenWorkStatus.READY.value, 2, "evicted"), living)]
     db.close()
 
 
@@ -566,7 +567,7 @@ def test_late_follower_pending_sink_is_drained_exactly_once(tmp_path: Path) -> N
 
     def _seed(run_id: str) -> None:
         follower_token["id"] = _seed_follower_pending_sink_row(
-            db, payload_store, run_id, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=999
+            db, payload_store, run_id, graph, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=999
         )
 
     config, graph, sink, _source = _build([{"id": 1, "value": 10}], _seed)
@@ -612,7 +613,7 @@ def test_late_follower_pending_sink_arriving_after_first_drain_pass_is_looped(tm
     def _seed(run_id: str) -> None:
         state["src"] = _source_node_id(db, run_id)
         # Early row: present before the source loop exits (drained on pass 1).
-        _seed_follower_pending_sink_row(db, payload_store, run_id, ingest_sequence=0, source_node_id=state["src"], value=1212)
+        _seed_follower_pending_sink_row(db, payload_store, run_id, graph, ingest_sequence=0, source_node_id=state["src"], value=1212)
 
     config, graph, sink, _source = _build([{"id": 1, "value": 10}], _seed)
 
@@ -625,7 +626,7 @@ def test_late_follower_pending_sink_arriving_after_first_drain_pass_is_looped(tm
         if not state["injected"]:
             state["injected"] = True
             _seed_follower_pending_sink_row(
-                db, payload_store, self._run_id, ingest_sequence=1, source_node_id=state["src"], value=state["late_value"]
+                db, payload_store, self._run_id, graph, ingest_sequence=1, source_node_id=state["src"], value=state["late_value"]
             )
         return results
 
@@ -661,7 +662,9 @@ def test_double_flush_guard_no_duplicate_leader_rows(tmp_path: Path) -> None:
     orch, db, payload_store = _make_orch(tmp_path)
 
     def _seed(run_id: str) -> None:
-        _seed_follower_pending_sink_row(db, payload_store, run_id, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=888)
+        _seed_follower_pending_sink_row(
+            db, payload_store, run_id, graph, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=888
+        )
 
     leader_rows = [{"id": 1, "value": 11}, {"id": 2, "value": 22}, {"id": 3, "value": 33}]
     config, graph, sink, _source = _build(leader_rows, _seed)
@@ -710,7 +713,7 @@ def test_follower_pending_sink_attribution_and_exactly_one_emission(tmp_path: Pa
 
     def _seed(run_id: str) -> None:
         follower_token["id"] = _seed_follower_pending_sink_row(
-            db, payload_store, run_id, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=777
+            db, payload_store, run_id, graph, ingest_sequence=0, source_node_id=_source_node_id(db, run_id), value=777
         )
 
     config, graph, sink, _source = _build([{"id": 1, "value": 10}], _seed)
@@ -775,8 +778,12 @@ def test_end_to_end_exactly_once_with_follower_attributed_work(tmp_path: Path) -
 
     def _seed(run_id: str) -> None:
         src = _source_node_id(db, run_id)
-        follower_tokens.append(_seed_follower_pending_sink_row(db, payload_store, run_id, ingest_sequence=0, source_node_id=src, value=501))
-        follower_tokens.append(_seed_follower_pending_sink_row(db, payload_store, run_id, ingest_sequence=1, source_node_id=src, value=502))
+        follower_tokens.append(
+            _seed_follower_pending_sink_row(db, payload_store, run_id, graph, ingest_sequence=0, source_node_id=src, value=501)
+        )
+        follower_tokens.append(
+            _seed_follower_pending_sink_row(db, payload_store, run_id, graph, ingest_sequence=1, source_node_id=src, value=502)
+        )
 
     leader_rows = [{"id": 1, "value": 101}, {"id": 2, "value": 102}]
     config, graph, sink, _source = _build(leader_rows, _seed)

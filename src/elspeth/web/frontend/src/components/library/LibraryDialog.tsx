@@ -3,6 +3,7 @@ import { Button, Input } from "@/components/ui";
 import * as library from "@/api/library";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
 import { useAuthStore } from "@/stores/authStore";
+import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { useMailboxStore } from "@/stores/mailboxStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import type { LibraryCuratorAction, LibraryEntry, LibraryView } from "@/types/library";
@@ -47,7 +48,8 @@ export function LibraryDialog({ onClose }: { onClose: () => void }): JSX.Element
   const [entries, setEntries] = useState<LibraryEntry[] | null>(null);
   const [reload, setReload] = useState(0);
   const [governanceOff, setGovernanceOff] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ text: string; atPublish?: boolean } | null>(null);
+  const alert = error && <p role="alert" className="library-error">{error.text}</p>;
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [title, setTitle] = useState("");
@@ -71,7 +73,7 @@ export function LibraryDialog({ onClose }: { onClose: () => void }): JSX.Element
     }).catch((failure: unknown) => {
       if (!live) return;
       if (errorType(failure) === "workflow_governance_off") setGovernanceOff(true);
-      else setError(failureDetail(failure));
+      else setError({ text: failureDetail(failure) });
     });
     return () => { live = false; };
   }, [view, reload]);
@@ -113,7 +115,7 @@ export function LibraryDialog({ onClose }: { onClose: () => void }): JSX.Element
       await sessions.selectSession(created.session_id);
       onClose();
     } catch (failure) {
-      setError(failureDetail(failure));
+      setError({ text: failureDetail(failure) });
       if (errorType(failure) === "library_entry_not_forkable") {
         setEntries((current) => current?.filter((item) => item.entry_id !== entry.entry_id) ?? null);
       }
@@ -134,7 +136,10 @@ export function LibraryDialog({ onClose }: { onClose: () => void }): JSX.Element
       setView("mine");
       setReload((value) => value + 1);
     } catch (failure) {
-      setError(failureDetail(failure));
+      setError({ text: failureDetail(failure), atPublish: true });
+      if (errorType(failure) === "interpretation_placeholder_unresolved") {
+        useInterpretationEventsStore.getState().refreshInBackground(activeSessionId);
+      }
     } finally {
       setBusy(false);
     }
@@ -152,7 +157,7 @@ export function LibraryDialog({ onClose }: { onClose: () => void }): JSX.Element
       setNote("");
       setReload((value) => value + 1);
     } catch (failure) {
-      setError(failureDetail(failure));
+      setError({ text: failureDetail(failure) });
       if (errorType(failure) === "library_entry_already_curated" || errorType(failure) === "library_entry_not_forkable") {
         setPending(null);
         setReload((value) => value + 1);
@@ -182,6 +187,7 @@ export function LibraryDialog({ onClose }: { onClose: () => void }): JSX.Element
             <h3>Publish current pipeline</h3>
             <Input label="Title" value={title} maxLength={200} onChange={(event) => setTitle(event.target.value)} disabled={busy || activeSessionId === null || !hasState} />
             <Button type="submit" disabled={busy || activeSessionId === null || !hasState || !title.trim()}>Publish for review</Button>
+            {error?.atPublish && alert}
             {(activeSessionId === null || !hasState) && <p>Open a session with a pipeline to publish it.</p>}
           </form>}
           <div role="tablist" aria-label="Library sections" className="library-tabs" onKeyDown={onTabsKeyDown}>
@@ -226,7 +232,7 @@ export function LibraryDialog({ onClose }: { onClose: () => void }): JSX.Element
           </div>}
         </>}
         {notice !== null && <p role="status">{notice}</p>}
-        {error !== null && <p role="alert" className="library-error">{error}</p>}
+        {!error?.atPublish && alert}
       </div>
     </div>
   </>;

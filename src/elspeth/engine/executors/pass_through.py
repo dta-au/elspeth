@@ -45,7 +45,7 @@ from elspeth.contracts.errors import (
     PassThroughContractViolation,
     PassThroughPayload,
 )
-from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.engine.executors.declaration_flags import _require_bool_flag, _runtime_observed_fields
 
 # Module-level counter — both call sites import this module and share the
@@ -123,6 +123,25 @@ def verify_pass_through(
                     f"{sorted(divergence)!r} from row {row_id!r}."
                 ),
             )
+
+
+def _row(fields: tuple[str, ...]) -> PipelineRow:
+    contract = SchemaContract(
+        mode="OBSERVED",
+        fields=tuple(
+            FieldContract(
+                normalized_name=n,
+                original_name=n,
+                python_type=str,
+                required=True,
+                source="inferred",
+                nullable=False,
+            )
+            for n in fields
+        ),
+        locked=True,
+    )
+    return PipelineRow(dict.fromkeys(fields, "v"), contract)
 
 
 class PassThroughDeclarationContract(DeclarationContract):
@@ -230,29 +249,6 @@ class PassThroughDeclarationContract(DeclarationContract):
         same verify_pass_through body so the harness's positive-case
         coverage is transitive.
         """
-        from elspeth.contracts.schema_contract import (
-            FieldContract,
-            PipelineRow,
-            SchemaContract,
-        )
-
-        def _row(fields: tuple[str, ...]) -> PipelineRow:
-            c = SchemaContract(
-                mode="OBSERVED",
-                fields=tuple(
-                    FieldContract(
-                        normalized_name=n,
-                        original_name=n,
-                        python_type=str,
-                        required=True,
-                        source="inferred",
-                        nullable=False,
-                    )
-                    for n in fields
-                ),
-                locked=True,
-            )
-            return PipelineRow(dict.fromkeys(fields, "v"), c)
 
         class _MinimalTransform:
             name = "NegativeExample"
@@ -282,29 +278,6 @@ class PassThroughDeclarationContract(DeclarationContract):
         registry's filter, but belt-and-suspenders), the rows preserve every
         input field so no violation raises.
         """
-        from elspeth.contracts.schema_contract import (
-            FieldContract,
-            PipelineRow,
-            SchemaContract,
-        )
-
-        def _row(fields: tuple[str, ...]) -> PipelineRow:
-            c = SchemaContract(
-                mode="OBSERVED",
-                fields=tuple(
-                    FieldContract(
-                        normalized_name=n,
-                        original_name=n,
-                        python_type=str,
-                        required=True,
-                        source="inferred",
-                        nullable=False,
-                    )
-                    for n in fields
-                ),
-                locked=True,
-            )
-            return PipelineRow(dict.fromkeys(fields, "v"), c)
 
         class _NonPassThroughTransform:
             name = "NonFireExample"
@@ -330,29 +303,6 @@ class PassThroughDeclarationContract(DeclarationContract):
     def negative_example_batch_flush(cls) -> ExampleBundle:
         """Batch-flush negative-example companion for the shared invariant harness."""
         from elspeth.contracts.declaration_contracts import BatchFlushInputs, BatchFlushOutputs
-        from elspeth.contracts.schema_contract import (
-            FieldContract,
-            PipelineRow,
-            SchemaContract,
-        )
-
-        def _row(fields: tuple[str, ...]) -> PipelineRow:
-            c = SchemaContract(
-                mode="OBSERVED",
-                fields=tuple(
-                    FieldContract(
-                        normalized_name=n,
-                        original_name=n,
-                        python_type=str,
-                        required=True,
-                        source="inferred",
-                        nullable=False,
-                    )
-                    for n in fields
-                ),
-                locked=True,
-            )
-            return PipelineRow(dict.fromkeys(fields, "v"), c)
 
         class _MinimalTransform:
             name = "NegativeBatchFlushExample"
@@ -380,29 +330,6 @@ class PassThroughDeclarationContract(DeclarationContract):
     def positive_example_does_not_apply_batch_flush(cls) -> ExampleBundle:
         """Batch-flush non-fire companion for the shared invariant harness."""
         from elspeth.contracts.declaration_contracts import BatchFlushInputs, BatchFlushOutputs
-        from elspeth.contracts.schema_contract import (
-            FieldContract,
-            PipelineRow,
-            SchemaContract,
-        )
-
-        def _row(fields: tuple[str, ...]) -> PipelineRow:
-            c = SchemaContract(
-                mode="OBSERVED",
-                fields=tuple(
-                    FieldContract(
-                        normalized_name=n,
-                        original_name=n,
-                        python_type=str,
-                        required=True,
-                        source="inferred",
-                        nullable=False,
-                    )
-                    for n in fields
-                ),
-                locked=True,
-            )
-            return PipelineRow(dict.fromkeys(fields, "v"), c)
 
         class _NonPassThroughTransform:
             name = "NonFireBatchFlushExample"

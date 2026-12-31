@@ -120,7 +120,9 @@ def _emitted_pipeline_with_every_node_kind(marker: dict[str, str]) -> dict[str, 
         return NodeSpec(**{**base, **overrides})
 
     state = CompositionState(
-        source=SourceSpec(plugin="csv", on_success="rows", options={"payload": dict(marker)}, on_validation_failure=None, description=None),
+        source=SourceSpec(
+            plugin="csv", on_success="rows", options={"payload": dict(marker)}, on_validation_failure="discard", description=None
+        ),
         nodes=(
             node(id="t", node_type="transform"),
             node(id="g", node_type="gate", plugin=None, options={}, condition="x", routes={"true": "out"}),
@@ -138,7 +140,7 @@ def _emitted_pipeline_with_every_node_kind(marker: dict[str, str]) -> dict[str, 
             ),
         ),
         edges=(),
-        outputs=(OutputSpec(name="out", plugin="json", options={"payload": dict(marker)}, on_write_failure=None, description=None),),
+        outputs=(OutputSpec(name="out", plugin="json", options={"payload": dict(marker)}, on_write_failure="discard", description=None),),
         metadata=PipelineMetadata(),
         version=1,
     )

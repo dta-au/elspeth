@@ -639,8 +639,8 @@ class TestPublicAPI:
         assert isinstance(CANONICAL_VERSION, str)
 
 
-class TestSanitizeForCanonical:
-    """Regression: sanitize_for_canonical must handle tuples and numpy floats.
+class TestStorableQuarantineRow:
+    """Regression: storable_quarantine_row must handle tuples and numpy floats.
 
     The sanitizer is used at Tier-3 quarantine boundaries to replace non-finite
     floats with None so quarantined data can still be hashed.
@@ -648,82 +648,82 @@ class TestSanitizeForCanonical:
 
     def test_sanitize_tuple_with_nan(self) -> None:
         """Tuples containing NaN are sanitized (NaN replaced with None)."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical({"x": (1.0, float("nan"), 3.0)})
+        result = storable_quarantine_row({"x": (1.0, float("nan"), 3.0)}).value
         assert result == {"x": [1.0, None, 3.0]}
 
     def test_sanitize_tuple_with_infinity(self) -> None:
         """Tuples containing Infinity are sanitized."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical({"x": (float("inf"),)})
+        result = storable_quarantine_row({"x": (float("inf"),)}).value
         assert result == {"x": [None]}
 
     def test_sanitize_nested_tuple(self) -> None:
         """Nested tuples are recursively sanitized."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical({"outer": (1.0, (float("-inf"), 2.0))})
+        result = storable_quarantine_row({"outer": (1.0, (float("-inf"), 2.0))}).value
         assert result == {"outer": [1.0, [None, 2.0]]}
 
     def test_sanitize_numpy_float_nan(self) -> None:
         """numpy float32/64 NaN values are replaced with None."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical({"x": np.float32("nan")})
+        result = storable_quarantine_row({"x": np.float32("nan")}).value
         assert result == {"x": None}
 
-        result = sanitize_for_canonical({"x": np.float64("inf")})
+        result = storable_quarantine_row({"x": np.float64("inf")}).value
         assert result == {"x": None}
 
     def test_sanitize_numpy_finite_unchanged(self) -> None:
         """Finite numpy floats are NOT replaced."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical({"x": np.float64(3.14)})
+        result = storable_quarantine_row({"x": np.float64(3.14)}).value
         assert result == {"x": np.float64(3.14)}
 
     def test_sanitize_dict_with_mixed_nan(self) -> None:
         """Mixed dict values are sanitized correctly."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
         data = {"a": 1, "b": float("nan"), "c": "ok", "d": None}
-        result = sanitize_for_canonical(data)
+        result = storable_quarantine_row(data).value
         assert result == {"a": 1, "b": None, "c": "ok", "d": None}
 
     def test_sanitize_list_with_nan(self) -> None:
         """Lists containing NaN are sanitized."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical([1.0, float("nan"), 3.0])
+        result = storable_quarantine_row([1.0, float("nan"), 3.0]).value
         assert result == [1.0, None, 3.0]
 
     def test_sanitize_finite_floats_unchanged(self) -> None:
         """Finite floats pass through unchanged."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical({"x": 3.14, "y": 0.0, "z": -1.5})
+        result = storable_quarantine_row({"x": 3.14, "y": 0.0, "z": -1.5}).value
         assert result == {"x": 3.14, "y": 0.0, "z": -1.5}
 
     def test_sanitize_numpy_longdouble_nan(self) -> None:
-        """np.longdouble NaN/Inf must be sanitized — name heuristic must catch all numpy floats."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        """np.longdouble NaN/Inf must be sanitized — the encoder rejects all non-finite NumPy floats."""
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical({"x": np.longdouble("nan")})
+        result = storable_quarantine_row({"x": np.longdouble("nan")}).value
         assert result == {"x": None}
 
-        result = sanitize_for_canonical({"x": np.longdouble("inf")})
+        result = storable_quarantine_row({"x": np.longdouble("inf")}).value
         assert result == {"x": None}
 
-        result = sanitize_for_canonical({"x": np.longdouble("-inf")})
+        result = storable_quarantine_row({"x": np.longdouble("-inf")}).value
         assert result == {"x": None}
 
     def test_sanitize_numpy_longdouble_finite_unchanged(self) -> None:
         """Finite np.longdouble values pass through unchanged."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical({"x": np.longdouble(3.14)})
+        result = storable_quarantine_row({"x": np.longdouble(3.14)}).value
         assert result == {"x": np.longdouble(3.14)}
 
     def test_sanitize_numpy_longdouble_beyond_double_range_is_replaced(self) -> None:
@@ -732,10 +732,10 @@ class TestSanitizeForCanonical:
         The sanitizer's job is to make a quarantined row hashable. The value is
         finite in longdouble but ``canonical_json`` refuses it (it overflows the
         IEEE 754 double JSON numbers use), so keeping it — as the finiteness-only
-        rule did — left the quarantine record's hash to fail. The rule is now the
-        canonicalizer's own (``is_non_canonical_number``), not finiteness.
+        rule did — left the quarantine record's hash to fail. The walker tests the value with the canonical encoder.
         """
-        from elspeth.core.canonical import canonical_json, sanitize_for_canonical
+        from elspeth.core.canonical import canonical_json
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
         # 2^1024 is finite in np.longdouble (max_exp=16384) but overflows float64
         large_val = np.longdouble(2.0) ** np.longdouble(1024)
@@ -743,7 +743,7 @@ class TestSanitizeForCanonical:
         with pytest.raises(ValueError):
             canonical_json({"x": large_val})
 
-        result = sanitize_for_canonical({"x": large_val})
+        result = storable_quarantine_row({"x": large_val}).value
         assert result == {"x": None}
         canonical_json(result)
 
@@ -754,9 +754,10 @@ class TestSanitizeForCanonical:
     )
     def test_sanitize_replaces_numbers_canonical_json_refuses(self, value: object) -> None:
         """An integer outside ±(2**53-1), or a non-finite Decimal, is replaced so the quarantine row hashes."""
-        from elspeth.core.canonical import canonical_json, sanitize_for_canonical
+        from elspeth.core.canonical import canonical_json
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        result = sanitize_for_canonical({"x": value, "nested": [value]})
+        result = storable_quarantine_row({"x": value, "nested": [value]}).value
         assert result == {"x": None, "nested": [None]}
         canonical_json(result)
 
@@ -767,47 +768,47 @@ class TestSanitizeForCanonical:
     )
     def test_sanitize_keeps_numbers_canonical_json_admits(self, value: object) -> None:
         """Every value canonical JSON admits, and every non-number, passes through unchanged."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
-        assert sanitize_for_canonical({"x": value}) == {"x": value}
+        assert storable_quarantine_row({"x": value}).value == {"x": value}
 
 
-class TestSanitizeNumpyArrays:
+class TestQuarantineNumpyArrays:
     """Regression tests for elspeth-4122ad82e0: np.ndarray was missing from
-    sanitize_for_canonical(), causing quarantine hashing to fail on arrays
+    storable_quarantine_row(), causing quarantine hashing to fail on arrays
     containing NaN/Inf.
     """
 
     def test_sanitize_ndarray_with_nan(self) -> None:
         """np.ndarray containing NaN is converted to list with None."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
         arr = np.array([1.0, float("nan"), 3.0])
-        result = sanitize_for_canonical({"x": arr})
+        result = storable_quarantine_row({"x": arr}).value
         assert result == {"x": [1.0, None, 3.0]}
 
     def test_sanitize_ndarray_with_inf(self) -> None:
         """np.ndarray containing Inf is converted to list with None."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
         arr = np.array([float("inf"), 2.0, float("-inf")])
-        result = sanitize_for_canonical({"x": arr})
+        result = storable_quarantine_row({"x": arr}).value
         assert result == {"x": [None, 2.0, None]}
 
     def test_sanitize_ndarray_finite_unchanged(self) -> None:
         """np.ndarray with all-finite values is converted to list, values preserved."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
         arr = np.array([1.0, 2.0, 3.0])
-        result = sanitize_for_canonical({"x": arr})
+        result = storable_quarantine_row({"x": arr}).value
         assert result == {"x": [1.0, 2.0, 3.0]}
 
     def test_sanitize_ndarray_2d(self) -> None:
         """Multi-dimensional np.ndarray is recursively sanitized."""
-        from elspeth.core.canonical import sanitize_for_canonical
+        from elspeth.core.quarantine_storable import storable_quarantine_row
 
         arr = np.array([[1.0, float("nan")], [float("inf"), 4.0]])
-        result = sanitize_for_canonical({"x": arr})
+        result = storable_quarantine_row({"x": arr}).value
         assert result == {"x": [[1.0, None], [None, 4.0]]}
 
 

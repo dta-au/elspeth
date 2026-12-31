@@ -155,7 +155,7 @@ function sharedGraph(
         on_write_failure: "discard",
       },
     ],
-  } as unknown as CompositionStateSeed;
+  };
 }
 
 async function listBlobs(ctx: APIRequestContext, sessionId: string): Promise<FullBlobMetadata[]> {

@@ -27,13 +27,18 @@ from elspeth.contracts.binary_documents import (
     BINARY_DOCUMENT_MAX_BYTES,
     binary_document_signature_matches,
 )
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.landscape import LandscapeDB
+from elspeth.core.payload_ledger.provisioning import preflight_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadContext, RunPayloadStore
 from elspeth.plugins.transforms.aws.textract_regions import TEXTRACT_REGIONS
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+from examples.prepare_payloads import register_inputs
 
 ROOT = Path(__file__).resolve().parents[3]
 EXAMPLE_DIR = ROOT / "examples" / "textract_inline"
 INPUT_DIR = EXAMPLE_DIR / "input"
-PAYLOAD_DIR = EXAMPLE_DIR / "payloads" / "offline"
+PAYLOAD_DIR = EXAMPLE_DIR / "runs" / "payloads"
 SETTINGS_PATH = EXAMPLE_DIR / "settings.generated.yaml"
 
 _FORMATS = ("jpeg", "png", "pdf")
@@ -42,22 +47,12 @@ _MIME_BY_FORMAT = {"jpeg": "image/jpeg", "png": "image/png", "pdf": "application
 
 def _detect_format(content: bytes, *, name: str) -> str:
     for document_format in _FORMATS:
-        if binary_document_signature_matches(document_format, content):  # type: ignore[arg-type]
+        if binary_document_signature_matches(document_format, content):
             return document_format
     raise SystemExit(f"{name}: not a recognized JPEG, PNG, or PDF document (byte signature mismatch)")
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--region", default="ap-southeast-2", choices=sorted(TEXTRACT_REGIONS))
-    args = parser.parse_args()
-
-    INPUT_DIR.mkdir(parents=True, exist_ok=True)
-    documents = sorted(path for path in INPUT_DIR.iterdir() if path.is_file() and path.name != "README.md")
-    if not documents:
-        raise SystemExit(f"No documents found. Copy JPEG, PNG, or single-page PDF files into {INPUT_DIR.relative_to(ROOT)} first.")
-
-    store = FilesystemPayloadStore(PAYLOAD_DIR)
+def _stage_documents(store: RunPayloadStore, documents: list[Path]) -> tuple[str, list[dict[str, Any]]]:
     entries: list[dict[str, Any]] = []
     formats: set[str] = set()
     for path in documents:
@@ -68,7 +63,7 @@ def main() -> None:
             raise SystemExit(f"{path.name}: exceeds the 5 MiB synchronous Textract bound")
         document_format = _detect_format(content, name=path.name)
         formats.add(document_format)
-        payload_ref = store.store(content)
+        payload_ref = store.store_as(content, field_name=path.name, critical=True)
         assert payload_ref == hashlib.sha256(content).hexdigest()
         entries.append(
             {
@@ -87,7 +82,28 @@ def main() -> None:
             f"Mixed document formats {sorted(formats)}: one transform instance analyzes one declared format. "
             "Stage one format at a time (or build branches with one instance per format)."
         )
-    document_format = formats.pop()
+    return formats.pop(), entries
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--region", default="ap-southeast-2", choices=sorted(TEXTRACT_REGIONS))
+    args = parser.parse_args()
+
+    INPUT_DIR.mkdir(parents=True, exist_ok=True)
+    documents = sorted(path for path in INPUT_DIR.iterdir() if path.is_file() and path.name != "README.md")
+    if not documents:
+        raise SystemExit(f"No documents found. Copy JPEG, PNG, or single-page PDF files into {INPUT_DIR.relative_to(ROOT)} first.")
+
+    audit = EXAMPLE_DIR / "runs" / "audit.db"
+    audit.parent.mkdir(parents=True, exist_ok=True)
+    url = f"sqlite:///{audit}"
+    with LandscapeDB.checked_existing_or_empty(url) as existing:
+        preflight_payload_root(existing, PAYLOAD_DIR)
+    with LandscapeDB.from_url(url) as db:
+        stage = RunPayloadContext.stage(db, root=PAYLOAD_DIR, run_id=uuid.uuid4().hex)
+        document_format, entries = _stage_documents(stage.store, documents)
+        register_inputs(stage, example=EXAMPLE_DIR.name)
 
     settings: dict[str, Any] = {
         "sources": {
@@ -143,7 +159,7 @@ def main() -> None:
         "landscape": {"url": "sqlite:///examples/textract_inline/runs/audit.db"},
         "payload_store": {
             "backend": "filesystem",
-            "base_path": "examples/textract_inline/payloads/offline",
+            "base_path": "examples/textract_inline/runs/payloads",
         },
     }
 

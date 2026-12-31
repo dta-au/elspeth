@@ -16,11 +16,18 @@ none of it is required to contribute.
 
 # Operating Model
 
-You should infer the user's intent and task scope from the instructions and prior conversation context. Your job is to bias towards action and carry the user's intended task to completion.
+Infer the task and its scope from the instructions and the conversation, and
+proceed without asking on reversible steps: creating a worktree, resolving a
+merge conflict, read-only checks. Ask before anything destructive or
+irreversible. A draft PR is fine for a contributor's own branch, but lanes in
+the maintainer's multi-lane workflow never open PRs: the integrator opens
+release PRs to `main`
+([docs/maintainer/integration-book.md](docs/maintainer/integration-book.md)).
 
-When the user expresses intent to perform new work or fix an existing issue, persist until the user's intended goal is complete. Progress autonomously towards the user's goal (e.g. creating isolated worktrees / checkouts if needed, resolving merge conflicts, read-only actions, creating draft PRs etc.) unless they are clearly destructive or irreversible. In the maintainer's multi-lane workflow, lanes do not open PRs: the integrator opens release PRs to `main` ([docs/maintainer/integration-book.md](docs/maintainer/integration-book.md)).
-
-All work must be done inside the project folder inside the project root or a work tree. Under no Circumstances should project work ever be done or stored inside /tmp . Temporary files (`TMPDIR`, pytest `--basetemp`) are not project work: put them on disk outside `/tmp`, under `~/.pt/<session>/<lane>`, and delete a run's basetemp when it exits 0.
+Do all project work inside the project root or a worktree, never in `/tmp`.
+Temporary files (`TMPDIR`, pytest `--basetemp`) are not project work: put them
+on disk outside `/tmp`, under `~/.pt/<session>/<lane>`, and delete a run's
+basetemp when it exits 0.
 
 ## Public repo hygiene
 
@@ -60,10 +67,10 @@ only.
 ## Quick reference
 
 ```bash
-source .venv/bin/activate      # uv-managed venv (Python 3.12+)
-pytest tests/                  # default selection (~20 min at -n 12) = what CI's "Test" job runs; EXCLUDES testcontainer and timing_sensitive
-pytest tests/ -m testcontainer -n 0   # CI's required "Testcontainer" job (Docker, serial); never part of the default run
-pytest tests/ -m timing_sensitive -n 0   # CI's required timing-sensitive job (serial); never part of the default run
+source .venv/bin/activate      # uv-managed venv (Python 3.14)
+pytest tests/                  # CI splits this selection between Test shards and Landscape long-run proofs. Excludes slow, stress, performance, live_provider, testcontainer and timing_sensitive
+pytest tests/ -m testcontainer -n 0   # Full local selection (Docker, serial). CI runs four whole-file shards, up to three at once.
+pytest tests/ -m timing_sensitive -n 0   # all timing-sensitive tests, serial (CI exclusions below)
 pytest tests/path::test -n 0   # ONE test: -n 0 disables the default 12 workers (needed for pdb / -s)
 ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
   elspeth-lints check --rules all --root src/elspeth   # keyless operator trust-tier diagnostic
@@ -73,116 +80,142 @@ elspeth run --settings examples/<name>/settings.yaml --execute
 ### Canonical scripts: worktree cleanup, branch safety, full-suite gate, examples gate
 
 Four scripts under `scripts/` are the canonical way to do the tasks agents
-otherwise improvise by hand. Their headers explain the safety rules and the
-reasons behind them. All four are
-**dry-run by default** and print the exact commands they would run; nothing
-changes without `--execute`. Prefer them over retyping the underlying git and
-pytest incantations, and fix the script when a rule is wrong rather than
-working around it.
+otherwise improvise by hand. The branch check runs immediately and is
+read-only by default. The other three preview their actions without `--execute`. Each
+script's header documents its flags, classifications, exit codes and the
+reasons behind its safety rules: read it before the first use. Prefer them over
+retyping the underlying git and pytest incantations, and fix the script when a
+rule is wrong rather than working around it.
 
-- `scripts/worktree-cleanup.sh [--execute] [--base REF] [--path GLOB] [--delete-branches] [--discard-ignored] [--link-venv]`
-  classifies every registered worktree as MAIN, MISSING, LOCKED, IN-USE,
-  DIRTY, UNKNOWN, UNMERGED, IGNORED or REMOVABLE; drops MISSING
-  registrations and removes only clean worktrees whose HEAD is an ancestor
-  of `--base` (default: the main checkout's branch). Never forces a present
-  tree, never a branch with unlanded commits, never a tree whose `git status`
-  failed (UNKNOWN); gitignored content beyond caches (lane notes, a local
-  `.elspeth/`, `data/`) holds a tree as IGNORED until `--discard-ignored`.
-  IN-USE comes from `/proc/<pid>/cwd`, not a pgrep pattern; the dry run
-  writes nothing (measured: a worktree's index inode is unchanged across it).
-  Note `--no-optional-locks` only silences `git status`; `git diff` still
-  rewrites the stat cache, so none of these scripts diff a working tree they
-  do not own. `--link-venv` repairs
-  the missing `.venv` symlink that makes subprocess tests fail as ordinary
-  assertion errors.
-- `scripts/branch-safety-check.sh [--intent commit|rebase|merge|push] [--base REF] [--fetch]`
-  is a read-only pre-flight that prints one `[PASS|WARN|FAIL]` line per check
-  with the instrument that produced it: unfinished merge/rebase, protected
-  branch, staged artefact paths and user-home paths, the secret scanner,
-  whether HEAD is already published, ahead/behind against a **named two-dot**
-  base range, rerere, the HMAC key in the environment, and that
-  `elspeth.__file__` resolves inside this tree. Exit 1 on any FAIL. `--fetch`
-  is its only write.
-- `scripts/full-suite-gate.sh [--execute [--detach]] [--stages ruff,mypy,contracts,lints,pytest,timing,testcontainer] [--root DIR] [--log-dir DIR]`
-  runs the pre-merge gate as CI runs it: one log per stage, every exit code
-  written to `summary.txt`, the tree state hashed before and after
-  (`frozen=NO` means the run is not evidence), provenance proved with both
-  `-o pythonpath` and an exported `PYTHONPATH`, workers capped when sibling
-  suites are on the box. From an agent shell use `--execute --detach` and poll
-  the printed `.done` path. The suite is never piped through `tail`.
-- `scripts/examples-gate.sh [--execute] [--root DIR] [--only IDS] [--tmp-root DIR] [--log-dir DIR]`
-  runs every offline shipped example the way its documentation says and checks
-  its documented result, each in a fresh copy of an exported tree and, with
-  `--execute`, inside a bubblewrap (`bwrap`) private network the gate
-  self-tests first; it refuses to run without one. Case copies
-  go under `--tmp-root` (default `${XDG_CACHE_HOME:-$HOME/.cache}/elspeth-examples-gate`;
-  never `/tmp`, never inside the checkout). `summary.txt` records one PASS, FAIL,
-  NOTRUN or SKIP line per case, and a tree that changed during the run makes the
-  run fail (`frozen=NO`).
+- `scripts/worktree-cleanup.sh` removes only clean worktrees whose HEAD has
+  landed (plus verified SUPERSEDED ones) and never forces a present tree.
+  `--link-venv` only repairs a missing `.venv` symlink and removes nothing;
+  `--link-node-modules` links the frontend's `node_modules` from the main
+  checkout and refuses when the `package-lock.json` files differ.
+- `scripts/branch-safety-check.sh` is the read-only pre-flight before a commit,
+  rebase, merge or push. It uses **named two-dot** ranges for the base
+  and a three-dot symmetric difference for the upstream.
+  Exit 1 on any FAIL.
+- `scripts/full-suite-gate.sh` runs the local release checks. The default
+  stages are only `ruff,pytest`; name the rest with `--stages`. Logs go under
+  `~/.pt/gates` by default, never `/tmp`. From an agent shell run it with
+  `--execute` as a background task (`--detach` only when it must outlive the
+  session). Read its `summary.txt`. Neither `frozen=NO` nor `frozen=UNKNOWN`
+  counts as evidence.
+  The suite is never piped through `tail`.
+- `scripts/examples-gate.sh` runs every offline example against its documented
+  result inside a bubblewrap (`bwrap`) private network and refuses to run
+  without one. `summary.txt` records one PASS, FAIL, NOTRUN or SKIP line per
+  case.
+
+## Test Verification Policy
+
+### Choosing what to run
+
+- Choose tests by the reach of the change: the affected tests, plus every
+  whole-tree gate in the table below whose inputs could change.
+- Run the full `pytest tests/` before merging a change those checks cannot
+  bound: shared runtime behavior, contracts, schemas, plugin registration,
+  graph construction, or test/scan infrastructure. A lane does not run it: it
+  names the unbounded change in its HANDOFF and the integrator runs the full
+  gate once on the stacked release branch.
+- An isolated test, fixture, documentation or frontend change does not
+  automatically need the Python full suite. If the full suite already passed
+  on the same production tree, verify a later isolated test repair with its
+  focused tests and negative controls; do not rerun the suite merely to turn a
+  diagnosed unrelated flaky failure green.
+- State the scope and limits of the checks you ran.
+
+### Whole-tree gates
+
+These tests compare the entire tree with an exact expected set, so a change
+that is locally green can still fail one. Find your change here and run the
+gate. Before you change a pin, or if a gate goes red, read that gate's section
+in [CONTRIBUTING.md § Whole-tree gates](CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit):
+it says how to re-pin, and which pins must be regenerated by their tool and
+never edited by hand.
+
+| If you touch | Run |
+|---|---|
+| any `getattr`, `hasattr` or `getattr_static`, tests and scripts included | `tests/unit/elspeth_lints/test_masquerade_gate.py`; under `web/sessions` or `web/composer` also `tests/unit/web/test_sessions_composer_attribute_contracts.py` |
+| a `dict[str, Any]`-style annotation (`Mapping`, `object` too) in `src/elspeth` | `python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"` |
+| any file under `src/elspeth/plugins/` | recompute any affected plugin `source_file_hash` after `ruff format`, then `tests/integration/core/dag tests/unit/architecture tests/unit/plugins/test_process_path_type_error_gate.py`; a new plugin has its own checklist |
+| evidence that a transform puts into its result under `src/elspeth/plugins/` | `python -m elspeth_lints.core.cli check --rules audit_evidence.bounded_transform --root src/elspeth` |
+| Jinja or template rendering, or an `except TIER_1_ERRORS` handler | `tests/unit/plugins/infrastructure/test_template_call_sites.py`, `tests/unit/engine/test_executors.py::TestReRaiseGuardPattern` |
+| a `raise` in `core/dag/` or `core/config.py`, or a settings `Field(...)` constraint | `tests/unit/scripts/cicd/test_runtime_rejection_parity_gate.py` |
+| a string `Literal`, enum or matching string set in `web/composer`, `web/sessions`, `contracts`, `composer_mcp` or `scripts/cicd` | `tests/unit/architecture/test_scoped_literal_copy_gate.py` |
+| a Landscape write or its callers | `tests/unit/architecture/test_web_landscape_mutation_fencing.py` |
+| a Web method that `tests/helpers/web_reserve_*.py` names | `tests/unit/architecture/test_web_reserve_reviewed_contracts.py`, `tests/unit/architecture/test_web_reserve_reviewed_outlines.py` |
+| a Sessions database write | `tests/unit/architecture/test_session_db_mutation_authority.py` |
+| schema, SQL, Session or Landscape persistence, or a lock | the `testcontainer` selection (below) |
+| `web/composer/no_tool_policy.py` message templates | `tests/unit/web/composer/test_no_tool_policy_segments.py` |
+| `@trust_boundary`, `@observation_boundary`, or a test one names (CI-only gate) | `python -m elspeth_lints.core.cli check --rules trust_boundary.tests,trust_boundary.scope,trust_boundary.tier --root src/elspeth` |
+| other code in `src/elspeth` that the trust tiers govern | the keyless lint scan (Quick reference), diffed before and after |
+| code whose output is hashed or stored as a golden | the tests that own the nearby hash or golden file (`tests/golden/`, the DAG scenario corpus) |
+| connection examples | `tests/unit/architecture` |
+| `pytest_plugins`, or a test that walks the source tree | `tests/unit/architecture/test_pytest_plugin_targets.py`, `tests/unit/elspeth_lints/test_python_file_walker_authority.py` |
+| `.pre-commit-config.yaml` lint hooks | `tests/unit/elspeth_lints/test_pre_commit_triggers.py` |
+| the LiteLLM version | `tests/unit/web/composer/test_wire_fidelity_matrix.py` |
+| frontend styles | `npm --prefix src/elspeth/web/frontend test`; run Playwright suites one at a time per worktree |
+
+Scratch reproduction tests go in `tests/_scratch/` only: anywhere else under
+`tests/` they become input to these gates.
+
+### Selections the default run skips
+
+- `testcontainer`: a green `pytest tests/` says nothing about PostgreSQL. Run
+  `pytest tests/ -m testcontainer -n 0` when the table says so. It needs
+  Docker and must be serial, because
+  `tests/testcontainer/web/conftest.py` shares one container and rejects
+  xdist workers.
+- `timing_sensitive`: tests that assert wall-clock deadlines or spawn and kill
+  real processes. Run `pytest tests/ -m timing_sensitive -n 0`; they can fail
+  when the host is busy. CI's Timing-sensitive tests job also excludes
+  `slow`, `stress`, `performance`, `testcontainer` and `live_provider`.
+
+Each selection has its own required CI check.
+
+### Running and reading a run
+
+- `addopts` carries `-n 12`, so the bare command is the parallel run. Pass
+  `-n 0` for a single test or a debugger. Xdist disables `pytest-benchmark`.
+- On a shared host, run one broad suite at a time. First establish who owns
+  the test capacity and check for active suites and host load; use fewer than
+  12 workers when capacity is short.
+- Write the output to a file with a unique, lane-private name and read the
+  exit code: `pytest tests/ > "$log" 2>&1; echo "exit=$?"; tail -50 "$log"`.
+  Never report a result from `grep`, `tail` or piped output: a pipe masks the
+  exit code and buffering hides failures in progress.
+- Do not claim "zero failures", "suite green" or "passes in isolation" until
+  the process has exited and you have read its exit code.
+- `scripts/full-suite-gate.sh --execute` does this for you; read its
+  `summary.txt`, not its terminal output.
+- Some process-death, peer-lease and resume tests are flaky under parallelism
+  (elspeth-0077cb7789). For a red in `tests/e2e/recovery`,
+  `tests/integration/pipeline` or `tests/unit/engine/orchestrator`, re-run the
+  named test with `-n 0`. If it passes, compare your failure set with the same
+  run on your base commit before drawing a conclusion.
 
 ## Gotchas
 
-- **STOP — read [CONTRIBUTING.md § Whole-tree gates](CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit)
-  BEFORE writing code. This is not optional.** Whole-tree AST gates pin the
-  EXACT set of dynamic-attribute sites, masquerade sites (tests included),
-  wire-shape templates, and output bytes; a locally green scoped run does not
-  cover them, and one careless `getattr` turns the branch red for
-  every sibling (this has happened — 7201beeb7). Dated incident log:
-  [docs/agents/recent-code-hints.md](docs/agents/recent-code-hints.md).
-- Choose tests by the reach of the change. Run affected tests and every
-  whole-tree gate whose scanned inputs could change. Run the full
-  `pytest tests/` before merging changes whose effects cannot be bounded by
-  those checks, such as shared runtime behavior, contracts, schemas, plugin
-  registration, graph construction, or test/scan infrastructure. In the
-  maintainer's multi-lane workflow a lane runs its scoped tests and names an
-  unbounded change in its HANDOFF; the integrator runs the full gate once on
-  the stacked release branch before pushing it. An isolated
-  test, fixture, documentation, or frontend change does not automatically
-  require the Python full suite. If the full suite already passed on the same
-  production tree, verify a subsequent isolated test repair with its focused
-  tests and relevant negative controls; do not rerun the full suite merely to
-  turn a diagnosed unrelated flaky failure green. State the scope and limits
-  of the checks you ran. `addopts` carries `-n 12`; pass `-n 0` for a single
-  test or debugger. Xdist disables `pytest-benchmark`, and the `performance`
-  marker is deselected by default.
-- Before starting a full suite on a shared host, establish who owns the test
-  capacity, check for active suites and host load, and run only one broad suite
-  at a time. Use 12 workers only when capacity permits; lower the count when
-  it does not. Do not launch parallel full suites from separate agent sessions.
-- The default selection also deselects the `testcontainer` marker, so a green
-  `pytest tests/` says NOTHING about PostgreSQL. Two 0.8.0 defects passed it:
-  a one-element `IN` CHECK that PostgreSQL reflects as `=` (elspeth-d0e62aea41)
-  and an SSO handoff claim race that SQLite's serialised writers cannot
-  express. If you touched schema, SQL, session or Landscape persistence, or a
-  lock, also run `pytest tests/ -m testcontainer -n 0` (needs Docker; serial
-  because `tests/testcontainer/web/conftest.py` shares one container across the
-  deployment-acceptance files and rejects xdist workers). CI runs exactly that
-  selection in the required `Testcontainer (PostgreSQL contention proofs)` job
-  of `.github/workflows/ci.yaml`; it is the gate for the ids the default run
-  never sees.
-- The default selection also deselects `timing_sensitive`, so a green
-  `pytest tests/` does NOT cover those tests. Run
-  `pytest tests/ -m timing_sensitive -n 0` serially, as the separate required
-  `timing-sensitive` CI job does. These tests assert wall-clock deadlines or
-  spawn and kill real processes and can fail under host contention.
-- A handful of process-death / peer-lease / resume tests are FLAKY under
-  parallelism (elspeth-0077cb7789): two runs of identical code produced
-  DISJOINT failure sets, all passing serially. Before blaming your change for
-  a red in `e2e/recovery`, `integration/pipeline`, or
-  `unit/engine/orchestrator`, re-run the named test with `-n 0`; if it passes,
-  diff your failure set against the same run on your base commit rather than
-  assuming either result.
-- `elspeth-lints check` requires an explicit `--rules` selection and exits 2
-  without one (until 2026-08-07 the bare command ran zero rules and exited 0 —
-  a green that certified any tree); scope `--root src/elspeth` so whole-repo
-  rules do not walk `.venv`. The `ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE`
-  prefix is what lets a keyless agent run it at all: verification otherwise
-  demands `ELSPETH_JUDGE_METADATA_HMAC_KEY`, which agents must never hold
-  ([O1]). Shape-only verification cannot detect forged judge metadata, so a
-  trusted operator context must re-verify before claiming signed allowlist
-  clearance. CI does not make that claim.
-- A keyless trust-tier scan currently exits 1 with a large finding corpus.
-  Compare the corpus before and after your change, not to zero.
+Which tests and whole-tree gates to run is under
+[Test Verification Policy](#test-verification-policy).
+
+### Trust tiers and the lint gate
+
+- Trust tiers: Tier 1 is our own audit data and owned types (crash on any
+  anomaly), Tier 2 is pipeline row data (a bad value fails its row, never the
+  run), Tier 3 is external data (validate at the boundary). Read
+  [Data Trust and Error Handling](docs/guides/data-trust-and-error-handling.md)
+  before writing code that handles any of them.
+- Validate by trust domain ([ADR-032](docs/architecture/adr/032-validate-by-trust-domain.md)):
+  nominally type what ELSPETH owns (`isinstance` against a concrete class we
+  define), parse what it does not (sentinel `getattr` + value assertions +
+  construct an owned type). Never use a `runtime_checkable` Protocol as a
+  security or dispatch control: it is structural typing, so an impostor
+  passes, widening it silently reclassifies every implementation tree-wide,
+  and since Python 3.12 it rejects dynamic-attribute objects such as pydantic
+  `extra="allow"` models.
 - Treat the trust-tier gate as a catch-obvious-bug-hiding check, not a death
   pact. Review every touched file in full; apply the trust-tier rules to
   production code and clean related tests, config, and docs to house style.
@@ -192,14 +225,18 @@ working around it.
   or semantic distortion merely to reduce signature churn — binding churn is an
   honest release obligation. Never hand-edit signatures: agents leave or stage
   key-free work and the operator signs when the package or release is complete.
-- Validate by trust domain ([ADR-032](docs/architecture/adr/032-validate-by-trust-domain.md)):
-  nominally type what ELSPETH owns (`isinstance` against a concrete class we
-  define), parse what it does not (sentinel `getattr` + value assertions +
-  construct an owned type). Never use a `runtime_checkable` Protocol as a
-  security or dispatch control: it is structural typing, so an impostor
-  passes, widening it silently reclassifies every implementation tree-wide,
-  and since Python 3.12 it rejects dynamic-attribute objects such as pydantic
-  `extra="allow"` models.
+- `elspeth-lints check` exits 2 without an explicit `--rules` selection; scope
+  `--root src/elspeth` to select the production source tree. The
+  `ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE` prefix lets a keyless agent
+  run it: verification otherwise demands `ELSPETH_JUDGE_METADATA_HMAC_KEY`,
+  which agents must never hold ([O1]). Shape-only verification cannot detect
+  forged judge metadata, so a trusted operator context must re-verify before
+  claiming signed allowlist clearance. CI does not make that claim.
+- A keyless trust-tier scan currently exits 1 with a large finding corpus.
+  Compare the corpus before and after your change, not to zero.
+
+### Worktrees and shared checkouts
+
 - Worktrees live under `.claude/worktrees/<name>` and symlink `.venv` to the
   main checkout: a bare `uv pip install` inside one clobbers the main venv, and
   a bare `python`/`pytest` silently imports the MAIN checkout's `elspeth`
@@ -220,67 +257,37 @@ working around it.
   dedicated worktree for branch-scoped work and surface the choice first if
   you must switch. In a shared checkout, stage only your own pathspecs and
   never `git restore`/`clean` files you did not stage.
+- Do not use `git stash`; use a worktree or a commit. The agents' Bash guard
+  refuses it (except `list` and `show`) in the main checkout; elsewhere it is
+  a convention that no git hook enforces.
+- `AGENTS.md` and `CLAUDE.md` are tracked so fresh worktrees inherit them;
+  commit edits like any other file and review installer-written diffs before
+  staging.
+
+### Commits and files
+
 - The pre-commit secret scanner rescans every line of a touched file, so old
   lines can fire on unrelated edits. Append `# secret-scan: allow-this-line`
   to a false positive. Bypassing hooks with `--no-verify` needs the
   maintainer's explicit permission for that commit; without it, fix the
   cause or report the commit as blocked.
-- Do not use `git stash` — use a worktree or a commit instead. This is a
-  convention, not an enforced gate: nothing blocks it. (A `.git/hooks/pre-stash`
-  once claimed to, but git has no such hook, so it never ran; it was removed
-  2026-09-02 along with the claim that it worked. Blocking a stash would need a
-  `reference-transaction` hook rejecting `refs/stash`, which is deliberately not
-  installed — that hook fires on every ref update in the repo.)
 - Never commit a `/home/<user>` or `/Users/<user>` path in a tracked file:
   hooks bind to `${CLAUDE_PROJECT_DIR}`, skills resolve the checkout with
   `git rev-parse --show-toplevel`, and tests pin both.
-- `AGENTS.md` and `CLAUDE.md` are tracked (since 2026-07-28) so fresh
-  worktrees inherit them; commit edits like any other file and review
-  installer-written diffs before staging.
 - Directory-scoped guides exist where the details live:
   `examples/AGENTS.md` (how to run every example) and
   `src/elspeth/plugins/transforms/AGENTS.md` (row data vs audit provenance).
 
-## Test Verification Policy
-
-- Never report test results based on `grep`, `tail`, or piped output. A pipe
-  masks the exit code and buffering hides in-progress failures.
-- Always run suites writing to a file, then check the exit code explicitly
-  (`addopts` already carries `-n 12`, so the bare command is the parallel run):
-  `pytest tests/ > "$log" 2>&1; echo "exit=$?"; tail -50 "$log"` — use a
-  unique, lane-private log path, not a shared generic filename.
-- Do not claim "zero failures", "suite green", or "passes in isolation" until
-  the process has exited and you have read its exit code.
-- `scripts/full-suite-gate.sh --execute --detach` does all of the above for
-  you (per-stage logs, recorded exit codes, a frozen-tree check); read its
-  `summary.txt`, not its terminal output.
-
-## Validation evidence
-
-- Ready reports must cite gate, mutation, death-matrix
-  (`tests/e2e/recovery/*_process_death_matrix*.py`), depth-5 resume
-  (`tests/e2e/recovery/test_depth5_resume_post_settlement.py`) and PostgreSQL
-  (`-m testcontainer`) results from the MERGED tree, not the pre-merge branch.
-- After a merge, rerun the full suite on the merged tree.
-- Re-check any cited `file:line` references, since the merge may have moved
-  them.
-
 ## Subagent Reporting
 
 - Brief every subagent to write its findings to a file and return only the
-  path plus a short summary. The message channel truncates long reports, and
-  a truncated report is indistinguishable from a complete short one.
-- Coordination and lane state go under `.claude/lanes/<run>/` — the
-  `lane-manager` convention, already gitignored and already named in Commit
-  Hygiene as never-stage.
-- A durable deliverable (a review, an inventory, a design note, an evidence
-  bundle) goes to a tracked path under `docs/`. Confirm it with
-  `git check-ignore -v <path>` before writing: no output means the path is
-  safe. `scratch/` and `.scratch/` are ignored and have swallowed a finished
-  report before.
-- Dispatch to an agent type that can write. A read-only type must answer
-  inline, so either scope its brief narrow enough to survive the channel or
-  pick a different type.
+  path plus a short summary: the message channel truncates long reports, and a
+  truncated report looks like a complete short one. Use an agent type that can
+  write.
+- Reviews, inventories, design notes and evidence go in the lane folder,
+  `.claude/lanes/<run>/`. It is gitignored, as are `scratch/`, `.scratch/` and
+  the planning and review paths under `docs/`. Before writing a deliverable
+  meant to be tracked, check that `git check-ignore -v <path>` prints nothing.
 
 ## Reporting
 
@@ -297,18 +304,20 @@ working around it.
 - Never add `# noqa`, `# type: ignore`, or lint suppressions to make a gate
   pass; fix the underlying issue or report it as blocked.
 
-## Process rules (standing)
+## Working alongside other agents
 
-These bind every contributor and agent, including one that inherits work
-started by another.
+Several agent sessions share this repository and its machine. If you are a
+lane, an integrator or one of their subagents, read
+[docs/maintainer/lane-process.md](docs/maintainer/lane-process.md) before your
+first test run, HANDOFF or merge. These rules bind every session:
 
-- Never add `timeout` wrappers to runner scripts.
-- Never edit a runner script while a run is live.
-- Before killing any process, test or non-test, have someone other than the
-  one doing the kill confirm that it is safe to stop.
-- Briefs for external review tools must be read-only. No write or test steps.
-- Pin cleanup is 'clean as you go', not a separate removal project.
-- Before writing a memory rule, check it is not already recorded.
+- Do not kill, delete or change a process, worktree, branch or shared state
+  you do not own, or cannot cheaply undo, without the justify-and-concur
+  exchange described there.
+- Never wrap a lane runner in `timeout`. Bound a wait with
+  `scripts/wait-for --max-wait`, which leaves the run alone.
+- Never edit a running script in place: write the new version beside it and
+  `mv` it over.
 
 ## Commit Hygiene
 
@@ -320,9 +329,10 @@ started by another.
 - Run the lint gate (ruff) locally before pushing; do not rely on CI to
   surface unused imports or formatting.
 
-## Shared CI capacity
+## Shared CI runners
 
-CI capacity is shared and limited. Do not push a release branch (e.g.
+CI uses GitHub-hosted Ubuntu runners. Manual live-provider acceptance uses
+temporary AWS runners. Do not push a release branch (e.g.
 `release/0.8.N+1`) until its predecessor (`release/0.8.N`) has landed. Push
 only when the branch can actually merge, and say why the push is needed before
 doing it.
@@ -427,14 +437,19 @@ fix (see elspeth-63cf3803e6), never a reason to route around the provider.
 
 ## Operator signature verification (tier-model allowlist signing)
 
-CI does not run the signed trust-tier check or the historical blanket ratchet.
-Its green result covers the checks that actually run, not operator signature
-clearance. Fix tier-model defects as you find them and do not add drift; compare
-keyless finding sets before and after a change. The operator verifies and signs
-the reviewed package in a trusted context after churn has settled. Keep the
-operator-held key out of CI and agent environments.
-
-The `trust_tier.tier_model` lint allowlist seals each judge-gated suppression with an operator-held HMAC signature. Acquiring, repairing, or rotating those signatures runs across a two-actor seam: an agent **stages** a worklist key-free via the `elspeth-judge` MCP server (`mcp__elspeth-judge__*`: `stage_scan` / `stage_status` / `stage_annotate` / `verify_signatures` / `stage_preview` / `stage_rekey`), and the **operator** fires it with the key via the `elspeth-lints` CLI (`sign-bundle` / `rekey`). **Staging asserts; firing verifies** — the operator step re-derives every binding from the live tree and aborts before any write on staleness. An agent must NEVER hold `ELSPETH_JUDGE_METADATA_HMAC_KEY` (the [O1] custody rule) and signing never runs in CI. Do not hand-edit a `judge_metadata_signature` or resurrect the old per-release signing runbooks — stage a bundle and have the operator fire it. Stage a worklist only when the maintainer asks for one, then once, on the final tree; until then record tier-model signature churn in each HANDOFF as an operator obligation and stage nothing. An xfailed signature test is not a defect to fix; leave it as it is. All judging — including the final signature verdict — runs with read-only judge tool access (`--judge-tools readonly`) on whichever `--judge-transport` the operator selects: the judge explores the tree before ruling, and its rationale is secret-scrubbed before persist. The full workflow lives in the `judge-signature-workflow` skill and [docs/judge-signature-handoff.md](docs/judge-signature-handoff.md).
+CI does not run the signed trust-tier check or the historical blanket ratchet;
+its green covers only the checks that run, not operator signature clearance.
+Fix tier-model defects as you find them, do not add drift, and compare keyless
+finding sets before and after a change. An agent must NEVER hold
+`ELSPETH_JUDGE_METADATA_HMAC_KEY` (the [O1] custody rule), judge signing never runs
+in CI, and nobody hand-edits a `judge_metadata_signature`: agents stage
+key-free through the `elspeth-judge` MCP server and the operator signs with
+`elspeth-lints sign-bundle` / `rekey`. Stage a worklist only when the
+maintainer asks for one, then once, on the final tree; until then record
+tier-model signature churn in each HANDOFF as an operator obligation and stage
+nothing. An xfailed signature test is not a defect to fix; leave it as it is.
+The full workflow is the
+[judge-signature workflow](.agents/skills/judge-signature-workflow/SKILL.md).
 
 ## Shared issue tracking
 

@@ -11,6 +11,7 @@ from elspeth.contracts.plugin_context import PluginContext
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sinks.azure_blob_sink import AzureBlobSink
 from tests.fixtures.base_classes import inject_write_failure
+from tests.fixtures.deployment_options import AZURE_BLOB_OPTIONS
 from tests.fixtures.factories import make_operation_context
 
 # Dynamic schema config for tests - DataPluginConfig requires schema
@@ -22,7 +23,7 @@ TEST_CONTAINER = "output-container"
 TEST_BLOB_PATH = "results/output.csv"
 
 # Managed Identity test values
-TEST_ACCOUNT_URL = "https://mystorageaccount.blob.core.windows.net"
+TEST_ACCOUNT_URL = AZURE_BLOB_OPTIONS["account_url"]
 
 # Service Principal test values
 TEST_TENANT_ID = "00000000-0000-0000-0000-000000000001"
@@ -474,7 +475,7 @@ class TestAzureBlobSinkAuthClientCreation:
             # Verify DefaultAzureCredential was instantiated
             mock_credential_cls.assert_called_once()
             # Verify BlobServiceClient was created with account_url and credential
-            mock_service_client_cls.assert_called_once_with(TEST_ACCOUNT_URL, credential=mock_credential)
+            mock_service_client_cls.assert_called_once_with(TEST_ACCOUNT_URL, credential=mock_credential, permit_redirects=False)
 
     def test_service_principal_uses_client_secret_credential(self, ctx: PluginContext) -> None:
         """Service principal auth uses ClientSecretCredential."""
@@ -506,7 +507,7 @@ class TestAzureBlobSinkAuthClientCreation:
                 client_secret=TEST_CLIENT_SECRET,
             )
             # Verify BlobServiceClient was created with account_url and credential
-            mock_service_client_cls.assert_called_once_with(TEST_ACCOUNT_URL, credential=mock_credential)
+            mock_service_client_cls.assert_called_once_with(TEST_ACCOUNT_URL, credential=mock_credential, permit_redirects=False)
 
     def test_connection_string_uses_from_connection_string(self, ctx: PluginContext) -> None:
         """Connection string auth uses from_connection_string factory."""

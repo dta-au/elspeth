@@ -4,8 +4,8 @@
 #       ─(ranked)─> [shortlist_gate: rank <= 2] ─┬─ true  ─> shortlist
 #                                                └─ false ─> remaining
 #
-# Twelve candidate responses to three prompts arrive four per prompt, each with
-# a judge score. The aggregation flushes every 4 rows, so each batch is one
+# Twelve candidate responses to three prompts arrive four per prompt, one with
+# a null judge score. The aggregation flushes every 4 rows, so each batch is one
 # prompt's candidates. batch_rank adds score_rank, score_percentile,
 # score_ranked_count and score_batch_size to every row and emits all four rows
 # of the batch, in order.
@@ -62,6 +62,8 @@ gates:
   routes:
     'true': shortlist
     'false': remaining
+  # The rank is an integer or null, and the gate checks for null first.
+  on_error: discard
 
 sinks:
   shortlist:
@@ -81,3 +83,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/batch_rank_passthrough/runs/audit.db
+
+payload_store:
+  base_path: examples/batch_rank_passthrough/runs/payloads/audit

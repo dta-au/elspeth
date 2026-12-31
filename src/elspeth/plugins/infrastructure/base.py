@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import inspect
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, cast
@@ -47,7 +47,7 @@ from elspeth.contracts import (
     PluginSchema,
     SourceRow,
 )
-from elspeth.contracts.diversion import RowDiversion, SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, RowDiversion, SinkWriteResult
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.field_spelling import FieldMappingKeys, SourceFieldRenames, normalized_field_name_or_empty
 from elspeth.contracts.plugin_capabilities import (
@@ -63,7 +63,7 @@ from elspeth.contracts.trust_boundary import trust_boundary
 if TYPE_CHECKING:
     from elspeth.contracts.contexts import LifecycleContext, SinkContext, SourceContext, TransformContext
     from elspeth.contracts.header_modes import HeaderMode
-    from elspeth.contracts.plugin_assistance import PluginAssistance
+    from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
     from elspeth.contracts.plugin_semantics import (
         InputSemanticRequirements,
         OutputSemanticDeclaration,
@@ -520,6 +520,11 @@ class BaseTransform(ABC):
     # plugin states it explicitly.
     flush_emits_one_row_per_buffered_row: bool = False
 
+    # Declared fan-out on a successful batch flush, including options such
+    # as group_by. False is no declaration. A nested collector checks the
+    # actual output count even when the plugin makes no promise here.
+    flush_may_emit_multiple_rows: bool = False
+
     # Token creation flag for deaggregation transforms
     # When True AND process() returns success_multi(), the processor creates
     # new token_ids for each output row with parent linkage to input token.
@@ -658,6 +663,12 @@ class BaseTransform(ABC):
     # at init time. The executor checks these against input keys BEFORE running
     # the transform. Empty frozenset = no fields added = no check needed.
     declared_output_fields: frozenset[str] = frozenset()
+
+    # Opt in on the concrete class only when every name absent from the
+    # input that the step can emit is covered by declared_created_fields
+    # or carried_output_fields(). Leave this unset when the data supplies
+    # new names, as a CSV header can.
+    declares_all_new_fields: ClassVar[bool] = False
 
     # Input-field declaration for ADR-013.
     # Normalized from TransformDataConfig.required_input_fields at construction
@@ -1077,6 +1088,21 @@ class BaseTransform(ABC):
         arm, the union-coalesce refusal). The default carries nothing.
         """
         return {}
+
+    def author_promised_output_fields(self) -> frozenset[str]:
+        """Names that only the author's ``schema`` options promise on every emitted row.
+
+        ``_output_schema_config`` holds two promises in one list: what the
+        author wrote (``guaranteed_fields``, required ``fields``) and what the
+        plugin says it writes. This is the first without the second. A row
+        that arrives without such a field is that row's data; a missing field
+        of any other name is a fault of the transform (ADR-014).
+        """
+        if self._schema_config is None:
+            return frozenset()
+        written = self.declared_output_fields | self.carried_output_fields()
+        written |= frozenset(definition.name for definition in self.created_output_fields())
+        return self._schema_config.get_effective_guaranteed_fields() - written
 
     def _stamped_output_field_contracts(self) -> dict[str, FieldContract]:
         """The declared contract of every field this transform stamps on emission.
@@ -2007,9 +2033,13 @@ class BaseTransform(ABC):
         * ``issue_code is None`` — discovery-time guidance for an LLM
           or operator selecting this plugin. Override to return a
           ``PluginAssistance`` with a one-line ``summary`` of what the
-          plugin does and 1-5 short ``composer_hints`` imperatives
-          (≤140 chars each). ``suggested_fixes`` and ``examples`` may
-          be empty.
+          plugin does and ``composer_hints``. Each hint is a short piece
+          of guidance for the composer: a few lines at most. Hint text
+          is fixed when the plugin is written and never includes
+          pipeline or graph content, so a hint's size does not grow
+          with the pipeline. Fuller detail about a plugin belongs in
+          its single-plugin description, never in a listing.
+          ``suggested_fixes`` and ``examples`` may be empty.
         * ``issue_code is not None`` — failure-time guidance. The
           validator attached the code; the plugin owns the prose.
           Return a ``PluginAssistance`` with ``suggested_fixes`` and,
@@ -2027,7 +2057,7 @@ class BaseTransform(ABC):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Return forward-looking hints conditional on the just-set config.
 
         Called by the composer MCP tool layer after a successful
@@ -2043,8 +2073,9 @@ class BaseTransform(ABC):
         in the validator subsystem. Hints are local to the plugin's
         own config.
 
-        Default returns an empty tuple. Same audit-hash discipline as
-        ``get_agent_assistance``: advisory coaching, not contract.
+        Declare every tool a hint needs in ``requires_tools``. Composer
+        withholds the hint unless the recipient can use all of them.
+        The default empty tuple adds no hints.
         """
         return ()
 
@@ -2249,7 +2280,8 @@ class BaseSink(ABC, SinkEffectContract):
         schema: dict[str, Any] = cls.config_model.model_json_schema()
         return schema
 
-    # Default: sinks don't support resume. Override in subclasses that can append.
+    # Default: the command line does not resume this sink. Override in
+    # subclasses it may resume.
     supports_resume: bool = False
 
     # Required-field enforcement (centralized in SinkExecutor).
@@ -2280,9 +2312,9 @@ class BaseSink(ABC, SinkEffectContract):
 
         The default is the keys of a custom ``headers`` mapping (csv, json,
         aws_s3, azure_blob): ``apply_display_headers`` matches them to row keys
-        as written, and a row field no key matches is a write-time error. A
-        sink whose other options key output by row field names (dataverse
-        ``field_mapping``) extends this.
+        as written. A row with an undeclared field no key matches follows
+        ``on_write_failure``. A sink whose other options key output by row
+        field names (dataverse ``field_mapping``) extends this.
         """
         mapping = self._headers_custom_mapping
         return frozenset() if mapping is None else frozenset(mapping)
@@ -2292,10 +2324,13 @@ class BaseSink(ABC, SinkEffectContract):
     _on_write_failure: str | None
 
     def configure_for_resume(self) -> None:
-        """Configure sink for resume mode (append instead of truncate).
+        """Prepare the sink for a command-line resume.
 
-        Called by engine when resuming a run. Override in sinks that support
-        resume to switch from truncate mode to append mode.
+        Called by the command line before sink-effect admission. A sink must
+        NOT change its write mode or collision policy here: the rows a run
+        already delivered come back from its effect chain, so the configured
+        mode stays correct, and switching a write-mode file sink to append
+        keeps another run's bytes under this run's rows.
 
         Default implementation raises NotImplementedError. Subclasses that
         set supports_resume=True MUST override this method.
@@ -2312,11 +2347,12 @@ class BaseSink(ABC, SinkEffectContract):
     def validate_output_target(self) -> OutputValidationResult:
         """Validate existing output target matches configured schema.
 
-        Called by engine/CLI before write operations in append/resume mode.
-        Default returns valid=True (dynamic schema or no existing target).
+        Called before a write that keeps the existing target's content
+        (append mode). Default returns valid=True (dynamic schema or no
+        existing target).
 
-        Sinks that set supports_resume=True SHOULD override this to validate
-        that the existing output target (file/table) matches the schema.
+        Sinks that can append SHOULD override this to validate that the
+        existing output target (file/table) matches the schema.
 
         Returns:
             OutputValidationResult indicating compatibility.
@@ -2364,6 +2400,7 @@ class BaseSink(ABC, SinkEffectContract):
     _headers_mode: HeaderMode
     _headers_custom_mapping: dict[str, str] | None = None
     _resolved_display_headers: dict[str, str] | None
+    declared_header_fields: frozenset[str] = frozenset()
     _display_headers_resolved: bool
     _needs_resume_field_resolution: bool
 
@@ -2454,6 +2491,12 @@ class BaseSink(ABC, SinkEffectContract):
         """
         return self._output_contract
 
+    def declared_display_headers(self) -> dict[str, str]:
+        """Return the fallback spelling for columns this sink renders even on sparse rows."""
+        from elspeth.plugins.infrastructure.display_headers import display_name_for
+
+        return {name: display_name_for(self._resolved_display_headers, name) for name in self.declared_header_fields}
+
     def set_output_contract(self, contract: SchemaContract) -> None:
         """Set or update the output contract.
 
@@ -2465,9 +2508,27 @@ class BaseSink(ABC, SinkEffectContract):
         """
         self._output_contract = contract
 
+    def bind_original_header_contract(self, contract: SchemaContract) -> None:
+        """Accumulate this member's column spellings for original-header output."""
+        from elspeth.contracts.errors import PluginContractViolation
+        from elspeth.plugins.infrastructure.display_headers import bind_original_header_contract
+
+        try:
+            bind_original_header_contract(self, contract)
+        except ValueError as exc:
+            raise PluginContractViolation(str(exc)) from exc
+
     # === Diversion Infrastructure ===
 
-    def _divert_row(self, row_data: dict[str, Any], *, row_index: int, reason: str) -> None:
+    def _divert_row(
+        self,
+        row_data: dict[str, Any],
+        *,
+        row_index: int,
+        reason: str,
+        kind: OutputRefusalKind = OutputRefusalKind.REJECTED,
+        type_fields: tuple[str, ...] = (),
+    ) -> None:
         """Record a row diversion during write().
 
         Called by concrete sinks when an individual row fails at the
@@ -2480,6 +2541,8 @@ class BaseSink(ABC, SinkEffectContract):
             row_data: The row dict that couldn't be written.
             row_index: Index in the original batch (for token correlation).
             reason: Human-readable reason for the diversion.
+            kind: Closed category for the completion report.
+            type_fields: Normalized names of fields with type errors.
 
         Raises:
             FrameworkBugError: If _on_write_failure has not been set
@@ -2491,7 +2554,18 @@ class BaseSink(ABC, SinkEffectContract):
                 f"is not set. Configure on_write_failure in pipeline YAML or "
                 f"re-raise the exception to crash the pipeline."
             )
-        self._diversion_log.append(RowDiversion(row_index=row_index, reason=reason, row_data=row_data))
+        self._diversion_log.append(RowDiversion(row_index=row_index, reason=reason, row_data=row_data, kind=kind, type_fields=type_fields))
+
+    def _log_diversions(self, diversions: Sequence[RowDiversion]) -> None:
+        """Log rows refused before the sink saw them, each as if the sink refused it itself."""
+        for diversion in diversions:
+            self._divert_row(
+                dict(diversion.row_data),
+                row_index=diversion.row_index,
+                reason=diversion.reason,
+                kind=diversion.kind,
+                type_fields=diversion.type_fields,
+            )
 
     def _reset_diversion_log(self) -> None:
         """Clear the diversion log. Called by SinkExecutor before each write()."""
@@ -2582,7 +2656,7 @@ class BaseSink(ABC, SinkEffectContract):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Return forward-looking hints conditional on the just-set sink config.
 
         See ``BaseTransform.get_post_call_hints`` for the full contract.
@@ -2995,7 +3069,7 @@ class BaseSource(ABC):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         """Return forward-looking hints conditional on the just-set source config.
 
         See ``BaseTransform.get_post_call_hints`` for the full contract.

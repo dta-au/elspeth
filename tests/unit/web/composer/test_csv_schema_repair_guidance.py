@@ -12,7 +12,7 @@ def test_created_copy_index_is_repaired_on_consumer_input_schema() -> None:
     assert "batch_replicate" in repair
     assert "copy_index" in repair
     assert "input schema" in repair
-    assert "patch_node_options" in repair
+    assert "node options" in repair
     assert "do not add it to the source" in repair
 
 

@@ -77,7 +77,7 @@ def test_document_analysis_limit_failures_keep_their_categories() -> None:
 def test_content_safety_hint_does_not_claim_a_default_threshold() -> None:
     assistance = AzureContentSafety.get_agent_assistance()
     assert assistance is not None
-    hints = " ".join(assistance.composer_hints)
+    hints = " ".join(hint.text for hint in assistance.composer_hints)
 
     assert "Default thresholds" not in hints
     assert "tend to be 4" not in hints

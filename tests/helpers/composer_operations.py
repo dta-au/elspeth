@@ -69,10 +69,11 @@ async def settle_composer_operation(
     while True:
         response = await client.get(f"/api/sessions/{session_id}/operations/{operation_id}")
         response.raise_for_status()
-        if response.json()["status"] in ("completed", "failed"):
+        status = response.json()["status"]
+        if status in ("completed", "failed"):
             return response
         if asyncio.get_running_loop().time() >= deadline:
-            raise TimeoutError("Composer operation did not settle within the test deadline")
+            raise TimeoutError(f"Composer operation did not settle within the test deadline: status={status}")
         await asyncio.sleep(0.02)
 
 
@@ -86,7 +87,10 @@ class SettledComposerOperation:
 
         snapshot = ComposerOperationStatusResponse.model_validate_json(self.final.content, strict=True)
         if snapshot.result is None:
-            raise AssertionError("Composer operation did not complete successfully")
+            error = snapshot.error
+            # The body can hold any text, so it stays out of the test output.
+            reason = f", failure_code={error.failure_code}, error_type={error.error_type}, http_status={error.http_status}" if error else ""
+            raise AssertionError(f"Composer operation did not complete successfully: status={snapshot.status}{reason}")
         return snapshot.result.model_dump(mode="json")
 
     def error(self):
@@ -94,7 +98,7 @@ class SettledComposerOperation:
 
         snapshot = ComposerOperationStatusResponse.model_validate_json(self.final.content, strict=True)
         if snapshot.error is None:
-            raise AssertionError("Composer operation did not fail")
+            raise AssertionError(f"Composer operation did not fail: status={snapshot.status}")
         return snapshot.error.http_status, snapshot.error.body
 
 
@@ -174,6 +178,7 @@ async def submit_and_settle(client: httpx.AsyncClient, app: FastAPI, *, path: st
     session_id = path.split("/")[-2]
     worker = app.state.composer_async_worker
     await worker.run_until_idle()
+    status = acknowledgement.status
     for _ in range(max_rounds):
         terminal = await client.get(f"/api/sessions/{session_id}/operations/{operation_id}")
         if terminal.status_code != 200:
@@ -181,11 +186,12 @@ async def submit_and_settle(client: httpx.AsyncClient, app: FastAPI, *, path: st
         snapshot = ComposerOperationStatusResponse.model_validate_json(terminal.content, strict=True)
         assert snapshot.operation_id == operation_id
         assert snapshot.kind == expected_kind
-        if snapshot.status in ("completed", "failed"):
+        status = snapshot.status
+        if status in ("completed", "failed"):
             return SettledComposerOperation(accepted=accepted, final=terminal)
         await asyncio.sleep(0.02)
         await worker.run_until_idle()
-    raise AssertionError("Composer operation did not settle")
+    raise AssertionError(f"Composer operation did not settle in {max_rounds} rounds: status={status}")
 
 
 def settle_sync(test_client, app: FastAPI, *, path: str, body) -> SettledComposerOperation:

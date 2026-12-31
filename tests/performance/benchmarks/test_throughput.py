@@ -140,6 +140,7 @@ def test_throughput_fork_pipeline() -> None:
         name="threshold",
         input="gate_in",
         condition="row['value'] >= 50",
+        on_error="discard",
         routes={"true": "high", "false": "default"},
     )
 

@@ -106,6 +106,8 @@ export interface ToolCall {
    * tool name. Absent on live-streamed envelopes and historical rows the
    * projection could not classify; the UI then falls back to the
    * conservative "Looked up" ribbon.
+   * A completed refusal projects as "rejected". "failed" denotes an
+   * argument error or a crash.
    */
   outcome?: "applied" | "rejected" | "failed" | "cancelled" | "completed";
   /** Composition-state version this call created; only with outcome "applied". */
@@ -283,8 +285,8 @@ export interface CompositionState {
 /**
  * A version history entry for CompositionState.
  *
- * The wire payload from GET /sessions/{id}/state/versions is a full
- * CompositionStateResponse row, so fetched entries carry the content
+ * A readable row from GET /sessions/{id}/state/versions is a full
+ * CompositionStateResponse row, so readable entries carry the content
  * fields below. They are optional only because HeaderVersionSelector
  * synthesizes a slim "current" entry when the live version is not in the
  * fetched window; `node_count` exists solely for that synthesized entry
@@ -303,6 +305,18 @@ export interface CompositionStateVersion {
   metadata?: PipelineMetadata | null;
   derived_from_state_id?: string | null;
 }
+
+/** A retained historical identity with no graph or milestone verdict. */
+export interface UnavailableCompositionVersion {
+  id: string;
+  session_id: string;
+  version: number;
+  created_at: string;
+  error_type: "composition_state_unavailable" | "session_conversation_earlier_release";
+  is_milestone?: never;
+}
+
+export type CompositionHistoryEntry = CompositionStateVersion | UnavailableCompositionVersion;
 
 // ── Composer Proposal Lifecycle ────────────────────────────────────────────
 
@@ -459,6 +473,7 @@ export interface PluginSummary {
   example_use: string | null;
   capability_tags: string[];
   audit_characteristics: AuditCharacteristicFlag[];
+  composer_hints: string[];
 }
 
 export type CatalogKnobField = {
@@ -476,6 +491,7 @@ export interface PluginSchemaInfo {
   /** Lowered composer knob schema — already on the wire (catalog/schemas.py),
    *  now typed so pluginCatalogStore exposes it to the inspector. */
   knob_schema: { fields: CatalogKnobField[] };
+  composer_hints: string[];
 }
 
 export type PluginPolicyCapability = "llm" | "prompt_shield" | "content_safety";
@@ -664,12 +680,17 @@ export type PipelineStatus = "valid" | "valid-with-warnings" | "invalid";
 // ── Execution ───────────────────────────────────────────────────────────────
 
 /** Counts routed to the virtual discard sink. */
+export interface TransformDiscardStageSummary {
+  stage: "transform_validation";
+  node_id: string;
+  count: number;
+  reason: string;
+  reason_text: string;
+  rows: { row_id: string; source_row_index: number; token_id: string }[];
+}
+
 export interface DiscardStageSummary {
-  stage:
-    | "source_validation"
-    | "transform_validation"
-    | "gate_evaluation"
-    | "sink_discard";
+  stage: "source_validation" | "gate_evaluation" | "sink_discard";
   node_id: string | null;
   count: number;
 }
@@ -680,7 +701,8 @@ export interface DiscardSummary {
   transform_errors: number;
   gate_errors: number;
   sink_discards: number;
-  stages?: DiscardStageSummary[];
+  stages?: (DiscardStageSummary | TransformDiscardStageSummary)[];
+  transform_details_error?: { error_type: "AuditIntegrityError"; message: string } | null;
 }
 
 /**
@@ -800,6 +822,8 @@ export interface RunAccounting {
   routing: RunAccountingRouting;
   /** Failed collector groups; counts groups, not rows or tokens. */
   collector_groups_failed: number;
+  /** One sentence for each source that was not read to its end. */
+  sources_cut_short?: string[];
   integrity: RunAccountingIntegrity;
 }
 
@@ -841,6 +865,15 @@ export interface Run {
   discard_summary?: DiscardSummary | null;
 }
 
+/** The server's message for an unfinished run whose stored record is damaged,
+ * else null. Its last stored status still says pending or running; no surface
+ * may present that as live, because nothing works on the run until its record
+ * is repaired. */
+export function damagedRunMessage(run: Run): string | null {
+  if (!isLiveRunStatus(run.status) || !run.accounting_corruption) return null;
+  return run.accounting_corruption.violations.join(" ");
+}
+
 /**
  * A progress event from the WebSocket.
  *
@@ -862,6 +895,17 @@ export interface RunEvent {
   timestamp: string;
   event_type: "progress" | "error" | "completed" | "cancelled" | "failed";
   data: RunEventProgress | RunEventError | RunEventCompleted | RunEventCancelled | RunEventFailed;
+}
+
+/**
+ * Sent on the run's stream beside its events, and not one of them: it is not
+ * stored and has no sequence number. ``since`` is null when the run no longer
+ * waits for the audit database.
+ */
+export interface RunWaitingFrame {
+  run_id: string;
+  event_type: "waiting";
+  since: string | null;
 }
 
 export interface RunEventProgress {
@@ -909,24 +953,17 @@ export interface RunEventFailed {
   node_id: string | null;
 }
 
-/** Live progress state derived from RunEvents.
- *
- * Mirrors the explicit source/token counters from ``RunEventProgress`` plus
- * the recent-error ring buffer. Completed events additionally attach the
- * closed Landscape accounting projection.
+/** The six counters arrive together. Before a measurement, and after a
+ * terminal transition without final accounting, none is known.
  */
-export interface RunProgress {
-  source_rows_processed: number;
-  tokens_succeeded: number;
-  tokens_failed: number;
-  tokens_quarantined: number;
-  tokens_routed_success: number;
-  tokens_routed_failure: number;
+export type RunCounters = RunEventProgress | Record<keyof RunEventProgress, null>;
+
+export type RunProgress = RunCounters & {
   cancel_requested?: boolean;
   accounting: RunAccounting | null;
   recent_errors: RunEventError[];
   status: RunStatus;
-}
+};
 
 export interface RunDiagnosticNodeState {
   state_id: string;
@@ -1179,6 +1216,7 @@ export interface ExecutionSecretWiring {
   component_type: "source" | "transform" | "sink";
   plugin: string;
   option_key: string;
+  address: string | null;
 }
 
 export interface ExecutionSecretGuard {
@@ -1193,6 +1231,14 @@ export interface ExecutionSecretAck {
 }
 
 // ── API Error Envelope ──────────────────────────────────────────────────────
+
+/** One required control a refusal names (backend `MissingRequiredControl.to_dict()`). */
+export interface MissingRequiredControl {
+  control_capability: "prompt_shield" | "content_safety";
+  control_role: "input" | "output";
+  control_plugin: string;
+  uncovered_llm_steps: number;
+}
 
 /**
  * Typed API error response.
@@ -1211,8 +1257,16 @@ export interface ApiError {
   status: number;
   detail: string;
   error_type?: string;
+  /** The controls a `proposal_required_controls_changed` refusal names; decoded exactly or rejected. */
+  missing_controls?: MissingRequiredControl[];
+  /** Message from the typed 409 refusing an earlier-release conversation. */
+  earlier_release_conversation?: string;
   /** Scalar identity of an unreadable graph; never a replacement empty graph. */
-  unavailable_state_head?: { state_id: string; version: number };
+  unavailable_state_head?: {
+    state_id: string;
+    version: number;
+    revert_target: "empty" | { state_id: string; version: number };
+  };
   /** The server's current approval state when another approver won the decision race. */
   current_state?: string;
   /** Server-measured identity storage refusal, distinct from a file-size 413. */
@@ -1508,6 +1562,16 @@ export interface AuditReadinessExplain {
 }
 
 /**
+ * How much of an inline source its preview shows. Both numbers count whole
+ * characters of the stored text, a leading byte order mark included, as
+ * `total_chars` of the Composer tool `get_blob_content` does.
+ */
+export interface InlineSourcePreviewCut {
+  shownChars: number;
+  totalChars: number;
+}
+
+/**
  * Frontend-derived projection of an inline-blob source attached to the
  * current composition state. Computed from compositionState.sources +
  * blob metadata. Never persisted; recomputed on each composition mutation.
@@ -1516,8 +1580,10 @@ export interface InlineSourceSummary {
   blobId: string;
   filename: string;
   mimeType: string;
-  /** Truncated content excerpt for display; never the full payload. */
+  /** The first 1,024 characters of the content at most; `previewCut` says whether more follows. */
   contentPreview: string;
+  /** Null when `contentPreview` is the whole content. */
+  previewCut: InlineSourcePreviewCut | null;
   /** Best-effort row count from the parsed source; null if unparseable. */
   rowCount: number | null;
   /**

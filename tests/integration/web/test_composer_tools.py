@@ -3,11 +3,11 @@
 Done-bar item 3 for composer-jit-hints Phase 1 (see
 ``.claude/plans/composer-llm-drifting-hollerith.md``): the
 ``post_call_hints`` envelope is present on ``set_source`` /
-``upsert_node`` / ``patch_*_options`` responses for the 6 plugins that
+``upsert_node`` / ``patch_*_options`` responses for the plugins that
 override ``get_post_call_hints``, and absent otherwise.
 
 The unit-level test (``tests/unit/web/composer/test_post_call_hints.py``)
-drives ``_attach_post_call_hints`` with a MagicMock catalog — it
+drives ``_attach_post_call_hints`` with a stub catalog — it
 exercises the wiring but not the catalog→plugin dispatch. This
 integration test drives the same wiring through the *real* catalog
 (``CatalogServiceImpl`` with the production ``PluginManager``) against
@@ -22,8 +22,13 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_result_origin import ToolResultVariant
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.plugins.sources.json_source import JSONSource
+from elspeth.web.catalog.protocol import PluginKind
 from elspeth.web.catalog.service import CatalogServiceImpl
+from elspeth.web.composer.hint_projection import project_wire_result
 from elspeth.web.composer.state import (
     CompositionState,
     PipelineMetadata,
@@ -36,7 +41,7 @@ from elspeth.web.composer.tools import ToolResult, _attach_post_call_hints
 # override is documented to react to. The expected_substring is asserted
 # against the serialised hint so a regression in the override body fails
 # the test rather than silently dropping the hint.
-HINTED_PLUGIN_CASES: tuple[tuple[str, str, str, Mapping[str, object], str], ...] = (
+HINTED_PLUGIN_CASES: tuple[tuple[PluginKind, str, str, Mapping[str, object], str], ...] = (
     (
         "source",
         "csv",
@@ -84,6 +89,22 @@ def catalog() -> CatalogServiceImpl:
     return CatalogServiceImpl(get_shared_plugin_manager())
 
 
+def test_catalog_refuses_one_shot_post_call_hints(catalog: CatalogServiceImpl, monkeypatch: pytest.MonkeyPatch) -> None:
+    hint = ComposerHint("Check the fields.", requires_tools=frozenset())
+    monkeypatch.setattr(JSONSource, "get_post_call_hints", staticmethod(lambda **kwargs: iter((hint,))))
+    with pytest.raises(TypeError, match="composer_hints must be a sequence"):
+        catalog.post_call_hints(plugin_type="source", plugin_name="json", tool_name="set_source", config_snapshot={})
+
+
+def test_catalog_freezes_post_call_hint_lists(catalog: CatalogServiceImpl, monkeypatch: pytest.MonkeyPatch) -> None:
+    hint = ComposerHint("Check the fields.", requires_tools=frozenset())
+    mutable = [hint]
+    monkeypatch.setattr(JSONSource, "get_post_call_hints", staticmethod(lambda **kwargs: mutable))
+    resolved = catalog.post_call_hints(plugin_type="source", plugin_name="json", tool_name="set_source", config_snapshot={})
+    mutable.clear()
+    assert resolved == (hint,)
+
+
 def _empty_state() -> CompositionState:
     return CompositionState(
         source=None,
@@ -110,7 +131,7 @@ def _success_result() -> ToolResult:
 )
 def test_post_call_hints_envelope_populated_for_hinted_plugins(
     catalog: CatalogServiceImpl,
-    plugin_type: str,
+    plugin_type: PluginKind,
     plugin_name: str,
     tool_name: str,
     config_snapshot: Mapping[str, object],
@@ -120,7 +141,7 @@ def test_post_call_hints_envelope_populated_for_hinted_plugins(
     result = _attach_post_call_hints(
         _success_result(),
         catalog,
-        plugin_type=plugin_type,  # type: ignore[arg-type]
+        plugin_type=plugin_type,
         tool_name=tool_name,
         plugin_name=plugin_name,
         config_snapshot=config_snapshot,
@@ -135,8 +156,20 @@ def test_post_call_hints_envelope_populated_for_hinted_plugins(
     assert "post_call_hints" in payload, (
         f"to_dict() omitted post_call_hints despite a populated tuple for {plugin_type}/{plugin_name} — emission rule broken."
     )
-    serialised: list[str] = payload["post_call_hints"]
-    assert any(expected_substring in hint for hint in serialised), (
+    assert payload["post_call_hints"] == [hint.to_wire() for hint in result.post_call_hints]
+    without_inspect = project_wire_result(payload, frozenset(), tool_name, ToolResultVariant.COMPLETED)
+    delivered = project_wire_result(payload, frozenset({"inspect_source"}), tool_name, ToolResultVariant.COMPLETED)
+    if plugin_type == "source":
+        inspection, routing = result.post_call_hints
+        assert "inspect_source" in inspection.text
+        assert "on_validation_failure" in routing.text
+        assert without_inspect["post_call_hints"] == [routing.text]
+    else:
+        assert without_inspect == delivered
+    serialised = delivered["post_call_hints"]
+    assert isinstance(serialised, list)
+    assert serialised == [hint.text for hint in result.post_call_hints]
+    assert any(isinstance(hint, str) and expected_substring in hint for hint in serialised), (
         f"{plugin_type}/{plugin_name} hint set {serialised!r} does not contain "
         f"the expected substring {expected_substring!r}; the override's hint text "
         "may have drifted from the integration contract."

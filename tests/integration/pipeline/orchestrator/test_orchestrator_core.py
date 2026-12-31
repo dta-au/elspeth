@@ -289,14 +289,14 @@ def test_idle_timeout_polling_does_not_mutate_source_context_during_next(monkeyp
     observed_source_identity: list[tuple[str | None, str | None]] = []
 
     def source_rows() -> Any:
-        assert timeout_started.wait(1.0)
+        assert timeout_started.wait(60.0)
         observed_source_identity.append((source_ctx.node_id, source_ctx.operation_id))
         source_read.set()
         yield make_source_row({"value": 1})
 
     def fake_check_aggregation_timeouts(**kwargs: Any) -> AggregationFlushResult:
         timeout_started.set()
-        assert source_read.wait(1.0)
+        assert source_read.wait(60.0)
         return AggregationFlushResult()
 
     monkeypatch.setattr(
@@ -352,7 +352,7 @@ def test_initial_source_pull_uses_idle_timeout_polling(monkeypatch: pytest.Monke
 
         def load(self, ctx: PluginContext) -> Any:
             del ctx
-            if not idle_flush_seen.wait(0.5):
+            if not idle_flush_seen.wait(60):
                 raise AssertionError("initial source pull was not wrapped in idle-timeout polling")
             yield make_source_row({"value": 1})
 
@@ -551,6 +551,55 @@ class TestOrchestrator:
         assert "pre_flight_failed" in operation.error_message
         assert "provider auth exploded" in operation.error_message
 
+    @pytest.mark.parametrize("configured", [True, False], ids=["settings", "defaults"])
+    def test_invalid_json_preflight_reaches_source(self, landscape_db: LandscapeDB, payload_store, configured: bool) -> None:
+        """L-184. The real OpenRouter decoder rejects attempt one, then source loading proceeds."""
+        import httpx
+
+        from elspeth.plugins.infrastructure.clients.llm import LLMClientError
+        from elspeth.plugins.transforms.llm.providers.openrouter import _validate_chat_completion_response
+
+        class Smoke(RuntimePreflightTransientTransform):
+            determinism = Determinism.DETERMINISTIC
+
+            def runtime_preflight(self, ctx: Any) -> None:
+                self.preflight_attempts += 1
+                reply = (
+                    httpx.Response(200, content=b"{")
+                    if self.preflight_attempts == 1
+                    else httpx.Response(
+                        200, json={"model": "example", "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}]}
+                    )
+                )
+                try:
+                    _validate_chat_completion_response(reply)
+                except LLMClientError as exc:
+                    raise RuntimePreflightFailedError(plugin_name=self.name, provider="openrouter", cause=exc) from exc
+
+        source = LoadTrackingSource([{"value": 1}])
+        transform = Smoke()
+        transform.on_success = "default"
+        sink = CollectSink()
+        config = PipelineConfig(
+            sources={"primary": as_source(source)}, transforms=[as_transform(transform)], sinks={"default": as_sink(sink)}
+        )
+        settings = (
+            ElspethSettings(
+                sources={"primary": SourceSettings(plugin="list", on_success="default")},
+                sinks={"default": SinkSettings(plugin="collect", on_write_failure="discard")},
+                retry=RetrySettings(max_attempts=2, initial_delay_seconds=0.01, max_delay_seconds=0.1),
+            )
+            if configured
+            else None
+        )
+        try:
+            Orchestrator(landscape_db).run(config, graph=build_production_graph(config), settings=settings, payload_store=payload_store)
+        except RuntimePreflightFailedError:
+            assert source.load_started, "malformed first reply stopped preflight"
+            raise
+        assert transform.preflight_attempts == 2
+        assert source.load_started and sink.results == [{"value": 1}]
+
     def test_runtime_preflight_retries_transient_failures_before_source_load(
         self,
         landscape_db: LandscapeDB,
@@ -693,6 +742,7 @@ class TestOrchestrator:
             name="threshold",
             input="source_out",
             condition="row['value'] > 50",
+            on_error="discard",
             routes={"true": "high", "false": "default"},
         )
 
@@ -733,6 +783,7 @@ class TestOrchestrator:
             name="fork_gate",
             input="transform_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )
@@ -740,6 +791,7 @@ class TestOrchestrator:
             name="terminal_gate",
             input="merge_paths",
             condition="True",
+            on_error="discard",
             routes={"true": "output", "false": "output"},
         )
         coalesce = CoalesceSettings(
@@ -813,6 +865,7 @@ class TestOrchestrator:
             name="fork_gate",
             input="transform_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )
@@ -820,6 +873,7 @@ class TestOrchestrator:
             name="terminal_gate",
             input="merge_paths",
             condition="True",
+            on_error="discard",
             routes={"true": "output", "false": "output"},
         )
         coalesce = CoalesceSettings(

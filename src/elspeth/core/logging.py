@@ -167,6 +167,42 @@ def _remove_internal_fields(
     return event_dict
 
 
+def _shared_processors() -> list[Any]:
+    """Processors applied to ALL log records (structlog and stdlib)."""
+    return [
+        structlog.contextvars.merge_contextvars,
+        structlog.processors.add_log_level,
+        structlog.processors.TimeStamper(fmt="iso"),
+        structlog.stdlib.PositionalArgumentsFormatter(),
+        structlog.processors.StackInfoRenderer(),
+    ]
+
+
+def _log_formatter(*, json_output: bool, use_colors: bool) -> ProcessorFormatter:
+    """Render a record as one JSON object per line, or as text for a person."""
+    # Final processors for the formatter (run after the shared processors)
+    if json_output:
+        final_processors: list[Any] = [
+            _remove_internal_fields,
+            structlog.processors.format_exc_info,
+            structlog.processors.JSONRenderer(),
+        ]
+    else:
+        final_processors = [
+            _remove_internal_fields,
+            structlog.dev.ConsoleRenderer(
+                colors=use_colors,
+                exception_formatter=structlog.dev.default_exception_formatter if use_colors else structlog.dev.plain_traceback,
+            ),
+        ]
+    return ProcessorFormatter(
+        processors=final_processors,
+        # foreign_pre_chain: processors for stdlib-only records
+        # (structlog records already went through the shared processors)
+        foreign_pre_chain=_shared_processors(),
+    )
+
+
 def configure_logging(
     *,
     json_output: bool = False,
@@ -200,35 +236,10 @@ def configure_logging(
         raise ValueError(f"Unsupported log level {level!r}; expected DEBUG, INFO, WARNING, or ERROR")
     use_colors = sys.stdout.isatty() if color_output is None else color_output
 
-    # Shared processors applied to ALL log records (structlog and stdlib)
-    shared_processors: list[Any] = [
-        structlog.contextvars.merge_contextvars,
-        structlog.processors.add_log_level,
-        structlog.processors.TimeStamper(fmt="iso"),
-        structlog.stdlib.PositionalArgumentsFormatter(),
-        structlog.processors.StackInfoRenderer(),
-    ]
-
-    # Final processors for the formatter (run after shared_processors)
-    if json_output:
-        final_processors: list[Any] = [
-            _remove_internal_fields,
-            structlog.processors.format_exc_info,
-            structlog.processors.JSONRenderer(),
-        ]
-    else:
-        final_processors = [
-            _remove_internal_fields,
-            structlog.dev.ConsoleRenderer(
-                colors=use_colors,
-                exception_formatter=structlog.dev.default_exception_formatter if use_colors else structlog.dev.plain_traceback,
-            ),
-        ]
-
     # Configure structlog to route through stdlib logging
     # wrap_for_formatter prepares event_dict for ProcessorFormatter
     structlog.configure(
-        processors=[*shared_processors, ProcessorFormatter.wrap_for_formatter],
+        processors=[*_shared_processors(), ProcessorFormatter.wrap_for_formatter],
         wrapper_class=structlog.stdlib.BoundLogger,
         context_class=dict,
         logger_factory=structlog.stdlib.LoggerFactory(),
@@ -240,14 +251,7 @@ def configure_logging(
     # Configure stdlib logging with ProcessorFormatter
     # This ensures stdlib loggers go through structlog's processor chain
     handler = logging.StreamHandler(_LazyStdStream("stdout"))
-    handler.setFormatter(
-        ProcessorFormatter(
-            processors=final_processors,
-            # foreign_pre_chain: processors for stdlib-only records
-            # (structlog records already went through shared_processors)
-            foreign_pre_chain=shared_processors,
-        )
-    )
+    handler.setFormatter(_log_formatter(json_output=json_output, use_colors=use_colors))
 
     # Remove only ELSPETH-owned handlers (preserve others like pytest caplog)
     root = logging.getLogger()
@@ -269,7 +273,7 @@ def configure_logging(
         logging.getLogger(logger_name).setLevel(noisy_level)
 
 
-def route_elspeth_logs_to_stderr() -> None:
+def route_elspeth_logs_to_stderr(*, json_lines: bool = False) -> None:
     """Move the ELSPETH-owned log handler(s) from stdout to stderr.
 
     For CLI modes whose stdout IS a machine-readable document (the deployment
@@ -278,6 +282,11 @@ def route_elspeth_logs_to_stderr() -> None:
     deliberately targets stdout so container logs are captured; a mode that
     owns stdout must take the log lines off it BEFORE anything that can log
     runs (``WebSettings`` validation emits a WARNING during settings load).
+
+    ``json_lines`` is for a mode that also writes its error events to stderr,
+    one JSON object per line. Each log record is then one JSON object too. It
+    always carries ``level``, which no command event does, so a reader can
+    tell the two apart. Without it the records keep their rendering.
 
     Only the handler installed by :func:`configure_logging` is re-targeted —
     a foreign handler (pytest's caplog, an operator's own sink) keeps its
@@ -290,6 +299,8 @@ def route_elspeth_logs_to_stderr() -> None:
     if handler is None or id(handler) not in _elspeth_handler_ids or handler not in root.handlers:
         raise RuntimeError("route_elspeth_logs_to_stderr() requires the handler installed by configure_logging(); none is present")
     handler.setStream(_LazyStdStream("stderr"))
+    if json_lines:
+        handler.setFormatter(_log_formatter(json_output=True, use_colors=False))
 
 
 def get_logger(name: str) -> structlog.stdlib.BoundLogger:

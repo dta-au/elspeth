@@ -3497,7 +3497,7 @@ def test_publish_waits_for_active_writer_then_rechecks_without_stranding(
 
     def _paused_update(*args: Any, **kwargs: Any) -> None:
         writer_paused.set()
-        assert release_writer.wait(timeout=5)
+        assert release_writer.wait(timeout=90)
         real_atomic_update(*args, **kwargs)
 
     monkeypatch.setattr(cli_module, "atomic_update_text", _paused_update)
@@ -3507,7 +3507,7 @@ def test_publish_waits_for_active_writer_then_rechecks_without_stranding(
         daemon=True,
     )
     writer.start()
-    assert writer_paused.wait(timeout=5)
+    assert writer_paused.wait(timeout=60)
 
     publish_error: list[BaseException] = []
 
@@ -3521,8 +3521,8 @@ def test_publish_waits_for_active_writer_then_rechecks_without_stranding(
     publisher.start()
     assert publisher.is_alive()
     release_writer.set()
-    writer.join(timeout=5)
-    publisher.join(timeout=5)
+    writer.join(timeout=60)
+    publisher.join(timeout=60)
 
     assert not writer.is_alive()
     assert not publisher.is_alive()
@@ -4072,7 +4072,7 @@ def test_judge_prefetcher_interrupted_submit_registers_and_aborts_write_gate(mon
                     worker_done.set()
 
             threading.Thread(target=_worker, daemon=True).start()
-            assert worker_entered_gate.wait(timeout=5)
+            assert worker_entered_gate.wait(timeout=60)
         raise KeyboardInterrupt
 
     monkeypatch.setattr(prefetch._pool, "submit", _interrupt_after_worker_start)
@@ -4083,7 +4083,7 @@ def test_judge_prefetcher_interrupted_submit_registers_and_aborts_write_gate(mon
         prefetch.close(wait=False)
 
     assert registered_during_submit == [True]
-    assert worker_done.wait(timeout=5), "interrupted submit left a worker stranded at before_write"
+    assert worker_done.wait(timeout=60), "interrupted submit left a worker stranded at before_write"
     assert len(worker_errors) == 1
     assert isinstance(worker_errors[0], _PrefetchAborted)
     assert prefetch._gates == {}

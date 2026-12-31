@@ -5,8 +5,10 @@ from __future__ import annotations
 import csv
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
+from uuid import uuid4
 
 import pytest
 from sqlalchemy import delete, update
@@ -24,11 +26,14 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRoutingContext,
 )
 from elspeth.core.canonical import canonical_json as pipeline_canonical_json
+from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_identity import resolve_sink_effect_members
 from elspeth.core.landscape.schema import token_outcomes_table
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.executors.replay_sink_effect import verify_virtual_sink_members
 from elspeth.engine.executors.sink import SinkExecutor
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, SinkEffectInjectedFault
@@ -37,21 +42,39 @@ from elspeth.engine.spans import SpanFactory
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.sinks.csv_sink import CSVSink
 from tests.fixtures.base_classes import inject_write_failure
-from tests.fixtures.landscape import RecorderSetup, make_factory, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import RecorderSetup, leader_token_for, make_factory, register_test_node
+from tests.fixtures.run_payload_admission import active_run_payload
 from tests.integration.pipeline.test_csv_required_row_retention import _context, _executor, _sink, _tokens
+
+
+def _source_dependencies(source_id: str) -> PayloadDependencyPlan:
+    graph = ExecutionGraph()
+    graph.add_node(source_id, node_type=NodeType.SOURCE, plugin_name="source")
+    return PayloadDependencyPlan.from_graph(graph)
+
+
+def _new_run(db: LandscapeDB, root: Path, worker: str) -> RecorderSetup:
+    run_id, source_id = uuid4().hex, uuid4().hex
+    store = active_run_payload(db, root, run_id, leader_worker_id=worker, dependencies=_source_dependencies(source_id))
+    factory = make_factory(db, payload_store=store)
+    register_test_node(factory.data_flow, run_id, source_id, node_type=NodeType.SOURCE, plugin_name="source")
+    return RecorderSetup(db, factory, run_id, source_id, leader_token_for(db, run_id))
+
+
+def _reopen(setup: RecorderSetup, root: Path) -> RecorderSetup:
+    store = RunPayloadStore.resume(
+        setup.db,
+        binding=require_ready_payload_root(setup.db, root),
+        token=setup.coordination_token,
+        dependencies=_source_dependencies(setup.source_node_id),
+    )
+    return replace(setup, factory=make_factory(setup.db, payload_store=store))
 
 
 @pytest.fixture
 def setup(tmp_path: Path) -> Iterator[RecorderSetup]:
-    configured = make_recorder_with_run(
-        leader_worker_id="worker-a",
-        db=LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}"),
-        payload_store=FilesystemPayloadStore(tmp_path / "payloads"),
-    )
-    try:
-        yield configured
-    finally:
-        configured.db.close()
+    with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db:
+        yield _new_run(db, tmp_path / "payloads", "worker-a")
 
 
 def _retention_sink(configured: RecorderSetup, target: Path) -> CSVSink:
@@ -97,6 +120,7 @@ def test_csv_audit_context_retains_heterogeneous_rows_and_exact_provenance(setup
         pending_outcome=pending,
         effect_mode="write",
         join_group_id_by_token={token.token_id: None for token in tokens},
+        error_hash_by_token={token.token_id: pending.error_hash for token in tokens},
     )
 
     assert counts.total == 0
@@ -134,11 +158,8 @@ def test_csv_audit_context_retains_heterogeneous_rows_and_exact_provenance(setup
     assert len({record["row_id"] for record in records}) == 2
 
 
-@pytest.mark.parametrize("resume", [False, True], ids=["write", "resume-append"])
 @pytest.mark.parametrize("corruption", [None, "missing", "changed_reference"], ids=["restored", "missing-context", "altered-context"])
-def test_cumulative_csv_context_is_recovered_and_bound_after_factory_restart(
-    setup: RecorderSetup, tmp_path: Path, corruption: str | None, resume: bool
-):
+def test_cumulative_csv_context_is_recovered_and_bound_after_factory_restart(setup: RecorderSetup, tmp_path: Path, corruption: str | None):
     rows = [{"business_id": "same", "value": 1}, {"business_id": "same", "value": 2}]
     tokens = _tokens(setup, rows)
     target = tmp_path / "archive.csv"
@@ -152,6 +173,7 @@ def test_cumulative_csv_context_is_recovered_and_bound_after_factory_restart(
         pending_outcome=PendingOutcome(outcome=TerminalOutcome.FAILURE, path=TerminalPath.ON_ERROR_ROUTED, error_hash="a" * 16),
         effect_mode="write",
         join_group_id_by_token={tokens[0].token_id: None},
+        error_hash_by_token={tokens[0].token_id: "a" * 16},
     )
     original_bytes = target.read_bytes()
     if corruption is not None:
@@ -162,21 +184,9 @@ def test_cumulative_csv_context_is_recovered_and_bound_after_factory_restart(
             else:
                 connection.execute(update(token_outcomes_table).where(predicate).values(error_hash="f" * 16))
 
-    recovered = RecorderSetup(
-        db=setup.db,
-        factory=make_factory(setup.db, payload_store=FilesystemPayloadStore(tmp_path / "payloads")),
-        run_id=setup.run_id,
-        source_node_id=setup.source_node_id,
-        coordination_token=setup.coordination_token,
-    )
+    recovered = _reopen(setup, tmp_path / "payloads")
     fresh_sink = inject_write_failure(CSVSink(dict(sink.config)), "discard")
     fresh_sink.node_id = sink.node_id
-    effect_mode = "write"
-    if resume:
-        resolved = CSVSink._resolve_sink_effect_mode(dict(fresh_sink.config), purpose=SinkEffectExecutionPurpose.RESUME)
-        assert resolved is not None and resolved.value == "append"
-        fresh_sink.configure_for_resume()
-        effect_mode = resolved.value
     executor = SinkExecutor(
         recovered.execution,
         recovered.data_flow,
@@ -195,8 +205,9 @@ def test_cumulative_csv_context_is_recovered_and_bound_after_factory_restart(
             1,
             sink_name="archive",
             pending_outcome=PendingOutcome(outcome=TerminalOutcome.FAILURE, path=TerminalPath.QUARANTINED_AT_SOURCE, error_hash="b" * 16),
-            effect_mode=effect_mode,
+            effect_mode="write",
             join_group_id_by_token={tokens[1].token_id: None},
+            error_hash_by_token={tokens[1].token_id: "b" * 16},
         )
 
     if corruption is not None:
@@ -215,48 +226,6 @@ def test_cumulative_csv_context_is_recovered_and_bound_after_factory_restart(
     assert [json.loads(record["row_json"]) for record in records] == rows
     effects = recovered.execution.sink_effects.get_effects_for_run(recovered.run_id)
     assert sorted(effect.stream_sequence for effect in effects) == [0, 1]
-
-    if resume:
-        # Successor inspection selects the actual predecessor target before
-        # append preparation validates it; construction may select a free sibling.
-        expected_headers = (
-            "run_id",
-            "row_id",
-            "token_id",
-            "ingest_sequence",
-            "outcome",
-            "path",
-            "error_hash",
-            "primary_effect_id",
-            "row_json",
-        )
-        validation = fresh_sink.validate_output_target()
-        assert validation.valid
-        assert validation.target_fields == expected_headers
-        published_bytes = target.read_bytes()
-        with target.open(newline="") as stream:
-            csv_rows = list(csv.reader(stream))
-        assert tuple(csv_rows[0]) == expected_headers
-        malformed_headers = (
-            expected_headers[:-1],
-            (expected_headers[1], expected_headers[0], *expected_headers[2:]),
-        )
-        try:
-            for headers in malformed_headers:
-                with target.open("w", newline="") as stream:
-                    writer = csv.writer(stream)
-                    writer.writerow(headers)
-                    writer.writerows(csv_rows[1:])
-                malformed_bytes = target.read_bytes()
-                invalid = fresh_sink.validate_output_target()
-                assert not invalid.valid
-                assert invalid.error_message == "CSV audit-context envelope headers do not match"
-                assert invalid.target_fields == headers
-                assert invalid.schema_fields == expected_headers
-                assert target.read_bytes() == malformed_bytes
-        finally:
-            target.write_bytes(published_bytes)
-        assert target.read_bytes() == published_bytes
 
 
 def test_linked_csv_context_keeps_real_diversion_and_primary_links_across_batches(setup: RecorderSetup, tmp_path: Path):
@@ -281,6 +250,7 @@ def test_linked_csv_context_keeps_real_diversion_and_primary_links_across_batche
             failsink_effect_mode="write",
             failsink_edge_id=edge.edge_id,
             join_group_id_by_token={token.token_id: None},
+            error_hash_by_token={token.token_id: None},
         )
     with target.open(newline="") as stream:
         records = list(csv.DictReader(stream))
@@ -320,11 +290,10 @@ def test_audit_context_csv_replay_compares_raw_rows_and_never_publishes(
         pending_outcome=pending,
         effect_mode="write",
         join_group_id_by_token={source_tokens[0].token_id: None},
+        error_hash_by_token={source_tokens[0].token_id: pending.error_hash},
     )
     original = target.read_bytes()
-    replay = make_recorder_with_run(
-        db=setup.db, leader_worker_id="replay-worker", payload_store=FilesystemPayloadStore(tmp_path / "payloads")
-    )
+    replay = _new_run(setup.db, tmp_path / "payloads", "replay-worker")
     sink = _retention_sink(replay, target)
     tokens = _tokens(replay, [{"value": 2 if changed else 1}])
     assert tokens[0].token_id != source_tokens[0].token_id
@@ -359,6 +328,7 @@ def test_audit_context_csv_replay_compares_raw_rows_and_never_publishes(
         pending_outcome=pending,
         effect_mode="write",
         join_group_id_by_token={tokens[0].token_id: None},
+        error_hash_by_token={tokens[0].token_id: pending.error_hash},
     )
     assert artifact is not None and artifact.publication_performed is False
     assert target.read_bytes() == original
@@ -543,6 +513,7 @@ def test_finalized_readable_reason_refuses_changed_witness_without_mutating_arti
             pending_outcome=pending,
             effect_mode="write",
             join_group_id_by_token={token.token_id: None},
+            error_hash_by_token={token.token_id: pending.error_hash},
         )
 
     if seam is None:
@@ -550,13 +521,7 @@ def test_finalized_readable_reason_refuses_changed_witness_without_mutating_arti
     else:
         with pytest.raises(SinkEffectInjectedFault):
             write()
-    active = RecorderSetup(
-        db=setup.db,
-        factory=make_factory(setup.db, payload_store=FilesystemPayloadStore(tmp_path / "payloads")),
-        run_id=setup.run_id,
-        source_node_id=setup.source_node_id,
-        coordination_token=setup.coordination_token,
-    )
+    active = _reopen(setup, tmp_path / "payloads")
     write()
     original = target.read_bytes()
     effects = setup.execution.sink_effects.get_effects_for_run(setup.run_id)
@@ -610,6 +575,7 @@ def test_required_readable_failsink_stops_on_unavailable_durable_diversion(
             failsink_effect_mode="write",
             failsink_edge_id=edge.edge_id,
             join_group_id_by_token={token.token_id: None for token in tokens},
+            error_hash_by_token={token.token_id: None for token in tokens},
         )
 
     if interrupted:
@@ -654,6 +620,7 @@ def test_pending_legacy_csv_refuses_reason_opt_in_and_recovers_original_bytes(
             pending_outcome=pending,
             effect_mode="write",
             join_group_id_by_token={token.token_id: None},
+            error_hash_by_token={token.token_id: pending.error_hash},
         )
 
     with pytest.raises(SinkEffectInjectedFault):

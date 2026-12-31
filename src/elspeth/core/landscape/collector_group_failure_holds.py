@@ -30,8 +30,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from elspeth.contracts.enums import CollectorGroupFailureReason, GroupSettlementReason
-from elspeth.contracts.errors import AuditIntegrityError, ExecutionError
-from elspeth.contracts.hashing import canonical_json_loads
+from elspeth.contracts.errors import AuditIntegrityError, EarlierReleaseTransformVerdictError, ExecutionError
+from elspeth.core.landscape.data_flow.serialization import read_node_error
 
 COLLECTOR_GROUP_FAILURE_TYPE = "CollectorGroupFailure"
 """The ``ExecutionError`` type a collector group-failure hold records."""
@@ -95,9 +95,15 @@ def parse_collector_group_failure_hold(token_id: str, node_id: str, error_json: 
     """
     if error_json is None:
         raise AuditIntegrityError(f"FAILED collector hold of token {token_id!r} at {node_id!r} has no error_json")
-    error = canonical_json_loads(error_json)
-    if type(error) is not dict or "type" not in error:
-        raise AuditIntegrityError(f"FAILED collector hold of token {token_id!r} at {node_id!r} has a malformed error_json")
+    malformed = f"FAILED collector hold of token {token_id!r} at {node_id!r} has a malformed error_json"
+    try:
+        error = read_node_error(error_json)
+    except EarlierReleaseTransformVerdictError:
+        raise
+    except AuditIntegrityError as exc:
+        raise AuditIntegrityError(malformed) from exc
+    if "type" not in error:
+        raise AuditIntegrityError(malformed)
     if error["type"] != COLLECTOR_GROUP_FAILURE_TYPE:
         return None
     context = error["context"] if "context" in error else None

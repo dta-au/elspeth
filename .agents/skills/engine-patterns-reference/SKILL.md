@@ -33,7 +33,7 @@ query = (
 )
 ```
 
-**Why:** The `node_states` table has a denormalized `run_id` column (schema comment: "Added for composite FK"). Use it directly instead of joining through `nodes` table. The join on `node_id` alone would match multiple nodes rows when `node_id` is reused.
+**Why:** The `node_states` table has a denormalized `run_id` column. Use it directly instead of joining through `nodes` table. The join on `node_id` alone would match multiple nodes rows when `node_id` is reused.
 
 **If you MUST access columns from `nodes` table:** Use composite join with BOTH keys:
 
@@ -47,13 +47,11 @@ query = (
 
 ## Source Row Identity — No Fabrication
 
-**CRITICAL:** Every source plugin emits rows that carry two engine-owned
-identity fields: `source_row_index` (the row's position within *this
-source's* emission stream) and `ingest_sequence` (a global per-run
-monotone ordering the engine assigns at the boundary). The engine
-refuses to mint a token or persist a row without both — `TokenManager`
-raises `OrchestrationInvariantError`, `DataFlowRepository.create_row`
-raises `AuditIntegrityError`, and both carry the message:
+**CRITICAL:** The source supplies `source_row_index` (the row's position
+within *this source's* emission stream). The orchestrator assigns
+`ingest_sequence` (a global per-run monotone ordering) at ingestion.
+`RowTokenRepository.prepare_source_row` raises `AuditIntegrityError`
+if either is missing:
 
 > *Do not fabricate source_row_index or ingest_sequence from row_index.*
 
@@ -62,16 +60,13 @@ must not:**
 
 ```python
 # WRONG — fabricates Tier-1 identity from orchestrator state
-return SourceRow.valid(row_dict, contract=contract,
-                       source_row_index=row_index,    # ← lies to the auditor
-                       ingest_sequence=row_index)      # ← also lies
+return SourceRow.valid(row_dict, contract=contract, source_row_index=row_index)
 ```
 
 `row_index` is the orchestrator's positional view; during resume it does
-*not* equal the source's own emission position. Passing it as
-`source_row_index` puts a confident wrong answer into the rows table,
-breaks resume replay ordering, and corrupts the cross-source
-`ingest_sequence` claim order the durable scheduler depends on
+*not necessarily* equal the source's own emission position. Passing it as
+`source_row_index` can record the wrong source position. Cross-source
+claim order uses the separately assigned `ingest_sequence`
 (ADR-026 §Decision 3).
 
 **The correct shape:**
@@ -82,12 +77,12 @@ class MySource:
     def __init__(self):
         self._emit_counter = 0
 
-    def rows(self):
+    def load(self, ctx):
         for raw in self._upstream_iterator():
             sri = self._emit_counter   # source genuinely knows this
             self._emit_counter += 1
             yield SourceRow.valid(
-                row_dict=self._coerce(raw),
+                row=self._coerce(raw),
                 contract=self._contract,
                 source_row_index=sri,
                 # ingest_sequence is assigned by the orchestrator, not by the plugin
@@ -101,8 +96,8 @@ it over.
 
 **Engine refuse points:**
 
-- `src/elspeth/engine/tokens.py:71-92` — `TokenManager._require_source_row_identity`.
-- `src/elspeth/core/landscape/data_flow_repository.py:441-446` — write-side guard.
+- `src/elspeth/engine/orchestrator/source_iteration.py:903-909` — source index check and sequence assignment.
+- `src/elspeth/core/landscape/data_flow/tokens.py:547-556` — write-side guard.
 
 **Full plugin-author treatment:** [Plugin Protocol — Source row identity](../../../docs/contracts/plugin-protocol.md#source-row-identity--no-fabrication).
 
@@ -112,17 +107,26 @@ Transforms can declare field requirements that are validated at DAG construction
 
 ```yaml
 # Source guarantees these fields in output
-source:
-  plugin: csv
-  options:
-    schema:
-      mode: observed
-      guaranteed_fields: [customer_id, amount]
+sources:
+  primary:
+    plugin: csv
+    on_success: orders
+    options:
+      path: orders.csv
+      on_validation_failure: discard
+      schema:
+        mode: observed
+        guaranteed_fields: [customer_id, amount]
 
 # Transform requires these fields in input
 transforms:
-  - plugin: llm_classifier
+  - name: check_orders
+    plugin: passthrough
+    input: orders
+    on_success: output
+    on_error: discard
     options:
+      schema: {mode: observed}
       required_input_fields: [customer_id, amount]
 ```
 
@@ -130,9 +134,9 @@ The DAG validates that upstream `guaranteed_fields` satisfy downstream `required
 
 ## Header Normalization and Engine Custody
 
-**Source field names are normalized to valid Python identifiers at the source boundary.** This is non-negotiable — it's not cosmetic cleanup, it's a language boundary requirement.
+**External headers are normalized to valid Python identifiers at the source boundary.** Explicit columns in a headerless CSV use the supplied names.
 
-User-chosen field names must cross multiple language boundaries during pipeline execution: Python attribute access (`row.field`), Jinja2 templates (`{{ row.field }}`), expression parser AST nodes, SQL column names, and JSON keys. Each has different reserved words, quoting rules, and valid character sets. Normalizing once at the source boundary (Tier 3 -> Tier 2 transition) means every downstream consumer gets names that are valid in every context.
+User-chosen field names must cross multiple language boundaries during pipeline execution: Python attribute access (`row.field`), Jinja2 templates (`{{ row.field }}`), expression parser AST nodes, SQL column names, and JSON keys. Each has different reserved words, quoting rules, and valid character sets. Use `row['field']` in gate expressions and for `PipelineRow` keys beginning with an underscore.
 
 **The engine takes custody of the original headers.** The `SchemaContract` preserves `original_name` metadata on every field throughout the pipeline. At the sink boundary, three header modes control output:
 
@@ -144,14 +148,16 @@ User-chosen field names must cross multiple language boundaries during pipeline 
 
 This is a **restoration**, not a transformation — the engine preserved the originals as metadata and gives them back on request. The `CUSTOM` mode deliberately refuses to silently fall back to normalized names for unmapped fields, because wrong column names in an external system handover are worse than a crash.
 
-**Collision detection operates on normalized names.** The transform executor (`engine/executors/transform.py`) centrally enforces field collision detection pre-execution for any transform that declares `declared_output_fields`. This is mandatory and engine-level — plugins don't opt in, they declare their output fields and the engine prevents collisions before the transform runs.
+**Collision detection operates on normalized names.** The transform executor (`engine/executors/transform.py`) checks `declared_output_fields` before execution when the transform can overwrite input fields.
 
 ## Aggregation Timeout Behavior
 
-Aggregation triggers fire in two ways:
+Aggregation batches flush in four ways:
 
 - **Count trigger**: Fires immediately when row count threshold is reached
 - **Timeout trigger**: Checked **before** each row is processed and while source iteration waits for the next row
+- **Condition trigger**: Fires when the batch expression evaluates to true
+- **End of source**: Flushes the remaining batch
 
 Timeout-triggered aggregation batches flush during true source-idle periods. This is implemented by the orchestrator's idle source polling path, so do not reintroduce source-level heartbeat requirements for aggregation timeout correctness.
 
@@ -160,12 +166,15 @@ Timeout-triggered aggregation batches flush during true source-idle periods. Thi
 **NaN and Infinity are strictly rejected, not silently converted.** This is defense-in-depth for audit integrity:
 
 ```python
-import rfc8785
+from typing import Any
+
+from elspeth.contracts.hashing import canonical_json as primitive_canonical_json
+from elspeth.core.canonical import normalize_for_canonical
 
 # Two-phase canonicalization
 def canonical_json(obj: Any) -> str:
     normalized = normalize_for_canonical(obj)  # Phase 1: pandas/numpy -> primitives (ours)
-    return rfc8785.dumps(normalized)            # Phase 2: RFC 8785/JCS standard serialization
+    return primitive_canonical_json(normalized)  # Phase 2: RFC 8785/JCS standard serialization
 ```
 
 - **Phase 1 (our code)**: Normalize pandas/numpy types, reject NaN/Infinity
@@ -177,7 +186,7 @@ Test cases must cover: `numpy.int64`, `numpy.float64`, `pandas.Timestamp`, `NaT`
 
 - `(token_id, node_id, attempt)` is unique in the `node_states` table (also `(token_id, step_index, attempt)`)
 - Each attempt recorded as a separate `node_states` row
-- Backoff metadata captured
+- An optional `on_retry` callback receives the failed attempt index and exception before backoff
 
 ## Secret Handling
 
@@ -198,7 +207,7 @@ secrets:
     ELSPETH_FINGERPRINT_KEY: elspeth-fingerprint-key
 ```
 
-`vault_url` must be a literal HTTPS URL because secrets are loaded before environment variable resolution. Secret resolutions are recorded in the `secret_resolutions` Landscape table (vault source, HMAC fingerprint, latency).
+`vault_url` must be a literal HTTPS URL because secrets are loaded before environment variable resolution. Key Vault resolutions are recorded in the `secret_resolutions` Landscape table (vault source, HMAC fingerprint, latency).
 
 ## Test Path Integrity
 
@@ -211,7 +220,9 @@ graph.add_node("source", ...)
 graph._branch_to_coalesce = {"path_a": "merge1"}  # Tests pass, production breaks
 
 # CORRECT - exercises the real code path
-graph = ExecutionGraph.from_plugin_instances(source=source, transforms=transforms, ...)
+graph = ExecutionGraph.from_plugin_instances(
+    sources=sources, source_settings_map=source_settings_map, transforms=transforms, sinks=sinks
+)
 ```
 
 **Rules:** Integration tests MUST use `ExecutionGraph.from_plugin_instances()` and `instantiate_plugins_from_config()`. Manual construction is acceptable only for unit tests of isolated algorithms (topo sort, cycle detection, visualization).
@@ -223,7 +234,7 @@ For any output, the system must prove complete lineage:
 ```python
 from elspeth.core.landscape.lineage import explain
 
-lineage = explain(recorder, run_id, token_id=token_id)
+lineage = explain(factory.query, factory.data_flow, run_id, token_id=token_id)
 assert lineage is not None
 assert lineage.source_row is not None
 assert len(lineage.node_states) > 0
@@ -236,12 +247,12 @@ assert len(lineage.node_states) > 0
 | Component | Technology | Rationale |
 | --------- | ---------- | --------- |
 | CLI | Typer | Type-safe, auto-generated help |
-| TUI | Textual | Interactive terminal UI for `explain`, `status` |
+| TUI | Textual | Interactive terminal UI for `explain` |
 | Configuration | Dynaconf + Pydantic | Multi-source precedence + validation |
 | Plugins | pluggy | Battle-tested (pytest uses it) |
 | Data | pandas | Standard for tabular data |
 | Database | SQLAlchemy Core | Multi-backend without ORM overhead |
-| Migrations | Alembic | Schema versioning |
+| Schema versioning | Schema epochs | Refuse incompatible stores |
 | Retries | tenacity | Industry standard backoff |
 | Telemetry | OpenTelemetry (api, sdk, otlp exporter) | Distributed tracing and metrics |
 
@@ -262,8 +273,7 @@ assert len(lineage.node_states) > 0
 | ---- | ---------- | -------- |
 | LLM | LiteLLM | 100+ LLM providers unified |
 | Azure | azure-storage-blob, azure-identity, azure-keyvault-secrets | Azure cloud integration |
-| Telemetry | ddtrace | Datadog APM integration |
-| Web | beautifulsoup4, html2text | Web scraping transforms |
+| Tracing | Azure Monitor, Langfuse | Tracing integrations |
 | Security | sqlcipher3 | Audit database encryption at rest |
 | MCP | mcp | Landscape analysis server protocol |
 
@@ -276,15 +286,15 @@ src/elspeth/
 |   +-- checkpoint/     # Crash recovery checkpoints
 |   +-- dag/            # DAG construction, validation, graph models (NetworkX)
 |   +-- rate_limit/     # Rate limiting for external calls
-|   +-- retention/      # Payload purge policies
+|   +-- payload_ledger/ # Payload grants, imports and uses
 |   +-- security/       # Secret fingerprinting via HMAC, URL/IP validation
 |   +-- config.py       # Configuration loading (Dynaconf + Pydantic)
 |   +-- canonical.py    # Deterministic JSON hashing (RFC 8785)
 |   +-- events.py       # Synchronous event bus for CLI observability
 |   +-- expression_parser.py # AST-based expression parsing (no eval)
-|   +-- identifiers.py  # ID generation utilities
+|   +-- identifiers.py  # Field name validation
 |   +-- logging.py      # Structured logging setup
-|   +-- operations.py   # Operation type definitions
+|   +-- operations.py   # Source and sink operation lifecycle
 |   +-- payload_store.py # Content-addressable storage for large blobs
 |   +-- templates.py    # Jinja2 field extraction
 +-- contracts/          # Type contracts, schemas, protocol definitions, hashing primitives, and phase-typed contexts
@@ -303,14 +313,10 @@ src/elspeth/
 +-- plugins/
 |   +-- infrastructure/ # Shared: base classes, protocols, config, clients, batching, pooling
 |   +-- sources/        # CSVSource, JSONSource, NullSource, AzureBlobSource
-|   +-- transforms/     # FieldMapper, Passthrough, Truncate, LLM, Azure safety, etc.
+|   +-- transforms/     # FieldMapper, PassThrough, Truncate, LLMTransform, Azure safety, etc.
 |   +-- sinks/          # CSVSink, JSONSink, DatabaseSink, AzureBlobSink
 +-- telemetry/          # OpenTelemetry exporters and instrumentation
-+-- testing/            # ChaosLLM, ChaosWeb, ChaosEngine test servers
-|   +-- chaosllm/       # Fake OpenAI/Azure LLM server with error/latency injection
-|   +-- chaosweb/       # Fake web server with failure profiles
-|   +-- chaosengine/    # Engine-level test utilities
-|   +-- chaosllm_mcp/   # MCP server for ChaosLLM metrics and control
++-- testing/            # Test factories and helpers
 +-- mcp/                # Landscape MCP analysis server
 |   +-- analyzers/      # Domain-specific analysis tools (contracts, diagnostics, queries, reports)
 |   +-- server.py       # MCP server implementation
@@ -334,21 +340,21 @@ duty** (per ADR-006 Phase 5) — it is both the defensive-pattern scanner
 *and* the layer-import enforcer. Treat the two roles as separate even
 though they share a process.
 
-The script exposes **two subcommands** with different exit-code semantics:
+Two subcommands cover this rule:
 
 | Subcommand | Role | Exit code | Use for |
 |---|---|---|---|
-| `check` | Conformance gate | non-zero on violations | CI build gate, pre-commit hook, regression checks |
-| `dump-edges` | Architecture observation | always 0 | L2 cluster analysis, refactor planning, SCC discovery, dependency graph diffing |
+| `check` | Conformance gate | non-zero on violations | Operator checks, regression checks |
+| `dump-edges` | Architecture observation | 0 on success, including cycles | L2 cluster analysis, refactor planning, SCC discovery, dependency graph diffing |
 
-Mixing the two roles in one CLI invocation is forbidden — `check` is a
-build gate (failure stops CI), `dump-edges` is observational (failure
-would be tool-level, not architectural).
+Run them separately. CI runs selected rules and the pre-commit hook
+compares tier-model findings against HEAD.
 
 ### `check` — conformance gate
 
 ```bash
-env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check \
+ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
+  env PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check \
   --rules trust_tier.tier_model \
   --root src/elspeth
 ```
@@ -360,7 +366,7 @@ Detects:
   failure. Architecturally impure but no runtime coupling.
 - **Defensive-pattern violations** (rules `R1`–`R9`) — `.get()` on Tier 1
   data, `hasattr()` use, silent exception handling, etc. (See the
-  skill's tier-model section for the full Tier 1/2/3 distinction.)
+  `tier-model-deep-dive` skill for the full Tier 1/2/3 distinction.)
 
 Exit non-zero on any finding outside the allowlist. Allowlist entries
 live in `config/cicd/enforce_tier_model/` and require a justification
@@ -374,7 +380,7 @@ exemptions, not for hiding bugs.
 env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli dump-edges \
   --root src/elspeth \
   --format json \
-  --output /tmp/l3-import-graph.json \
+  --output l3-import-graph.json \
   --no-timestamp
 ```
 
@@ -408,22 +414,22 @@ but optional — `dump-edges` is observational, not a gate.
   "schema_version": "1.0",
   "generated_at": "...",
   "tool_version": "...",
-  "scope": { "root": "src/elspeth", "layers_included": ["L3"], "collapsed_to_subsystem": true },
-  "nodes": [ { "id": "plugins/transforms/llm", "layer": "L3", "file_count": 12, "loc": 6431 }, ... ],
+  "scope": { "root": "src/elspeth", "layers_included": ["L3/application"], "collapsed_to_subsystem": true },
+  "nodes": [ { "id": "plugins/transforms/llm", "layer": "L3/application", "file_count": 12, "loc": 7171 }, ... ],
   "edges": [
     {
-      "from": "web/composer", "to": "plugins/transforms/llm",
-      "weight": 12,
-      "type_checking_only": false, "conditional": false, "reexport": false,
-      "sample_sites": [ { "file": "src/elspeth/web/composer/tools.py", "line": 142 } ]
+      "from": ".", "to": "plugins/transforms/llm",
+      "weight": 2,
+      "type_checking_only": false, "conditional": true, "reexport": false,
+      "sample_sites": [ { "file": "cli.py", "line": 2368 }, { "file": "cli.py", "line": 2503 } ]
     }, ...
   ],
   "stats": {
-    "total_nodes": 33, "total_edges": 77,
-    "type_checking_edges": 0, "conditional_edges": 2, "reexport_edges": 0,
-    "scc_count": 5, "largest_scc_size": 7
+    "total_nodes": 55, "total_edges": 297,
+    "type_checking_edges": 7, "conditional_edges": 6, "reexport_edges": 0,
+    "scc_count": 6, "largest_scc_size": 24
   },
-  "strongly_connected_components": [ ["web", "web/auth", ...], ... ]
+  "strongly_connected_components": [ ["mcp", "mcp/analyzers"], ... ]
 }
 ```
 
@@ -431,10 +437,10 @@ but optional — `dump-edges` is observational, not a gate.
 
 | Field | Meaning | Why it matters |
 |---|---|---|
-| `weight` | Count of distinct import statements producing this edge | High weight = load-bearing coupling; the edge is unlikely to be incidental |
+| `weight` | Count of import sites producing this edge, including multiple sites on one line | High weight = load-bearing coupling; the edge is unlikely to be incidental |
 | `type_checking_only` | All sites are inside `if TYPE_CHECKING:` blocks | No runtime coupling; architecturally impure but not load-bearing |
 | `conditional` | All sites are inside `try`/`if`/etc. blocks at runtime | Coupling exists but is gated; investigate the gate condition |
-| `reexport` | Edge passes through an `__init__.py` re-export | Hidden coupling — easy to miss because the import statement looks intra-package |
+| `reexport` | All sites are relative imports in `__init__.py` | Hidden coupling — easy to miss because the import statement looks intra-package |
 
 The `AND-across-sites` aggregation rule means a flag is `true` only if
 **every** underlying site qualifies. An edge with one TYPE_CHECKING site
@@ -446,7 +452,7 @@ happen to be conditional?"
 ### Strongly-connected components (SCCs)
 
 Cycles between modules are detected via Tarjan's algorithm
-(`networkx.strongly_connected_components`). Non-trivial SCCs (size ≥2)
+(`_nontrivial_strongly_connected_components`). Non-trivial SCCs (size ≥2)
 are surfaced in `strongly_connected_components` and counted in
 `stats.scc_count` / `stats.largest_scc_size`.
 
@@ -465,24 +471,21 @@ shape:
 | `pkg/a ↔ pkg/b` peer cycle | Sibling sub-packages mutually coupled | Real cycle; flag for cluster boundary review |
 | Multi-node tangle (size ≥4) | No acyclic decomposition possible | Treat as a unit in any cluster analysis; do NOT pretend to break it |
 
-The architecture analysis under
-`docs/arch-analysis-2026-04-29-1500/` found a 7-node SCC spanning every
-`web/*` sub-package. That cluster is analysed as a unit in
-`clusters/composer/`; do not attempt to decompose it without explicit
-architectural buy-in.
+Use the current graph to identify the Composer cluster before proposing
+any split. Do not decompose it without explicit architectural buy-in.
 
 ### When to use which subcommand
 
 | Situation | Subcommand |
 |---|---|
-| CI build gate / pre-commit hook | `check` |
+| CI build gate | `check` with the workflow's rule selection |
 | Pre-PR sanity scan after a refactor | `check` |
 | Investigating "where does X end up coupled to?" | `dump-edges` |
-| Planning a cluster split or sub-package extraction | `dump-edges --collapse-to-subsystem` |
-| Comparing two branches' coupling shape | `dump-edges --no-timestamp` then `diff` |
-| Producing an architecture diagram | `dump-edges --format mermaid` (inline) or `--format dot` (rendered) |
+| Planning a cluster split or sub-package extraction | `dump-edges --root src/elspeth --collapse-to-subsystem --output graph.json` |
+| Comparing two branches' coupling shape | `dump-edges --root src/elspeth --no-timestamp --output graph.json` then `diff` |
+| Producing an architecture diagram | `dump-edges --root src/elspeth --format mermaid` (inline) or `--format dot --output graph.dot` (rendered) |
 
-Both subcommands respect the same `--root` and `--allowlist` flags. Both
+Both subcommands accept `--root`. Only `check` accepts `--allowlist-dir`. Both
 are AST-based — the script does **not** use grep, regex, or string
 matching to derive imports, so conditional, multi-line, and re-exported
 imports are all correctly attributed.
@@ -494,10 +497,9 @@ path**, not by paraphrasing the artefact's content. This is the same
 discipline the L1/L2/Phase 8 archaeology passes used:
 
 ```text
-[ORACLE: stats.scc_count = 5, stats.largest_scc_size = 7]
-[ORACLE: edge plugins/sinks → plugins/infrastructure, weight 45]
-[ORACLE: edges with from='mcp' and to startswith 'composer_mcp' = 0]
-[ORACLE: strongly_connected_components[4] (7 members)]
+[ORACLE: stats.scc_count = 6, stats.largest_scc_size = 24]
+[ORACLE: edge . → plugins/transforms/llm, weight 2]
+[ORACLE: strongly_connected_components[0] (2 members)]
 ```
 
 Citation by path makes claims auditable: any reader can re-derive the
@@ -509,12 +511,11 @@ specifically so the cited values stay stable.
 
 The rule's path→layer table lives in
 `elspeth-lints/src/elspeth_lints/rules/trust_tier/tier_model/rule.py`
-(search for `LAYER_TABLE` or the equivalent constant). Adding a new layer
+(search for `LAYER_HIERARCHY`). Adding a new layer
 or re-classifying a path requires:
 
 1. Updating the table.
-2. Verifying `check` still passes (regression test against the live
-   tree).
+2. Comparing `check` findings before and after the change.
 3. Re-running `dump-edges` and committing the updated artefact if the
    workspace stores one.
 
@@ -571,6 +572,6 @@ if result.rowcount == 0:
 
 | Instead of `hasattr` | Use | Why |
 |---------------------|-----|-----|
-| `hasattr(obj, "attr")` before access | `try: obj.attr` / `except AttributeError:` | `hasattr` swallows all exceptions from `@property` getters, not just missing attributes |
+| `hasattr(obj, "attr")` before access | `try: obj.attr` / `except AttributeError:` | `hasattr` also treats an `AttributeError` inside a property getter as a missing attribute |
 | `hasattr(self, "method_" + name)` for dispatch | Explicit allowset (`frozenset`) + `isinstance` | `hasattr` lets you bypass the gate just by defining a method — no review required |
 | `hasattr(e, "field")` on caught exceptions | `isinstance(e, SpecificType)` or direct access | Exception types define their attributes — if the type is in the `except` clause, the attribute exists |

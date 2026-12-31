@@ -17,7 +17,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any, cast
-from unittest.mock import patch
 
 import httpx
 import pytest
@@ -27,6 +26,7 @@ from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.core.canonical import stable_hash
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+from tests.fixtures.factories import accept_http_response, make_streaming_response, mock_http_stream
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
 _RESOLVED_IP = "93.184.216.34"
@@ -56,35 +56,11 @@ class _HashingRecorder:
         return object()
 
 
-class _HTTPClientDouble:
-    def __init__(self, response: httpx.Response) -> None:
-        self._response = response
-
-    def __enter__(self) -> _HTTPClientDouble:
-        return self
-
-    def __exit__(self, *_args: object) -> None:
-        return None
-
-    def get(self, *_args: object, **_kwargs: object) -> httpx.Response:
-        return self._response
-
-    def post(self, *_args: object, **_kwargs: object) -> httpx.Response:
-        return self._response
-
-    def request(self, *_args: object, **_kwargs: object) -> httpx.Response:
-        return self._response
-
-    def close(self) -> None:
-        return None
-
-
 def _json_response(body: bytes) -> httpx.Response:
-    return httpx.Response(
+    return make_streaming_response(
         200,
         headers={"content-type": "application/json"},
-        content=body,
-        request=httpx.Request("GET", f"http://{_RESOLVED_IP}/"),
+        body=body,
     )
 
 
@@ -100,10 +76,10 @@ def _make_client(recorder: _HashingRecorder) -> AuditedHTTPClient:
 
 def _drive_post(body: bytes) -> tuple[BaseException | None, _HashingRecorder]:
     recorder = _HashingRecorder()
-    with patch("httpx.Client", lambda *_a, **_k: _HTTPClientDouble(_json_response(body))):
+    with mock_http_stream(_json_response(body)):
         client = _make_client(recorder)
         try:
-            client.post(f"http://{_RESOLVED_IP}/", json={"a": 1})
+            client.post(f"http://{_RESOLVED_IP}/", response_classifier=accept_http_response, json={"a": 1})
         except (ValueError, RecursionError) as exc:
             return exc, recorder
     return None, recorder
@@ -121,9 +97,9 @@ def _drive_get_ssrf_safe(body: bytes) -> tuple[BaseException | None, _HashingRec
         scheme="http",
         bare_hostname="example.com",
     )
-    with patch("httpx.Client", lambda *_a, **_k: _HTTPClientDouble(_json_response(body))):
+    with mock_http_stream(_json_response(body)):
         try:
-            client.get_ssrf_safe(safe_request)
+            client.get_ssrf_safe(safe_request, response_classifier=accept_http_response)
         except (ValueError, RecursionError) as exc:
             return exc, recorder
     return None, recorder

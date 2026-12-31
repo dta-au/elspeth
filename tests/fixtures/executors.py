@@ -140,6 +140,8 @@ def _make_factory() -> MagicMock:
 
     factory.execution.begin_node_state.return_value = state
     factory.execution.begin_node_state.side_effect = begin_node_state_side_effect
+    factory.execution.record_transform_error.return_value = "error_001"
+    factory.execution.record_routing_event.return_value.event_id = "event_001"
     factory.execution.register_artifact.return_value = SimpleNamespace(artifact_id="art_001")
     factory.execution.begin_operation.return_value = SimpleNamespace(operation_id="op_001")
 

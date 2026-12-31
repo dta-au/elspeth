@@ -1,12 +1,39 @@
 """Tests for SourceRow with SchemaContract integration."""
 
 import inspect
+from types import MappingProxyType, SimpleNamespace
+from typing import Any
 
 import pytest
 
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.testing import make_field
+
+_HEADER_FIELDS = (make_field("id", original_name="Customer ID", nullable=True),)
+_HEADERS = SchemaContract(mode="OBSERVED", fields=_HEADER_FIELDS)
+
+
+@pytest.mark.parametrize(
+    ("row", "headers", "error", "message"),
+    [
+        (MappingProxyType({"id": "bad"}), _HEADERS, ValueError, "dict"),
+        ({"id": "bad"}, SimpleNamespace(mode="OBSERVED", fields=_HEADER_FIELDS, locked=False), TypeError, "SchemaContract"),
+        ({"id": "bad"}, SchemaContract(mode="OBSERVED", fields=()), ValueError, "empty"),
+    ],
+    ids=["raw-wrapped-mapping", "lookalike-contract", "empty-contract"],
+)
+def test_quarantine_refuses_unusable_header_metadata(row: object, headers: Any, error: type[Exception], message: str) -> None:
+    with pytest.raises(error, match=message):
+        SourceRow.quarantined(row, "invalid", "quarantine", source_row_index=0, header_contract=headers)
+
+
+def test_quarantine_preserves_usable_headers_and_accepts_raw_rows_without_them() -> None:
+    rejected = SourceRow.quarantined({"id": "bad"}, "invalid", "quarantine", source_row_index=0, header_contract=_HEADERS)
+    assert rejected.quarantine_header_contract is _HEADERS
+    raw = SourceRow.quarantined(42, "invalid", "quarantine", source_row_index=1)
+    assert raw.quarantine_header_contract is None
+    assert raw.row == 42
 
 
 class TestSourceRowContractInvariant:
@@ -49,6 +76,22 @@ class TestSourceRowContractInvariant:
         """The construction guard rejects contract=None before tokenization."""
         with pytest.raises(ValueError, match=r"^Valid SourceRow must have a contract\."):
             SourceRow(row={"id": 1}, is_quarantined=False, contract=None, source_row_index=0)
+
+    def test_valid_row_rejects_missing_source_row_index_at_construction(self, sample_contract: SchemaContract) -> None:
+        """The construction guard rejects a valid row with no source-authored index."""
+        with pytest.raises(ValueError, match=r"^Valid SourceRow must have source_row_index\."):
+            SourceRow(row={"id": 1, "name": "a"}, is_quarantined=False, contract=sample_contract, source_row_index=None)
+
+    def test_quarantined_row_rejects_missing_source_row_index_at_construction(self) -> None:
+        """The construction guard rejects a quarantined row with no source-authored index."""
+        with pytest.raises(ValueError, match=r"^Quarantined SourceRow must have source_row_index\."):
+            SourceRow(
+                row={"id": "bad"},
+                is_quarantined=True,
+                quarantine_error="invalid",
+                quarantine_destination="quarantine",
+                source_row_index=None,
+            )
 
     def test_valid_with_contract(self, sample_contract: SchemaContract) -> None:
         """SourceRow.valid() with contract succeeds and carries the contract reference."""

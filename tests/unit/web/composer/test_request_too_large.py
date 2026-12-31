@@ -40,6 +40,7 @@ from litellm.llms.openai.common_utils import OpenAIError
 from openai import AsyncOpenAI
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.contracts.composer_progress import (
     CONTEXT_BUDGET_PROVIDER_REFUSAL_DETAIL,
     CONTEXT_BUDGET_REQUEST_TOO_LARGE_DETAIL,
@@ -295,7 +296,8 @@ async def test_a_413_on_the_gateway_text_path_is_the_rejected_request_carrier(
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", refuse)
 
     with pytest.raises(_BadRequestLLMError) as caught:
-        await _text_service(tmp_path)._provider_gateway._call_text_llm([{"role": "user", "content": "hi"}])
+        projection = lower_for_provider([UserMessage("hi")])
+        await _text_service(tmp_path)._provider_gateway._call_text_llm(projection.messages, prompt_guard_evidence=projection.evidence)
 
     assert caught.value.__cause__ is rejection
     assert caught.value.provider_status_code == 413
@@ -316,7 +318,8 @@ async def test_control_another_api_error_on_the_gateway_text_path_is_not_the_rej
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fail)
 
     with pytest.raises(LiteLLMAPIError) as caught:
-        await _text_service(tmp_path)._provider_gateway._call_text_llm([{"role": "user", "content": "hi"}])
+        projection = lower_for_provider([UserMessage("hi")])
+        await _text_service(tmp_path)._provider_gateway._call_text_llm(projection.messages, prompt_guard_evidence=projection.evidence)
 
     assert caught.value is failure
 
@@ -399,10 +402,11 @@ async def test_gateway_carrier_keeps_the_providers_typed_status(
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", refuse)
     gateway = _text_service(tmp_path)._provider_gateway
     with pytest.raises(_BadRequestLLMError) as caught:
+        projection = lower_for_provider([UserMessage("hi")])
         if call_path == "tool":
-            await gateway._call_llm([{"role": "user", "content": "hi"}], [])
+            await gateway._call_llm(projection.messages, [], prompt_guard_evidence=projection.evidence)
         else:
-            await gateway._call_text_llm([{"role": "user", "content": "hi"}])
+            await gateway._call_text_llm(projection.messages, prompt_guard_evidence=projection.evidence)
 
     assert caught.value.__cause__ is rejection
     assert caught.value.provider_status_code == (400 if route == "plain-400" else 413)
@@ -455,7 +459,8 @@ async def test_a_413_reported_as_a_rate_limit_on_the_gateway_text_path_is_the_re
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", refuse)
 
     with pytest.raises(_BadRequestLLMError) as caught:
-        await _text_service(tmp_path)._provider_gateway._call_text_llm([{"role": "user", "content": "hi"}])
+        projection = lower_for_provider([UserMessage("hi")])
+        await _text_service(tmp_path)._provider_gateway._call_text_llm(projection.messages, prompt_guard_evidence=projection.evidence)
 
     assert caught.value.__cause__ is rejection
     assert caught.value.provider_status_code == 413
@@ -476,10 +481,11 @@ async def test_control_a_genuine_rate_limit_on_the_gateway_is_not_the_rejected_r
     gateway = _text_service(tmp_path)._provider_gateway
 
     with pytest.raises(LiteLLMRateLimitError) as caught:
+        projection = lower_for_provider([UserMessage("hi")])
         if call_path == "tool":
-            await gateway._call_llm([{"role": "user", "content": "hi"}], [])
+            await gateway._call_llm(projection.messages, [], prompt_guard_evidence=projection.evidence)
         else:
-            await gateway._call_text_llm([{"role": "user", "content": "hi"}])
+            await gateway._call_text_llm(projection.messages, prompt_guard_evidence=projection.evidence)
 
     assert caught.value is failure
     assert caught.value.status_code == 429

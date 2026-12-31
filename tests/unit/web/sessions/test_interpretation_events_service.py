@@ -23,10 +23,10 @@ prompt-patch can land on real node JSON.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock
@@ -35,6 +35,7 @@ from uuid import UUID, uuid4
 import pytest
 import structlog
 from sqlalchemy import Connection, insert, select, update
+from sqlalchemy import event as engine_event
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.blobs import BlobRecord
@@ -54,6 +55,7 @@ from elspeth.contracts.session_operation import SessionOperationContext, Session
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
 from elspeth.web.composer.interpretation_surfacing import _auto_surface_prompt_template_reviews_for_state
 from elspeth.web.composer.state import (
+    CompositionRestoreError,
     CompositionState,
     NodeSpec,
     OutputSpec,
@@ -72,9 +74,11 @@ from elspeth.web.interpretation_state import (
     _validate_model_choice_review,
     materialize_state_for_execution,
 )
+from elspeth.web.sessions import pending_interpretation
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.inline_blob_preflight import SessionInlineBlobSnapshot
+from elspeth.web.sessions.interpretation_rows import interpretation_event_record_from_row
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_states_table,
@@ -84,24 +88,27 @@ from elspeth.web.sessions.models import (
     session_operation_fences_table,
     sessions_table,
 )
-from elspeth.web.sessions.pending_interpretation import _SessionPendingInterpretationPlanner
+from elspeth.web.sessions.pending_interpretation import _resolve_invented_source, _SessionPendingInterpretationPlanner
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
     CompositionStateProvenance,
     CompositionStateRecord,
     CompositionValidationError,
+    InterpretationDecisionValuesMissingError,
     InterpretationNodeMissingError,
+    PendingInterpretationCreationResult,
 )
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import (
     InterpretationPlaceholderConsumedError,
     SessionServiceImpl,
-    _interpretation_event_record_from_row,
     _patch_llm_transform_prompt,
 )
+from elspeth.web.sessions.state_envelope import envelope_state_column
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity
 from tests.helpers.prompt_review import reviewed_anchor_for, reviewed_anchor_kwargs
+from tests.helpers.stage_entry import require_stage_entry
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # --------------------------------------------------------------------------- #
@@ -129,7 +136,7 @@ def service(engine) -> SessionServiceImpl:
     )
     create_pending = instance.create_pending_interpretation_event
 
-    async def _create_pending_with_test_lease(**kwargs: Any) -> InterpretationEventRecord:
+    async def _create_pending_with_test_lease(**kwargs: Any) -> PendingInterpretationCreationResult:
         """Keep legacy semantic cases focused while production callers pass authority explicitly."""
         if "session_operation_context" in kwargs:
             return await create_pending(**kwargs)
@@ -581,6 +588,7 @@ async def _seed_state_with_source(
     *,
     session_id: UUID,
     source: dict | None = None,
+    nodes: Sequence[Mapping[str, object]] | None = (),
 ) -> CompositionStateRecord:
     with service._engine.begin() as conn:
         _insert_session(conn, str(session_id))
@@ -590,7 +598,7 @@ async def _seed_state_with_source(
         session_id,
         CompositionStateData(
             source=source,
-            nodes=[],
+            nodes=nodes,
             metadata_={"name": "Phase 5b Test", "description": ""},
             is_valid=True,
         ),
@@ -609,19 +617,21 @@ async def _create_prompt_template_interpretation_event(
         session_id=sid,
         node=_prompt_template_review_node(),
     )
-    event = await service.create_pending_interpretation_event(
-        session_id=sid,
-        composition_state_id=state.id,
-        affected_node_id="identify_colour",
-        tool_call_id="call_prompt_template",
-        user_term="llm_prompt_template:identify_colour",
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-        llm_draft="Read {{ row.html }} and return JSON.",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=sid,
+            composition_state_id=state.id,
+            affected_node_id="identify_colour",
+            tool_call_id="call_prompt_template",
+            user_term="llm_prompt_template:identify_colour",
+            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+            llm_draft="Read {{ row.html }} and return JSON.",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     return sid, state, event
 
 
@@ -663,20 +673,22 @@ async def test_01_create_pending_interpretation_event_inserts_row(service, opera
     state = await _seed_state_with_llm_node(service, session_id=session_id)
 
     async with _compose_operation(service, session_id, operation_kind) as context:
-        event = await service.create_pending_interpretation_event(
-            session_id=session_id,
-            composition_state_id=state.id,
-            affected_node_id="llm_transform_1",
-            tool_call_id="call_42",
-            user_term="cool",
-            kind=InterpretationKind.VAGUE_TERM,
-            llm_draft="A draft definition of cool",
-            model_identifier="anthropic/claude-opus-4-7",
-            model_version="2026-05-01",
-            provider="anthropic",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
+        event = (
+            await service.create_pending_interpretation_event(
+                session_id=session_id,
+                composition_state_id=state.id,
+                affected_node_id="llm_transform_1",
+                tool_call_id="call_42",
+                user_term="cool",
+                kind=InterpretationKind.VAGUE_TERM,
+                llm_draft="A draft definition of cool",
+                model_identifier="anthropic/claude-opus-4-7",
+                model_version="2026-05-01",
+                provider="anthropic",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+        ).event
 
     assert event.choice is InterpretationChoice.PENDING
     assert event.interpretation_source is InterpretationSource.USER_APPROVED
@@ -800,10 +812,11 @@ async def test_writer_refuses_prompt_card_it_cannot_snapshot_even_if_planner_adm
     real_plan = _SessionPendingInterpretationPlanner.plan
 
     def _plan_against_anchor(command: Any, snapshot: Any, validator: Any, *, policy: Any) -> Any:
+        entered()
         return real_plan(command, replace(snapshot, live_state=snapshot.anchor_state), validator, policy=policy)
 
     monkeypatch.setattr(_SessionPendingInterpretationPlanner, "plan", staticmethod(_plan_against_anchor))
-    with pytest.raises(AuditIntegrityError, match="no live node to snapshot"):
+    with require_stage_entry() as entered, pytest.raises(AuditIntegrityError, match="no live node to snapshot"):
         await _create_prompt_card_after_node_removed(service)
     assert _prompt_review_rows(service) == ([], [])
 
@@ -892,19 +905,21 @@ async def test_create_pending_interpretation_event_accepts_invented_source_compo
     session_id = uuid4()
     state = await _seed_state_with_source(service, session_id=session_id)
 
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id=SOURCE_COMPONENT_ID,
-        tool_call_id="call_source_review",
-        user_term="inline_source_url_list",
-        kind=InterpretationKind.INVENTED_SOURCE,
-        llm_draft="https://example.gov.au",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id=SOURCE_COMPONENT_ID,
+            tool_call_id="call_source_review",
+            user_term="inline_source_url_list",
+            kind=InterpretationKind.INVENTED_SOURCE,
+            llm_draft="https://example.gov.au",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     assert event.choice is InterpretationChoice.PENDING
     assert event.interpretation_source is InterpretationSource.USER_APPROVED
@@ -984,19 +999,21 @@ async def test_03_resolve_accepted_as_drafted_uses_llm_draft(service) -> None:
     """Spec test 3: accepted_as_drafted ⇒ accepted_value = llm_draft."""
     session_id = uuid4()
     state = await _seed_state_with_llm_node(service, session_id=session_id)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_42",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Innovative and creative",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_42",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Innovative and creative",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     resolved, new_state = await service.resolve_interpretation_event(
         session_id=session_id,
@@ -1044,19 +1061,21 @@ async def test_resolve_preserves_authored_display_title_and_event_link(service) 
     node = _structured_llm_node(draft="Innovative and creative")
     node["options"][INTERPRETATION_REQUIREMENTS_KEY][0]["display_title"] = "Definition of cool"
     state = await _seed_state_with_llm_node(service, session_id=session_id, node=node)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_title",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Innovative and creative",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_title",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Innovative and creative",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     resolved, new_state = await service.resolve_interpretation_event(
         session_id=session_id,
         event_id=event.id,
@@ -1103,19 +1122,21 @@ async def test_resolve_interpretation_event_preserves_named_sources(service) -> 
         ),
         provenance="tool_call",
     )
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_42",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Innovative and creative",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_42",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Innovative and creative",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     _resolved, new_state = await service.resolve_interpretation_event(
         session_id=session_id,
@@ -1145,19 +1166,21 @@ async def test_03b_resolve_recomputes_validation_for_patched_live_state(service)
     """
     session_id = uuid4()
     surfacing_state = await _seed_state_with_llm_node(service, session_id=session_id)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=surfacing_state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_42",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Innovative and creative",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=surfacing_state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_42",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Innovative and creative",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     stale_error = "Invalid Jinja2 template: expected token 'end of print statement', got ':'"
     await _save_composition_state(
         service,
@@ -1412,20 +1435,22 @@ async def test_pending_inline_reference_uses_prepared_bytes_in_runtime_preflight
         conn.execute(update(sessions_table).where(sessions_table.c.id == str(session_id)).values(interpretation_review_disabled=True))
 
     async with _compose_operation(service, session_id) as context:
-        event = await service.create_pending_interpretation_event(
-            session_id=session_id,
-            composition_state_id=state.id,
-            affected_node_id="llm_transform_1",
-            tool_call_id="call_inline_pending",
-            user_term="cool",
-            kind=InterpretationKind.VAGUE_TERM,
-            llm_draft="creative",
-            model_identifier="test-model",
-            model_version="test-version",
-            provider="test",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
+        event = (
+            await service.create_pending_interpretation_event(
+                session_id=session_id,
+                composition_state_id=state.id,
+                affected_node_id="llm_transform_1",
+                tool_call_id="call_inline_pending",
+                user_term="cool",
+                kind=InterpretationKind.VAGUE_TERM,
+                llm_draft="creative",
+                model_identifier="test-model",
+                model_version="test-version",
+                provider="test",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+        ).event
     assert event.choice is InterpretationChoice.OPTED_OUT
     assert preflight_bytes == [content]
 
@@ -1456,20 +1481,22 @@ async def test_resolve_inline_reference_uses_prepared_bytes(engine) -> None:
     state, record = await _seed_inline_reference_review_state(service, session_id=session_id, blob_id=blob_id, content=content)
     record_holder.append(record)
     async with _compose_operation(service, session_id) as context:
-        event = await service.create_pending_interpretation_event(
-            session_id=session_id,
-            composition_state_id=state.id,
-            affected_node_id="llm_transform_1",
-            tool_call_id="call_inline_resolve",
-            user_term="cool",
-            kind=InterpretationKind.VAGUE_TERM,
-            llm_draft="creative",
-            model_identifier="test-model",
-            model_version="test-version",
-            provider="test",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
+        event = (
+            await service.create_pending_interpretation_event(
+                session_id=session_id,
+                composition_state_id=state.id,
+                affected_node_id="llm_transform_1",
+                tool_call_id="call_inline_resolve",
+                user_term="cool",
+                kind=InterpretationKind.VAGUE_TERM,
+                llm_draft="creative",
+                model_identifier="test-model",
+                model_version="test-version",
+                provider="test",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+        ).event
         _resolved, new_state = await service.resolve_interpretation_event(
             session_id=session_id,
             event_id=event.id,
@@ -1603,19 +1630,21 @@ async def test_resolve_persists_runtime_preflight_verdict_over_authoring_validit
     service = _preflight_service(engine, runtime_preflight)
     session_id = uuid4()
     surfacing_state = await _seed_authoring_valid_state(service, session_id=session_id)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=surfacing_state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_preflight_verdict",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Innovative and creative",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=surfacing_state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_preflight_verdict",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Innovative and creative",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     # The live row was persisted invalid by the compose path (runtime verdict).
     await _seed_authoring_valid_state(
         service,
@@ -1656,19 +1685,21 @@ async def test_resolve_runtime_preflight_valid_persists_true(engine) -> None:
     service = _preflight_service(engine, runtime_preflight)
     session_id = uuid4()
     surfacing_state = await _seed_authoring_valid_state(service, session_id=session_id)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=surfacing_state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_preflight_valid",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Innovative and creative",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=surfacing_state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_preflight_valid",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Innovative and creative",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     _resolved, new_state = await service.resolve_interpretation_event(
         session_id=session_id,
@@ -1698,19 +1729,21 @@ async def test_opt_out_auto_resolve_persists_runtime_preflight_verdict(engine) -
     with service._engine.begin() as conn:
         conn.execute(update(sessions_table).where(sessions_table.c.id == str(session_id)).values(interpretation_review_disabled=True))
 
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=surfacing_state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_preflight_opt_out",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Innovative and creative",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=surfacing_state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_preflight_opt_out",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Innovative and creative",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     assert event.choice is InterpretationChoice.OPTED_OUT
 
     current_state = await service.get_current_state(session_id)
@@ -1723,19 +1756,21 @@ async def test_opt_out_auto_resolve_persists_runtime_preflight_verdict(engine) -
 async def test_resolve_interpretation_preserves_validator_text(service, monkeypatch) -> None:
     session_id = uuid4()
     surfacing_state = await _seed_state_with_llm_node(service, session_id=session_id)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=surfacing_state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_closed_validation",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Innovative and creative",
-        model_identifier="test-model",
-        model_version="v1",
-        provider="test-provider",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=surfacing_state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_closed_validation",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Innovative and creative",
+            model_identifier="test-model",
+            model_version="v1",
+            provider="test-provider",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     await _save_composition_state(
         service,
         session_id,
@@ -1774,19 +1809,21 @@ async def test_04_resolve_amended_uses_amended_value(service) -> None:
     """Spec test 4: amended ⇒ accepted_value = amended_value."""
     session_id = uuid4()
     state = await _seed_state_with_llm_node(service, session_id=session_id)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_42",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Innovative and creative",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_42",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Innovative and creative",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     resolved, new_state = await service.resolve_interpretation_event(
         session_id=session_id,
@@ -2012,20 +2049,22 @@ async def test_resolve_profiled_llm_review_revalidates_lowered_contract(engine) 
 
     session_id, saved = await save_profiled_state()
     async with _compose_operation(policy_service, session_id) as context:
-        event = await policy_service.create_pending_interpretation_event(
-            session_id=session_id,
-            composition_state_id=saved.id,
-            affected_node_id="llm1",
-            tool_call_id="call_profiled_prompt_template",
-            user_term=user_term,
-            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-            llm_draft=review_draft,
-            model_identifier="composer-model",
-            model_version="composer-model",
-            provider="openrouter",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
+        event = (
+            await policy_service.create_pending_interpretation_event(
+                session_id=session_id,
+                composition_state_id=saved.id,
+                affected_node_id="llm1",
+                tool_call_id="call_profiled_prompt_template",
+                user_term=user_term,
+                kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+                llm_draft=review_draft,
+                model_identifier="composer-model",
+                model_version="composer-model",
+                provider="openrouter",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+        ).event
 
     _resolved, new_state = await policy_service.resolve_interpretation_event(
         session_id=session_id,
@@ -2041,20 +2080,22 @@ async def test_resolve_profiled_llm_review_revalidates_lowered_contract(engine) 
 
     opted_out_session_id, opted_out_saved = await save_profiled_state(review_disabled=True)
     async with _compose_operation(policy_service, opted_out_session_id) as context:
-        opted_out_event = await policy_service.create_pending_interpretation_event(
-            session_id=opted_out_session_id,
-            composition_state_id=opted_out_saved.id,
-            affected_node_id="llm1",
-            tool_call_id="call_profiled_prompt_template_opt_out",
-            user_term=user_term,
-            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-            llm_draft=review_draft,
-            model_identifier="composer-model",
-            model_version="composer-model",
-            provider="openrouter",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
+        opted_out_event = (
+            await policy_service.create_pending_interpretation_event(
+                session_id=opted_out_session_id,
+                composition_state_id=opted_out_saved.id,
+                affected_node_id="llm1",
+                tool_call_id="call_profiled_prompt_template_opt_out",
+                user_term=user_term,
+                kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+                llm_draft=review_draft,
+                model_identifier="composer-model",
+                model_version="composer-model",
+                provider="openrouter",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+        ).event
     opted_out_state = await policy_service.get_current_state(opted_out_session_id)
 
     assert opted_out_event.choice is InterpretationChoice.OPTED_OUT
@@ -2087,22 +2128,25 @@ async def test_resolve_invented_source_updates_authoring_metadata_without_mutati
         service,
         session_id=session_id,
         source=_llm_generated_source(content_hash=content_hash),
+        nodes=None,
     )
     assert state.sources is not None
     original_source = state.sources[SOURCE_COMPONENT_ID]
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id=SOURCE_COMPONENT_ID,
-        tool_call_id="call_source_review",
-        user_term="inline_source_url_list",
-        kind=InterpretationKind.INVENTED_SOURCE,
-        llm_draft="https://example.gov.au",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id=SOURCE_COMPONENT_ID,
+            tool_call_id="call_source_review",
+            user_term="inline_source_url_list",
+            kind=InterpretationKind.INVENTED_SOURCE,
+            llm_draft="https://example.gov.au",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     resolved, new_state = await service.resolve_interpretation_event(
         session_id=session_id,
@@ -2114,6 +2158,7 @@ async def test_resolve_invented_source_updates_authoring_metadata_without_mutati
 
     assert resolved.kind is InterpretationKind.INVENTED_SOURCE
     assert resolved.accepted_value == event.llm_draft
+    assert new_state.nodes is state.nodes is None
     assert new_state.sources is not None
     new_source = new_state.sources[SOURCE_COMPONENT_ID]
     assert new_source is not None
@@ -2131,6 +2176,144 @@ async def test_resolve_invented_source_updates_authoring_metadata_without_mutati
     assert requirement["event_id"] == str(event.id)
     assert requirement["accepted_value"] == event.llm_draft
     assert requirement["accepted_artifact_hash"] == content_hash
+
+
+@pytest.mark.asyncio
+async def test_invented_source_splice_preserves_unchecked_stored_siblings(service: SessionServiceImpl) -> None:
+    session_id = uuid4()
+    with service._engine.begin() as conn:
+        _insert_session(conn, str(session_id))
+
+    affected_node_id = "source:primary"
+    user_term = "inline_source_url_list"
+    draft = "https://example.gov.au"
+    content_hash = stable_hash({"urls": [draft]})
+    written = await _save_composition_state(
+        service,
+        session_id,
+        CompositionStateData(
+            sources={
+                "z_sibling": _llm_generated_source(content_hash=stable_hash({"other": "source"})),
+                "primary": _llm_generated_source(content_hash=content_hash),
+                "legacy": 17,
+            },
+            nodes=[],
+            metadata_={"name": "Stored siblings", "description": ""},
+        ),
+        provenance="tool_call",
+    )
+    (restored,) = await service.get_state_versions(session_id)
+    assert restored == written
+    assert restored.sources is not None
+    assert list(restored.sources) == ["z_sibling", "primary", "legacy"]
+
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=restored.id,
+            affected_node_id=affected_node_id,
+            tool_call_id="call_source_review",
+            user_term=user_term,
+            kind=InterpretationKind.INVENTED_SOURCE,
+            llm_draft=draft,
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
+    assert event.choice is InterpretationChoice.PENDING
+    patched_sources, nodes, prompt_hash = _resolve_invented_source(
+        restored,
+        event_id=str(event.id),
+        affected_node_id=affected_node_id,
+        user_term=user_term,
+        llm_draft=draft,
+        accepted_value=draft,
+    )
+
+    assert list(patched_sources) == list(restored.sources)
+    assert patched_sources["legacy"] == 17
+    assert patched_sources["legacy"] is restored.sources["legacy"]
+    assert patched_sources["z_sibling"] is restored.sources["z_sibling"]
+    assert patched_sources["primary"] is not restored.sources["primary"]
+    assert deep_thaw(restored.sources["primary"]) == _llm_generated_source(content_hash=content_hash)
+    patched_options = deep_thaw(patched_sources["primary"])["options"]
+    assert patched_options[SOURCE_AUTHORING_KEY]["review_event_id"] == str(event.id)
+    assert patched_options[INTERPRETATION_REQUIREMENTS_KEY][0]["accepted_artifact_hash"] == content_hash
+    assert nodes is restored.nodes
+    assert prompt_hash is None
+
+    with pytest.raises(CompositionRestoreError, match="source must be an object with text keys"):
+        state_from_record(replace(restored, sources=patched_sources))
+    async with _compose_operation(service, session_id) as context:
+        with pytest.raises(AuditIntegrityError) as refused:
+            await service.resolve_interpretation_event(
+                session_id=session_id,
+                event_id=event.id,
+                choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+                amended_value=None,
+                actor="user:alice",
+                session_operation_context=context,
+            )
+    assert isinstance(refused.value.__cause__, CompositionRestoreError)
+    assert "source must be an object with text keys" in str(refused.value.__cause__)
+    assert await service.get_state_versions(session_id) == [restored]
+    assert await service.list_interpretation_events(session_id) == [event]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("auto_resolve", [False, True], ids=["accepted", "opt-out"])
+async def test_invented_source_resolution_does_not_republish_malformed_nodes(service: SessionServiceImpl, auto_resolve: bool) -> None:
+    session_id = uuid4()
+    draft = "https://example.gov.au"
+    state = await _seed_state_with_source(
+        service,
+        session_id=session_id,
+        source=_llm_generated_source(content_hash=stable_hash({"urls": [draft]})),
+    )
+    with service._engine.begin() as conn:
+        conn.execute(
+            update(composition_states_table).where(composition_states_table.c.id == str(state.id)).values(nodes=envelope_state_column({}))
+        )
+        if auto_resolve:
+            conn.execute(update(sessions_table).where(sessions_table.c.id == str(session_id)).values(interpretation_review_disabled=True))
+    expected_versions = await service.get_state_versions(session_id)
+    event = None
+    async with _compose_operation(service, session_id) as context:
+        kwargs = {
+            "session_id": session_id,
+            "composition_state_id": state.id,
+            "affected_node_id": SOURCE_COMPONENT_ID,
+            "tool_call_id": "call_broken_sibling",
+            "user_term": "inline_source_url_list",
+            "kind": InterpretationKind.INVENTED_SOURCE,
+            "llm_draft": draft,
+            "model_identifier": "anthropic/claude-opus-4-7",
+            "model_version": "2026-05-01",
+            "provider": "anthropic",
+            "composer_skill_hash": "a" * 64,
+            "session_operation_context": context,
+        }
+        match = "Composition state nodes must be a list"
+        if auto_resolve:
+            with pytest.raises(ValueError, match=match):
+                await service.create_pending_interpretation_event(**kwargs)
+        else:
+            event = (await service.create_pending_interpretation_event(**kwargs)).event
+            with pytest.raises(AuditIntegrityError) as refused:
+                await service.resolve_interpretation_event(
+                    session_id=session_id,
+                    event_id=event.id,
+                    choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+                    amended_value=None,
+                    actor="user:alice",
+                    session_operation_context=context,
+                )
+            assert isinstance(refused.value.__cause__, CompositionRestoreError)
+            assert match in str(refused.value.__cause__)
+    assert await service.get_state_versions(session_id) == expected_versions
+    assert await service.list_interpretation_events(session_id) == ([] if event is None else [event])
 
 
 @pytest.mark.asyncio
@@ -2155,32 +2338,36 @@ async def test_named_invented_source_reviews_resolve_independently_and_survive_r
         ),
         provenance="tool_call",
     )
-    orders_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="source:orders",
-        tool_call_id="call_orders_review",
-        user_term="inline_source_url_list",
-        kind=InterpretationKind.INVENTED_SOURCE,
-        llm_draft="https://example.gov.au",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
-    refunds_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="source:refunds",
-        tool_call_id="call_refunds_review",
-        user_term="inline_source_url_list",
-        kind=InterpretationKind.INVENTED_SOURCE,
-        llm_draft="https://example.gov.au",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    orders_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="source:orders",
+            tool_call_id="call_orders_review",
+            user_term="inline_source_url_list",
+            kind=InterpretationKind.INVENTED_SOURCE,
+            llm_draft="https://example.gov.au",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
+    refunds_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="source:refunds",
+            tool_call_id="call_refunds_review",
+            user_term="inline_source_url_list",
+            kind=InterpretationKind.INVENTED_SOURCE,
+            llm_draft="https://example.gov.au",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     with pytest.raises(ValueError, match=r"invented_source.*amendment|amended"):
         await service.resolve_interpretation_event(
@@ -2223,19 +2410,21 @@ async def test_resolve_invented_source_rejects_amended(service) -> None:
     """Invented-source amendments are deferred until source payload editing exists."""
     session_id = uuid4()
     state = await _seed_state_with_source(service, session_id=session_id)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id=SOURCE_COMPONENT_ID,
-        tool_call_id="call_source_review",
-        user_term="inline_source_url_list",
-        kind=InterpretationKind.INVENTED_SOURCE,
-        llm_draft="https://example.gov.au",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id=SOURCE_COMPONENT_ID,
+            tool_call_id="call_source_review",
+            user_term="inline_source_url_list",
+            kind=InterpretationKind.INVENTED_SOURCE,
+            llm_draft="https://example.gov.au",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     with pytest.raises(ValueError, match=r"invented_source.*amendment|amended"):
         await service.resolve_interpretation_event(
@@ -2252,19 +2441,21 @@ async def test_05_resolve_raises_on_double_resolve(service) -> None:
     """Spec test 5: TOCTOU guard via WHERE choice='pending'."""
     session_id = uuid4()
     state = await _seed_state_with_llm_node(service, session_id=session_id)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_42",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="A draft",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_42",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="A draft",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     await service.resolve_interpretation_event(
         session_id=session_id,
@@ -2293,19 +2484,21 @@ async def test_06_resolve_raises_when_node_removed_since_surfacing(service) -> N
     """Spec test 6: affected node removed from composition state since surfacing."""
     session_id = uuid4()
     state = await _seed_state_with_llm_node(service, session_id=session_id)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_42",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="A draft",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_42",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="A draft",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     # Advance composition state — the affected node disappears.
     await _save_composition_state(
@@ -2330,14 +2523,9 @@ async def test_06_resolve_raises_when_node_removed_since_surfacing(service) -> N
         )
 
 
-@pytest.mark.asyncio
-async def test_07_resolve_raises_when_placeholder_absent(service) -> None:
-    """Spec test 7: prompt_template missing the {{interpretation:<term>}} placeholder."""
-    session_id = uuid4()
-    bad_node = _llm_node(prompt_template="No placeholder here at all.")
-    state = await _seed_state_with_llm_node(service, session_id=session_id, node=bad_node)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
+async def _create_term_card(service: SessionServiceImpl, state: CompositionStateRecord) -> InterpretationEventRecord:
+    created = await service.create_pending_interpretation_event(
+        session_id=state.session_id,
         composition_state_id=state.id,
         affected_node_id="llm_transform_1",
         tool_call_id="call_42",
@@ -2349,10 +2537,41 @@ async def test_07_resolve_raises_when_placeholder_absent(service) -> None:
         provider="anthropic",
         composer_skill_hash="a" * 64,
     )
+    return created.event
 
-    with pytest.raises(ValueError, match=r"placeholder|interpretation"):
+
+async def _save_prompt_without_the_term(service: SessionServiceImpl, session_id: UUID) -> None:
+    node = _llm_node(prompt_template="No placeholder here at all.")
+    data = CompositionStateData(nodes=[node], metadata_={"name": "Phase 5b Test", "description": ""}, is_valid=True)
+    await _save_composition_state(service, session_id, data, provenance="tool_call")
+
+
+def _term_card_row_and_versions(service: SessionServiceImpl, event: InterpretationEventRecord) -> tuple[Any, int]:
+    with service._engine.begin() as conn:
+        row = conn.execute(select(interpretation_events_table).where(interpretation_events_table.c.id == str(event.id))).one()
+        states = conn.execute(
+            select(composition_states_table).where(composition_states_table.c.session_id == str(event.session_id))
+        ).fetchall()
+    return row, len(states)
+
+
+@pytest.mark.asyncio
+async def test_07_resolve_raises_when_placeholder_absent(service, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Spec test 7: the live prompt_template no longer holds the {{interpretation:<term>}} placeholder.
+
+    The write that takes the term out closes its card, so the card is left
+    open here by a write that does not look for the term.
+    """
+    event = await _create_term_card(service, await _seed_state_with_llm_node(service, session_id=uuid4()))
+    with monkeypatch.context() as earlier_rule:
+        earlier_rule.setattr(pending_interpretation, "_vague_term_placeholders", lambda *_args, **_kwargs: [object()])
+        await _save_prompt_without_the_term(service, event.session_id)
+
+    with pytest.raises(
+        InterpretationPlaceholderConsumedError, match=r"^resolve_interpretation_event: .* no longer holds the reviewed term"
+    ):
         await service.resolve_interpretation_event(
-            session_id=session_id,
+            session_id=event.session_id,
             event_id=event.id,
             choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
             amended_value=None,
@@ -2361,14 +2580,33 @@ async def test_07_resolve_raises_when_placeholder_absent(service) -> None:
             runtime_model_version=None,
         )
 
-    # No interpretation_events row may have been updated to resolved, and no
-    # new composition_states row may have been written.
-    with service._engine.begin() as conn:
-        row = conn.execute(select(interpretation_events_table).where(interpretation_events_table.c.id == str(event.id))).one()
-        states = conn.execute(select(composition_states_table).where(composition_states_table.c.session_id == str(session_id))).fetchall()
+    row, versions = _term_card_row_and_versions(service, event)
     assert row.choice == "pending"
     assert row.accepted_value is None
-    assert len(states) == 1, "resolve must short-circuit before writing a new state"
+    assert versions == 2, "resolve must short-circuit before writing a new state"
+
+
+@pytest.mark.asyncio
+async def test_a_write_that_takes_the_term_out_closes_its_card(service) -> None:
+    event = await _create_term_card(service, await _seed_state_with_llm_node(service, session_id=uuid4()))
+
+    await _save_prompt_without_the_term(service, event.session_id)
+
+    row, versions = _term_card_row_and_versions(service, event)
+    assert (row.choice, row.accepted_value, versions) == ("superseded", None, 2)
+
+
+@pytest.mark.asyncio
+async def test_no_card_is_created_for_a_term_the_prompt_does_not_hold(service) -> None:
+    node = _llm_node(prompt_template="No placeholder here at all.")
+    state = await _seed_state_with_llm_node(service, session_id=uuid4(), node=node)
+
+    with pytest.raises(
+        InterpretationPlaceholderConsumedError, match=r"^create_pending_interpretation_event: .* no longer holds the reviewed term"
+    ):
+        await _create_term_card(service, state)
+
+    assert await service.list_interpretation_events(state.session_id, status="all") == []
 
 
 @pytest.mark.asyncio
@@ -2391,32 +2629,36 @@ async def test_resolve_prompt_template_review_survives_sibling_vague_term_bake(s
         node=_vague_term_and_prompt_template_node(vague_draft="Innovative and creative"),
     )
 
-    vague_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_vague",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Innovative and creative",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
-    prompt_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_prompt_template",
-        user_term="llm_prompt_template:llm_transform_1",
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-        llm_draft=rendered,
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    vague_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_vague",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Innovative and creative",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
+    prompt_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_prompt_template",
+            user_term="llm_prompt_template:llm_transform_1",
+            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+            llm_draft=rendered,
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     # Resolve the vague_term first — this rewrites options.prompt_template.
     _resolved_vague, baked_state = await service.resolve_interpretation_event(
@@ -2498,6 +2740,80 @@ def _prompt_cards_and_snapshots(service: SessionServiceImpl, session_id: UUID) -
     return [(row.id, row.choice) for row in cards], sorted((row.event_id, row.anchor) for row in snapshots)
 
 
+async def _a_card_with_replaced_ones(service: SessionServiceImpl, terms: Sequence[str | None]) -> UUID:
+    """A session with one pending prompt card and one replaced review for each of ``terms``, newest first; None is the card's own term."""
+    session_id = uuid4()
+    await _seed_state_with_llm_node(
+        service, session_id=session_id, node=_vague_term_and_prompt_template_node(vague_draft="Innovative and creative")
+    )
+    await _surface_prompt_cards(service, session_id)
+    with service._engine.begin() as conn:
+        card = conn.execute(select(interpretation_events_table)).mappings().one()
+        for age, term in enumerate(terms, start=1):
+            replaced_at = card["created_at"] - timedelta(minutes=age)
+            conn.execute(
+                insert(interpretation_events_table).values(
+                    {
+                        **card,
+                        "id": str(UUID(int=age)),
+                        "tool_call_id": f"call_{age}",
+                        "user_term": card["user_term"] if term is None else term,
+                        "choice": "superseded",
+                        "created_at": replaced_at,
+                        "resolved_at": replaced_at,
+                    }
+                )
+            )
+    return session_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("terms", "read"),
+    [(["another term", None, None, None], [UUID(int=2)]), (["another term", "a third term"], [])],
+    ids=["replaced ones of this term", "only of other terms"],
+)
+async def test_a_new_review_reads_only_the_newest_replaced_one_of_its_term(
+    service, monkeypatch: pytest.MonkeyPatch, terms: list[str | None], read: list[UUID]
+) -> None:
+    """Every edit of a step leaves a replaced review with its whole draft; a new one reads one of them at most."""
+    session_id = await _a_card_with_replaced_ones(service, terms)
+    real_plan = _SessionPendingInterpretationPlanner.plan
+    planned: list[UUID] = []
+    reads_by_id: list[str] = []
+
+    def note_what_was_read(command: Any, snapshot: Any, *args: Any, **kwargs: Any) -> Any:
+        planned.extend(found.id for found in snapshot.superseded_events)
+        return real_plan(command, snapshot, *args, **kwargs)
+
+    def note_statement(_conn: Any, _cursor: Any, statement: str, *_rest: Any) -> None:
+        if "FROM interpretation_events" in statement and "WHERE interpretation_events.id " in statement and " AND " not in statement:
+            reads_by_id.append(statement)
+
+    monkeypatch.setattr(_SessionPendingInterpretationPlanner, "plan", staticmethod(note_what_was_read))
+    engine_event.listen(service._engine, "before_cursor_execute", note_statement)
+    try:
+        await _surface_prompt_cards(service, session_id)
+    finally:
+        engine_event.remove(service._engine, "before_cursor_execute", note_statement)
+    assert planned == read
+    assert len(reads_by_id) == len(read)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stored", ["NULL", "X'ff'"])
+async def test_a_replaced_review_whose_term_is_no_text_is_damage(service, stored: str) -> None:
+    """The schema refuses such a row, so it is damaged; also behind a sound one of the same term."""
+    session_id = await _a_card_with_replaced_ones(service, [None, None])
+    with service._engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA ignore_check_constraints=ON")
+        conn.exec_driver_sql(f"UPDATE interpretation_events SET user_term = {stored} WHERE id = '{UUID(int=2)}'")
+        conn.commit()
+        conn.exec_driver_sql("PRAGMA ignore_check_constraints=OFF")
+    with pytest.raises(AuditIntegrityError, match="superseded review has malformed user_term"):
+        await _surface_prompt_cards(service, session_id)
+
+
 @pytest.mark.asyncio
 async def test_inline_card_reissued_once_when_its_rendered_text_changes_then_reused(service) -> None:
     """No churn: a stale inline card is superseded and re-issued exactly once.
@@ -2513,19 +2829,21 @@ async def test_inline_card_reissued_once_when_its_rendered_text_changes_then_reu
         session_id=session_id,
         node=_vague_term_and_prompt_template_node(vague_draft="Innovative and creative"),
     )
-    vague_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_vague",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Innovative and creative",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    vague_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_vague",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Innovative and creative",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     await _surface_prompt_cards(service, session_id)
     cards, snapshots = _prompt_cards_and_snapshots(service, session_id)
     assert [choice for _id, choice in cards] == ["pending"]
@@ -2593,19 +2911,21 @@ async def _structured_prompt_card(service: SessionServiceImpl) -> tuple[UUID, In
         session_id=session_id,
         node=_vague_term_and_prompt_template_node(vague_draft="Innovative and creative"),
     )
-    prompt_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_prompt_template",
-        user_term="llm_prompt_template:llm_transform_1",
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-        llm_draft="Rate pending interpretation this is.",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    prompt_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_prompt_template",
+            user_term="llm_prompt_template:llm_transform_1",
+            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+            llm_draft="Rate pending interpretation this is.",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     return session_id, prompt_event
 
 
@@ -2749,32 +3069,36 @@ async def test_combined_scoring_criterion_amendment_survives_both_review_orders(
     ]
     node["options"][INTERPRETATION_REQUIREMENTS_KEY][1]["draft"] = pending_prompt
     state = await _seed_state_with_llm_node(service, session_id=session_id, node=node)
-    criterion_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_readability",
-        user_term="readable",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft=draft,
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
-    prompt_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_readability_prompt",
-        user_term="llm_prompt_template:llm_transform_1",
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-        llm_draft=pending_prompt,
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    criterion_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_readability",
+            user_term="readable",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft=draft,
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
+    prompt_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_readability_prompt",
+            user_term="llm_prompt_template:llm_transform_1",
+            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+            llm_draft=pending_prompt,
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     ordered_events = (prompt_event, criterion_event) if prompt_first else (criterion_event, prompt_event)
     for event in ordered_events:
         is_criterion = event.id == criterion_event.id
@@ -2827,19 +3151,21 @@ async def test_resolve_prompt_template_review_still_rejects_genuine_skeleton_edi
         session_id=session_id,
         node=_vague_term_and_prompt_template_node(),
     )
-    prompt_event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_prompt_template",
-        user_term="llm_prompt_template:llm_transform_1",
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-        llm_draft=rendered,
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    prompt_event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_prompt_template",
+            user_term="llm_prompt_template:llm_transform_1",
+            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+            llm_draft=rendered,
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     # Genuine structural edit: replace the node with a different prompt skeleton
     # (extra fixed text) at a new live version, simulating a real prompt edit
@@ -2890,19 +3216,21 @@ async def test_08_list_status_pending_filters_to_pending_only(service) -> None:
     state = await _seed_state_with_llm_node(service, session_id=session_id)
 
     # Two pending events on distinct review sites.
-    e_pending = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_pending",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="cool def",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    e_pending = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_pending",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="cool def",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     second_node = _llm_node(
         node_id="llm_transform_2",
         user_term="warm",
@@ -2917,19 +3245,21 @@ async def test_08_list_status_pending_filters_to_pending_only(service) -> None:
         ),
         provenance="tool_call",
     )
-    e_to_resolve = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=second_state.id,
-        affected_node_id="llm_transform_2",
-        tool_call_id="call_resolved",
-        user_term="warm",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="warm def",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    e_to_resolve = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=second_state.id,
+            affected_node_id="llm_transform_2",
+            tool_call_id="call_resolved",
+            user_term="warm",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="warm def",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     await service.resolve_interpretation_event(
         session_id=session_id,
         event_id=e_to_resolve.id,
@@ -2950,32 +3280,36 @@ async def test_09_list_status_all_returns_all_rows(service) -> None:
     session_id = uuid4()
     state = await _seed_state_with_llm_node(service, session_id=session_id)
 
-    e1 = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_1",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="d1",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
-    e2 = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_2",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="d2",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    e1 = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_1",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="d1",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
+    e2 = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_2",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="d2",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     await service.resolve_interpretation_event(
         session_id=session_id,
         event_id=e2.id,
@@ -3116,10 +3450,11 @@ async def test_create_pending_after_session_opt_out_writes_surface_specific_audi
             "Drop the scraped raw HTML and fingerprint fields before saving the JSON output.",
         ),
     ]
+    head_id = state.id
     for index, (kind, affected_node_id, user_term, llm_draft) in enumerate(requests):
-        event = await service.create_pending_interpretation_event(
+        written = await service.create_pending_interpretation_event(
             session_id=session_id,
-            composition_state_id=state.id,
+            composition_state_id=head_id,
             affected_node_id=affected_node_id,
             tool_call_id=f"call_after_opt_out_{index}",
             user_term=user_term,
@@ -3130,6 +3465,11 @@ async def test_create_pending_after_session_opt_out_writes_surface_specific_audi
             provider="anthropic",
             composer_skill_hash="a" * 64,
         )
+        # Each decision writes a draft, and the next one is taken on that draft.
+        assert written.decided_on is not None
+        assert written.decided_on.id == head_id
+        head_id = (await service.get_current_state(session_id)).id
+        event = written.event
         assert event.id != marker.id
         assert event.choice is InterpretationChoice.OPTED_OUT
         assert event.interpretation_source is InterpretationSource.AUTO_INTERPRETED_OPT_OUT
@@ -3338,7 +3678,7 @@ async def test_resolve_pipeline_decision_rejects_custom_raw_field_preservation(s
             )
         )
 
-    with pytest.raises(ValueError, match=r"page_body|page_hash"):
+    with pytest.raises(InterpretationDecisionValuesMissingError) as caught:
         await service.resolve_interpretation_event(
             session_id=session_id,
             event_id=event_id,
@@ -3348,6 +3688,11 @@ async def test_resolve_pipeline_decision_rejects_custom_raw_field_preservation(s
             runtime_model_identifier=None,
             runtime_model_version=None,
         )
+    assert "Step 'drop_raw_html'" in str(caught.value)
+    assert 'Remove "page_body", "page_hash"' in str(caught.value)
+    assert "primary_colours" not in str(caught.value)
+    assert [event.id for event in await service.list_interpretation_events(session_id, status="pending")] == [event_id]
+    assert await service.get_current_state(session_id) == state
 
 
 @pytest.mark.asyncio
@@ -3381,8 +3726,8 @@ async def test_create_pending_interpretation_event_is_idempotent_for_same_pendin
         "composer_skill_hash": "a" * 64,
     }
 
-    first = await service.create_pending_interpretation_event(tool_call_id="call_first", **kwargs)
-    second = await service.create_pending_interpretation_event(tool_call_id="call_second", **kwargs)
+    first = (await service.create_pending_interpretation_event(tool_call_id="call_first", **kwargs)).event
+    second = (await service.create_pending_interpretation_event(tool_call_id="call_second", **kwargs)).event
 
     assert second.id == first.id
     assert second.tool_call_id == "call_first"
@@ -3414,7 +3759,9 @@ async def test_create_pending_pipeline_decision_is_idempotent_across_state_versi
         CompositionStateData(
             source=None,
             nodes=[_pipeline_decision_review_node(node_id="drop_raw_html")],
-            outputs=[{"name": "clean_rows", "plugin": "json", "options": {"schema": {"mode": "observed"}}}],
+            outputs=[
+                {"name": "clean_rows", "plugin": "json", "options": {"schema": {"mode": "observed"}}, "on_write_failure": "discard"},
+            ],
             metadata_={"name": "Phase 5b Test", "description": "second version"},
             is_valid=True,
         ),
@@ -3433,22 +3780,67 @@ async def test_create_pending_pipeline_decision_is_idempotent_across_state_versi
         "composer_skill_hash": "a" * 64,
     }
 
-    first = await service.create_pending_interpretation_event(
-        composition_state_id=first_state.id,
-        tool_call_id="call_first",
-        **kwargs,
-    )
-    second = await service.create_pending_interpretation_event(
-        composition_state_id=second_state.id,
-        tool_call_id="call_second",
-        **kwargs,
-    )
+    first = (
+        await service.create_pending_interpretation_event(
+            composition_state_id=first_state.id,
+            tool_call_id="call_first",
+            **kwargs,
+        )
+    ).event
+    second = (
+        await service.create_pending_interpretation_event(
+            composition_state_id=second_state.id,
+            tool_call_id="call_second",
+            **kwargs,
+        )
+    ).event
 
     assert second.id == first.id
     assert second.composition_state_id == first_state.id
     rows = await service.list_interpretation_events(session_id, status="all")
     assert len(rows) == 1
     assert rows[0].id == first.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("damaged", ["output", "step"])
+async def test_a_decision_about_a_draft_that_cannot_be_read_fails_that_call_only(service: SessionServiceImpl, damaged: str) -> None:
+    session_id = uuid4()
+    with service._engine.begin() as conn:
+        _insert_session(conn, str(session_id))
+    node = _pipeline_decision_review_node(node_id="drop_raw_html")
+    output = {"name": "clean_rows", "plugin": "json", "options": {"schema": {"mode": "observed"}}, "on_write_failure": "discard"}
+
+    async def ask(nodes: list[dict[str, Any]], outputs: list[dict[str, Any]]) -> PendingInterpretationCreationResult:
+        draft = CompositionStateData(
+            source=None, nodes=nodes, outputs=outputs, metadata_={"name": "Phase 5b Test", "description": ""}, is_valid=True
+        )
+        state = await _save_composition_state(service, session_id, draft, provenance="tool_call")
+        async with _compose_operation(service, session_id) as context:
+            return await service.create_pending_interpretation_event(
+                session_id=session_id,
+                composition_state_id=state.id,
+                affected_node_id="drop_raw_html",
+                tool_call_id="call_decision",
+                user_term="drop_raw_html_fields",
+                kind=InterpretationKind.PIPELINE_DECISION,
+                llm_draft="Drop the scraped raw HTML and fingerprint fields before saving the JSON output.",
+                model_identifier="anthropic/claude-opus-4-7",
+                model_version="2026-05-01",
+                provider="anthropic",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+
+    without = {"output": "on_write_failure", "step": "node_type"}[damaged]
+    kept = {key: value for key, value in (output if damaged == "output" else node).items() if key != without}
+    with pytest.raises(AuditIntegrityError, match="cannot be restored"):
+        await ask([node] if damaged == "output" else [kept], [kept] if damaged == "output" else [output])
+
+    assert await service.list_interpretation_events(session_id, status="all") == []
+    created = await ask([node], [output])
+    assert created.produced_state is None
+    assert [row.id for row in await service.list_interpretation_events(session_id, status="all")] == [created.event.id]
 
 
 @pytest.mark.asyncio
@@ -3460,6 +3852,7 @@ async def test_record_auto_interpreted_no_surfaces_carries_kind(service) -> None
 
     async with _compose_operation(service, session_id) as context:
         event = await service.record_auto_interpreted_no_surfaces_event(
+            tool_call_id="call_rate_capped",
             session_id=session_id,
             actor="composer-llm",
             kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
@@ -3473,8 +3866,31 @@ async def test_record_auto_interpreted_no_surfaces_carries_kind(service) -> None
     assert event.choice is InterpretationChoice.OPTED_OUT
     assert event.interpretation_source is InterpretationSource.AUTO_INTERPRETED_NO_SURFACES
     assert event.kind is InterpretationKind.LLM_PROMPT_TEMPLATE
+    assert event.tool_call_id == "call_rate_capped"
     assert event.arguments_hash is None
     assert event.hash_domain_version is None
+
+
+@pytest.mark.asyncio
+async def test_rate_cap_refuses_blank_call_id_before_insert(service) -> None:
+    """coordination/repository.py:1671 checks the rate-capped call before emitting its event."""
+    session_id = uuid4()
+    with service._engine.begin() as conn:
+        _insert_session(conn, str(session_id))
+    async with _compose_operation(service, session_id) as context:
+        with pytest.raises(AuditIntegrityError, match="Rate-cap event requires its tool call identity"):
+            await service.record_auto_interpreted_no_surfaces_event(
+                tool_call_id="  ",
+                session_id=session_id,
+                actor="composer-llm",
+                kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+                model_identifier="model",
+                model_version="v1",
+                provider="test",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+    assert await service.list_interpretation_events(session_id, status="all") == []
 
 
 @pytest.mark.asyncio
@@ -3487,6 +3903,7 @@ async def test_record_auto_interpreted_no_surfaces_requires_explicit_kind(servic
     async with _compose_operation(service, session_id) as context:
         with pytest.raises(TypeError, match="kind"):
             await service.record_auto_interpreted_no_surfaces_event(
+                tool_call_id="call_rate_capped",
                 session_id=session_id,
                 actor="composer-llm",
                 model_identifier="anthropic/claude-opus-4-7",
@@ -3577,6 +3994,7 @@ async def test_no_surfaces_rejects_released_and_taken_over_contexts(service) -> 
     await service._run_sync(service.session_operation_authority.release, context)
     with pytest.raises(SessionOperationFenceLost):
         await service.record_auto_interpreted_no_surfaces_event(
+            tool_call_id="call_rate_capped",
             **kwargs,
             session_operation_context=context,
         )
@@ -3606,6 +4024,7 @@ async def test_no_surfaces_rejects_released_and_taken_over_contexts(service) -> 
     try:
         with pytest.raises(SessionOperationFenceLost):
             await service.record_auto_interpreted_no_surfaces_event(
+                tool_call_id="call_rate_capped",
                 **kwargs,
                 session_operation_context=current,
             )
@@ -3674,7 +4093,7 @@ def test_interpretation_row_conversion_rejects_empty_composition_state_id_as_bad
     """Tier-1 empty-string corruption must reach UUID parsing, not become None."""
     row = _interpretation_row(composition_state_id="")
     with pytest.raises(ValueError, match=r"badly formed|UUID|hexadecimal"):
-        _interpretation_event_record_from_row(row)
+        interpretation_event_record_from_row(row)
 
 
 def test_11_patch_helper_rejects_multiple_placeholders() -> None:
@@ -4015,19 +4434,21 @@ async def test_15_arguments_hash_matches_domain_v2(service) -> None:
     """The service's arguments_hash matches stable_hash() over INTERPRETATION_HASH_DOMAIN_V2."""
     session_id = uuid4()
     state = await _seed_state_with_llm_node(service, session_id=session_id)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_42",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="A draft of cool",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_42",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="A draft of cool",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     resolved, _new_state = await service.resolve_interpretation_event(
         session_id=session_id,
         event_id=event.id,
@@ -4077,19 +4498,21 @@ async def test_resolve_after_resolve_classifies_trigger_message_to_valueerror(se
     # Same shape as test 5 but with a stricter assertion on exception type.
     session_id = uuid4()
     state = await _seed_state_with_llm_node(service, session_id=session_id)
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_42",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="A draft",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_42",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="A draft",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     await service.resolve_interpretation_event(
         session_id=session_id,
         event_id=event.id,
@@ -4150,12 +4573,6 @@ async def test_resolve_round_trips_through_state_from_record_and_yaml(service) -
                 "prompt_template": "Rate how {{interpretation:cool}} this is.",
                 "model": "stub-model",
             },
-            "condition": None,
-            "routes": None,
-            "fork_to": None,
-            "branches": None,
-            "policy": None,
-            "merge": None,
         }
     ]
     with service._engine.begin() as conn:
@@ -4170,19 +4587,21 @@ async def test_resolve_round_trips_through_state_from_record_and_yaml(service) -
         ),
         provenance="tool_call",
     )
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_round_trip",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="modern and clear",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_round_trip",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="modern and clear",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
     resolved, new_state = await service.resolve_interpretation_event(
         session_id=session_id,
         event_id=event.id,
@@ -4221,19 +4640,21 @@ async def test_resolve_structured_requirement_round_trips_without_authoring_meta
         session_id=session_id,
         node=_structured_llm_node(draft="modern and clear"),
     )
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_structured_round_trip",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="modern and clear",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_structured_round_trip",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="modern and clear",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     resolved, new_state = await service.resolve_interpretation_event(
         session_id=session_id,
@@ -4319,19 +4740,21 @@ async def test_16_refresh_pending_rehydrates_orphan_event_without_in_band_notifi
     # lost between this call returning and the next user action. The unit
     # test simulates that by simply not invoking any further frontend-side
     # path before the refresh.
-    orphan = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_orphan",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="An orphan-scenario draft",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    orphan = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_orphan",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="An orphan-scenario draft",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     # refreshPending → GET /interpretations?status=pending →
     # list_interpretation_events(status='pending'). Must return the orphan.
@@ -4368,19 +4791,21 @@ async def test_17_refresh_pending_is_idempotent_across_repeated_calls(service) -
     session_id = uuid4()
     state = await _seed_state_with_llm_node(service, session_id=session_id)
 
-    orphan = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_orphan_idem",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="A draft",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    orphan = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_orphan_idem",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="A draft",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     first = await service.list_interpretation_events(session_id, status="pending")
     second = await service.list_interpretation_events(session_id, status="pending")
@@ -4409,19 +4834,21 @@ async def test_18_refresh_pending_drops_orphan_after_resolution(service) -> None
     session_id = uuid4()
     state = await _seed_state_with_llm_node(service, session_id=session_id)
 
-    orphan = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_orphan_resolve",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Draft to be accepted",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    orphan = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_orphan_resolve",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Draft to be accepted",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     # Rehydrate the orphan, then resolve it.
     before = await service.list_interpretation_events(session_id, status="pending")
@@ -4463,32 +4890,36 @@ async def test_19_refresh_pending_isolates_orphans_by_session(service) -> None:
     session_b = uuid4()
     state_b = await _seed_state_with_llm_node(service, session_id=session_b)
 
-    orphan_a = await service.create_pending_interpretation_event(
-        session_id=session_a,
-        composition_state_id=state_a.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_A",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Draft A",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
-    orphan_b = await service.create_pending_interpretation_event(
-        session_id=session_b,
-        composition_state_id=state_b.id,
-        affected_node_id="llm_transform_1",
-        tool_call_id="call_B",
-        user_term="cool",
-        kind=InterpretationKind.VAGUE_TERM,
-        llm_draft="Draft B",
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    orphan_a = (
+        await service.create_pending_interpretation_event(
+            session_id=session_a,
+            composition_state_id=state_a.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_A",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Draft A",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
+    orphan_b = (
+        await service.create_pending_interpretation_event(
+            session_id=session_b,
+            composition_state_id=state_b.id,
+            affected_node_id="llm_transform_1",
+            tool_call_id="call_B",
+            user_term="cool",
+            kind=InterpretationKind.VAGUE_TERM,
+            llm_draft="Draft B",
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     a_pending = await service.list_interpretation_events(session_a, status="pending")
     b_pending = await service.list_interpretation_events(session_b, status="pending")
@@ -4569,19 +5000,21 @@ async def test_resolve_llm_model_choice_accepted_as_drafted(service) -> None:
     session_id = uuid4()
     model = "anthropic/claude-haiku-4.5"
     state = await _seed_state_with_llm_node(service, session_id=session_id, node=_model_choice_review_node(model=model))
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="rate_node",
-        tool_call_id="call_mc",
-        user_term="llm_model_choice:rate_node",
-        kind=InterpretationKind.LLM_MODEL_CHOICE,
-        llm_draft=model,
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="rate_node",
+            tool_call_id="call_mc",
+            user_term="llm_model_choice:rate_node",
+            kind=InterpretationKind.LLM_MODEL_CHOICE,
+            llm_draft=model,
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     resolved, new_state = await service.resolve_interpretation_event(
         session_id=session_id,
@@ -4621,19 +5054,21 @@ async def test_resolve_llm_model_choice_amended_patches_options_model(service) -
     drafted = "anthropic/claude-haiku-4.5"
     chosen = "openai/gpt-5.4-mini"
     state = await _seed_state_with_llm_node(service, session_id=session_id, node=_model_choice_review_node(model=drafted))
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="rate_node",
-        tool_call_id="call_mc2",
-        user_term="llm_model_choice:rate_node",
-        kind=InterpretationKind.LLM_MODEL_CHOICE,
-        llm_draft=drafted,
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="rate_node",
+            tool_call_id="call_mc2",
+            user_term="llm_model_choice:rate_node",
+            kind=InterpretationKind.LLM_MODEL_CHOICE,
+            llm_draft=drafted,
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     resolved, new_state = await service.resolve_interpretation_event(
         session_id=session_id,
@@ -4658,19 +5093,21 @@ async def test_resolve_llm_model_choice_rejects_unsafe_amended_model_identifier(
     session_id = uuid4()
     drafted = "anthropic/claude-haiku-4.5"
     state = await _seed_state_with_llm_node(service, session_id=session_id, node=_model_choice_review_node(model=drafted))
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=state.id,
-        affected_node_id="rate_node",
-        tool_call_id="call_mc_unsafe",
-        user_term="llm_model_choice:rate_node",
-        kind=InterpretationKind.LLM_MODEL_CHOICE,
-        llm_draft=drafted,
-        model_identifier="anthropic/claude-opus-4-7",
-        model_version="2026-05-01",
-        provider="anthropic",
-        composer_skill_hash="a" * 64,
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=state.id,
+            affected_node_id="rate_node",
+            tool_call_id="call_mc_unsafe",
+            user_term="llm_model_choice:rate_node",
+            kind=InterpretationKind.LLM_MODEL_CHOICE,
+            llm_draft=drafted,
+            model_identifier="anthropic/claude-opus-4-7",
+            model_version="2026-05-01",
+            provider="anthropic",
+            composer_skill_hash="a" * 64,
+        )
+    ).event
 
     with pytest.raises(ValueError, match="template metacharacters"):
         await service.resolve_interpretation_event(
@@ -4712,8 +5149,8 @@ async def test_create_pending_is_idempotent_for_identical_resurface(service) -> 
         "provider": "anthropic",
         "composer_skill_hash": "a" * 64,
     }
-    first = await service.create_pending_interpretation_event(tool_call_id="call_mc_first", **create_kwargs)
-    second = await service.create_pending_interpretation_event(tool_call_id="call_mc_refire", **create_kwargs)
+    first = (await service.create_pending_interpretation_event(tool_call_id="call_mc_first", **create_kwargs)).event
+    second = (await service.create_pending_interpretation_event(tool_call_id="call_mc_refire", **create_kwargs)).event
 
     assert second.id == first.id
     pending = await service.list_interpretation_events(session_id, status="pending")

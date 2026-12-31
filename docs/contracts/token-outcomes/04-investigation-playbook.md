@@ -21,8 +21,8 @@ FROM runs
 WHERE run_id = :run_id;
 ```
 
-Only enforce terminal-outcome completeness after the run is no longer actively
-processing.
+Check final outcomes once the run cannot resume. Undecided tokens in a
+non-resumable failed or interrupted run have an `abandoned` record.
 
 ## Step 2: Classify By Pair
 
@@ -38,7 +38,7 @@ ORDER BY completed, outcome, path;
 
 Classify the gap as:
 
-- missing completed outcome
+- missing decision or abandonment record
 - duplicate completed outcome
 - illegal `(outcome, path, completed)` pair
 - missing required discriminator field
@@ -73,7 +73,8 @@ Create the smallest reproduction that exercises the producer path:
 - one source row for source quarantine or default sink success
 - one gate for gate-route and intentional gate-discard paths
 - one gate whose row has an incompatible runtime type, exercised with a named
-  `on_error` sink, `on_error: discard`, and omitted `on_error`
+  `on_error` sink and with `on_error: discard`
+- one gate missing `on_error` to check refusal before startup
 - one transform or config gate returning a row-scoped failure for
   `on_error_routed`
 - one filter/drop transform for `filter_dropped`

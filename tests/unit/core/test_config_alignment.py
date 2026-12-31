@@ -28,6 +28,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar
 
+import pytest
+
 from tests.fixtures.landscape import make_landscape_db
 
 
@@ -171,6 +173,7 @@ class TestRateLimitSettingsAlignment:
     WIRED_FIELDS: ClassVar[set[str]] = {
         "enabled",
         "default_requests_per_minute",
+        "default_limiter_wait_seconds",
         "persistence_path",
         "services",
     }
@@ -198,12 +201,14 @@ class TestRateLimitSettingsAlignment:
         settings = RateLimitSettings(
             enabled=True,
             default_requests_per_minute=5,
+            default_limiter_wait_seconds=3.5,
         )
         config = RuntimeRateLimitConfig.from_settings(settings)
         registry = RateLimitRegistry(config)
 
         # Verify the registry uses the config
         limiter = registry.get_limiter("test_service")
+        assert registry.policy().default_limiter_wait_seconds == 3.5
         assert limiter is not None  # Should return a real limiter when enabled
 
         # Clean up
@@ -332,16 +337,12 @@ class TestCheckpointSettingsAlignment:
 
 
 class TestPayloadStoreSettingsAlignment:
-    """Verify PayloadStoreSettings field usage.
-
-    STATUS: FULLY WIRED
-    All fields are accessed in CLI for store initialization and purge.
-    """
+    """Verify CLI payload policy settings."""
 
     WIRED_FIELDS: ClassVar[set[str]] = {
         "backend",  # Validated in CLI (must be "filesystem")
-        "base_path",  # Passed to FilesystemPayloadStore
-        "retention_days",  # Used in purge command
+        "base_path",  # Passed to the payload root provisioner
+        "shared",  # CLI RunPayloadPolicy.for_storage
     }
 
     def test_all_fields_wired(self) -> None:
@@ -356,6 +357,28 @@ class TestPayloadStoreSettingsAlignment:
             f"Removed: {self.WIRED_FIELDS - actual_fields}. "
             f"Ensure new fields are wired in CLI."
         )
+
+    @pytest.mark.parametrize("value", [90, 1, 0, None, "90", True])
+    def test_explicit_payload_retention_is_refused(self, value: object) -> None:
+        from elspeth.core.config import PayloadStoreSettings
+
+        with pytest.raises(ValueError, match=r"Remove payload_store\.retention_days because this build cannot clean up payloads"):
+            PayloadStoreSettings.model_validate({"retention_days": value})
+        assert "retention_days" not in PayloadStoreSettings().model_dump()
+
+    def test_omitted_payload_retention_preserves_independent_audit_export_policy(self) -> None:
+        from elspeth.core.config import AuditExportContentStoreSettings, PayloadStoreSettings
+
+        export = AuditExportContentStoreSettings(
+            content_store_id="archive-primary-v1",
+            namespace="audit-export",
+            root=Path(".elspeth/audit-export-content-store/primary"),
+            policy_version="audit-store-policy-v1",
+            retention_days=365,
+            durability="fsync",
+        )
+        assert "retention_days" not in PayloadStoreSettings.model_fields
+        assert export.retention_days == 365
 
 
 class TestTelemetrySettingsAlignment:
@@ -668,31 +691,28 @@ class TestExplicitFieldMappings:
 
     def test_rate_limit_field_mapping_explicit(self) -> None:
         """Verify RateLimitSettings->RuntimeRateLimitConfig field name mappings."""
-        from elspeth.contracts.config import RuntimeRateLimitConfig
-        from elspeth.core.config import RateLimitSettings
+        from elspeth.contracts.config import RuntimeRateLimitConfig, RuntimeServiceRateLimit
+        from elspeth.contracts.config.alignment import NESTED_SETTINGS_TO_RUNTIME
+        from elspeth.core.config import RateLimitSettings, ServiceRateLimit
 
         settings = RateLimitSettings(
             enabled=True,
             default_requests_per_minute=500,
+            default_limiter_wait_seconds=1.25,
             persistence_path="limits.db",
-            services={},
+            services={"api": ServiceRateLimit(limiter_wait_seconds=3.0)},
         )
         config = RuntimeRateLimitConfig.from_settings(settings)
 
         # All direct mappings (no renames in RateLimitSettings)
         assert config.enabled == settings.enabled, "enabled: direct mapping"
-        assert config.default_requests_per_minute == float(settings.default_requests_per_minute), (
-            "default_requests_per_minute: direct mapping (int->float)"
-        )
-        # We set default_requests_per_minute=500 above, so this is safe
-        assert settings.default_requests_per_minute is not None  # For mypy
-        assert config.default_requests_per_minute == float(settings.default_requests_per_minute), (
-            "default_requests_per_minute: direct mapping (int->float)"
-        )
+        assert config.default_requests_per_minute == settings.default_requests_per_minute
+        assert config.default_limiter_wait_seconds == settings.default_limiter_wait_seconds
         assert config.persistence_path == str((Path("data") / "limits.db").resolve()), "persistence_path: resolved under state dir"
-        # RuntimeServiceRateLimit vs ServiceRateLimit: different types compared for value equality
-        # to verify settings-to-runtime mapping produces equivalent values.
-        assert config.services == dict(settings.services), "services: direct mapping"  # type: ignore[comparison-overlap]
+        assert NESTED_SETTINGS_TO_RUNTIME[ServiceRateLimit.__name__] == RuntimeServiceRateLimit.__name__
+        assert set(ServiceRateLimit.model_fields) == set(RuntimeServiceRateLimit.__dataclass_fields__)
+        assert config.services == {"api": RuntimeServiceRateLimit(limiter_wait_seconds=3.0)}
+        assert config.get_service_config("api") == settings.get_service_config("api")
 
     def test_concurrency_field_mapping_explicit(self) -> None:
         """Verify ConcurrencySettings->RuntimeConcurrencyConfig field name mappings."""

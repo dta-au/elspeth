@@ -2,6 +2,10 @@
 
 from typing import cast
 
+import pytest
+
+from elspeth.contracts.errors import AuditIntegrityError, RowUnionFailureReason
+from elspeth.core.canonical import canonical_json
 from elspeth.tui.types import NodeStateInfo
 
 
@@ -130,6 +134,28 @@ class TestNodeDetailPanel:
         assert "failed" in content.lower()
         assert "api_error" in content
         assert "Connection refused" in content
+
+    def test_display_non_canonical_transform_reason(self) -> None:
+        import json
+
+        from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_error_details_json
+        from elspeth.tui.widgets.node_detail import NodeDetailPanel
+
+        error_json = canonical_or_recorded_error_details_json({"reason": "batch_failed", "elapsed_seconds": float("nan")})
+        envelope = json.loads(error_json)
+        assert set(envelope) == {"__non_canonical__", "representation", "serialization_error", "reason"}
+        assert envelope["reason"] == "batch_failed"
+
+        panel = NodeDetailPanel(
+            {
+                "node_id": "batch",
+                "plugin_name": "llm_transform",
+                "node_type": "transform",
+                "status": "failed",
+                "error_json": error_json,
+            }
+        )
+        assert "  Reason:  batch_failed" in panel.render_content().splitlines()
 
     def test_display_source_state(self) -> None:
         """Display details for a source node."""
@@ -361,18 +387,28 @@ class TestNodeDetailPanel:
         # Empty string should be preserved, not masked as "N/A"
         assert "N/A" not in status_value_lines[0]
 
-    def test_malformed_error_json_crashes(self) -> None:
+    @pytest.mark.parametrize(
+        "malformed_json",
+        [
+            "not valid json {{{{",
+            '{"reason":"batch_failed","__non_canonical__":true,"representation":"private evidence"}',
+            '{"reason":"batch_failed","detail":{"__evidence_redacted__":"depth","path":"$.other"}}',
+            '{"reason":"batch_failed","reason":"api_error"}',
+            '{"reason":"unknown_verdict"}',
+            '{"reason":"batch_failed","elapsed_seconds":1.0}',
+            '{"type":"ValueError","exception":"private evidence","exception":"another error"}',
+        ],
+        ids=["invalid-json", "envelope", "marker-path", "duplicate", "category", "number", "execution-duplicate"],
+    )
+    def test_malformed_error_json_crashes(self, malformed_json: str) -> None:
         """Malformed error_json crashes - Tier 1 audit data must be pristine.
 
         Per docs/guides/data-trust-and-error-handling.md §The Three-Tier Trust
         Model: "Bad data in the audit trail = crash immediately."
         Graceful handling of corrupt audit data is forbidden bug-hiding.
         """
-        import json
-
         from elspeth.tui.widgets.node_detail import NodeDetailPanel
 
-        malformed_json = "not valid json {{{{"
         node_state = cast(
             NodeStateInfo,
             {
@@ -390,12 +426,52 @@ class TestNodeDetailPanel:
 
         panel = NodeDetailPanel(node_state)
 
-        # Malformed JSON in audit data MUST crash, not be gracefully handled
-        try:
+        with pytest.raises(AuditIntegrityError) as refused:
             panel.render_content()
-            raise AssertionError("Should have raised JSONDecodeError")
-        except json.JSONDecodeError:
-            pass  # Expected - audit integrity violation detected
+        assert "private evidence" not in str(refused.value)
+
+    @pytest.mark.parametrize("node_type", ["coalesce", "row_union"])
+    @pytest.mark.parametrize("field", ["expected_branches", "branches_arrived"])
+    @pytest.mark.parametrize("damaged", ["left", {"left": True}, ["left", 2], None], ids=["string", "mapping", "mixed-list", "null"])
+    def test_barrier_branch_fields_require_string_lists(self, node_type: str, field: str, damaged: object) -> None:
+        from elspeth.tui.widgets.node_detail import NodeDetailPanel
+
+        error: dict[str, object] = {
+            "failure_reason": "missing_branch",
+            "expected_branches": ["left", "right"],
+            "branches_arrived": ["left"],
+        }
+        if node_type == "coalesce":
+            error["merge_policy"] = "nested"
+        error[field] = damaged
+        state: NodeStateInfo = {
+            "node_id": "barrier",
+            "plugin_name": node_type,
+            "node_type": node_type,
+            "status": "failed",
+            "error_json": canonical_json(error),
+        }
+        with pytest.raises(AuditIntegrityError, match=field):
+            NodeDetailPanel(state).render_content()
+
+    def test_row_union_failure_has_no_merge_policy(self) -> None:
+        from elspeth.tui.widgets.node_detail import NodeDetailPanel
+
+        error = RowUnionFailureReason("row_union_timeout", ("left", "right"), ("left",), timeout_ms=100)
+        state: NodeStateInfo = {
+            "node_id": "union",
+            "plugin_name": "union_rows",
+            "node_type": "row_union",
+            "status": "failed",
+            "error_json": canonical_json(error.to_dict()),
+        }
+        content = NodeDetailPanel(state).render_content()
+        assert "row_union_timeout" in content and "left, right" in content
+        assert "100 ms" in content and "Policy:" not in content
+        # This same shape still lacks a required discriminator for a coalesce node.
+        state["node_type"] = "coalesce"
+        with pytest.raises(AuditIntegrityError, match="merge_policy"):
+            NodeDetailPanel(state).render_content()
 
     def test_display_failed_state_coalesce_error(self) -> None:
         """Display details for a failed node state with CoalesceFailureReason."""

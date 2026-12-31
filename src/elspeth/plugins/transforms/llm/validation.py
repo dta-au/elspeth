@@ -88,18 +88,27 @@ def parse_field_value(
         case OutputFieldType.STRING:
             if not isinstance(value, str):
                 return None, f"expected string, got {type(value).__name__}"
+            if not value.isascii():
+                # JSON escapes can decode to a lone surrogate, which cannot
+                # be serialized in the row's canonical UTF-8 representation.
+                try:
+                    value.encode("utf-8")
+                except UnicodeEncodeError:
+                    return None, "expected valid Unicode text"
             return value, None
         case OutputFieldType.INTEGER:
             # bool is subclass of int in Python — reject explicitly
             if isinstance(value, bool):
                 return None, "expected integer, got boolean"
-            if isinstance(value, int):
-                return value, None
             if isinstance(value, float) and not math.isfinite(value):
                 return None, "expected finite integer, got non-finite float"
-            if isinstance(value, float) and value.is_integer():
-                return int(value), None
-            return None, f"expected integer, got {type(value).__name__}"
+            if not isinstance(value, int) and not (isinstance(value, float) and value.is_integer()):
+                return None, f"expected integer, got {type(value).__name__}"
+            # RFC 8785 rejects integers outside this range. Both accepted
+            # JSON spellings must fit before the call is marked successful.
+            if abs(value) > 2**53 - 1:
+                return None, "expected integer within the canonical JSON range"
+            return int(value), None
         case OutputFieldType.NUMBER:
             if isinstance(value, bool):
                 return None, "expected number, got boolean"

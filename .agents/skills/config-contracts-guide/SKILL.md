@@ -42,13 +42,18 @@ class RuntimeRetryProtocol(Protocol):
 class RuntimeRetryConfig:
     """Implements RuntimeRetryProtocol."""
     max_attempts: int
+    base_delay: float
+    max_delay: float
+    jitter: float
     exponential_base: float
-    # ... other fields
 
     @classmethod
-    def from_settings(cls, settings: "RetrySettings") -> "RuntimeRetryConfig":
+    def from_settings(cls, settings: RetrySettingsProtocol) -> "RuntimeRetryConfig":
         return cls(
             max_attempts=settings.max_attempts,
+            base_delay=settings.initial_delay_seconds,
+            max_delay=settings.max_delay_seconds,
+            jitter=float(INTERNAL_DEFAULTS["retry"]["jitter"]),
             exponential_base=settings.exponential_base,  # Explicit mapping!
         )
 
@@ -61,7 +66,8 @@ class RetryManager:
 ## Enforcement Layers
 
 1. **mypy (structural typing)**: Verifies `RuntimeRetryConfig` satisfies `RuntimeRetryProtocol`
-2. **AST checker**: Verifies `from_settings()` uses all Settings fields (run: `.venv/bin/python -m scripts.check_contracts`)
+2. **AST checker** verifies `from_settings()` uses all Settings fields. Use the same base CI uses for branch pushes.
+   `PYTHONPATH="$PWD/src:$PWD/elspeth-lints/src" .venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"`
 3. **Alignment tests**: Verifies field mappings are correct and complete
 
 ## Key Files
@@ -81,7 +87,7 @@ class RetryManager:
 3. Map in `from_settings()` method (explicit assignment)
 4. If renamed: document in `FIELD_MAPPINGS` in `alignment.py`
 5. If internal-only: document in `INTERNAL_DEFAULTS` in `defaults.py`
-6. Run `.venv/bin/python -m scripts.check_contracts` and `pytest tests/unit/core/test_config_alignment.py`
+6. Run `PYTHONPATH="$PWD/src:$PWD/elspeth-lints/src" .venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"` and `pytest tests/unit/core/test_config_alignment.py`.
 
 ## Tier Model Enforcement Allowlist
 
@@ -113,7 +119,8 @@ operator-only step, load `judge-signature-workflow` and
 Run the rule with:
 
 ```bash
-env PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check \
+ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
+  PYTHONPATH="$PWD/src:$PWD/elspeth-lints/src" .venv/bin/python -m elspeth_lints.core.cli check \
   --rules trust_tier.tier_model \
   --root src/elspeth
 ```

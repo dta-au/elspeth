@@ -269,6 +269,7 @@ class TestRetryManagerExecutionProperties:
             operation=operation,
             is_retryable=lambda e: isinstance(e, ValueError),
             on_retry=on_retry,
+            check_coordination_latch=None,
         )
 
         assert result == "success"
@@ -306,6 +307,7 @@ class TestRetryManagerExecutionProperties:
                 operation=operation,
                 is_retryable=lambda e: isinstance(e, ValueError),  # Only ValueError is retryable
                 on_retry=on_retry,
+                check_coordination_latch=None,
             )
 
         assert call_count == 1, "Non-retryable should fail on first attempt"
@@ -335,6 +337,7 @@ class TestRetryManagerExecutionProperties:
             manager.execute_with_retry(
                 operation=operation,
                 is_retryable=lambda e: isinstance(e, ValueError),
+                check_coordination_latch=None,
             )
 
         assert call_count == max_attempts, f"Expected exactly {max_attempts} attempts, got {call_count}"
@@ -356,6 +359,7 @@ class TestRetryManagerExecutionProperties:
             manager.execute_with_retry(
                 operation=operation,
                 is_retryable=lambda e: isinstance(e, ValueError),
+                check_coordination_latch=None,
             )
 
         assert call_count == 1, "no_retry() should mean single attempt"
@@ -383,6 +387,7 @@ class TestRetryManagerExecutionProperties:
             operation=lambda: "immediate success",
             is_retryable=lambda e: True,
             on_retry=on_retry,
+            check_coordination_latch=None,
         )
 
         assert result == "immediate success"
@@ -416,6 +421,7 @@ class TestRetryManagerErrorHandlingProperties:
             manager.execute_with_retry(
                 operation=operation,
                 is_retryable=lambda e: isinstance(e, ValueError),
+                check_coordination_latch=None,
             )
 
         # Last error should be from the final attempt
@@ -446,6 +452,7 @@ class TestRetryManagerErrorHandlingProperties:
             operation=operation,
             is_retryable=lambda e: isinstance(e, ValueError),
             on_retry=None,
+            check_coordination_latch=None,
         )
 
         assert result == "success"

@@ -23,7 +23,7 @@ transforms:
   on_error: discard
   options:
     provider: openrouter
-    model: anthropic/claude-sonnet-4
+    model: anthropic/claude-sonnet-4.6
     api_key: ${OPENROUTER_API_KEY}
     system_prompt: "You are an echo bot. Your ONLY job is to echo back the exact values\nprovided in the query. Respond in\
       \ this EXACT JSON format:\n{\n  \"echo_row\": \"<the ROW value>\",\n  \"echo_case\": \"<the CASE value>\",\n  \"echo_criterion\"\
@@ -337,3 +337,5 @@ sinks:
         mode: observed
 landscape:
   url: sqlite:///examples/openrouter_multi_query_assessment/runs/overflow_audit.db
+payload_store:
+  base_path: examples/openrouter_multi_query_assessment/runs/payloads/overflow_audit

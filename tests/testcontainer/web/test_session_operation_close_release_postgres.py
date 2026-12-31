@@ -2,7 +2,7 @@
 
 The app is built by ``create_app`` with production pool settings. Each case
 runs a COMPOSE lease, lets its renewal fail (a renewal that reaches the
-database after the deadline, or one non-fence database error), closes it, and
+database after the deadline, or a database that never answers one), closes it, and
 starts a new operation on the same session from the same live replica. Each
 case has a control in which the renewal does not fail.
 """
@@ -27,7 +27,7 @@ from tests.testcontainer.web.test_external_deployment_postgres import _DatabaseP
 from tests.testcontainer.web.test_lease_upkeep_pool_postgres import _build_app, _prepare
 
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
-from elspeth.web.coordination.contracts import SessionOperationFenceLost
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.required_work import RequiredAuthorityKind, RequiredWorkAuthority, RequiredWorkCoordinator
@@ -236,14 +236,17 @@ def test_required_work_renewal_with_the_pool_free_releases_normally(
 
 
 @pytest.mark.timeout(240, method="thread")
-def test_one_renewal_error_then_close_releases_and_the_live_replica_reacquires(
+def test_renewals_unanswered_until_expiry_then_close_releases_and_the_live_replica_reacquires(
     databases: _DatabasePair, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, observer: Engine
 ) -> None:
     record = _run(databases, tmp_path, monkeypatch, observer, hold_pool=False, required=False, fail_renewal=True)
-    assert type(record["renewal_error"]) is OperationalError, record
+    # Every renewal went unanswered until the lease's own end, so the loss is the expiry, caused by the last error.
+    assert type(record["renewal_error"]) is SessionOperationFenceLost, record
+    assert record["renewal_error"].reason is FenceLossReason.LEASE_EXPIRED, record
+    assert type(record["renewal_error"].__cause__) is OperationalError, record
     assert record["fence_before_close"]["expired"] is True, record
     assert str(record["disposition"]) == "lost", record
-    assert type(record["close_error"]) is OperationalError, record
+    assert record["close_error"] is record["renewal_error"], record
     assert record["fence_after_close"]["lease_expires_at"] == record["fence_before_close"]["lease_expires_at"], record
     _assert_released_and_reacquired(record)
 

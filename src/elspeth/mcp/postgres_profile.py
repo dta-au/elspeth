@@ -282,6 +282,23 @@ _TRIGGER_ATTACHMENTS = {
     ),
     # tgtype 19 = ROW(1) | BEFORE(2) | UPDATE(16), as for the siblings above.
     "elspeth_run_prompt_inputs_no_update": ("trg_run_prompt_inputs_no_update:run_prompt_inputs:19",),
+    "fn_run_payload_guard": ("trg_run_payload_update:runs:19",),
+    **{
+        f"fn_{table}_guard": (
+            f"trg_{table}_delete:{table}:11",
+            *(("trg_payload_uses_insert:payload_uses:7",) if table == "payload_uses" else ()),
+            f"trg_{table}_update:{table}:19",
+        )
+        for table in (
+            "payload_grants",
+            "payload_imports",
+            "payload_namespaces",
+            "payload_refusals",
+            "payload_uses",
+            "payload_store_identity",
+            "sidecar_journal_receipts",
+        )
+    },
 }
 
 

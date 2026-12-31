@@ -8,6 +8,7 @@ Converts ELSPETH TelemetryEvents to OpenTelemetry Spans and ships them via gRPC.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from ipaddress import ip_address
@@ -19,6 +20,7 @@ import structlog
 from opentelemetry.sdk.trace.export import SpanExportResult
 
 from elspeth.contracts.events import EngineSpanCompleted, EngineSpanName, EngineSpanStatus, RunFinished, RunStarted
+from elspeth.contracts.http_header_values import is_admissible_http_header_value
 from elspeth.telemetry.errors import TELEMETRY_TRANSPORT_ERRORS, TelemetryExporterError
 from elspeth.telemetry.protocols import ExporterDeliveryMetrics
 from elspeth.telemetry.resource_identity import is_aws_ecs_name, is_aws_resource_label, is_aws_task_revision, is_release_identity
@@ -39,6 +41,7 @@ logger = structlog.get_logger(__name__)
 _MAX_RESOURCE_IDENTITY_CHARS = 128
 _MAX_BATCH_SIZE = 10_000
 _MAX_TRACKED_TRACE_RUNS = 10_000
+_GRPC_METADATA_NAME = re.compile(r"[A-Za-z0-9_.-]+")
 
 
 def _configuration_error(field: str, check: str) -> TelemetryExporterError:
@@ -80,6 +83,28 @@ def _validate_endpoint(value: object) -> str:
     return value
 
 
+def _validate_headers(raw_headers: object) -> tuple[tuple[str, str], ...] | None:
+    """Prepare configured text metadata. Leave absent or empty options to the SDK."""
+    if raw_headers is None:
+        return None
+    if not isinstance(raw_headers, Mapping):
+        raise _configuration_error("headers", "must be a mapping or null")
+
+    headers: dict[str, str] = {}
+    for key, value in raw_headers.items():
+        if type(key) is not str or _GRPC_METADATA_NAME.fullmatch(key) is None:
+            raise _configuration_error("headers", "names must contain only ASCII letters, digits, dots, underscores or hyphens")
+        name = key.lower()
+        if name.endswith("-bin"):
+            raise _configuration_error("headers", "does not support binary gRPC metadata")
+        if name in headers:
+            raise _configuration_error("headers", "names must be unique after conversion to lowercase")
+        if type(value) is not str or not is_admissible_http_header_value(value):
+            raise _configuration_error("headers", "values must be printable ASCII strings without leading or trailing spaces")
+        headers[name] = value
+    return tuple(headers.items()) if headers else None
+
+
 def _validate_resource_identity(field: str, value: object, *, required: bool) -> str | None:
     if value is None and not required:
         return None
@@ -103,19 +128,21 @@ class OTLPExporter:
 
     Configuration options:
         endpoint: OTLP endpoint URL (required). For gRPC, typically port 4317.
-        headers: Optional dict of headers (e.g., Authorization)
+        headers: Optional mapping of gRPC text metadata (e.g., authorization)
         batch_size: Number of events to buffer before export (default: 100)
 
     Flushing occurs on batch_size threshold or explicit flush() call.
 
     Example configuration:
         telemetry:
+          enabled: true
           exporters:
             - name: otlp
-              endpoint: http://localhost:4317
-              headers:
-                Authorization: Bearer ${OTEL_TOKEN}
-              batch_size: 100
+              options:
+                endpoint: http://localhost:4317
+                headers:
+                  authorization: "Bearer ${OTEL_TOKEN}"
+                batch_size: 100
 
     Thread safety:
         Assumes single-threaded access. Buffer is not thread-safe.
@@ -126,7 +153,6 @@ class OTLPExporter:
     def __init__(self) -> None:
         """Initialize unconfigured exporter."""
         self._endpoint: str | None = None
-        self._headers: dict[str, str] = {}
         self._batch_size: int = 100
         self._span_exporter: OTLPSpanExporter | None = None
         self._buffer: list[TelemetryEvent] = []
@@ -178,7 +204,7 @@ class OTLPExporter:
                 - batch_size (optional): Buffer size before auto-flush (default: 100)
 
         Raises:
-            TelemetryExporterError: If endpoint is missing or OpenTelemetry
+            TelemetryExporterError: If a setting is invalid or OpenTelemetry
                 packages are not installed
         """
         if "endpoint" not in config:
@@ -189,28 +215,7 @@ class OTLPExporter:
 
         endpoint = _validate_endpoint(config["endpoint"])
 
-        raw_headers = config.get("headers", {})
-        if raw_headers is None:
-            headers: dict[str, str] = {}
-        elif not isinstance(raw_headers, Mapping):
-            raise TelemetryExporterError(
-                self._name,
-                f"'headers' must be a mapping or null, got {type(raw_headers).__name__}",
-            )
-        else:
-            headers = {}
-            for key, value in raw_headers.items():
-                if not isinstance(key, str):
-                    raise TelemetryExporterError(
-                        self._name,
-                        f"'headers' keys must be strings, got {type(key).__name__}",
-                    )
-                if not isinstance(value, str):
-                    raise TelemetryExporterError(
-                        self._name,
-                        f"'headers[{key}]' must be a string, got {type(value).__name__}",
-                    )
-                headers[key] = value
+        headers = _validate_headers(config.get("headers"))
 
         batch_size = config.get("batch_size", 100)
         if type(batch_size) is not int or not 1 <= batch_size <= _MAX_BATCH_SIZE:
@@ -264,7 +269,6 @@ class OTLPExporter:
             resource_attributes["aws.ecs.task.revision"] = aws_ecs_task_revision
 
         self._endpoint = endpoint
-        self._headers = headers
         self._batch_size = batch_size
         self._resource = Resource(resource_attributes)
 
@@ -274,7 +278,7 @@ class OTLPExporter:
 
             self._span_exporter = OTLPSpanExporter(
                 endpoint=self._endpoint,
-                headers=tuple(self._headers.items()) if self._headers else None,
+                headers=headers,
             )
         except ImportError as e:
             raise TelemetryExporterError(

@@ -100,10 +100,13 @@ class TestCallRecordingRoutesToExecution:
         # DataFlowRepository does not have allocate_call_index — if it
         # routed there, the adapter would have crashed.
 
+    @pytest.mark.parametrize(("timing", "expected_wait"), [({}, None), ({"limiter_wait_ms": 25.0}, 25.0)])
     def test_record_call_routes_to_execution(
         self,
         writer: PluginAuditWriterAdapter,
         repos: tuple[MagicMock, MagicMock, MagicMock],
+        timing: dict[str, float],
+        expected_wait: float | None,
     ) -> None:
         execution, _data_flow, _run_lifecycle = repos
         execution.record_call.return_value = sentinel.call
@@ -123,6 +126,7 @@ class TestCallRecordingRoutesToExecution:
             response_ref="blob-response",
             member_token=_TOKEN.membership,
             work_item=_WORK_ITEM,
+            **timing,
         )
 
         assert result is sentinel.call
@@ -134,7 +138,8 @@ class TestCallRecordingRoutesToExecution:
             request,
             response,
             None,
-            12.5,
+            latency_ms=12.5,
+            limiter_wait_ms=expected_wait,
             request_ref="blob-request",
             response_ref="blob-response",
             member_token=_TOKEN.membership,
@@ -206,10 +211,13 @@ class TestNodeStateRoutesToExecution:
 class TestOperationCallRoutesToExecution:
     """Verify record_operation_call delegates to ExecutionRepository."""
 
+    @pytest.mark.parametrize(("timing", "expected_wait"), [({}, None), ({"limiter_wait_ms": 42.5}, 42.5)])
     def test_record_operation_call_routes_to_execution(
         self,
         writer: PluginAuditWriterAdapter,
         repos: tuple[MagicMock, MagicMock, MagicMock],
+        timing: dict[str, float],
+        expected_wait: float | None,
     ) -> None:
         execution, _data_flow, _run_lifecycle = repos
         execution.record_operation_call.return_value = sentinel.call
@@ -227,6 +235,7 @@ class TestOperationCallRoutesToExecution:
             request_ref="op-request-ref",
             response_ref=None,
             coordination_token=_TOKEN,
+            **timing,
         )
 
         assert result is sentinel.call
@@ -237,7 +246,8 @@ class TestOperationCallRoutesToExecution:
             request,
             None,
             error,
-            3.25,
+            latency_ms=3.25,
+            limiter_wait_ms=expected_wait,
             call_index=None,
             request_ref="op-request-ref",
             response_ref=None,
@@ -326,7 +336,7 @@ class TestTransformErrorRoutesToDataFlow:
 
         assert result == "err-1"
         data_flow.record_transform_error.assert_called_once_with(
-            ref, "xform-1", {"field": "val"}, reason, "sink-1", member_token=_TOKEN.membership, work_item=_WORK_ITEM
+            ref, "xform-1", {"field": "val"}, reason, "sink-1", member_token=_TOKEN.membership, work_item=_WORK_ITEM, recorded_reason=None
         )
 
 

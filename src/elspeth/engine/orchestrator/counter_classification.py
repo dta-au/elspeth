@@ -102,7 +102,7 @@ TERMINAL_PAIR_COUNTER_EFFECTS: Mapping[TerminalPairKey, TerminalPairCounterEffec
             forbidden_in_processing_results=True,
         ),
         (TerminalOutcome.TRANSIENT, TerminalPath.SINK_FALLBACK_TO_FAILSINK): TerminalPairCounterEffect(
-            increments=("rows_diverted",),
+            increments=("rows_diverted", "rows_sent_to_fallback"),
             forbidden_in_processing_results=True,
         ),
         (TerminalOutcome.TRANSIENT, TerminalPath.FORK_PARENT): TerminalPairCounterEffect(

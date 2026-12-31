@@ -149,6 +149,19 @@ class TestGetEffectiveDisplayHeaders:
         sink = _StubSink(HeaderMode.ORIGINAL)
         assert get_effective_display_headers(sink) is None
 
+    def test_partial_rename_retains_other_resolved_fields_and_transfers_original_name(self) -> None:
+        from elspeth.contracts.schema_contract import FieldContract, SchemaContract
+        from elspeth.plugins.infrastructure.display_headers import (
+            bind_original_header_contract,
+            get_effective_display_headers,
+            set_resume_field_resolution,
+        )
+
+        sink = _StubSink(HeaderMode.ORIGINAL)
+        set_resume_field_resolution(sink, {"Customer ID": "customer_id", "Retail Amount": "retail_amount"})
+        bind_original_header_contract(sink, SchemaContract("OBSERVED", (FieldContract("account", "Customer ID", str, True, "declared"),)))
+        assert get_effective_display_headers(sink) == {"account": "Customer ID", "retail_amount": "Retail Amount"}
+
 
 class TestDisplayNameFor:
     """Test display-name lookup helper."""

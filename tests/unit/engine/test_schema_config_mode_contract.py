@@ -282,9 +282,32 @@ def test_batch_flush_check_raises_on_fixed_mode_undeclared_extra_fields() -> Non
     assert tuple(exc_info.value.payload["undeclared_extra_fields"]) == ("extra",)
 
 
-def test_post_emission_check_raises_on_observed_mode_missing_guaranteed_field() -> None:
+def test_post_emission_check_raises_on_a_guaranteed_field_that_arrived_and_is_gone() -> None:
     contract = SchemaConfigModeContract()
     plugin = _plugin(output_schema_config=_schema_config(mode="observed", guaranteed_fields=("source", "guaranteed_missing")))
+    inputs = PostEmissionInputs(
+        plugin=plugin,
+        node_id="n-1",
+        run_id="run-1",
+        row_id="row-1",
+        token_id="token-1",
+        input_row=_row(("source", "guaranteed_missing"), mode="OBSERVED"),
+        static_contract=frozenset({"source"}),
+        effective_input_fields=frozenset({"source", "guaranteed_missing"}),
+    )
+    outputs = PostEmissionOutputs(emitted_rows=(_row(("source",), mode="OBSERVED"),))
+
+    with pytest.raises(SchemaConfigModeViolation) as exc_info:
+        contract.post_emission_check(inputs, outputs)
+
+    assert tuple(exc_info.value.payload["runtime_observed_fields"]) == ("source",)
+    assert tuple(exc_info.value.payload["missing_required_fields"]) == ("guaranteed_missing",)
+
+
+def test_post_emission_check_leaves_a_guaranteed_field_that_never_arrived_to_the_row() -> None:
+    """The author promised it and the data did not bring it: the executor's check beside the contracts routes the row."""
+    plugin = _plugin(output_schema_config=_schema_config(mode="observed", guaranteed_fields=("source", "guaranteed_missing")))
+    plugin.author_promised_output_fields = lambda: frozenset({"source", "guaranteed_missing"})
     inputs = PostEmissionInputs(
         plugin=plugin,
         node_id="n-1",
@@ -295,13 +318,8 @@ def test_post_emission_check_raises_on_observed_mode_missing_guaranteed_field() 
         static_contract=frozenset({"source"}),
         effective_input_fields=frozenset({"source"}),
     )
-    outputs = PostEmissionOutputs(emitted_rows=(_row(("source",), mode="OBSERVED"),))
 
-    with pytest.raises(SchemaConfigModeViolation) as exc_info:
-        contract.post_emission_check(inputs, outputs)
-
-    assert tuple(exc_info.value.payload["runtime_observed_fields"]) == ("source",)
-    assert tuple(exc_info.value.payload["missing_required_fields"]) == ("guaranteed_missing",)
+    SchemaConfigModeContract().post_emission_check(inputs, PostEmissionOutputs(emitted_rows=(_row(("source",), mode="OBSERVED"),)))
 
 
 def test_batch_flush_check_raises_on_fixed_mode_missing_required_declared_field() -> None:

@@ -4,15 +4,17 @@ from __future__ import annotations
 
 from dataclasses import replace
 from datetime import UTC, datetime
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import Connection, desc, select
 
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.literal_values import literal_values
 from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES, template_size_refusal
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.auth.middleware import require_pipeline_user
@@ -32,8 +34,11 @@ from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.credential_guard import require_no_credential_material
 from elspeth.web.interpretation_state import parse_interpretation_requirements, prompt_review_draft_from_options
+from elspeth.web.sessions.converters import require_copyable_state
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.models import composition_states_table, interpretation_events_table
 from elspeth.web.sessions.pending_interpretation import (
+    StoredDraft,
     _refresh_resolved_prompt_template_review,
     _resolve_prompt_template_review,
     _surfacing_prompt_structure_hash,
@@ -59,6 +64,23 @@ from elspeth.web.sessions.protocol import CompositionStateData, SessionCompositi
 _MAX_PROMPT_FILE_BYTES = 256 * 1024
 _EDITOR_SAVE_ENCODINGS: frozenset[str] = frozenset({"utf-8"})
 
+type PromptSaveRefusalCode = Literal[
+    "prompt_file_binding_changed",
+    "prompt_file_encoding_unsupported",
+    "prompt_file_mixed_use",
+    "prompt_file_not_found",
+    "prompt_file_not_ready",
+    "prompt_file_not_text",
+    "prompt_file_retained",
+    "prompt_file_review_pending",
+    "prompt_file_review_pending_inline",
+    "prompt_file_shared_binding",
+    "prompt_file_stale",
+    "prompt_file_too_large",
+    "prompt_file_unbound",
+]
+PROMPT_SAVE_REFUSAL_CODES = frozenset(literal_values(PromptSaveRefusalCode))
+
 # One refusal code, ``prompt_file_stale``, for four states the user gets out of
 # in different ways. A message promises only a recovery a test performs: an
 # agent edit reopens a prompt review only when it changes the prompt surface,
@@ -78,8 +100,8 @@ _STALE_NOT_APPROVED = (
     "Otherwise upload the file again, ask the assistant to attach it to this step, and approve the review card that opens."
 )
 _STALE_REVIEW_DRIFTED = (
-    "This step's approved prompt review no longer matches its prompt, so the file cannot be saved here. "
-    "An administrator needs to look at this session."
+    "This step's prompt is not the one that was approved. "
+    "Reload the page so the step's review card appears, approve it, then edit the file."
 )
 
 
@@ -99,7 +121,7 @@ class SavePromptFileResponse(BaseModel):
     content_sha256: str
 
 
-def _prompt_save_refusal(status: int, code: str, message: str) -> HTTPException:
+def _prompt_save_refusal(status: int, code: PromptSaveRefusalCode, message: str) -> HTTPException:
     return HTTPException(status_code=status, detail={"error_code": code, "message": message})
 
 
@@ -206,7 +228,9 @@ def create_prompt_text_router() -> APIRouter:
                 attested: dict[str, PromptReviewSnapshot | None] = {}
                 with blob_service._engine.connect() as conn:
                     for binding in bindings:
-                        if editor_save_settles_pending_card(conn, state=state, node_id=binding.node_id, field_path=binding.field_path):
+                        if editor_save_settles_pending_card(
+                            conn, state=state, node_id=binding.node_id, field_path=binding.field_path, text=body.content
+                        ):
                             attested[binding.node_id] = None
                         elif binding.node_id not in attested:
                             attested[binding.node_id] = assert_latest_prompt_file_approvals_attest_surface(
@@ -233,12 +257,15 @@ def create_prompt_text_router() -> APIRouter:
             except PromptFileReviewCardOwed as exc:
                 raise _prompt_save_refusal(409, "prompt_file_stale", _STALE_CARD_OWED) from exc
             except PromptFileApprovalStale as exc:
-                # A resolved review that drifted from its prompt is not reopened by
-                # any edit to the step: the message offers no recovery.
+                # An approval of another prompt counts as not given: its card
+                # opens on the next page load. A save never approves it.
                 drifted = not all(resolved_prompt_review_matches_anchor(state, affected_node_id=binding.node_id) for binding in bindings)
                 raise _prompt_save_refusal(409, "prompt_file_stale", _STALE_REVIEW_DRIFTED if drifted else _STALE_NOT_APPROVED) from exc
             if new_bytes == old_bytes:
                 return SavePromptFileResponse(changed=False, content_sha256=blob.content_hash)
+            if state is None:
+                raise AuditIntegrityError("Prompt file binding has no saved composition state")
+            require_copyable_state(state)
             replacement = replace(
                 blob,
                 created_by="user",
@@ -265,10 +292,13 @@ def create_prompt_text_router() -> APIRouter:
                     .order_by(desc(composition_states_table.c.version))
                     .limit(1)
                 ).scalar_one_or_none()
-                if state is None or current_head != str(state.id):
+                if current_head != str(state.id):
                     raise PromptFileApprovalStale()
                 current_row = conn.execute(select(composition_states_table).where(composition_states_table.c.id == current_head)).one()
                 current_state = session_service._row_to_state_record(current_row)
+                expected_stored = state.review_projection.stored if state.review_projection is not None else state
+                if current_state != expected_stored:
+                    raise PromptFileApprovalStale()
                 current_bindings, current_mixed = prompt_bindings_for_blob(current_state, replacement)
                 # The binding set the request checked, exactly: the file is still
                 # bound where the user opened it and nowhere it was not before.
@@ -287,18 +317,21 @@ def create_prompt_text_router() -> APIRouter:
                 if stored_hash != replacement.content_hash:
                     raise AuditIntegrityError("stored prompt bytes differ from replacement metadata")
                 now = datetime.now(UTC)
+                # Neither the file edit nor its review revalidates the pipeline.
+                edited = CompositionStateData(
+                    sources=state.sources,
+                    nodes=repin_prompt_bindings(state, bindings, stored_hash),
+                    edges=state.edges,
+                    outputs=state.outputs,
+                    metadata_=state.metadata_,
+                    is_valid=state.is_valid,
+                    validation_errors=state.validation_errors,
+                    composer_meta={**(state.composer_meta or {}), "validation_lane": "authoring_only"},
+                )
                 transaction.composition_states.append_state(
                     SessionCompositionStateCreation(
                         id=uuid4(),
-                        data=CompositionStateData(
-                            sources=state.sources,
-                            nodes=repin_prompt_bindings(state, bindings, stored_hash),
-                            edges=state.edges,
-                            outputs=state.outputs,
-                            metadata_=state.metadata_,
-                            is_valid=False,
-                            composer_meta=state.composer_meta,
-                        ),
+                        data=edited,
                         provenance="interpretation_resolve",
                         created_at=now,
                         derived_from_state_id=state.id,
@@ -376,7 +409,7 @@ def create_prompt_text_router() -> APIRouter:
                         if accepted_value is None:
                             raise PromptFileApprovalStale()
                         sources, nodes, _ = _resolve_prompt_template_review(
-                            latest_state,
+                            StoredDraft(latest_state),
                             event_id=pending_event.id,
                             affected_node_id=node_id,
                             user_term=pending_event.user_term,
@@ -387,15 +420,7 @@ def create_prompt_text_router() -> APIRouter:
                         transaction.composition_states.append_state(
                             SessionCompositionStateCreation(
                                 id=uuid4(),
-                                data=CompositionStateData(
-                                    sources=sources,
-                                    nodes=nodes,
-                                    edges=latest_state.edges,
-                                    outputs=latest_state.outputs,
-                                    metadata_=latest_state.metadata_,
-                                    is_valid=False,
-                                    composer_meta=latest_state.composer_meta,
-                                ),
+                                data=replace(edited, sources=sources, nodes=nodes),
                                 provenance="interpretation_resolve",
                                 created_at=now,
                                 derived_from_state_id=latest_state.id,
@@ -420,15 +445,7 @@ def create_prompt_text_router() -> APIRouter:
                             transaction.composition_states.append_state(
                                 SessionCompositionStateCreation(
                                     id=uuid4(),
-                                    data=CompositionStateData(
-                                        sources=latest_state.sources,
-                                        nodes=nodes,
-                                        edges=latest_state.edges,
-                                        outputs=latest_state.outputs,
-                                        metadata_=latest_state.metadata_,
-                                        is_valid=False,
-                                        composer_meta=latest_state.composer_meta,
-                                    ),
+                                    data=replace(edited, sources=latest_state.sources, nodes=nodes),
                                     provenance="interpretation_resolve",
                                     created_at=now,
                                     derived_from_state_id=latest_state.id,
@@ -443,7 +460,8 @@ def create_prompt_text_router() -> APIRouter:
                         content=new_bytes,
                         context=lease.context,
                         max_storage_per_session=request.app.state.settings.max_blob_storage_per_session_bytes,
-                        accepting_proposal_id=None,
+                        origin=UserRequest(),
+                        effect_arguments=EffectArgumentsDigest.empty(),
                         on_metadata_commit=approve_stored_bytes,
                     )
                 )
@@ -457,6 +475,13 @@ def create_prompt_text_router() -> APIRouter:
                 raise _prompt_save_refusal(413, "prompt_file_too_large", "This save exceeds the session storage limit.") from exc
             return SavePromptFileResponse(changed=True, content_sha256=replacement.content_hash)
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     return router

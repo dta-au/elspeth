@@ -18,7 +18,7 @@ Algorithm Stability:
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
 
@@ -29,6 +29,7 @@ from elspeth.contracts.field_spelling import (
     header_spelling_canonical,
     normalized_field_name_or_empty,
 )
+from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 
 
 class ExternalHeaderError(ValueError):
@@ -47,6 +48,10 @@ class ExternalHeaderError(ValueError):
     working; sources catch ``ExternalHeaderError`` *specifically* so config
     ``ValueError``s still propagate and crash.
     """
+
+
+class UnencodableHeaderError(ExternalHeaderError):
+    """An original header spelling cannot be retained in the audit contract."""
 
 
 class FieldMappingCollisionError(ValueError):
@@ -78,9 +83,14 @@ def normalize_field_name(raw: str) -> str:
         Valid Python identifier
 
     Raises:
-        ExternalHeaderError: If header normalizes to empty string.
+        ExternalHeaderError: If the original header cannot be encoded as UTF-8 or normalizes to an empty string.
         ValueError: If the normalization algorithm produces an invalid identifier.
     """
+    # The audit contract retains the original spelling alongside the normalized key.
+    try:
+        str.encode(raw, "utf-8")
+    except UnicodeEncodeError:
+        raise UnencodableHeaderError("Header is not valid UTF-8") from None
     normalized = normalized_field_name_or_empty(raw)
 
     # Step 9: Validate non-empty result
@@ -217,6 +227,15 @@ class FieldResolution:
         if self.resolution_mapping != row.field_resolution:
             raise ValueError("Field resolution does not match the validated row")
         return self
+
+    def quarantine_headers(self, row: Container[str]) -> SchemaContract | None:
+        """Describe spellings already applied to this rejected row, without asserting value types."""
+        changed = tuple(
+            FieldContract(normalized, original, object, False, "inferred", nullable=True)
+            for original, normalized in self.resolution_mapping.items()
+            if original != normalized and normalized in row
+        )
+        return SchemaContract(mode="OBSERVED", fields=changed) if changed else None
 
 
 def resolve_field_names(

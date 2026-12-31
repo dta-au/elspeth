@@ -38,8 +38,9 @@ _BUDGET = 100
 _ROWS = 600
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def postgres_url() -> Iterator[str]:
+    """Each CLI case binds its Landscape to that case's temporary payload root."""
     with postgres_test_target(driver="psycopg") as url:
         yield url
 

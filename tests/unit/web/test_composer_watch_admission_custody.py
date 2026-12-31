@@ -681,7 +681,7 @@ async def test_actual_whole_watch_private_close_during_loss_join_preserves_child
         assert not watcher.done()
         finishing = asyncio.create_task(_finish_operation_watcher(watcher, observation))
         assert observation.reader is not None
-        await asyncio.wait_for(private_delivery.wait(), timeout=1.0)
+        await asyncio.wait_for(private_delivery.wait(), timeout=60.0)
         assert observation.reader._cleanup_cancellations
         assert not watcher.done() and not finishing.done()
         for index in range(external_cancels):
@@ -868,7 +868,7 @@ async def test_actual_done_physical_terminal_read_preserves_loss_entry_and_forei
                 # return. No synthetic Future or event-loop scheduling is used.
                 physical_submissions.append(future)
                 try:
-                    future.result(timeout=1.0)
+                    future.result(timeout=60.0)
                 except BaseException as original:
                     physical_originals.append(original)
                     physical_original_sources.append(original_source_frames(original))

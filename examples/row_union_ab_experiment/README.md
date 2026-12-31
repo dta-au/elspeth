@@ -76,10 +76,10 @@ elspeth run --settings examples/row_union_ab_experiment/settings_screened.yaml -
 ```
 
 Screened tickets never fork at all, so `row_union` never has a partial group
-to worry about for them. The run ends **SUCCESS** (exit 0):
+to worry about for them. The run ends **COMPLETED** (exit 0):
 
 ```
-✓ Run COMPLETED: 8 rows processed | ✓4 succeeded | ✗0 failed | ⚠0 quarantined | →3 routed (screened_out:3)
+✓ Run COMPLETED: 8 rows processed | ✓4 succeeded | ✗0 failed | ⚠0 quarantined | →3 routed (screened_out:3) | rows were split or combined: the counts are results
 ```
 
 3 of 8 tickets are screened out, so the comparison is computed over the 5
@@ -89,7 +89,7 @@ silently biased one. Screening ahead of the fork is the only shape a
 screening predicate known before the fork may legally take inside a bound
 group (spec §7 rule 4 rejects a gate that could route to a sink from
 *inside* the region — see `settings_screened_at_settlement.yaml` below for
-the case where the predicate is only knowable after the fork).
+the case where the screen uses a field computed after the fork).
 
 ### 4. `settings_screened_at_settlement.yaml` — screen after the fork, mid-branch
 
@@ -111,7 +111,7 @@ that ticket's group closed rather than releasing half of it. The run ends
 `PARTIAL` (verified):
 
 ```
-⚠ Run PARTIAL: 8 rows processed | ✓4 succeeded | ✗3 failed | 0.4s total
+⚠ Run PARTIAL: 8 rows processed | ✓4 succeeded | ✗3 failed | ⚠0 quarantined | rows were split or combined: the counts are results | 0.4s total
 ```
 
 This designed `PARTIAL` result returns process exit 1.
@@ -129,7 +129,8 @@ Observed for this run (3 rows, one per screened ticket, all
 ```bash
 sqlite3 examples/row_union_ab_experiment/runs/settlement.db \
   "SELECT closer_name, member_key, reason FROM group_losses
-   WHERE closer_name = 'variant_union';"
+   WHERE closer_name = 'variant_union'
+     AND run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1);"
 # variant_union|control_branch|gate_discarded
 # variant_union|control_branch|gate_discarded
 # variant_union|control_branch|gate_discarded
@@ -147,7 +148,7 @@ elspeth run --settings examples/row_union_ab_experiment/settings_identity_branch
 This isolates the cardinality contract: no merging, no field synthesis, no
 per-branch processing — 8 source rows become 16 released tokens, all written.
 Contrast with [`fork_coalesce`](../fork_coalesce/), where the same fork shape
-yields 8 rows because coalesce collapses each pair into one.
+yields 5 rows from 5 inputs because coalesce collapses each pair into one.
 
 Use the list form when both branches carry identical payloads (redundancy
 fan-out, or duplicating a row for two sinks); use the dict form when each branch
@@ -155,7 +156,7 @@ needs its own transform chain.
 
 ## Output
 
-One comparison row in `output/experiment_comparison.json`:
+Selected fields from the comparison row (rounded) in `output/experiment_comparison.json`:
 
 ```json
 {
@@ -182,11 +183,9 @@ The three fan-in primitives differ along two axes — whether they correlate on
 | `queue` | No | pass-through | You are interleaving independent streams |
 | `row_union` | Yes, per `row_id` | N → N (no merge) | You want one row per branch, kept together |
 
-**Coalesce would collapse the experiment.** Its `union` merge produces a single wide
-row per ticket (`control_score` and `treatment_score` as separate columns). The batch
-statistics plugins cannot consume that — they need one row per observation plus a
-discriminator column. Reshaping wide-to-long inside the pipeline is not possible, so
-before `row_union` this scenario had no in-pipeline expression at all.
+**Coalesce would collapse the experiment.** Both arms write `score` and
+`prompt_variant`, so a `union` merge would have to resolve those collisions.
+The comparison plugin needs one row per observation plus a discriminator column.
 
 **A queue would not keep the pair together.** Queues are uncorrelated: they interleave
 whatever arrives, with no guarantee a ticket's two variants stay adjacent or even land
@@ -197,7 +196,7 @@ unit, so a batch boundary can never fall between a ticket's control and treatmen
 
 **Group indivisibility.** A released group is atomic. Aggregations downstream of a
 `row_union` may therefore use only the implicit end-of-source trigger (`trigger: {}`);
-a `count`, `timeout`, or `condition` trigger could fire between a ticket's two variants
+a `count`, `timeout_seconds`, or `condition` trigger could fire between a ticket's two variants
 and split the group, so the graph builder rejects it at build time with a diagnostic.
 
 **Declared branch order is release order.** `control_branch` is declared first, so
@@ -221,7 +220,8 @@ Every branch token is adjudicated at the barrier — 16 completed node states fo
 ```bash
 sqlite3 examples/row_union_ab_experiment/runs/audit.db \
   "SELECT node_id, status, COUNT(*) FROM node_states
-   WHERE node_id LIKE 'row_union%' GROUP BY 1, 2;"
+   WHERE node_id LIKE 'row_union%'
+     AND run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) GROUP BY 1, 2;"
 ```
 
 The durable scheduler journal records which barrier each token was held at:
@@ -229,7 +229,8 @@ The durable scheduler journal records which barrier each token was held at:
 ```bash
 sqlite3 examples/row_union_ab_experiment/runs/audit.db \
   "SELECT row_union_name, barrier_key, COUNT(*) FROM token_work_items
-   WHERE row_union_name IS NOT NULL GROUP BY 1, 2;"
+   WHERE row_union_name IS NOT NULL
+     AND run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) GROUP BY 1, 2;"
 ```
 
 ## See Also

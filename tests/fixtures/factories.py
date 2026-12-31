@@ -12,10 +12,14 @@ Usage:
 
 from __future__ import annotations
 
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
+
+import httpx
 
 from elspeth.contracts.coalesce_enums import CoalescePolicy, MergeStrategy
 from elspeth.contracts.coalesce_metadata import CoalesceMetadata
@@ -36,6 +40,7 @@ if TYPE_CHECKING:
     from elspeth.core.dag import ExecutionGraph
 
 __all__ = [
+    "accept_http_response",
     "make_artifact",
     "make_batch_checkpoint",
     "make_coalesce_metadata",
@@ -68,6 +73,7 @@ __all__ = [
     "make_source_context",
     "make_source_row",
     "make_source_row_quarantined",
+    "make_streaming_response",
     "make_success",
     "make_success_multi",
     "make_success_reason",
@@ -76,6 +82,7 @@ __all__ = [
     "make_transform_completed",
     "make_transform_error_token",
     "make_validation_error_token",
+    "mock_http_stream",
     "wire_transforms",
 ]
 
@@ -114,6 +121,35 @@ from elspeth.testing import (
     make_transform_error_token,
     make_validation_error_token,
 )
+
+
+def accept_http_response(_response: httpx.Response) -> None:
+    """Admit any response body in tests that exercise HTTP transport behavior."""
+
+
+def make_streaming_response(status_code: int = 200, *, body: bytes = b"", headers: Mapping[str, str] | None = None) -> httpx.Response:
+    """Build an unread wire response. HTTPX binds the request at dispatch."""
+    return httpx.Response(status_code, headers=headers, stream=httpx.ByteStream(body))
+
+
+@contextmanager
+def mock_http_stream(*responses: httpx.Response | httpx.HTTPError) -> Iterator[list[httpx.Request]]:
+    """Keep HTTPX's request assembly, hooks and streaming, replacing only transport I/O."""
+    requests: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert len(requests) <= len(responses), "Unexpected HTTP request"
+        response = responses[len(requests) - 1]
+        if isinstance(response, httpx.HTTPError):
+            raise response
+        assert not response.is_closed and not response.is_stream_consumed, "Use a fresh unread response for each request"
+        return response
+
+    transport = httpx.MockTransport(handle)
+    with patch.object(httpx.HTTPTransport, "handle_request", new=transport.handle_request):
+        yield requests
+
 
 # =============================================================================
 # PluginContext — Uses Mock(), so test-only

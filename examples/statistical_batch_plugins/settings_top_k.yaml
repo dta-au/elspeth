@@ -43,3 +43,5 @@ sinks:
       format: jsonl
 landscape:
   url: sqlite:///examples/statistical_batch_plugins/runs/top_k.db
+payload_store:
+  base_path: examples/statistical_batch_plugins/runs/payloads/top_k

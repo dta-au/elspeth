@@ -25,6 +25,7 @@ from elspeth.contracts.errors import PassThroughContractViolation
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import AggregationSettings, TriggerConfig
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.processor import DAGTraversalContext, RowProcessor, _FlushContext
 from elspeth.engine.spans import SpanFactory
 from elspeth.testing import make_contract, make_token_info
@@ -49,9 +50,12 @@ def _make_processor() -> RowProcessor:
         run_id="test-run",
         source_node_id=NodeID("source-0"),
         source_on_success="default",
+        group_bindings=GroupBindingRegistry(bindings=()),
         traversal=traversal,
         scheduler=setup.factory.scheduler,
         coordination_token=setup.coordination_token,
+        check_coordination_latch=None,
+        stop_cause=None,
     )
 
 

@@ -1,8 +1,7 @@
-"""Per-component request byte accounting on composer LLM audit rows (fix 4A).
+"""Per-component request byte accounting on composer LLM audit rows.
 
-``docs/development/composer-performance-remediation.md`` § 4A asks the per-call
-LLM ledger to say how big each part of a provider request was before any
-context is trimmed. ``build_llm_call_record`` derives
+The per-call LLM ledger records the size of each part of a provider request
+before context is trimmed. ``build_llm_call_record`` derives
 :class:`ComposerLLMRequestByteSplit` in the same single pass that produces
 ``messages_hash`` / ``tools_spec_hash``:
 

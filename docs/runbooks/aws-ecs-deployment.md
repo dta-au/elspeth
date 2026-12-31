@@ -26,6 +26,11 @@ zero-overlap, single-task deployment.
 > Preserve existing stores: do not delete, recreate, restamp, migrate, or
 > silently modify them to make the candidate pass.
 
+> **Acceptance stop for 0.8.21.** The required `verify-bedrock` command
+> exits 1 before invoking the model because it cannot record a prompt guard
+> check outside a Composer session. It produces no passing receipt. Stop
+> before provisioning for full acceptance. Keep the check in the sequence.
+
 ---
 
 ## Symptoms
@@ -148,8 +153,8 @@ without creating a tutorial run. `verify-bedrock-guardrails` requires the
 effective policy's `tutorial_profile_ready: true`, `tutorial_ready: false`,
 exact tutorial blocker and `target_llm` selection, plus prompt-shield and
 content-safety entries in `selected_controls` with `required` modes and opaque
-aliases. It privately correlates the tutorial model/region with the live
-Bedrock smoke and verifies the protected policy binding hash. Its sanitized
+aliases. It privately compares the tutorial model and Region with the
+configured Bedrock probe inputs and verifies the protected policy binding hash. Its sanitized
 receipt retains the binding hash and immutable numeric Guardrail versions,
 then sets `landscape_evidence` true only after the atomic
 `run_web_plugin_policy` row is read back unchanged.
@@ -159,7 +164,8 @@ then sets `landscape_evidence` true only after the atomic
 - A database operator has approved the Landscape and session PostgreSQL
   targets and the runtime principal.
 - A release operator has approved an immutable ELSPETH image and an immutable
-  CloudWatch Agent image digest.
+  CloudWatch Agent image digest. Tag the inspected local candidate
+  `elspeth:ecs-0.8.21-closeout` before publication.
 - A telemetry owner has approved the namespace, log group, X-Ray destination,
   retention, alarm actions, and the cost budget below.
 - AWS authentication comes only from the ECS task role/default credential
@@ -911,7 +917,7 @@ remove_local_acceptance_images() {
   local ref
   for ref in \
     elspeth:ecs-rollback-baseline \
-    elspeth:ecs-0.8.0-closeout \
+    elspeth:ecs-0.8.21-closeout \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$ROLLBACK_BASELINE_TAG" \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$CANDIDATE_TAG" \
     "$ROLLBACK_BASELINE_IMAGE" \
@@ -992,7 +998,7 @@ BACKEND_STATE_BUCKET="elspeth-acc-${ACCEPTANCE_RUN_ID//-/}"
 export ECR_REGISTRY="${ECR_REGISTRY:?set approved account registry host}"
 export ECR_REPOSITORY="${ECR_REPOSITORY:?set run-scoped ECR repository name}"
 export ROLLBACK_BASELINE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-baseline-${ROLLBACK_BASELINE_SHA}"
-export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.0-${CANDIDATE_SHA}"
+export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.21-${CANDIDATE_SHA}"
 
 test ! -L "$BOOTSTRAP_TF_DIR" && test -d "$BOOTSTRAP_TF_DIR"
 test "$BOOTSTRAP_STATE" = "$BOOTSTRAP_TF_DIR/terraform.tfstate"
@@ -1103,10 +1109,16 @@ The acceptance run uses unique temporary tags for both the Plan 10 rollback
 baseline and the frozen candidate. The control manifest is armed before the
 first push so interruption always routes to cleanup:
 
-The image still contains the exact rollback source tree consumed by the
-runtime. Only `Dockerfile` and `.dockerignore` come from the frozen candidate,
-because those two Plan 10 packaging controls make the qualified pre-Plan-10
-source buildable without changing its application or lock content.
+The rollback build takes only `Dockerfile` and `.dockerignore` from the
+candidate. Check the baseline archive before building. Stop if it lacks
+any required input, including `deploy/third-party-licences/`,
+`deploy/compiled-licences/` or `gateway/compiled_notices/`. The 0.8.20
+archive lacks all three.
+
+This build serves the acceptance run only. To return a deployment to 0.8.20,
+use the image that was built and stored for 0.8.20, with that version's own
+databases and payload files, either left unchanged or restored from their
+common [backup](backup-and-recovery.md). Never open 0.8.21 databases with 0.8.20.
 
 ```bash
 set -Eeuo pipefail
@@ -1146,7 +1158,7 @@ test "$(docker image inspect elspeth:ecs-rollback-baseline --format '{{.Os}}/{{.
 export ECR_REGISTRY="${ECR_REGISTRY:?set approved account registry host}"
 export ECR_REPOSITORY="${ECR_REPOSITORY:?set approved repository name}"
 export ROLLBACK_BASELINE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-baseline-${ROLLBACK_BASELINE_SHA}"
-export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.0-${CANDIDATE_SHA}"
+export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.21-${CANDIDATE_SHA}"
 
 test "$(aws_capture aws sts get-caller-identity --query Account --output text)" = "$AWS_ACCOUNT_ID"
 REPOSITORY_IDENTITY="$(aws_capture aws ecr describe-repositories \
@@ -1170,7 +1182,7 @@ arm_external_cleanup
   aws_ecr_login "$ECR_REGISTRY" "$AWS_REGION"
   docker tag elspeth:ecs-rollback-baseline \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$ROLLBACK_BASELINE_TAG"
-  docker tag elspeth:ecs-0.8.0-closeout \
+  docker tag elspeth:ecs-0.8.21-closeout \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$CANDIDATE_TAG"
   docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$ROLLBACK_BASELINE_TAG"
   docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$CANDIDATE_TAG"
@@ -1466,9 +1478,10 @@ first person.
 
 An existing pool crossing a schema boundary is outside the current deployment
 policy. Stop candidate deployment and preserve its existing Sessions and
-Landscape stores. The [identity workflow cutover handoff](identity-workflow-cutover.md)
-is historical context, not permission to drop, recreate, restamp or restore
-those stores under this policy.
+Landscape stores. For a separate fresh deployment, the
+[identity workflow cutover handoff](identity-workflow-cutover.md) describes how
+to admit the same people again. It is not permission to drop, recreate, restamp
+or restore those stores under this policy.
 
 The legacy browser-client settings (`oidc_*`), the browser-origin allowlist
 and the Cognito access-token audience-claim mode are deleted; a task
@@ -1633,14 +1646,14 @@ approvals, not invented evidence:
   "candidate_image_digest": "sha256:64-lowercase-hex",
   "candidate_task_definition": "exact-candidate-task-definition-arn",
   "candidate_doctor_task_definition": "exact-candidate-doctor-task-definition-arn",
-  "candidate_package_version": "0.8.20",
+  "candidate_package_version": "0.8.21",
   "previous_source_sha": "",
   "previous_image_digest": "",
   "previous_task_definition": "",
   "rollback_doctor_task_definition": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 79, "landscape_epoch": 51, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 85, "landscape_epoch": 57, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",
@@ -1670,13 +1683,14 @@ v2 records/receipts do not satisfy the current v3 contract.
 
 The controller binds the record to the manifest, image digest, exact task
 and doctor definitions, candidate and previous package/image identities,
-session epoch 79, Landscape epoch 51 and `run_web_plugin_policy` presence,
+session epoch 85, Landscape epoch 57 and `run_web_plugin_policy` presence,
 change/reset facts, decision, two distinct approvals, and expiry. It
 stores only a sanitized receipt and document hash. Reopen and revalidate the
 raw record before init-capable doctor, ordinary doctor, candidate deploy, and
 any later deployment action. Existing-store transitions are unsupported and
 must stop without mutation; do not uninstall or recreate a predecessor store
-to convert it into a fresh-store claim.
+to convert it into a fresh-store claim. Keep the predecessor's payload store
+with its database. Provision an empty payload directory for the new Landscape.
 Unknown or unapproved compatibility is NO-GO; expiry or identity drift is also NO-GO.
 
 Before either schema initializer runs, create and prove the required EFS
@@ -2080,7 +2094,7 @@ loop rather than readiness.
 
 ## Packaging and platform identity
 
-Task 4's inspected `elspeth:ecs-0.8.0-closeout` image is the only candidate.
+The inspected `elspeth:ecs-0.8.21-closeout` image is the only candidate.
 The earlier fresh-account publication step binds that exact local image to its
 registry digest before either scenario apply; do not rebuild or retag a second
 candidate here. Validate the approved platform mapping only:
@@ -2135,8 +2149,13 @@ before the web service is enabled:
 - `rds_trust_root`
 - `session_tls`
 - `landscape_tls`
+- `landscape_commit_route`
 - `session_schema`
 - `landscape_schema`
+
+`landscape_commit_route` applies the
+[commit requirements](database-maintenance.md#commit-requirements) that every run applies.
+Aurora PostgreSQL needs `synchronous_commit=on` and a connection to the writer.
 
 `session_tls` and `landscape_tls` attest only the connection that inspected
 each schema: TLS is proven on the same connection the schema probe ran over,
@@ -2280,9 +2299,9 @@ because Textract reads `DocumentLocation.S3Object` under the task role's own
 credentials and can therefore only analyse objects already inside this run's
 prefix. The role needs `s3:GetObject` on that prefix and, whenever the transform
 configures `version_field`, `s3:GetObjectVersion` on the same scope; the
-reference task policy and permissions boundary grant both. No Textract
-environment variable exists — the plugin is configured per node and
-authenticates through the default credential chain. Omitting either required
+reference task policy and permissions boundary grant both. For web authoring,
+configure `ELSPETH_WEB__AWS_TEXTRACT_PROFILES` and a supported AWS Region.
+The plugin authenticates through the default credential chain. Omitting either required
 grant is a late failure: the pipeline composes and validates cleanly, then fails
 at run time with `AccessDenied` or `InvalidS3ObjectException`, because
 authorization is not checked until the job is submitted.
@@ -2571,9 +2590,13 @@ uses the task role.
 Publish the dashboard as version `elspeth-aws-operator-v1`. Every widget uses
 the exact service/environment/release/task-definition resource filters. Its
 panels cover run failures, run duration, external-call failures,
-external-call latency, existing non-sensitive LLM token and LLM cost totals,
+external-call latency, rate limiter wait, existing non-sensitive LLM token and LLM cost totals,
 composer/runtime failures, export failure and queue drop rate, stale export
 age, and missing sidecar signal.
+
+Compare `external_call.latency` with `external_call.limiter_wait` in seconds.
+Only the first measures provider time. A refusal before dispatch contributes
+to the wait histogram alone. Landscape records both measures in milliseconds.
 
 Create these alarms with an owner action and the matching Landscape workflow:
 
@@ -2963,11 +2986,10 @@ this doctor step.
 ### 3. Apply the schema compatibility gate
 
 `--init-schema` may initialize a session or Landscape schema only when it is
-MISSING and belongs to a genuinely fresh/new deployment; a partially present
-or predecessor schema is STALE. Read-only and `create_tables=False` inspection
-opens report incompatibility without mutation. Aurora detection is
-structural-only: a semantics-only schema-epoch change can still appear CURRENT,
-so structural inspection alone does not authorize an existing-store transition.
+MISSING and belongs to a genuinely fresh/new deployment. The doctor reports
+a partial Landscape schema as PARTIAL and a predecessor schema as STALE.
+Read-only and `create_tables=False` inspection opens report incompatibility
+without mutation. Aurora checks include the schema epoch.
 
 Attach the approved release/schema compatibility record before deployment.
 AWS ECS validate-only startup must fail closed before uvicorn binds for
@@ -3084,16 +3106,7 @@ set_traffic_action forward
 verify_public_probes
 ```
 
-> **Known issue (elspeth-9a78b3a02f):** the `verify-s3` collision re-drive
-> currently fails deterministically because of a pre-existing sink
-> publication-protocol defect, unrelated to IAM or the deployment package.
-> Until that issue closes, S3-path qualification evidence is the raw
-> task-role S3 sequence — put/head/get/overwrite/delete → clean
-> 200s/204/404 with correct 404-vs-403 discrimination. A `verify-s3`
-> failure matching that signature (sanitized `s3_collision`
-> `AcceptanceCheckError`) does not gate release admission; any other
-> `verify-s3` failure signature still gates. Keep running the check in
-> sequence below — do not remove it from the acceptance program.
+Require a passing `verify-s3` receipt, including the collision check.
 
 #### Persistence, replacement, task-role, and local-auth sequence
 
@@ -3361,7 +3374,7 @@ if test "$DEPLOYMENT_MODE" = upgrade; then
     .backward_compatible == false
     and .rollback_permitted == false
     and .schema_facts.previous.landscape_epoch == 29
-    and .schema_facts.candidate.landscape_epoch == 51
+    and .schema_facts.candidate.landscape_epoch == 57
   ' "$ROLLBACK_REFUSAL_RECEIPT" >/dev/null
   persist_sanitized_receipt "$ACTIVE_SCENARIO_ID" compatibility-record \
     "$COMPATIBILITY_RECORD_SHA256" "$ROLLBACK_REFUSAL_RECEIPT" >/dev/null

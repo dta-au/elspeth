@@ -18,16 +18,29 @@ import pytest
 from elspeth.contracts import SinkProtocol, SourceProtocol, hashing
 from elspeth.contracts.chargeable_admission import AdmissionRefusalReason
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.secrets import (
+    AdmittedSecretSite,
+    AdmittedSecretSites,
+    NamedListEntry,
+    ResolvedSecret,
+    SecretInventoryItem,
+    WebSecretResolver,
+)
 from elspeth.engine.orchestrator.types import PipelineConfig
-from elspeth.web.blobs.protocol import BlobIntegrityError, BlobNotFoundError, BlobServiceProtocol
+from elspeth.web.blobs.protocol import BlobFinalizationResult, BlobIntegrityError, BlobNotFoundError, BlobServiceProtocol
+from elspeth.web.composer.state import CompositionRestoreError
 from elspeth.web.coordination.contracts import StartPermitState
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.errors import ExecutionApprovalRequired, PipelineValidationError
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.secret_guard import ExecutionSecretApprovalRequired
+from elspeth.web.execution.secret_sites import SecretSiteAdmissionDiverged
 from elspeth.web.execution.service import ExecutionServiceImpl
-from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
+from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
+from elspeth.web.sessions.converters import state_from_committed_record
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.session_fences import make_blob_read_context
 from tests.unit.web.execution import test_service as _service_tests
@@ -115,7 +128,8 @@ class TestAuthoritativeProofDiagnostics:
         blob_id = uuid4()
         path = tmp_path / "amounts.csv"
         path.write_text("amount\n750.00\n", encoding="utf-8")
-        state = _proof_gate_state(source_path=path, blob_id=blob_id)
+        # This condition is refused whatever the other sources deliver.
+        state = _proof_gate_state(source_path=path, blob_id=blob_id, condition="row['amount'] * 2 == '55'")
         blob_service = _install_ready_proof_blob(service, session_id=session_id, blob_id=blob_id, source_path=path)
         ready_record = blob_service.get_blob.return_value
 
@@ -160,7 +174,7 @@ class TestAuthoritativeProofDiagnostics:
         else:
             codes = {error.error_code for error in result.errors}
             assert ("source_blob_unavailable" in codes) is (mode != "configuration_only")
-            assert ("gate_expression_type_mismatch_against_source_schema" in codes) is (mode != "availability_only")
+            assert ("gate_expression_unbounded_string_amplification" in codes) is (mode != "availability_only")
         assert blob_service.get_blob.await_count == unavailable_count + int(mode != "availability_only")
         assert blob_service.read_blob_content_prefix_verified.await_count == int(mode != "availability_only")
 
@@ -287,7 +301,7 @@ class TestAuthoritativeProofDiagnostics:
         blob_service.read_blob_content_prefix_verified.assert_not_awaited()
 
     @pytest.mark.asyncio
-    async def test_observed_csv_numeric_gate_after_declared_queue_is_rejected(
+    async def test_a_numeric_gate_after_a_queue_with_a_numeric_source_is_admitted(
         self,
         service: ExecutionServiceImpl,
         tmp_path: Path,
@@ -337,8 +351,9 @@ class TestAuthoritativeProofDiagnostics:
             context = make_blob_read_context(session_id)
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
-        assert result.is_valid is False
-        assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
+        assert result.is_valid is True
+        assert not result.errors
+        assert any(check.name == "proof_diagnostics" and check.passed for check in result.checks)
 
     @pytest.mark.asyncio
     async def test_more_than_256_blob_sources_blocks_instead_of_partially_passing(
@@ -431,7 +446,7 @@ class TestAuthoritativeProofDiagnostics:
         assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
 
     @pytest.mark.asyncio
-    async def test_second_observed_csv_source_feeding_numeric_gate_is_rejected(
+    async def test_second_observed_csv_source_feeding_numeric_gate_is_warned_about(
         self,
         service: ExecutionServiceImpl,
         tmp_path: Path,
@@ -479,8 +494,13 @@ class TestAuthoritativeProofDiagnostics:
             context = make_blob_read_context(session_id)
             result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
 
-        assert result.is_valid is False
-        assert [error.error_code for error in result.errors] == ["gate_expression_type_mismatch_against_source_schema"]
+        # The rows of the other source still arrive, so the run is not refused.
+        assert result.is_valid is True
+        assert result.errors == []
+        (warning,) = result.warnings
+        assert warning.component_id == "amount_gate"
+        assert warning.warning_code == "gate_expression_type_mismatch_against_source_schema"
+        assert warning.message.startswith("Source 'risky':")
         assert blob_service.read_blob_content_prefix_verified.await_count == 2
 
     @pytest.mark.asyncio
@@ -525,6 +545,8 @@ class TestAuthoritativeProofDiagnostics:
 
         assert result.is_valid is False
         assert [error.component_id for error in result.errors] == ["order_gate", "refund_gate"]
+        assert all(error.error_code == "gate_expression_type_mismatch_against_source_schema" for error in result.errors)
+        assert all("the run cannot succeed" in error.message and "does not stop" not in error.message for error in result.errors)
         blob_service.read_blob_content_prefix_verified.assert_awaited_once_with(
             blob_id,
             prefix_bytes=8 * 1024,
@@ -619,7 +641,6 @@ class TestAuthoritativeProofDiagnostics:
         state_dict = state.to_dict()
         state_record = mock_session_service.get_current_state.return_value
         state_record.session_id = session_id
-        state_record.source = state_dict["sources"]["source"]
         state_record.sources = state_dict["sources"]
         state_record.nodes = state_dict["nodes"]
         state_record.edges = state_dict["edges"]
@@ -967,7 +988,276 @@ class TestFanoutGuardProducerIndexDerivesPublication:
             assert sorted(p.node.id for p in index.queue_predecessors.get("q", ()) if p.node) == ["a", "b"], label
 
 
+class TestPowerAutomateCurrentAddress:
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("component_type", ["source", "sink"])
+    @pytest.mark.parametrize("method", ["managed_identity", "service_principal"])
+    async def test_launch_refuses_identity_flow_without_current_address(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+        component_type: str,
+        method: str,
+    ) -> None:
+        origin = "https://logic.azure.com"
+        auth = {"method": method, "client_id": "client"}
+        if method == "service_principal":
+            auth.update({"tenant_id": "tenant", "client_secret": {"secret_ref": "FLOW_SECRET"}})
+        options = {
+            "schema": {"mode": "observed"},
+            "auth": auth,
+            "trigger_url": f"{origin}/workflows/example/triggers/manual/paths/invoke",
+            "allowed_origin": origin,
+        }
+        session_id = uuid4()
+        record = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "blobs" / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+        )
+        if component_type == "source":
+            record = replace(
+                record,
+                sources={
+                    "source": {
+                        "plugin": "power_automate",
+                        "on_success": "out",
+                        "on_validation_failure": "discard",
+                        "options": options,
+                    }
+                },
+            )
+        else:
+            record = replace(
+                record,
+                outputs=[
+                    {
+                        "name": "out",
+                        "plugin": "power_automate",
+                        "options": {**options, "fields": ["record_id"]},
+                        "on_write_failure": "discard",
+                    }
+                ],
+            )
+        mock_settings.data_dir = tmp_path
+        mock_session_service.get_current_state.return_value = record
+        service._plugin_snapshot_factory = lambda _user_id: PluginAvailabilitySnapshot.create(
+            policy_hash="a" * 64,
+            principal_scope="user:test",
+            available=frozenset(
+                {
+                    PluginId("source", "text"),
+                    PluginId("source", "power_automate"),
+                    PluginId("sink", "json"),
+                    PluginId("sink", "power_automate"),
+                }
+            ),
+            unavailable=(),
+            selected=(),
+            usable_profile_aliases=(),
+            selected_profile_aliases=(),
+            binding_generation_fingerprint="b" * 64,
+            power_automate_allowed_origins=("https://api.powerplatform.com",),
+        )
+
+        with (
+            patch("elspeth.web.execution.validation.validate_pipeline", side_effect=_service_tests._real_validate_pipeline),
+            patch.object(service, "_run_pipeline"),
+        ):
+            validation = await service.validate_state(
+                state_from_committed_record(record),
+                session_operation_context=make_blob_read_context(session_id),
+                user_id="alice",
+                session_id=session_id,
+                fresh=True,
+            )
+            with pytest.raises(PipelineValidationError) as raised:
+                await _execute(service, session_id=session_id, user_id="alice", execution_fixture=execution_fixture)
+
+        assert [error.message for error in validation.errors] == [
+            "This address is the old form; copy the current address of the flow from its trigger in Power Automate and have its host permitted."
+        ]
+        assert [error.message for error in raised.value.errors] == [
+            "This address is the old form; copy the current address of the flow from its trigger in Power Automate and have its host permitted."
+        ]
+        mock_session_service.create_run.assert_not_awaited()
+
+
 class TestExecutionFanoutGuard:
+    @pytest.mark.asyncio
+    async def test_launch_uses_the_managed_identity_address_admitted_without_a_secret_service(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+    ) -> None:
+        address = "https://TEAMSTORE.BLOB.CORE.WINDOWS.NET:8443/"
+        mock_settings.data_dir = tmp_path
+        session_id = uuid4()
+        mock_session_service.get_current_state.return_value = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+            sources={
+                "source": {
+                    "plugin": "azure_blob",
+                    "on_success": "out",
+                    "on_validation_failure": "discard",
+                    "options": {
+                        "use_managed_identity": "yes",
+                        "account_url": address,
+                        "container": "data",
+                        "blob_path": "rows.csv",
+                        "format": "csv",
+                        "schema": {"mode": "observed"},
+                    },
+                }
+            },
+        )
+        policy = SecretWiringPolicy(
+            rules=(SecretWiringRule(None, "source", "azure_blob", "use_managed_identity", "https://teamstore.blob.core.windows.net:8443"),)
+        )
+
+        with patch.object(service, "_secret_wiring_policy", policy), patch.object(service, "_run_pipeline") as run_pipeline:
+            run_id = await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+
+        assert isinstance(run_id, UUID)
+        run_pipeline.assert_called_once()
+        assert mock_session_service.get_current_state.return_value.sources["source"]["options"]["account_url"] == address
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("managed_identity_value", ["yes", 1])
+    async def test_launch_rechecks_blob_managed_identity_origin_without_a_secret_service(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+        managed_identity_value: object,
+    ) -> None:
+        mock_settings.data_dir = tmp_path
+        session_id = uuid4()
+        mock_session_service.get_current_state.return_value = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+            sources={
+                "source": {
+                    "plugin": "azure_blob",
+                    "on_success": "out",
+                    "on_validation_failure": "discard",
+                    "options": {
+                        "auth_mode": "managed_identity",
+                        "use_managed_identity": managed_identity_value,
+                        "account_url": "https://teamstore.blob.core.windows.net",
+                        "container": "data",
+                        "blob_path": "rows.csv",
+                        "format": "csv",
+                        "schema": {"mode": "observed"},
+                    },
+                }
+            },
+        )
+
+        with patch.object(service, "_run_pipeline"), pytest.raises(SecretSiteAdmissionDiverged) as raised:
+            await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+
+        message = str(raised.value)
+        assert "step 'source'" in message
+        assert "option 'use_managed_identity'" in message
+        assert "secret_wiring_allowlist" in message
+        mock_session_service.create_run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_launch_reads_false_managed_identity_flag_as_sas(
+        self,
+        service: ExecutionServiceImpl,
+        mock_session_service: MagicMock,
+        mock_settings: MagicMock,
+        tmp_path: Path,
+        execution_fixture: ExecutionTestCustody,
+    ) -> None:
+        class _AdmissionReached(Exception):
+            pass
+
+        class _Store(WebSecretResolver):
+            def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+                return [SecretInventoryItem("BLOB_KEY", "user", True)]
+
+            def has_ref(self, user_id: str, name: str) -> bool:
+                return name == "BLOB_KEY"
+
+            def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+                return ResolvedSecret(name, "sv=test&sig=test", "user", "a" * 64)
+
+        mock_settings.data_dir = tmp_path
+        session_id = uuid4()
+        mock_session_service.get_current_state.return_value = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "unused.csv",
+            output_path=tmp_path / "outputs" / "out.jsonl",
+            nodes=[],
+            sources={
+                "source": {
+                    "plugin": "azure_blob",
+                    "on_success": "out",
+                    "on_validation_failure": "discard",
+                    "options": {
+                        "use_managed_identity": "false",
+                        "sas_token": {"secret_ref": "BLOB_KEY"},
+                        "account_url": "https://teamstore.blob.core.windows.net",
+                        "container": "data",
+                        "blob_path": "rows.csv",
+                        "format": "csv",
+                        "schema": {"mode": "observed"},
+                    },
+                }
+            },
+        )
+        store = _Store()
+        policy = SecretWiringPolicy(
+            rules=(SecretWiringRule("BLOB_KEY", "source", "azure_blob", "sas_token", "https://teamstore.blob.core.windows.net"),)
+        )
+
+        def stop_after_admission(frozen: FrozenRunSettings, **_kwargs: object) -> None:
+            assert frozen.admitted_secret_sites is not None
+            assert [(site.secret_name, site.document_path) for site in frozen.admitted_secret_sites.sites] == [
+                ("BLOB_KEY", ("sources", "source", "options", "sas_token"))
+            ]
+            raise _AdmissionReached
+
+        with (
+            patch.object(service, "_secret_service", store),
+            patch.object(service, "_secret_wiring_policy", policy),
+            patch("elspeth.web.execution.service.capture_execution_envelope", side_effect=stop_after_admission),
+        ):
+            with pytest.raises(ExecutionSecretApprovalRequired) as raised:
+                await _execute(
+                    service,
+                    session_id=session_id,
+                    user_id="alice",
+                    auth_provider_type="local",
+                    execution_fixture=execution_fixture,
+                )
+            with pytest.raises(_AdmissionReached):
+                await _execute(
+                    service,
+                    session_id=session_id,
+                    user_id="alice",
+                    auth_provider_type="local",
+                    secret_ack_token=raised.value.guard.ack_token,
+                    execution_fixture=execution_fixture,
+                )
+
     def test_source_native_llm_bounds_downstream_llm_transform_to_one_row(self, tmp_path: Path) -> None:
         """A source:llm may emit zero or one row, never unknown fanout."""
         from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec
@@ -1651,11 +1941,12 @@ class TestGovernedExecutionAdmission:
         entry = _blob_rows_entry(content, blob_id=blob_id)
         config = json.loads(_blob_rows_pipeline_yaml([entry]))
         snapshot = service._plugin_snapshot_for_user("author", operation="approval test")
-        frozen = FrozenRunSettings(plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config)
+        frozen = FrozenRunSettings(
+            plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config, admitted_secret_sites=AdmittedSecretSites(())
+        )
         envelope = SimpleNamespace(
             settings=frozen,
             secret_resolver=None,
-            env_ref_names=(),
             blob_inputs=[SimpleNamespace(reference=SimpleNamespace(blob_id=blob_id), retained=object())],
         )
         run_record = _run_record_stub(id=run_id, session_id=owner_session, status="running", landscape_run_id=str(run_id))
@@ -1680,7 +1971,7 @@ class TestGovernedExecutionAdmission:
             patch.object(service, "_settle_admission_refusal", new_callable=AsyncMock) as settle,
             patch("elspeth.core.landscape.run_start_admission.RunStartAdmissionRepository.observe", return_value=None),
             patch("elspeth.web.execution.service.open_landscape_db"),
-            patch("elspeth.web.execution.service.FilesystemPayloadStore") as payload_store,
+            patch("elspeth.web.execution.service._stage_web_payloads") as payload_store,
             patch("elspeth.web.execution.service.read_retained_input", return_value=content),
             patch("elspeth.web.execution.service.load_settings_from_config_dict", return_value=_mock_pipeline_settings()),
             patch("elspeth.web.execution.service.build_validated_runtime_graph") as graph,
@@ -1688,7 +1979,7 @@ class TestGovernedExecutionAdmission:
             patch("elspeth.web.execution.service.audit_safe_resolved_config", return_value={"changed": True}),
         ):
             graph.return_value = SimpleNamespace(plugin_bundle=_plugin_bundle_stub(), graph=_execution_graph_stub())
-            payload_store.return_value.store.return_value = entry["payload_ref"]
+            payload_store.return_value.store.store_as.return_value = entry["payload_ref"]
             outcome = service._run_pipeline(
                 str(run_id),
                 _blob_rows_pipeline_yaml([entry]),
@@ -1705,7 +1996,83 @@ class TestGovernedExecutionAdmission:
         assert approval_inputs.call_args.kwargs["state_id"] == run_record.state_id
         assert mock_session_service.assess_run_start_admission.await_count == 2
         settle.assert_awaited_once()
-        payload_store.return_value.store.assert_not_called()
+        payload_store.assert_not_called()
+
+    def test_approval_re_read_of_unrestorable_saved_state_raises_audit_integrity_error(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock
+    ) -> None:
+        context = _execute_lease().context
+        session_id = UUID(context.fence.session_id)
+        service.set_openrouter_catalog_snapshot(sha256="b" * 64, source="bundled")
+        record = _composition_state_record(session_id=session_id, source_path=Path("input.csv"), output_path=Path("out.jsonl"), nodes=[])
+        config = {"source": {"plugin": "csv", "options": {}}}
+        snapshot = service._plugin_snapshot_for_user("author", operation="approval test")
+        frozen = FrozenRunSettings(
+            plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config, admitted_secret_sites=AdmittedSecretSites(())
+        )
+        mock_session_service.get_state_in_session.return_value = replace(record, metadata_=None)
+
+        with pytest.raises(AuditIntegrityError, match=r"^Saved composition state cannot be restored$") as caught:
+            service._approval_inputs_from_frozen(
+                frozen, state_id=record.id, user_id="author", session_id=session_id, session_operation_context=context
+            )
+
+        mock_session_service.get_state_in_session.assert_awaited_once_with(record.id, session_id)
+        assert isinstance(caught.value.__cause__, CompositionRestoreError)
+
+    @pytest.mark.parametrize("damaged", [False, True], ids=["stored version", "other bytes"])
+    def test_a_bound_source_is_approved_only_from_its_stored_version(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, tmp_path: Path, damaged: bool
+    ) -> None:
+        context = _execute_lease().context
+        session_id = UUID(context.fence.session_id)
+        service.set_openrouter_catalog_snapshot(sha256="b" * 64, source="bundled")
+        source_path = tmp_path / "blobs" / str(session_id) / "input.csv"
+        source_path.parent.mkdir(parents=True)
+        source_path.write_bytes(b"other\n")
+        digest = hashlib.sha256(b"stored\n").hexdigest()
+        blob_id = uuid4()
+        options = {"path": str(source_path), "blob_ref": str(blob_id), "schema": {"mode": "observed"}}
+        record = _composition_state_record(
+            session_id=session_id,
+            source_path=source_path,
+            output_path=Path("out.jsonl"),
+            nodes=[],
+            sources={"source": {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard", "options": options}},
+        )
+        mock_session_service.get_state_in_session.return_value = record
+        blob_service = create_autospec(BlobServiceProtocol, instance=True)
+        refusal = BlobIntegrityError(str(blob_id), expected=digest, actual="0" * 64)
+        blob_service.read_blob_content_prefix_verified.side_effect = refusal if damaged else [(b"s", digest, 7)]
+        service._blob_service = blob_service
+        config = {"source": {"plugin": "csv", "options": {"path": str(source_path)}}}
+        frozen = FrozenRunSettings(
+            plugin_snapshot=service._plugin_snapshot_for_user("author", operation="approval test"),
+            executable_config=config,
+            audit_safe_config=config,
+            admitted_secret_sites=AdmittedSecretSites(()),
+        )
+        loaded: list[dict[str, Any]] = []
+
+        class _Compiled(Exception):
+            """Everything after the settings are loaded is another test's subject."""
+
+        def load(config_dict: dict[str, Any], *, expand_env_vars: bool) -> Any:
+            loaded.append(config_dict)
+            raise _Compiled
+
+        with (
+            patch("elspeth.web.execution.service.load_settings_from_config_dict", side_effect=load),
+            pytest.raises(BlobIntegrityError if damaged else _Compiled),
+        ):
+            service._approval_inputs_from_frozen(
+                frozen, state_id=record.id, user_id="author", session_id=session_id, session_operation_context=context
+            )
+
+        blob_service.read_blob_content_prefix_verified.assert_awaited_once_with(blob_id, prefix_bytes=1, session_operation_context=context)
+        assert [config["source"]["options"]["path"] for config in loaded] == (
+            [] if damaged else [str(Path(service._settings.data_dir) / "retained-run-inputs" / f"{digest}.csv")]
+        )
 
     def test_inline_content_is_compiled_from_verified_bytes(
         self, service: ExecutionServiceImpl, mock_session_service: MagicMock, monkeypatch: pytest.MonkeyPatch
@@ -1735,7 +2102,9 @@ class TestGovernedExecutionAdmission:
             "transforms": [{"name": "classify", "plugin": "llm", "options": {"prompt_template": marker}}],
         }
         snapshot = service._plugin_snapshot_for_user("author", operation="approval test")
-        frozen = FrozenRunSettings(plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config)
+        frozen = FrozenRunSettings(
+            plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config, admitted_secret_sites=AdmittedSecretSites(())
+        )
         loaded: list[dict[str, Any]] = []
 
         def load(config_dict: dict[str, Any], *, expand_env_vars: bool) -> _ModelCopyNamespace:
@@ -1776,6 +2145,141 @@ class TestGovernedExecutionAdmission:
         blob_service.get_blob.assert_awaited_once()
         blob_service.read_blob_content.assert_awaited_once()
 
+    def test_approval_compilation_resolves_only_the_admitted_site(self, service: ExecutionServiceImpl) -> None:
+        """The approval tuple is compiled from a config where only the admitted position holds the value."""
+        service.set_openrouter_catalog_snapshot(sha256="b" * 64, source="bundled")
+        lookups: list[str] = []
+
+        class _Store(WebSecretResolver):
+            def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+                return [SecretInventoryItem("ACCESS", "user", True)]
+
+            def has_ref(self, user_id: str, name: str) -> bool:
+                return name == "ACCESS"
+
+            def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+                lookups.append(name)
+                return ResolvedSecret("ACCESS", "approval-canary-value", "user", "a" * 64) if name == "ACCESS" else None
+
+        service._secret_service = _Store()
+        marker = {"secret_ref": "ACCESS"}
+        config = {
+            "source": {"plugin": "csv", "options": {}},
+            "transforms": [{"name": "classify", "plugin": "llm", "options": {"api_key": marker, "note": marker, "items": [marker]}}],
+        }
+        snapshot = service._plugin_snapshot_for_user("author", operation="approval test")
+        sites = AdmittedSecretSites(
+            (AdmittedSecretSite(("transforms", NamedListEntry("classify"), "options", "api_key"), "ACCESS", None, "marker", "authored"),)
+        )
+        frozen = FrozenRunSettings(
+            plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config, admitted_secret_sites=sites
+        )
+        loaded: list[dict[str, Any]] = []
+
+        def load(config_dict: dict[str, Any], *, expand_env_vars: bool) -> _ModelCopyNamespace:
+            assert expand_env_vars is False
+            loaded.append(config_dict)
+            return _mock_pipeline_settings()
+
+        session_id = uuid4()
+        with (
+            patch("elspeth.web.execution.service.load_settings_from_config_dict", side_effect=load),
+            patch("elspeth.web.operator_telemetry.apply_operator_pipeline_telemetry", side_effect=lambda settings, _web: settings),
+            patch(
+                "elspeth.web.execution.export_marking.apply_operator_export_marking",
+                return_value=_mock_pipeline_settings().landscape.export,
+            ),
+            patch("elspeth.web.execution.service.audit_safe_resolved_config", side_effect=lambda *_args, **_kwargs: loaded[-1]),
+            patch("elspeth.web.execution.service.runtime_val_manifest_sha256", return_value="c" * 64),
+        ):
+            service._approval_inputs_from_frozen(
+                frozen,
+                state_id=_frozen_state(service, session_id, []),
+                user_id="author",
+                session_id=session_id,
+                session_operation_context=_execute_lease().context,
+            )
+
+        assert lookups == ["ACCESS"]
+        (compiled,) = loaded
+        assert compiled["transforms"][0]["options"] == {"api_key": "approval-canary-value", "note": marker, "items": [marker]}
+
+    def test_an_approval_settings_failure_never_carries_a_resolved_value(self, service: ExecutionServiceImpl) -> None:
+        """A settings failure after resolution is refused as invalid; its text, cause and traceback hold no resolved value."""
+        import traceback
+
+        from pydantic import BaseModel
+        from pydantic import ValidationError as PydanticValidationError
+
+        canary = "approval-settings-canary"
+        service.set_openrouter_catalog_snapshot(sha256="b" * 64, source="bundled")
+
+        class _Store(WebSecretResolver):
+            def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
+                return [SecretInventoryItem("ACCESS", "user", True)]
+
+            def has_ref(self, user_id: str, name: str) -> bool:
+                return name == "ACCESS"
+
+            def resolve(self, user_id: str, name: str) -> ResolvedSecret | None:
+                return ResolvedSecret("ACCESS", canary, "user", "a" * 64) if name == "ACCESS" else None
+
+        class _Options(BaseModel):
+            api_key: int
+
+        class _Transform(BaseModel):
+            options: _Options
+
+        class _RejectsTransforms(BaseModel):
+            transforms: list[_Transform]
+
+        service._secret_service = _Store()
+        config = {
+            "source": {"plugin": "csv", "options": {}},
+            "transforms": [{"name": "classify", "plugin": "llm", "options": {"api_key": {"secret_ref": "ACCESS"}}}],
+        }
+        sites = AdmittedSecretSites(
+            (AdmittedSecretSite(("transforms", NamedListEntry("classify"), "options", "api_key"), "ACCESS", None, "marker", "authored"),)
+        )
+        frozen = FrozenRunSettings(
+            plugin_snapshot=service._plugin_snapshot_for_user("author", operation="approval test"),
+            executable_config=config,
+            audit_safe_config=config,
+            admitted_secret_sites=sites,
+        )
+        raw: list[PydanticValidationError] = []
+
+        def load(config_dict: dict[str, Any], *, expand_env_vars: bool) -> _ModelCopyNamespace:
+            try:
+                _RejectsTransforms.model_validate(config_dict)
+            except PydanticValidationError as exc:
+                raw.append(exc)
+                raise
+            raise AssertionError("the planted settings model must refuse")
+
+        session_id = uuid4()
+        with (
+            patch("elspeth.web.execution.service.load_settings_from_config_dict", side_effect=load),
+            pytest.raises(PipelineValidationError) as refused,
+        ):
+            service._approval_inputs_from_frozen(
+                frozen,
+                state_id=_frozen_state(service, session_id, []),
+                user_id="author",
+                session_id=session_id,
+                session_operation_context=_execute_lease().context,
+            )
+
+        # Control: the planted failure's own text carries the resolved value in full.
+        (planted,) = raw
+        assert f"input_value='{canary}'" in str(planted)
+        rendered = "".join(traceback.format_exception(refused.value))
+        assert canary not in rendered
+        assert all(canary not in error.message for error in refused.value.errors)
+        # Neither the cause nor the context keeps the pydantic error as object data.
+        assert refused.value.__cause__ is None
+        assert refused.value.__context__ is None
+
     def test_inline_content_hash_drift_refuses_approval_compilation(self, service: ExecutionServiceImpl) -> None:
         content = b"Original user prompt"
         blob_id = uuid4()
@@ -1805,7 +2309,9 @@ class TestGovernedExecutionAdmission:
             ],
         }
         snapshot = service._plugin_snapshot_for_user("author", operation="approval test")
-        frozen = FrozenRunSettings(plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config)
+        frozen = FrozenRunSettings(
+            plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config, admitted_secret_sites=AdmittedSecretSites(())
+        )
         with pytest.raises(BlobIntegrityError):
             service._approval_inputs_from_frozen(
                 frozen,
@@ -1852,7 +2358,9 @@ class TestGovernedExecutionAdmission:
             "transforms": [{"name": "inject", "plugin": "file_inject", "options": options}],
         }
         snapshot = service._plugin_snapshot_for_user("author", operation="approval test")
-        frozen = FrozenRunSettings(plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config)
+        frozen = FrozenRunSettings(
+            plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config, admitted_secret_sites=AdmittedSecretSites(())
+        )
         loaded: list[dict[str, Any]] = []
 
         def load(config_dict: dict[str, Any], *, expand_env_vars: bool) -> _ModelCopyNamespace:
@@ -1937,6 +2445,45 @@ class TestGovernedExecutionAdmission:
         assert "Planner-written" not in str(caught.value)
         service._blob_service.read_blob_content.assert_not_awaited()
 
+    def test_worker_prompt_re_read_of_unrestorable_saved_state_raises_audit_integrity_error(
+        self, service: ExecutionServiceImpl, mock_session_service: MagicMock, tmp_path: Path
+    ) -> None:
+        lease = _execute_lease()
+        session_id = UUID(lease.context.fence.session_id)
+        content = b"Summarize the input."
+        blob_id = uuid4()
+        digest = hashlib.sha256(content).hexdigest()
+        marker = {"blob_ref": str(blob_id), "mode": "inline_content", "sha256": digest}
+        record = _composition_state_record(
+            session_id=session_id,
+            source_path=tmp_path / "input.csv",
+            output_path=tmp_path / "out.jsonl",
+            nodes=[_llm_prompt_node("classify", marker)],
+        )
+        run_id = uuid4()
+        mock_session_service.get_run.return_value = _run_record_stub(id=run_id, session_id=session_id, state_id=record.id)
+        mock_session_service.get_state_in_session.return_value = replace(record, metadata_=None)
+        blob_service = _blob_service_stub()
+        blob_service.get_blob.return_value = _blob_record_stub(
+            blob_id=blob_id, session_id=session_id, content_hash=digest, size_bytes=len(content), storage_path=str(tmp_path / "prompt.txt")
+        )
+        blob_service.read_blob_content.return_value = content
+        blob_service.finalize_run_output_blobs.return_value = BlobFinalizationResult(finalized=(), errors=())
+        service._blob_service = blob_service
+        config = {
+            "source": {"plugin": "csv", "options": {"path": str(tmp_path / "input.csv")}},
+            "transforms": [{"name": "classify", "plugin": "llm", "options": {"prompt_template": marker}}],
+            "sinks": {"out": {"plugin": "json", "options": {"path": str(tmp_path / "out.jsonl")}}},
+        }
+
+        with pytest.raises(AuditIntegrityError, match=r"^Saved composition state cannot be restored$") as caught:
+            service._run_pipeline(str(run_id), json.dumps(config), threading.Event(), session_operation_lease=lease)
+
+        blob_service.read_blob_content.assert_awaited_once_with(blob_id, session_operation_context=lease.context)
+        mock_session_service.get_state_in_session.assert_awaited_once_with(record.id, session_id)
+        mock_session_service.assert_prompt_file_approvals.assert_not_awaited()
+        assert isinstance(caught.value.__cause__, CompositionRestoreError)
+
     @pytest.mark.parametrize("refused", ["literal_content", "default_content", "assistant_verbatim_blob"])
     def test_governed_run_refuses_file_inject_content_that_is_not_an_upload(
         self, service: ExecutionServiceImpl, mock_session_service: MagicMock, refused: str
@@ -1960,7 +2507,9 @@ class TestGovernedExecutionAdmission:
             "sinks": {"primary": {"plugin": "json", "options": {"path": "output.jsonl"}}},
         }
         snapshot = service._plugin_snapshot_for_user("author", operation="governed run test")
-        frozen = FrozenRunSettings(plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config)
+        frozen = FrozenRunSettings(
+            plugin_snapshot=snapshot, executable_config=config, audit_safe_config=config, admitted_secret_sites=AdmittedSecretSites(())
+        )
         mock_session_service.get_run.return_value = _run_record_stub(status="running", session_id=owner_session)
         blob_service = create_autospec(BlobServiceProtocol, instance=True)
         blob_service.get_blob.return_value = replace(
@@ -1981,7 +2530,7 @@ class TestGovernedExecutionAdmission:
             patch("elspeth.web.execution.service.Orchestrator") as orchestrator,
             patch("elspeth.web.execution.service.load_settings_from_config_dict") as load,
             patch("elspeth.web.execution.service.open_landscape_db"),
-            patch("elspeth.web.execution.service.FilesystemPayloadStore"),
+            patch("elspeth.web.execution.service._stage_web_payloads"),
             pytest.raises(InlineBlobPromptSurfaceAdmissionError) as caught,
         ):
             service._run_pipeline(
@@ -2064,6 +2613,7 @@ class TestGovernedExecutionAdmission:
             plugin_snapshot=snapshot,
             executable_config={"source": {"plugin": "csv", "options": {}}},
             audit_safe_config={"source": {"plugin": "csv", "options": {}}},
+            admitted_secret_sites=AdmittedSecretSites(()),
         )
         mock_session_service.assess_run_start_admission.return_value = SimpleNamespace(
             state=StartPermitState.REFUSED, execution_refusal=None
@@ -2132,15 +2682,17 @@ class TestExecuteSemanticContractViolation:
             },
         }
         web_scrape_options.update(scrape_options or {})
-        state.source = {
-            "plugin": "text",
-            "on_success": "scrape_in",
-            "options": {
-                "path": f"blobs/{session_id}/urls.txt",
-                "column": "url",
-                "schema": {"mode": "fixed", "fields": ["url: str"]},
+        state.sources = {
+            "source": {
+                "plugin": "text",
+                "on_success": "scrape_in",
+                "options": {
+                    "path": f"blobs/{session_id}/urls.txt",
+                    "column": "url",
+                    "schema": {"mode": "fixed", "fields": ["url: str"]},
+                },
+                "on_validation_failure": "discard",
             },
-            "on_validation_failure": "discard",
         }
         state.nodes = [
             {

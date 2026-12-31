@@ -12,6 +12,7 @@ import httpx
 from pydantic import BaseModel, ConfigDict, Field
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.prompt_guard import (
     PROMPT_GUARD_MAX_DOCUMENTS_PER_CALL,
     PROMPT_GUARD_MAX_TEXT_CHARACTERS,
@@ -25,6 +26,7 @@ from elspeth.contracts.prompt_guard import (
     PromptGuardUnsupportedInput,
 )
 from elspeth.core.canonical import stable_hash
+from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_async_client
 from elspeth.web.composer.bounded_json import bounded_json_loads
 from elspeth.web.prompt_guard_config import AZURE_PROMPT_SHIELDS_API_VERSION, AzurePromptGuardSettings, PromptGuardSettings
 
@@ -168,7 +170,7 @@ class AzurePromptGuardClient(PromptGuardClient):
         """
         try:
             async with asyncio.timeout(self.timeout_seconds):
-                async with httpx.AsyncClient(
+                async with deadline_bound_async_client(
                     transport=self._http_transport,
                     timeout=self.timeout_seconds,
                     follow_redirects=False,
@@ -187,6 +189,8 @@ class AzurePromptGuardClient(PromptGuardClient):
             raise PromptGuardRequestUnavailable(PromptGuardDecision("unavailable", "timeout")) from None
         except httpx.TimeoutException:
             raise PromptGuardRequestUnavailable(PromptGuardDecision("unavailable", "timeout")) from None
+        except InvalidHTTPHeaderValue:
+            raise PromptGuardRequestUnavailable(PromptGuardDecision("unavailable", "invalid_http_header_value")) from None
         except httpx.HTTPError:
             raise PromptGuardRequestUnavailable(PromptGuardDecision("unavailable", "service_error")) from None
 

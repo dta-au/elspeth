@@ -43,6 +43,7 @@ class TestConfigGateToConfigGate:
             name="gate1",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "gate2_in", "false": "default"},
         )
 
@@ -51,6 +52,7 @@ class TestConfigGateToConfigGate:
             name="gate2",
             input="gate2_in",
             condition="row['value'] > 50",
+            on_error="discard",
             routes={"true": "high", "false": "default"},
         )
 
@@ -83,18 +85,21 @@ class TestConfigGateToConfigGate:
             name="gate1",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "gate2_in", "false": "default"},
         )
         gate2 = GateSettings(
             name="gate2",
             input="gate2_in",
             condition="True",
+            on_error="discard",
             routes={"true": "gate3_in", "false": "default"},
         )
         gate3 = GateSettings(
             name="gate3",
             input="gate3_in",
             condition="row['value'] > 50",
+            on_error="discard",
             routes={"true": "high", "false": "default"},
         )
 
@@ -151,6 +156,7 @@ class TestGateToGateWithDownstreamTransform:
             name="gate1",
             input="transform_out",
             condition="True",
+            on_error="discard",
             routes={"true": "gate2_in", "false": "default"},
         )
         # gate2 is terminal — routes directly to sinks
@@ -158,6 +164,7 @@ class TestGateToGateWithDownstreamTransform:
             name="gate2",
             input="gate2_in",
             condition="row['value'] > 50",
+            on_error="discard",
             routes={"true": "high", "false": "default"},
         )
 
@@ -196,6 +203,7 @@ class TestGateRouteToTransformChain:
             name="router",
             input="source_out",
             condition="row['value'] > 50",
+            on_error="discard",
             routes={"true": "high", "false": "default"},
         )
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import importlib
 import inspect
 import json
 import sys
@@ -344,6 +345,40 @@ def _bind_example_files(plugin_name: str, options: dict[str, Any], settings_dir:
     return bound
 
 
+# Shipped examples show values that plugin admission refuses, so that nobody
+# runs against them unchanged. Supply a deployment value for each one here.
+_AZURE_BLOB_DEPLOYMENT = {"account_url": "https://deploymentblob.blob.core.windows.net"}
+_DATAVERSE_DEPLOYMENT = {"environment_url": "https://deployment.crm.dynamics.com"}
+_AWS_S3_DEPLOYMENT = {"bucket": "deployment-records"}
+_AZURE_SAFETY_DEPLOYMENT = {"endpoint": "https://deployment-safety.cognitiveservices.azure.com"}
+_DEPLOYMENT_OPTIONS: Mapping[str, Mapping[str, str]] = {
+    "source:azure_blob": _AZURE_BLOB_DEPLOYMENT,
+    "sink:azure_blob": _AZURE_BLOB_DEPLOYMENT,
+    "source:dataverse": _DATAVERSE_DEPLOYMENT,
+    "sink:dataverse": _DATAVERSE_DEPLOYMENT,
+    "source:aws_s3": _AWS_S3_DEPLOYMENT,
+    "sink:aws_s3": _AWS_S3_DEPLOYMENT,
+    "sink:database": {"table": "deployment_records"},
+    "transform:azure_ai_search": {"endpoint": "https://deployment-search.search.windows.net"},
+    "transform:azure_content_safety": _AZURE_SAFETY_DEPLOYMENT,
+    "transform:azure_content_understanding": {"endpoint": "https://deployment-ai.services.ai.azure.com"},
+    "transform:azure_document_intelligence": {"endpoint": "https://deployment-document.cognitiveservices.azure.com"},
+    "transform:azure_prompt_shield": _AZURE_SAFETY_DEPLOYMENT,
+}
+
+
+def _with_deployment_options(plugin_key: str, options: dict[str, Any], config_module: str) -> dict[str, Any]:
+    """Swap each registered example value for a deployment value, refusing an unregistered one."""
+    deployment = _DEPLOYMENT_OPTIONS.get(plugin_key, {})
+    if not deployment:
+        return options
+    samples: frozenset[str] = importlib.import_module(config_module).SAMPLE_CONNECTION_VALUES
+    for field in deployment:
+        if options.get(field) not in samples:
+            raise ValueError(f"{plugin_key} example_use must show a registered sample value for {field}")
+    return {**options, **deployment}
+
+
 def _validate_default_config(plugin_key: str, plugin_type: PluginType) -> None:
     example = plugin_type.example_use
     if not isinstance(example, str) or not example.strip():
@@ -374,6 +409,7 @@ def _validate_default_config(plugin_key: str, plugin_type: PluginType) -> None:
             raise ValueError(f"{plugin_key} supplies example options but has no config model")
         plugin_type(resolved)
         return
+    resolved = _with_deployment_options(plugin_key, resolved, config_model.__module__)
     config_model.from_dict(resolved, plugin_name=plugin_type.name)
 
 

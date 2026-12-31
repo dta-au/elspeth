@@ -13,6 +13,7 @@ import multiprocessing
 import socket
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
+from hashlib import sha256
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
@@ -36,6 +37,7 @@ from elspeth.core.landscape.schema import (
     sink_effects_table,
     token_outcomes_table,
 )
+from elspeth.core.payload_ledger.runtime import RunPayloadContext
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.core.rate_limit.registry import RateLimitRegistry
 from elspeth.engine.executors.sink_effects import (
@@ -50,6 +52,7 @@ from elspeth.plugins.infrastructure.discovery import discover_all_plugins
 from elspeth.plugins.infrastructure.runtime_factory import PluginBundle, instantiate_plugins_from_config
 from elspeth.plugins.sinks.database_sink import database_effect_ledger_table
 from tests.fixtures.catalog_reference import materialize_example_file_options
+from tests.fixtures.deployment_options import DATABASE_OPTIONS
 from tests.fixtures.pdf_documents import minimal_pdf
 from tests.fixtures.power_automate import READ_URL, WRITE_URL, DurablePowerAutomateFlow, pipeline_settings
 
@@ -206,11 +209,26 @@ def _unused_port() -> int:
 def _materialize_pipeline(
     case: LocalLifecycleCase,
     tmp_path: Path,
-) -> tuple[str, FilesystemPayloadStore, multiprocessing.Process | None]:
+    *,
+    resuming: bool,
+) -> tuple[str, FilesystemPayloadStore, list[bytes], multiprocessing.Process | None]:
     kind, plugin_name = case.plugin_key.split(":", maxsplit=1)
     plugin_type = _plugin_types()[case.plugin_key]
     options = _declared_options(plugin_type)
+    landscape_url = f"sqlite:///{tmp_path / 'audit.db'}"
     store = FilesystemPayloadStore(tmp_path / "payloads")
+
+    inputs: list[bytes] = []
+
+    def input_ref(content: bytes) -> str:
+        if resuming:
+            # Rebuilding the graph must never repair a missing input.
+            digest = sha256(content).hexdigest()
+            assert store.retrieve(digest) == content
+            return digest
+        inputs.append(content)
+        return sha256(content).hexdigest()
+
     rows = _rows_for(case.plugin_key)
     server: multiprocessing.Process | None = None
 
@@ -238,7 +256,7 @@ def _materialize_pipeline(
         options["path"] = str(source_path)
     elif case.plugin_key == "source:blob_rows":
         payload = b"matrix-image-placeholder"
-        payload_ref = store.store(payload)
+        payload_ref = input_ref(payload)
         options["blobs"] = [
             {
                 "blob_id": "11111111-1111-1111-1111-111111111111",
@@ -251,16 +269,16 @@ def _materialize_pipeline(
 
     if kind in {"transform", "sink"}:
         if case.plugin_key == "transform:blob_csv_expand":
-            rows[0]["blob_ref"] = store.store(b"ignored\n1,hello\n")
+            rows[0]["blob_ref"] = input_ref(b"ignored\n1,hello\n")
         if case.plugin_key == "transform:blob_json_expand":
             # Keys match the `data_key`/`fields` the example_use declares.
-            rows[0]["blob_ref"] = store.store(
+            rows[0]["blob_ref"] = input_ref(
                 json.dumps({"documents": [{"document_id": "d1", "title": "matrix", "sections": ["alpha"]}]}).encode("utf-8")
             )
         if case.plugin_key == "transform:blob_text_expand":
-            rows[0]["blob_ref"] = store.store(b"alpha\nbeta\n")
+            rows[0]["blob_ref"] = input_ref(b"alpha\nbeta\n")
         if case.plugin_key == "transform:pdf_rasterize":
-            rows[0]["blob_ref"] = store.store(minimal_pdf(1))
+            rows[0]["blob_ref"] = input_ref(minimal_pdf(1))
         if case.plugin_key in {"transform:blob_fetch", "transform:web_scrape"}:
             served = tmp_path / "served"
             served.mkdir(exist_ok=True)
@@ -275,7 +293,7 @@ def _materialize_pipeline(
                 ),
             )
             server.start()
-            assert ready.wait(10), "real-process HTTP fixture did not start"
+            assert ready.wait(60), "real-process HTTP fixture did not start"
             url = f"http://127.0.0.1:{port}/document.csv"
             url_field = "document_url" if case.plugin_key == "transform:blob_fetch" else "page_url"
             rows[0][url_field] = url
@@ -328,6 +346,7 @@ def _materialize_pipeline(
         elif case.plugin_key == "sink:database":
             database_url = f"sqlite:///{tmp_path / 'subject-sink.db'}"
             options["url"] = database_url
+            options.update(DATABASE_OPTIONS)
             options["schema"] = {"mode": "fixed", "fields": ["id: int", "value: str"]}
             target_metadata = MetaData()
             Table(
@@ -372,10 +391,10 @@ def _materialize_pipeline(
                 },
             }
         }
-    pipeline["landscape"] = {"url": f"sqlite:///{tmp_path / 'audit.db'}"}
+    pipeline["landscape"] = {"url": landscape_url}
     pipeline["payload_store"] = {"backend": "filesystem", "base_path": str(store.base_path)}
     pipeline["checkpoint"] = {"enabled": True, "frequency": "every_row"}
-    return yaml.safe_dump(pipeline, sort_keys=False), store, server
+    return yaml.safe_dump(pipeline, sort_keys=False), store, inputs, server
 
 
 def _subject_instance(case: LocalLifecycleCase, bundle: PluginBundle) -> BaseSource | BaseTransform | BaseSink:
@@ -399,15 +418,18 @@ def _unbound_method(plugin_type: type[Any], method_name: str) -> Any:
 def _build_runtime(
     case: LocalLifecycleCase,
     tmp_path: Path,
+    *,
+    resuming: bool = False,
 ) -> tuple[
     Any,
     PluginBundle,
     ExecutionGraph,
     Any,
     FilesystemPayloadStore,
+    list[bytes],
     multiprocessing.Process | None,
 ]:
-    settings_text, store, server = _materialize_pipeline(case, tmp_path)
+    settings_text, store, inputs, server = _materialize_pipeline(case, tmp_path, resuming=resuming)
     settings = load_settings_from_yaml_string(settings_text)
     bundle = instantiate_plugins_from_config(settings)
     graph = ExecutionGraph.from_plugin_instances(
@@ -430,14 +452,23 @@ def _build_runtime(
         sink_effect_modes=bundle.sink_effect_modes,
         sink_effect_bindings=bundle.sink_effect_bindings,
     )
-    return settings, bundle, graph, config, store, server
+    return settings, bundle, graph, config, store, inputs, server
+
+
+def _stage_inputs(db: LandscapeDB, store: FilesystemPayloadStore, inputs: list[bytes]) -> RunPayloadContext:
+    stage = RunPayloadContext.stage(db, root=store.base_path, run_id="matrix-input")
+    for index, content in enumerate(inputs):
+        assert stage.store.store_as(content, field_name=f"input_{index}", critical=True) == sha256(content).hexdigest()
+    with db.read_only_connection() as conn:
+        assert conn.scalar(select(runs_table.c.run_id)) is None
+    return stage
 
 
 def _stop_server(server: multiprocessing.Process | None) -> None:
     if server is None:
         return
     server.terminate()
-    server.join(10)
+    server.join(60)
     assert not server.is_alive()
 
 
@@ -454,7 +485,7 @@ def test_local_first_party_plugin_crosses_the_production_lifecycle(
     monkeypatch: pytest.MonkeyPatch,
     lifecycle_flow: DurablePowerAutomateFlow | None,
 ) -> None:
-    settings, bundle, graph, config, store, server = _build_runtime(case, tmp_path)
+    settings, bundle, graph, config, store, inputs, server = _build_runtime(case, tmp_path)
     subject = _subject_instance(case, bundle)
     subject_type = _plugin_types()[case.plugin_key]
     assert type(subject) is subject_type
@@ -479,11 +510,13 @@ def test_local_first_party_plugin_crosses_the_production_lifecycle(
     db = LandscapeDB.from_url(settings.landscape.url)
     rate_limits = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))
     try:
+        stage = _stage_inputs(db, store, inputs)
         result = Orchestrator(db, rate_limit_registry=rate_limits).run(
             config,
             graph=graph,
             settings=settings,
-            payload_store=store,
+            payload_store=stage.store,
+            payload_context=stage,
             openrouter_catalog_sha256="0" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -538,7 +571,7 @@ def test_partial_start_failure_never_cleans_the_unstarted_subject(
     monkeypatch: pytest.MonkeyPatch,
     lifecycle_flow: DurablePowerAutomateFlow | None,
 ) -> None:
-    settings, bundle, graph, config, store, server = _build_runtime(case, tmp_path)
+    settings, bundle, graph, config, store, inputs, server = _build_runtime(case, tmp_path)
     subject = _subject_instance(case, bundle)
     subject_type = _plugin_types()[case.plugin_key]
     close_calls: list[object] = []
@@ -559,12 +592,14 @@ def test_partial_start_failure_never_cleans_the_unstarted_subject(
     db = LandscapeDB.from_url(settings.landscape.url)
     rate_limits = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))
     try:
+        stage = _stage_inputs(db, store, inputs)
         with pytest.raises(RuntimeError, match="injected partial-start failure"):
             Orchestrator(db, rate_limit_registry=rate_limits).run(
                 config,
                 graph=graph,
                 settings=settings,
-                payload_store=store,
+                payload_store=stage.store,
+                payload_context=stage,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",
             )
@@ -589,7 +624,7 @@ def test_later_start_failure_cleans_the_already_started_subject_in_order(
     monkeypatch: pytest.MonkeyPatch,
     lifecycle_flow: DurablePowerAutomateFlow | None,
 ) -> None:
-    settings, bundle, graph, config, store, server = _build_runtime(case, tmp_path)
+    settings, bundle, graph, config, store, inputs, server = _build_runtime(case, tmp_path)
     subject = _subject_instance(case, bundle)
     if case.plugin_key.startswith("sink:"):
         later = bundle.sinks["cleanup_tripwire"]
@@ -632,12 +667,14 @@ def test_later_start_failure_cleans_the_already_started_subject_in_order(
     db = LandscapeDB.from_url(settings.landscape.url)
     rate_limits = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))
     try:
+        stage = _stage_inputs(db, store, inputs)
         with pytest.raises(RuntimeError, match="injected later startup failure"):
             Orchestrator(db, rate_limit_registry=rate_limits).run(
                 config,
                 graph=graph,
                 settings=settings,
-                payload_store=store,
+                payload_store=stage.store,
+                payload_context=stage,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",
             )
@@ -662,7 +699,7 @@ def test_exceptional_operation_still_completes_and_closes_the_started_subject(
     monkeypatch: pytest.MonkeyPatch,
     lifecycle_flow: DurablePowerAutomateFlow | None,
 ) -> None:
-    settings, bundle, graph, config, store, server = _build_runtime(case, tmp_path)
+    settings, bundle, graph, config, store, inputs, server = _build_runtime(case, tmp_path)
     subject = _subject_instance(case, bundle)
     subject_type = _plugin_types()[case.plugin_key]
     teardown: list[str] = []
@@ -692,12 +729,14 @@ def test_exceptional_operation_still_completes_and_closes_the_started_subject(
     db = LandscapeDB.from_url(settings.landscape.url)
     rate_limits = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))
     try:
+        stage = _stage_inputs(db, store, inputs)
         try:
             result = Orchestrator(db, rate_limit_registry=rate_limits).run(
                 config,
                 graph=graph,
                 settings=settings,
-                payload_store=store,
+                payload_store=stage.store,
+                payload_context=stage,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",
             )
@@ -718,11 +757,12 @@ def test_exceptional_operation_still_completes_and_closes_the_started_subject(
 
 def test_null_source_has_no_runtime_item_or_effect_to_resume(tmp_path: Path) -> None:
     case = LocalLifecycleCase("source:null")
-    settings, _bundle, graph, config, store, server = _build_runtime(case, tmp_path)
+    settings, _bundle, graph, config, store, inputs, server = _build_runtime(case, tmp_path)
     db = LandscapeDB.from_url(settings.landscape.url)
     checkpoints = CheckpointManager(db)
     rate_limits = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))
     try:
+        stage = _stage_inputs(db, store, inputs)
         result = Orchestrator(
             db,
             checkpoint_manager=checkpoints,
@@ -732,7 +772,8 @@ def test_null_source_has_no_runtime_item_or_effect_to_resume(tmp_path: Path) -> 
             config,
             graph=graph,
             settings=settings,
-            payload_store=store,
+            payload_store=stage.store,
+            payload_context=stage,
             openrouter_catalog_sha256="0" * 64,
             openrouter_catalog_source="bundled",
         )
@@ -760,7 +801,7 @@ def test_public_resume_reconciles_the_subject_pipeline_after_a_finalized_effect_
     monkeypatch: pytest.MonkeyPatch,
     lifecycle_flow: DurablePowerAutomateFlow | None,
 ) -> None:
-    settings, _bundle, graph, config, store, server = _build_runtime(case, tmp_path)
+    settings, _bundle, graph, config, store, inputs, server = _build_runtime(case, tmp_path)
     checkpoint_config = RuntimeCheckpointConfig.from_settings(settings.checkpoint)
     database_url = settings.landscape.url
     faulted = False
@@ -781,6 +822,7 @@ def test_public_resume_reconciles_the_subject_pipeline_after_a_finalized_effect_
     checkpoints = CheckpointManager(db)
     rate_limits = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings.rate_limit))
     try:
+        stage = _stage_inputs(db, store, inputs)
         with pytest.raises(SinkEffectInjectedFault) as captured:
             Orchestrator(
                 db,
@@ -791,7 +833,8 @@ def test_public_resume_reconciles_the_subject_pipeline_after_a_finalized_effect_
                 config,
                 graph=graph,
                 settings=settings,
-                payload_store=store,
+                payload_store=stage.store,
+                payload_context=stage,
                 openrouter_catalog_sha256="0" * 64,
                 openrouter_catalog_source="bundled",
             )
@@ -810,7 +853,9 @@ def test_public_resume_reconciles_the_subject_pipeline_after_a_finalized_effect_
         db.close()
 
     _stop_server(server)
-    resumed_settings, resumed_bundle, resumed_graph, resumed_config, resumed_store, resumed_server = _build_runtime(case, tmp_path)
+    resumed_settings, resumed_bundle, resumed_graph, resumed_config, resumed_store, _inputs, resumed_server = _build_runtime(
+        case, tmp_path, resuming=True
+    )
     reopened = LandscapeDB.from_url(database_url)
     reopened_checkpoints = CheckpointManager(reopened)
     resumed_rate_limits = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(resumed_settings.rate_limit))

@@ -13,15 +13,65 @@ import httpx
 import pytest
 import respx
 import yaml
-from sqlalchemy import select
+from click.testing import Result
+from sqlalchemy import Connection, select
 from typer.testing import CliRunner
 
 from elspeth.cli import app
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.schema import call_verifications_table, node_states_table, runs_table
+from elspeth.core.landscape.schema import call_verifications_table, calls_table, node_states_table, operations_table, runs_table
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.transforms.passthrough import PassThrough
+
+
+def _assert_call_lineage(connection: Connection, live_run_id: str, replay_id: str, verify_run_id: str, *, call_type: str) -> None:
+    r = runs_table.c
+    assert set(connection.execute(select(r.run_id, r.run_mode, r.replay_from_run_id).where(r.run_id.in_([replay_id, verify_run_id])))) == {
+        (replay_id, "replay", live_run_id),
+        (verify_run_id, "verify", live_run_id),
+    }
+
+    # Each CSV has one row. Only Azure also calls the provider during startup.
+    parents = {"state", "runtime_preflight"} if call_type == "llm" else {"state"}
+
+    def calls_by_parent(run_id: str) -> dict[str, tuple[str, str | None]]:
+        c, s, o = calls_table.c, node_states_table.c, operations_table.c
+        rows = connection.execute(
+            select(c.call_id, c.source_call_id, c.call_type, o.operation_type)
+            .select_from(
+                calls_table.outerjoin(node_states_table, c.state_id == s.state_id).outerjoin(
+                    operations_table, c.operation_id == o.operation_id
+                )
+            )
+            .where((s.run_id == run_id) | (o.run_id == run_id))
+        )
+        calls = {}
+        for row in rows:
+            # Live and virtual sinks record their own attempts without source links.
+            if row.operation_type == "sink_write":
+                assert row.source_call_id is None
+                continue
+            parent = row.operation_type or "state"
+            assert row.call_type == call_type
+            assert parent not in calls
+            calls[parent] = (row.call_id, row.source_call_id)
+        assert calls.keys() == parents
+        return calls
+
+    live = calls_by_parent(live_run_id)
+    replay = calls_by_parent(replay_id)
+    verify = calls_by_parent(verify_run_id)
+    for parent in parents:
+        assert live[parent][1] is None
+        assert replay[parent][1] == live[parent][0]
+        assert verify[parent][1] is None
+    v = call_verifications_table.c
+    decisions = connection.execute(
+        select(v.current_call_id, v.is_match, v.source_run_id, v.source_call_id).where(v.current_run_id == verify_run_id)
+    ).all()
+    assert len(decisions) == len(parents)
+    assert set(decisions) == {(verify[parent][0], True, live_run_id, live[parent][0]) for parent in parents}
 
 
 def _settings(tmp_path: Path) -> dict[str, object]:
@@ -121,7 +171,7 @@ def test_verify_accepts_sparse_json_source_contract_growth(tmp_path: Path) -> No
     settings_path = tmp_path / "settings.yaml"
     runner = CliRunner()
 
-    def invoke() -> object:
+    def invoke() -> Result:
         settings_path.write_text(yaml.safe_dump(settings), encoding="utf-8")
         return runner.invoke(app, ["--no-dotenv", "run", "--settings", str(settings_path), "--execute", "--format", "json"])
 
@@ -232,7 +282,7 @@ def test_cli_http_replay_has_no_network_and_verify_persists_mismatch(tmp_path: P
     runner = CliRunner()
     ip = "104.18.27.120"
 
-    def invoke() -> object:
+    def invoke() -> Result:
         settings_path.write_text(yaml.safe_dump(settings, sort_keys=False))
         return runner.invoke(app, ["--no-dotenv", "run", "--settings", str(settings_path), "--execute", "--format", "json"])
 
@@ -253,7 +303,7 @@ def test_cli_http_replay_has_no_network_and_verify_persists_mismatch(tmp_path: P
     settings["replay_from"] = live_run_id
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("replay resolved DNS")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("replay opened HTTP client")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay opened HTTP client")),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("replay published sink")),
     ):
         replay = invoke()
@@ -269,14 +319,8 @@ def test_cli_http_replay_has_no_network_and_verify_persists_mismatch(tmp_path: P
     assert verify.exit_code == 0, verify.output
     verify_run_id = json.loads(verify.output.strip().splitlines()[-1])["run_id"]
     with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db, db.engine.connect() as connection:
-        decisions = (
-            connection.execute(
-                select(call_verifications_table.c.is_match).where(call_verifications_table.c.current_run_id == verify_run_id)
-            )
-            .scalars()
-            .all()
-        )
-        assert decisions and all(decisions)
+        replay_id = json.loads(replay.output.strip().splitlines()[-1])["run_id"]
+        _assert_call_lineage(connection, live_run_id, replay_id, verify_run_id, call_type="http")
         before = set(connection.execute(select(runs_table.c.run_id)).scalars())
 
     with respx.mock(assert_all_mocked=True) as router, patch("socket.getaddrinfo", side_effect=fixed_dns):
@@ -327,7 +371,9 @@ def test_cli_http_replay_has_no_network_and_verify_persists_mismatch(tmp_path: P
     settings["run_mode"] = "replay"
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("corrupt replay resolved DNS")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("corrupt replay opened HTTP client")),
+        patch(
+            "elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("corrupt replay opened HTTP client")
+        ),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("corrupt replay published sink")),
     ):
         corrupt = invoke()
@@ -361,7 +407,7 @@ def test_cli_replay_refuses_sensitive_query_without_exact_transport(tmp_path: Pa
     runner = CliRunner()
     ip = "104.18.27.120"
 
-    def invoke() -> object:
+    def invoke() -> Result:
         settings_path.write_text(yaml.safe_dump(settings, sort_keys=False))
         return runner.invoke(app, ["--no-dotenv", "run", "--settings", str(settings_path), "--execute", "--format", "json"])
 
@@ -380,7 +426,7 @@ def test_cli_replay_refuses_sensitive_query_without_exact_transport(tmp_path: Pa
     settings["replay_from"] = json.loads(live.output.strip().splitlines()[-1])["run_id"]
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("replay resolved DNS")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("replay opened HTTP client")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay opened HTTP client")),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("replay published sink")),
     ):
         replay = invoke()
@@ -413,7 +459,7 @@ def test_cli_openrouter_replay_and_verify_ignore_response_metadata(tmp_path: Pat
     settings_path = tmp_path / "settings.yaml"
     runner = CliRunner()
 
-    def invoke() -> object:
+    def invoke() -> Result:
         settings_path.write_text(yaml.safe_dump(settings, sort_keys=False))
         return runner.invoke(app, ["--no-dotenv", "run", "--settings", str(settings_path), "--execute", "--format", "json"])
 
@@ -442,7 +488,7 @@ def test_cli_openrouter_replay_and_verify_ignore_response_metadata(tmp_path: Pat
     settings["run_mode"] = "replay"
     settings["replay_from"] = source_run_id
     with (
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("replay opened HTTP client")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay opened HTTP client")),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("replay published sink")),
     ):
         replay = invoke()
@@ -502,7 +548,7 @@ def test_cli_llm_replay_skips_sdk_and_verify_persists_mismatch(tmp_path: Path) -
     sink_path = tmp_path / "output.json"
     runner = CliRunner()
 
-    def invoke() -> object:
+    def invoke() -> Result:
         settings_path.write_text(yaml.safe_dump(settings, sort_keys=False))
         return runner.invoke(app, ["--no-dotenv", "run", "--settings", str(settings_path), "--execute", "--format", "json"])
 
@@ -545,14 +591,8 @@ def test_cli_llm_replay_skips_sdk_and_verify_persists_mismatch(tmp_path: Path) -
     assert verify.exit_code == 0, verify.output
     verify_run_id = json.loads(verify.output.strip().splitlines()[-1])["run_id"]
     with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db, db.engine.connect() as connection:
-        decisions = (
-            connection.execute(
-                select(call_verifications_table.c.is_match).where(call_verifications_table.c.current_run_id == verify_run_id)
-            )
-            .scalars()
-            .all()
-        )
-        assert decisions and all(decisions)
+        replay_id = json.loads(replay.output.strip().splitlines()[-1])["run_id"]
+        _assert_call_lineage(connection, live_run_id, replay_id, verify_run_id, call_type="llm")
         before = set(connection.execute(select(runs_table.c.run_id)).scalars())
 
     client = MagicMock(spec=AzureOpenAI)
@@ -573,3 +613,39 @@ def test_cli_llm_replay_skips_sdk_and_verify_persists_mismatch(tmp_path: Path) -
             )
         ).all()
         assert any(is_match is False and source_call_id is not None for is_match, source_call_id in decisions)
+
+    # A malformed retained success must stop verification before an SDK call.
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}", create_tables=False) as db, db.engine.begin() as connection:
+        source_states = select(node_states_table.c.state_id).where(node_states_table.c.run_id == live_run_id)
+        corrupted = connection.execute(
+            calls_table.update()
+            .where(calls_table.c.state_id.in_(source_states), calls_table.c.call_type == "llm", calls_table.c.status == "success")
+            .values(error_json="{")
+        )
+        assert corrupted.rowcount == 1
+    client.reset_mock()
+    with patch("openai.AzureOpenAI", return_value=client):
+        refused = invoke()
+    assert refused.exit_code != 0, refused.output
+    assert "error evidence is malformed" in refused.output
+    client.chat.completions.create.assert_not_called()
+    assert sink_path.read_bytes() == artifact
+
+
+@pytest.mark.parametrize("mode", ["replay", "verify"])
+def test_a_source_with_a_name_like_a_credential_can_be_repeated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-fingerprint-key")
+    settings = yaml.safe_load(yaml.safe_dump(_settings(tmp_path)))
+    (tmp_path / "input.csv").write_text("customer_key\n7\n8\n")
+    settings["sources"]["primary"]["options"]["field_mapping"] = {"customer_key": "value"}
+    path = tmp_path / "settings.yaml"
+    command = ["--no-dotenv", "run", "--settings", str(path), "--execute", "--format", "json"]
+    path.write_text(yaml.safe_dump(settings))
+    live = CliRunner().invoke(app, command)
+    assert live.exit_code == 0, live.output
+    run_id = json.loads(live.output.strip().splitlines()[-1])["run_id"]
+
+    path.write_text(yaml.safe_dump(settings | {"run_mode": mode, "replay_from": run_id}))
+    again = CliRunner().invoke(app, command)
+
+    assert again.exit_code == 0, again.output

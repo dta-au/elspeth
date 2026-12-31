@@ -24,7 +24,7 @@ import re
 from collections.abc import Iterator
 from typing import Annotated, Any, ClassVar
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 from elspeth.contracts import Determinism, PluginSchema, SourceRow
 from elspeth.contracts.blobs import STORAGE_MIME_TYPES
@@ -32,13 +32,13 @@ from elspeth.contracts.contexts import LifecycleContext, SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractRowRejected
 from elspeth.contracts.emitted_option import EmittedToOutput
 from elspeth.contracts.payload_store import PayloadStore
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.plugins.infrastructure.base import BaseSource
 from elspeth.plugins.infrastructure.config_base import DataPluginConfig
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
-from elspeth.plugins.sources._schema_admission import admit_source_row
+from elspeth.plugins.sources._schema_admission import admit_source_row, refuse_unmeetable_guarantees
 
 _PAYLOAD_REF_PATTERN = re.compile(r"[0-9a-f]{64}\Z")
 _BLOB_ID_PATTERN = re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\Z")
@@ -49,6 +49,7 @@ _MAX_BLOBS = 1_000
 # builds each row with exactly these keys, and callers that declare what the
 # source guarantees read the set from here.
 _ROW_FIELDS = ("blob_id", "blob_ref", "blob_filename", "blob_mime_type", "blob_size_bytes")
+_WRITTEN_FIELDS = frozenset(_ROW_FIELDS)
 
 
 class BlobRowsEntry(BaseModel):
@@ -116,6 +117,11 @@ class BlobRowsSourceConfig(DataPluginConfig):
             raise ValueError("blobs entries must have unique payload_ref values")
         return v
 
+    @model_validator(mode="after")
+    def _refuse_unmeetable_guarantees(self) -> BlobRowsSourceConfig:
+        refuse_unmeetable_guarantees(self.schema_config, source_name="blob_rows", source_written_fields=_WRITTEN_FIELDS)
+        return self
+
 
 class BlobRowsSource(BaseSource):
     """Emit one five-field custody row per configured managed blob.
@@ -133,7 +139,7 @@ class BlobRowsSource(BaseSource):
     name = "blob_rows"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:af6f9fa778f105d3"
+    source_file_hash: str | None = "sha256:b1a4e80bc61a9a6b"
     config_model = BlobRowsSourceConfig
     # DESIGN DEVIATION (recorded for adjudication): the approved design lists
     # ``creates_tokens = True``, but that attribute exists only on the
@@ -176,12 +182,31 @@ class BlobRowsSource(BaseSource):
                 issue_code=None,
                 summary="Emits one custody row (payload hash + bounded metadata) per managed blob, without copying content.",
                 composer_hints=(
-                    "Pasted binary documents become managed blobs, not inline base64; one blob produces one source row.",
-                    "Bind blobs with set_source_from_blobs — never author or edit the blobs list directly.",
-                    "Multiple blobs preserve their binding order as the source-row order.",
-                    "Rows carry blob_ref (the payload hash) for downstream retrieval; they never contain document bytes.",
-                    "Mixed document formats need homogeneous sources or branches — one explicitly configured "
-                    "consumer per format; a multipage PDF can be split into PNG pages by pdf_rasterize.",
+                    ComposerHint(
+                        "Pasted binary documents become managed blobs, not inline base64; one blob produces one source row.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Bind blobs with set_source_from_blobs.",
+                        frozenset({"set_source_from_blobs"}),
+                    ),
+                    ComposerHint(
+                        "Never author or edit the blobs list directly.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Multiple blobs preserve their binding order as the source-row order.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Rows carry blob_ref (the payload hash) for downstream retrieval; they never contain document bytes.",
+                        frozenset(),
+                    ),
+                    ComposerHint(
+                        "Mixed document formats need homogeneous sources or branches — one explicitly configured "
+                        "consumer per format; a multipage PDF can be split into PNG pages by pdf_rasterize.",
+                        frozenset(),
+                    ),
                 ),
             )
         return None
@@ -275,6 +300,8 @@ class BlobRowsSource(BaseSource):
             admitted = admit_source_row(
                 validated,
                 schema_config=self._schema_config,
+                guaranteed_fields=self.declared_guaranteed_fields,
+                source_written_fields=_WRITTEN_FIELDS,
                 builder=self._contract_builder,
                 contract=self.get_schema_contract(),
                 resolution=None,

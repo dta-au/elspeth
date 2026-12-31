@@ -78,9 +78,9 @@ def test_create_transform_on_private_manager_still_refuses_invalid_config() -> N
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("core_module", ["bs4", "html2text"])
+@pytest.mark.parametrize("core_module", ["bs4", "lxml", "markdownify"])
 def test_missing_core_plugin_dependency_crashes_discovery(core_module: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Finding #129: bs4/html2text are core [project] dependencies.
+    """Finding #129: bs4, lxml and markdownify are core [project] dependencies.
 
     A plugin file whose import of one of them fails is a broken install; the
     discovery loop used to log a warning and silently drop the plugin from the

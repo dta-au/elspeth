@@ -409,7 +409,7 @@ async def test_the_spec_pin_a_fresh_store_and_one_listed_subject_walk_to_a_token
     # callback
     code = idp.authorize(nonce=sent["nonce"][0], subject="ada")
     seen: list[str] = []
-    location = await login_callback(
+    completed = await login_callback(
         CallbackQuery(code=code, state=sent["state"][0], error=None),
         redirect.cookie_value,
         client=client,
@@ -423,10 +423,11 @@ async def test_the_spec_pin_a_fresh_store_and_one_listed_subject_walk_to_a_token
         transport=runtime.transport,
     )
     # The code rides in the fragment as ``#/auth/callback?code=...`` (one SPA route, one parser).
-    handoff = parse_qs(urlsplit("x://x/" + urlsplit(location).fragment).query)["code"][0]
+    handoff = parse_qs(urlsplit("x://x/" + urlsplit(completed.location).fragment).query)["code"][0]
     # complete
     session = complete_login(
         handoff,
+        browser_binding=completed.binding_cookie["value"],
         handoffs=runtime.handoffs,
         read_identity=runtime.read_identity,
         issuer=runtime.issuer,

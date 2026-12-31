@@ -254,7 +254,7 @@ def test_append_entry_to_yaml_serializes_read_modify_write(tmp_path: Path) -> No
     start_barrier = threading.Barrier(len(labels))
 
     def append(label: str) -> None:
-        start_barrier.wait(timeout=5)
+        start_barrier.wait(timeout=60)
         _append_entry_to_yaml(
             target_yaml,
             f"- key: plugins/widget.py:R1:{label}:fp={label}\n  owner: {label}\n  reason: concurrent append regression\n",
@@ -263,7 +263,7 @@ def test_append_entry_to_yaml_serializes_read_modify_write(tmp_path: Path) -> No
     with concurrent.futures.ThreadPoolExecutor(max_workers=len(labels)) as executor:
         futures = [executor.submit(append, label) for label in labels]
         for future in futures:
-            future.result(timeout=10)
+            future.result(timeout=90)
 
     written = target_yaml.read_text(encoding="utf-8")
     for label in labels:

@@ -17,6 +17,12 @@ from elspeth.contracts.audit_export import (
 from elspeth.core.config import LandscapeExportSettings
 
 
+@pytest.fixture(autouse=True)
+def _isolated_export_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only directories created by this test should influence export path validation."""
+    monkeypatch.chdir(tmp_path)
+
+
 def test_auth_event_policy_is_closed_and_default_omission_is_explicit() -> None:
     settings = LandscapeExportSettings(**_enabled_config())
     assert settings.exporter_version == "landscape-exporter-auth-v2"
@@ -224,8 +230,7 @@ def test_spool_root_must_be_inside_code_owned_private_root(spool_root: str) -> N
         LandscapeExportSettings(**_enabled_config(spool_root=spool_root))
 
 
-def test_existing_world_accessible_spool_root_is_rejected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.chdir(tmp_path)
+def test_existing_world_accessible_spool_root_is_rejected(tmp_path: Path) -> None:
     spool = tmp_path / ".elspeth" / "audit-export-spool"
     spool.mkdir(parents=True)
     spool.chmod(0o755)

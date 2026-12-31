@@ -7,13 +7,12 @@
 #   settings.yaml              clean corpus            COMPLETED, exit 0
 #   settings_incomplete.yaml   ONE page missing ONE    PARTIAL,   exit 1
 #                              field                   corpus summary over 3 of 4
-#   settings_run_as_row.yaml   the same loss, with     PARTIAL,   exit 1
+#   settings_run_as_row.yaml   no assurance, with      PARTIAL,   exit 1
 #                              the run encapsulated    NOTHING published at all
 #                              as a single row
 #
-# The three together are the point: the same lost token costs a page, then a
-# document, and then either three-quarters of a published number or the whole
-# thing, depending on where the row boundary sits.
+# Losing SUB-02 leaves a summary over three documents in the page example.
+# With one row for the whole corpus the same document loss prevents publication.
 #
 # Fault injection is zeroed and the mock's scoring is deterministic, so every
 # count below is fixed. Each config's expected exit code is asserted.
@@ -43,6 +42,7 @@ cleanup() {
 trap cleanup EXIT
 
 rm -f examples/document_review_panel/runs/*.db examples/document_review_panel/runs/*.db-wal examples/document_review_panel/runs/*.db-shm
+rm -rf examples/document_review_panel/runs/payloads/clean examples/document_review_panel/runs/payloads/incomplete examples/document_review_panel/runs/payloads/run_as_row  # each belongs to a database
 rm -f examples/document_review_panel/output/*.jsonl
 
 echo "=== Document Review Panel: token -> page -> document -> run ==="

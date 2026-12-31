@@ -207,6 +207,9 @@ def test_real_web_tree_has_only_the_reviewed_direct_call_map() -> None:
         # open_landscape_db; the two entries below share that shape.
         ("src/elspeth/web/execution/recovery.py", "from_url"),
         ("src/elspeth/web/execution/recovery.py", "from_url"),
+        # require_resume_record reads the records a continued run starts from,
+        # under the same constructor-owned policy as observe_run.
+        ("src/elspeth/web/execution/recovery.py", "from_url"),
         # interruption_entry_point reads an interruption's coordination entry
         # point under the same constructor-owned policy as observe_run.
         ("src/elspeth/web/execution/recovery.py", "from_url"),

@@ -35,8 +35,8 @@ sqlite3 runs/audit.db "
 "
 ```
 
-If you are working from the Web UI, use the run ID shown in the run evidence or
-diagnostics surface.
+If you are working from the Web UI, use `landscape_run_id` for these queries and
+the Web run ID for the diagnostics endpoint.
 
 ### Step 2: Find The Row Or Token
 
@@ -47,7 +47,7 @@ sqlite3 runs/audit.db "
   SELECT row_id, row_index, source_data_hash
   FROM rows
   WHERE run_id = '<RUN_ID>'
-  ORDER BY row_index
+  ORDER BY ingest_sequence DESC
   LIMIT 20;
 "
 ```
@@ -121,8 +121,13 @@ Interpretation:
 - `completed = 1` means the token has a terminal outcome.
 - `outcome = success` means the producer reported successful terminal handling.
 - `outcome = failure` means the producer reported failed terminal handling.
-- `outcome = transient` means the path is non-terminal or consumed by another
-  producer, such as batch/coalesce handling.
+- For gates, `gate_discarded` means a successful route to `discard`.
+  `gate_error_discarded` means the gate could not choose a route and
+  `on_error: discard` dropped the row. Check the failed gate state for the
+  reason. A named error sink gives `on_error_routed` instead.
+- `outcome = transient` marks a completed path such as `fork_parent`,
+  `expand_parent` or `batch_consumed`. A `buffered` token has `completed = 0`
+  and a NULL `outcome`.
 - `path` explains the producer-declared terminal path.
 
 ### Step 5: Inspect Routing Events
@@ -205,8 +210,8 @@ and on these web surfaces:
 - Run accounting — `accounting.source.rows_read` (rows the source read),
   `rows_processed` (rows admitted), and `rows_rejected` (rows discarded at
   source validation; always equals `discard_summary.validation_errors`).
-- The web service log — one aggregate `run_completed_with_discarded_rows`
-  warning per terminal run with discards (counts and node ids only).
+- The web service log — the `run_completed_with_discarded_rows` warning on
+  completion includes both run IDs, stages, node IDs and counts.
 
 `ELSPETH_PLANNER_REJECTION_DETAIL_LOG` does not apply here: it is a
 compose-time seam that logs why the Composer planner rejected a *candidate

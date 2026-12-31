@@ -54,8 +54,9 @@ from elspeth.web.execution.failure_samples import load_top_failure_categories
 pytestmark = pytest.mark.testcontainer
 
 
-@pytest.fixture(scope="module")
+@pytest.fixture
 def postgres_url() -> Iterator[str]:
+    """Each disposition has its own temporary payload root and Landscape."""
     with postgres_test_target(driver="psycopg") as postgres_url:
         yield postgres_url
 

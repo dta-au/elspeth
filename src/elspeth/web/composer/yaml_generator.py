@@ -1,7 +1,8 @@
 """Deterministic YAML generator -- CompositionState to ELSPETH pipeline YAML.
 
 Pure function. Same CompositionState always produces byte-identical YAML.
-Uses yaml.dump() with sort_keys=True for determinism.
+Keys keep the order of the document it builds, which is the order the pipeline
+declares: the engine reads its sources and merges its branches in that order.
 
 Layer: L3 (application).
 
@@ -30,16 +31,33 @@ local paths after ownership checks pass.
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping, Sequence
+import json
+from collections.abc import Iterator, Mapping, Sequence
 from types import MappingProxyType
-from typing import Any, Final, Protocol, TypedDict, cast
+from typing import Any, Final, Literal, Protocol, TypedDict
 
-import yaml
+from pydantic import JsonValue
 
+from elspeth.contracts.blobs_inline import is_widened_blob_ref
+from elspeth.contracts.composer_state import (
+    CompositionJsonObject,
+    CompositionNodePayload,
+    CompositionSourcePayload,
+    CompositionStatePayload,
+)
 from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.errors import PipelineLoweringError
+from elspeth.contracts.secrets import DocumentPathSegment, NamedListEntry
 from elspeth.contracts.trust_boundary import observation_boundary
-from elspeth.web.composer.state import COMPOSER_NODE_TYPES, CompositionState, queue_node_contract_error
+from elspeth.core.config import render_pipeline_yaml
+from elspeth.web.composer.state import (
+    COMPOSER_NODE_TYPES,
+    CompositionState,
+    NodeSpec,
+    OutputSpec,
+    SourceSpec,
+    queue_node_contract_error,
+)
 from elspeth.web.interpretation_state import AUTHORING_METADATA_OPTION_KEYS
 from elspeth.web.paths import (
     NESTED_LOCAL_PATH_OPTION_KEYS,
@@ -54,17 +72,6 @@ _WEB_ONLY_OPTION_KEYS = frozenset({"blob_ref"}) | AUTHORING_METADATA_OPTION_KEYS
 _PUBLIC_RECURSIVE_FORBIDDEN_OPTION_KEYS = _WEB_ONLY_OPTION_KEYS | frozenset(NESTED_LOCAL_PATH_OPTION_KEYS) | frozenset({"blob_id"})
 _PUBLIC_STORAGE_OPTION_KEYS = frozenset(SOURCE_LOCAL_PATH_OPTION_KEYS) | frozenset(SINK_LOCAL_PATH_OPTION_KEYS)
 _PUBLIC_CUSTODY_SUBTREE_KEYS = frozenset({"custody", "provider_config"})
-
-
-class PublicCompositionDict(TypedDict):
-    """Composition-state wire shape after recursive public projection."""
-
-    version: int
-    metadata: dict[str, str]
-    sources: dict[str, dict[str, Any]]
-    nodes: list[dict[str, Any]]
-    edges: list[dict[str, Any]]
-    outputs: list[dict[str, Any]]
 
 
 @observation_boundary(
@@ -89,8 +96,12 @@ def _has_bind_source_mode(options: dict[str, Any]) -> bool:
     return options.get("mode") == "bind_source"
 
 
-def _require_node_key(node: dict[str, Any], key: str, node_kind: str) -> Any:
-    """Read a node field that ``node_type`` makes mandatory, or refuse to lower.
+def _require_node_key(
+    node: CompositionNodePayload,
+    key: Literal["condition", "routes", "branches", "policy", "merge", "scope_name", "scope_opener", "scope_policy"],
+    node_kind: str,
+) -> None:
+    """Require a field that ``node_type`` makes mandatory before reading it.
 
     The message repeats Stage 1's phrasing verbatim so the composer repair hints
     (tools/generation.py) match it and the authoring LLM gets the same guidance
@@ -98,27 +109,44 @@ def _require_node_key(node: dict[str, Any], key: str, node_kind: str) -> Any:
     """
     if key not in node:
         raise PipelineLoweringError(f"{node_kind} '{node['id']}' is missing required field '{key}'.")
-    return node[key]
+
+
+def _web_option_key_emitted(key: str, *, binds_source_mode: bool) -> bool:
+    """Whether ``_strip_web_metadata`` keeps top-level option ``key`` (the one rule, shared with the site locator).
+
+    ``binds_source_mode``: the options hold a blob binding whose ``mode`` is
+    ``bind_source``, so ``mode`` is web-only there.
+    """
+    if key in _WEB_ONLY_OPTION_KEYS:
+        return False
+    return not (key == "mode" and binds_source_mode)
+
+
+def _component_binds_source_mode(component: SourceSpec | NodeSpec | OutputSpec) -> bool:
+    options = dict(component.options)
+    return _has_blob_binding(options) and _has_bind_source_mode(options)
 
 
 def _strip_web_metadata(options: dict[str, Any], *, omit_source_paths: bool = False) -> dict[str, Any]:
     """Remove web-specific metadata keys from options dict.
 
-    Returns a shallow copy with web-only keys removed.
+    Returns a shallow copy with web-only keys removed, and ``mode`` removed
+    from a ``bind_source`` blob binding.
     """
-    stripped = {k: v for k, v in options.items() if k not in _WEB_ONLY_OPTION_KEYS}
-    if _has_blob_binding(options) and _has_bind_source_mode(options):
-        # The guard above proves ``mode`` is present in ``options``; ``mode`` is
-        # not in _WEB_ONLY_OPTION_KEYS, so it survives into ``stripped`` — pop
-        # it directly without a default (a missing key here would be a bug).
-        stripped.pop("mode")
+    binds_source_mode = _has_blob_binding(options) and _has_bind_source_mode(options)
+    stripped = {k: v for k, v in options.items() if _web_option_key_emitted(k, binds_source_mode=binds_source_mode)}
     if omit_source_paths:
         for key in SOURCE_LOCAL_PATH_OPTION_KEYS:
             stripped.pop(key, None)
     return stripped
 
 
-def _strip_profile_lowering_provenance(plugin: str, options: dict[str, Any]) -> dict[str, Any]:
+def _is_profile_lowering_provenance_key(plugin: str | None, key: str, *, selects_profile: bool) -> bool:
+    """Whether ``_strip_profile_lowering_provenance`` drops ``key`` (shared with the site locator)."""
+    return plugin == "llm" and selects_profile and key == "approved_prompt_artifact_hash"
+
+
+def _strip_profile_lowering_provenance(plugin: str | None, options: dict[str, Any]) -> dict[str, Any]:
     """Drop server-authored prompt provenance from profile-selecting llm nodes.
 
     ``approved_prompt_artifact_hash`` is in ``LLM_PROFILE_PRIVATE_FIELDS``, so
@@ -134,14 +162,24 @@ def _strip_profile_lowering_provenance(plugin: str, options: dict[str, Any]) -> 
     prompt provenance lives in the audit trail, not in plugin options
     (operator decision, 2026-08-09).
     """
-    if plugin == "llm" and "profile" in options and "approved_prompt_artifact_hash" in options:
+    if "approved_prompt_artifact_hash" in options and _is_profile_lowering_provenance_key(
+        plugin, "approved_prompt_artifact_hash", selects_profile="profile" in options
+    ):
         del options["approved_prompt_artifact_hash"]
     return options
 
 
-def _source_entry(source: dict[str, Any], *, omit_source_paths: bool) -> dict[str, Any]:
+class LoweredSourceEntry(TypedDict):
+    """One named source's entry in the lowered runtime document."""
+
+    plugin: str
+    on_success: str
+    options: CompositionJsonObject
+
+
+def _source_entry(source: CompositionSourcePayload, *, omit_source_paths: bool) -> LoweredSourceEntry:
     """Convert a serialized SourceSpec dict into runtime YAML shape."""
-    source_options = _strip_profile_lowering_provenance(
+    source_options: CompositionJsonObject = _strip_profile_lowering_provenance(
         source["plugin"],
         _strip_web_metadata(
             dict(source["options"]),
@@ -161,7 +199,7 @@ class LoweredPipelineDocument(TypedDict, total=False):
     of top-level sections, in the order the generator emits them. Each entry
     is a plugin-shaped mapping whose keys the per-kind lowering owns."""
 
-    sources: dict[str, dict[str, Any]]
+    sources: dict[str, LoweredSourceEntry]
     queues: dict[str, dict[str, Any]]
     transforms: list[dict[str, Any]]
     gates: list[dict[str, Any]]
@@ -174,10 +212,10 @@ class LoweredPipelineDocument(TypedDict, total=False):
 
 
 class _NodeKindLowering(Protocol):
-    def __call__(self, doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None: ...
+    def __call__(self, doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None: ...
 
 
-def _lower_queue_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_queue_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Queues — structural pass-through fan-in points (elspeth-a5b86149d4).
     # Emitted after sources and before executable node lists so the YAML reads
     # source -> queues -> transforms -> ... Queue nodes are in COMPOSER_NODE_TYPES
@@ -200,7 +238,7 @@ def _lower_queue_nodes(doc: LoweredPipelineDocument, *, state: CompositionState,
         doc["queues"] = queues_doc
 
 
-def _lower_transform_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_transform_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Transforms — filter nodes by type, access always-present fields directly.
     transforms = [n for n in state_dict["nodes"] if n["node_type"] == "transform"]
     if transforms:
@@ -224,7 +262,7 @@ def _lower_transform_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
             doc["transforms"].append(entry)
 
 
-def _lower_gate_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_gate_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Gates — condition and routes are conditionally present (only on gates).
     # to_dict() emits them when not None, so a Stage-1-invalid state can reach
     # here with either absent; the guarded accessor refuses to lower it.
@@ -232,21 +270,28 @@ def _lower_gate_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, 
     if gates:
         doc["gates"] = []
         for g in gates:
-            entry = {
+            _require_node_key(g, "condition", "Gate")
+            _require_node_key(g, "routes", "Gate")
+            entry: dict[str, str | dict[str, str] | list[str]] = {
                 "name": g["id"],
                 "input": g["input"],
-                "condition": _require_node_key(g, "condition", "Gate"),
-                "routes": _require_node_key(g, "routes", "Gate"),
+                "condition": g["condition"],
+                "routes": g["routes"],
             }
-            if g["on_error"] is not None:
-                entry["on_error"] = g["on_error"]
+            if g["on_error"] is None or not g["on_error"].strip():
+                raise PipelineLoweringError(
+                    f"Gate '{g['id']}' has no on_error; validation refuses it before lowering. "
+                    "Set on_error to a sink name that receives the rows the gate cannot route, "
+                    "or to 'discard' to send them to no output."
+                )
+            entry["on_error"] = g["on_error"]
             # fork_to is conditionally present — only on fork gates
             if "fork_to" in g:
                 entry["fork_to"] = g["fork_to"]
             doc["gates"].append(entry)
 
 
-def _lower_row_union_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_row_union_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Row unions — structural N-to-N barriers. ``input`` is a Composer-only
     # placeholder derived from the first branch connection; runtime consumes
     # only the ordered branches mapping.
@@ -254,9 +299,10 @@ def _lower_row_union_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
     if row_unions:
         doc["row_unions"] = []
         for row_union in row_unions:
-            entry = {
+            _require_node_key(row_union, "branches", "row_union")
+            entry: dict[str, str | list[str] | dict[str, str] | int | float | None] = {
                 "name": row_union["id"],
-                "branches": _require_node_key(row_union, "branches", "row_union"),
+                "branches": row_union["branches"],
                 "on_success": row_union["on_success"],
             }
             if "timeout_seconds" in row_union:
@@ -264,7 +310,7 @@ def _lower_row_union_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
             doc["row_unions"].append(entry)
 
 
-def _lower_aggregation_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_aggregation_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Aggregations
     for node in state.nodes:
         if node.node_type == "aggregation" and (node.output_mode is None or node.output_mode in OutputMode):
@@ -282,7 +328,7 @@ def _lower_aggregation_nodes(doc: LoweredPipelineDocument, *, state: Composition
                     f"upsert_node must default this at the mutation boundary, "
                     f"not leave it for the YAML generator to fabricate"
                 )
-            entry = {
+            entry: dict[str, str | CompositionJsonObject | int | None] = {
                 "name": a["id"],
                 "plugin": a["plugin"],
                 "input": a["input"],
@@ -304,7 +350,7 @@ def _lower_aggregation_nodes(doc: LoweredPipelineDocument, *, state: Composition
             doc["aggregations"].append(entry)
 
 
-def _lower_coalesce_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_coalesce_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Coalesce — branches, policy, merge are conditionally present. Where the
     # runtime has a default, NodeSpec.__post_init__ already records it, so an
     # absence here proves a state_dict that never crossed that boundary. Raise
@@ -316,11 +362,14 @@ def _lower_coalesce_nodes(doc: LoweredPipelineDocument, *, state: CompositionSta
         for c in coalesces:
             if c["options"]:
                 raise PipelineLoweringError(f"Coalesce '{c['id']}' does not accept options; remove them before runtime lowering.")
-            entry = {
+            _require_node_key(c, "branches", "Coalesce")
+            _require_node_key(c, "policy", "Coalesce")
+            _require_node_key(c, "merge", "Coalesce")
+            entry: dict[str, str | list[str] | dict[str, str] | int | float] = {
                 "name": c["id"],
-                "branches": _require_node_key(c, "branches", "Coalesce"),
-                "policy": _require_node_key(c, "policy", "Coalesce"),
-                "merge": _require_node_key(c, "merge", "Coalesce"),
+                "branches": c["branches"],
+                "policy": c["policy"],
+                "merge": c["merge"],
             }
             if c["on_success"] is not None:
                 entry["on_success"] = c["on_success"]
@@ -329,7 +378,7 @@ def _lower_coalesce_nodes(doc: LoweredPipelineDocument, *, state: CompositionSta
             doc["coalesce"].append(entry)
 
 
-def _lower_collector_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: PublicCompositionDict) -> None:
+def _lower_collector_nodes(doc: LoweredPipelineDocument, *, state: CompositionState, state_dict: CompositionStatePayload) -> None:
     # Collectors — EXPAND-group closers (barrier-scopes spec §3). Each
     # collector NodeSpec lowers to ONE collectors: entry plus ONE scopes:
     # entry derived from its scope binding fields; the scope's closer is the
@@ -355,7 +404,7 @@ def _lower_collector_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
                     f"Collector '{c['id']}' does not accept on_error — collector failures are "
                     "whole-group verdicts settled through scope policy and nesting"
                 )
-            entry = {
+            entry: dict[str, str | CompositionJsonObject] = {
                 "name": c["id"],
                 "plugin": c["plugin"],
                 "input": c["input"],
@@ -364,12 +413,15 @@ def _lower_collector_nodes(doc: LoweredPipelineDocument, *, state: CompositionSt
             if c["options"]:
                 entry["options"] = _strip_web_metadata(dict(c["options"]))
             doc["collectors"].append(entry)
+            _require_node_key(c, "scope_name", "Collector")
+            _require_node_key(c, "scope_opener", "Collector")
+            _require_node_key(c, "scope_policy", "Collector")
             doc["scopes"].append(
                 {
-                    "name": _require_node_key(c, "scope_name", "Collector"),
-                    "opener": _require_node_key(c, "scope_opener", "Collector"),
+                    "name": c["scope_name"],
+                    "opener": c["scope_opener"],
                     "closer": c["id"],
-                    "policy": _require_node_key(c, "scope_policy", "Collector"),
+                    "policy": c["scope_policy"],
                 }
             )
 
@@ -410,7 +462,7 @@ def _generate_pipeline_dict(
     state: CompositionState,
     *,
     omit_source_paths: bool,
-    state_dict: PublicCompositionDict | None = None,
+    state_dict: CompositionStatePayload | None = None,
 ) -> LoweredPipelineDocument:
     """Convert a CompositionState to ELSPETH's canonical pipeline dict.
 
@@ -431,7 +483,7 @@ def _generate_pipeline_dict(
     # Unwrap frozen containers to plain Python types (R4).
     # to_dict() recursively converts MappingProxyType -> dict,
     # tuple -> list. Without this, yaml.dump() raises RepresenterError.
-    state_dict = cast(PublicCompositionDict, state.to_dict()) if state_dict is None else state_dict
+    state_dict = state.to_dict() if state_dict is None else state_dict
 
     lowered = _lowered_node_types()
     if lowered != COMPOSER_NODE_TYPES:
@@ -476,6 +528,68 @@ def generate_pipeline_dict(state: CompositionState) -> LoweredPipelineDocument:
     return _generate_pipeline_dict(state, omit_source_paths=False)
 
 
+# Where an option of a component lands in the runtime document. Each function
+# mirrors the lowering above for its kind, through the same per-key
+# predicates, and returns ``None`` when lowering does not emit the option
+# (stripped, overwritten, or a kind whose options are not lowered). Runtime
+# documents keep source paths (``omit_source_paths=False``). Node sections are
+# lists filtered by node type, so a node is addressed by its name, never by
+# its index in ``state.nodes``.
+
+
+def source_option_document_path(
+    source_name: str, source: SourceSpec, option_path: tuple[str | int, ...]
+) -> tuple[DocumentPathSegment, ...] | None:
+    """The runtime-document position of ``option_path`` in source ``source_name``, or None if not emitted."""
+    if not option_path or type(option_path[0]) is not str:
+        return None
+    key = option_path[0]
+    if not _web_option_key_emitted(key, binds_source_mode=_component_binds_source_mode(source)):
+        return None
+    if _is_profile_lowering_provenance_key(source.plugin, key, selects_profile="profile" in source.options):
+        return None
+    if key == "on_validation_failure":
+        # _source_entry overwrites it from the source's own routing field.
+        return None
+    return ("sources", source_name, "options", *option_path)
+
+
+def node_option_document_path(node: NodeSpec, option_path: tuple[str | int, ...]) -> tuple[DocumentPathSegment, ...] | None:
+    """The runtime-document position of ``option_path`` in ``node``, or None if not emitted."""
+    if not option_path or type(option_path[0]) is not str:
+        return None
+    key = option_path[0]
+    if node.node_type == "queue":
+        # _lower_queue_nodes emits only a string description.
+        if option_path == ("description",) and type(node.options["description"]) is str:
+            return ("queues", node.id, "description")
+        return None
+    section: Literal["transforms", "aggregations", "collectors"]
+    if node.node_type == "transform":
+        section = "transforms"
+        if _is_profile_lowering_provenance_key(node.plugin, key, selects_profile="profile" in node.options):
+            return None
+    elif node.node_type == "aggregation":
+        section = "aggregations"
+    elif node.node_type == "collector":
+        section = "collectors"
+    else:
+        # gate, row_union and coalesce options are not lowered.
+        return None
+    if not _web_option_key_emitted(key, binds_source_mode=_component_binds_source_mode(node)):
+        return None
+    return (section, NamedListEntry(node.id), "options", *option_path)
+
+
+def output_option_document_path(output: OutputSpec, option_path: tuple[str | int, ...]) -> tuple[DocumentPathSegment, ...] | None:
+    """The runtime-document position of ``option_path`` in sink ``output``, or None if not emitted."""
+    if not option_path or type(option_path[0]) is not str:
+        return None
+    if not _web_option_key_emitted(option_path[0], binds_source_mode=_component_binds_source_mode(output)):
+        return None
+    return ("sinks", output.name, "options", *option_path)
+
+
 @observation_boundary(
     tier=3,
     source="an arbitrary-depth value nested inside a source/node/output options block — planner/LLM-authored "
@@ -491,18 +605,11 @@ def _recursive_public_option_projection(
     strip_storage_here: bool = False,
     custody_subtree: bool = False,
     strip_bind_source_mode: bool = False,
-    path: str = "",
-    removed_blob_markers: list[str] | None = None,
 ) -> Any:
     """Project options without treating arbitrary plugin data as custody.
 
-    A nested mapping carrying ``blob_ref`` is a widened blob marker (plugin
-    configs are ``extra="forbid"``, so the key is web-side linkage). It is
-    removed WHOLE: dropping only its ``blob_ref`` would leave a headless
-    ``{mode, sha256, encoding}`` fragment that names no file yet still
-    carries the file's digest. Each removed marker's option path is appended
-    to ``removed_blob_markers`` when a list is supplied, so the redaction
-    account is produced by the scrub itself and cannot drift from it.
+    Remove the whole mapping containing a reserved ``blob_ref`` key.
+    Dropping just the key would leave the rest of a file marker behind.
     """
     if isinstance(value, Mapping):
         projected: dict[str, Any] = {}
@@ -515,27 +622,21 @@ def _recursive_public_option_projection(
                 continue
             if strip_bind_source_mode and key in _PUBLIC_SOURCE_BLOB_ENTRY_KEYS:
                 continue
-            child_path = f"{path}.{key}" if path else str(key)
             if isinstance(nested, Mapping) and "blob_ref" in nested:
-                if removed_blob_markers is not None:
-                    removed_blob_markers.append(child_path)
                 continue
             child_custody_subtree = custody_subtree or key in _PUBLIC_CUSTODY_SUBTREE_KEYS
             projected[key] = _recursive_public_option_projection(
                 nested,
                 custody_subtree=child_custody_subtree,
                 strip_bind_source_mode=False,
-                path=child_path,
-                removed_blob_markers=removed_blob_markers,
             )
         return projected
     if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
         items: list[Any] = []
-        for index, item in enumerate(value):
-            item_path = f"{path}[{index}]"
+        for item in value:
             if isinstance(item, Mapping) and "blob_ref" in item:
-                if removed_blob_markers is not None:
-                    removed_blob_markers.append(item_path)
+                # Import fills this slot by index. Keep every sibling in place.
+                items.append(None)
                 continue
             items.append(
                 _recursive_public_option_projection(
@@ -543,24 +644,24 @@ def _recursive_public_option_projection(
                     strip_storage_here=strip_storage_here,
                     custody_subtree=custody_subtree,
                     strip_bind_source_mode=strip_bind_source_mode,
-                    path=item_path,
-                    removed_blob_markers=removed_blob_markers,
                 )
             )
         return items
     return value
 
 
-def generate_public_composition_dict(state: CompositionState) -> PublicCompositionDict:
+def generate_public_composition_dict(state: CompositionState) -> CompositionStatePayload:
     """Return the single recursive public projection of composer state.
 
     The shape remains ``CompositionState.to_dict()`` compatible so graph
     consumers retain source/node/edge/output structure. Only public facts
     survive: source/sink path carriers, nested transform persistence paths,
-    blob identifiers, bind-source markers, and recursively nested authoring
-    metadata are excluded.
+    blob identifiers, bind-source markers, recursively nested authoring
+    metadata and the note of owed decisions are excluded.
     """
-    projected = cast(PublicCompositionDict, state.to_dict())
+    projected = state.to_dict()
+    if "owed_decisions" in projected["metadata"]:
+        del projected["metadata"]["owed_decisions"]
 
     for source in projected["sources"].values():
         source["options"] = _recursive_public_option_projection(
@@ -606,19 +707,14 @@ def generate_yaml(state: CompositionState) -> str:
     # sort_keys=False preserves insertion order: sources → queues → transforms
     # → gates → row_unions → aggregations → coalesce → collectors → scopes →
     # sinks.
-    return yaml.dump(doc, default_flow_style=False, sort_keys=False)
+    return render_pipeline_yaml(doc)
 
 
 class PublicExportRedaction(TypedDict):
     """What the public projection stripped, per component.
 
-    Keys are component names (node ids for ``nodes``). For sources and
-    outputs, values are the sorted top-level option keys the projection
-    removed (storage path carriers and blob linkage). For nodes, values are
-    the sorted option paths (``tables.t.reference_content``, ``parts[1]``)
-    of the uploaded-file markers the projection removed whole. Components
-    that lost nothing are absent, so all-empty mappings mean the export is
-    complete as-is.
+    Each component lists its file option paths. Sources and outputs also
+    list the top-level storage keys removed by the public projection.
     """
 
     sources: dict[str, list[str]]
@@ -638,9 +734,10 @@ PUBLIC_EXPORT_REBIND_GUIDANCE = (
     'source_blob_ids={"<source name>": "<session blob id>"}; sink paths are not exported: set each one after import, '
     'or pass sink_path_bindings={"<sink name>": {"path": {"folder": "outputs", "relative_path": "<file>"}}}.'
 )
-PUBLIC_EXPORT_NODE_REBIND_GUIDANCE = (
-    "Each redacted node lost an uploaded file it read; upload that file to the target session and "
-    "attach it to the named option again after import."
+PUBLIC_EXPORT_FILE_REBIND_GUIDANCE = (
+    "For each listed option, upload its file and choose it on import, or pass "
+    'inline_blob_bindings={"<kind>:<name>.options.<option>": {"blob_id": "<session blob id>"}}. '
+    "Use source, node or output for <kind> and dotted list positions such as queries.0.template."
 )
 
 # Source top level only (the ``strip_bind_source_mode`` call): a ``blob_rows``
@@ -650,35 +747,51 @@ PUBLIC_EXPORT_NODE_REBIND_GUIDANCE = (
 _PUBLIC_SOURCE_BLOB_ENTRY_KEYS = frozenset({"blobs"})
 _PUBLIC_SOURCE_LINKAGE_KEYS = frozenset({"blob_ref", "blob_id"}) | _PUBLIC_SOURCE_BLOB_ENTRY_KEYS
 
+type _OptionValue = None | bool | int | float | str | Mapping[str, _OptionValue] | tuple[_OptionValue, ...] | list[_OptionValue]
 
-def public_export_redaction(state: CompositionState) -> PublicExportRedaction:
-    """Account for what :func:`generate_public_yaml` strips from ``state``.
 
-    Derived from the same key-set authorities the projection itself uses
-    (``_PUBLIC_STORAGE_OPTION_KEYS`` and the blob-linkage keys), over the same
-    export state, so the account cannot drift from the
-    scrub (elspeth-06f92da0d9). Top-level option keys only: that is where the
-    schema-defined source/sink storage carriers live; recursive scrubs of
-    nested custody subtrees stay undocumented here because they carry no
-    re-bindable user data.
-    """
+def uploaded_file_options(state: CompositionState) -> dict[tuple[str, str], list[str]]:
+    """Find file markers even below omitted keys."""
+
+    def paths(value: _OptionValue, path: str) -> Iterator[str]:
+        if isinstance(value, Mapping):
+            if path and is_widened_blob_ref(dict(value)) is not None:
+                yield path
+                return
+            for key, child in value.items():
+                # Authoring records belong to the server only at the option root.
+                if not path and key in AUTHORING_METADATA_OPTION_KEYS:
+                    continue
+                yield from paths(child, f"{path}.{key}" if path else key)
+        elif isinstance(value, (tuple, list)):
+            for index, item in enumerate(value):
+                yield from paths(item, f"{path}[{index}]")
+
+    components = (
+        *(("source", name, source.options) for name, source in state.sources.items()),
+        *(("step", node.id, node.options) for node in state.nodes),
+        *(("output", output.name, output.options) for output in state.outputs),
+    )
+    files = {}
+    for kind, name, options in components:
+        if found := sorted(paths(options, "")):
+            files[kind, name] = found
+    return files
+
+
+def _storage_redaction(state: CompositionState) -> PublicExportRedaction:
+    """Account separately for the top-level keys that need a source data or sink path binding."""
     sources: dict[str, list[str]] = {}
     for source_name, source in state.sources.items():
         stripped = sorted(key for key in source.options if key in _PUBLIC_STORAGE_OPTION_KEYS or key in _PUBLIC_SOURCE_LINKAGE_KEYS)
         if stripped:
             sources[source_name] = stripped
-    nodes: dict[str, list[str]] = {}
-    for node in state.nodes:
-        removed_markers: list[str] = []
-        _recursive_public_option_projection(node.options, removed_blob_markers=removed_markers)
-        if removed_markers:
-            nodes[node.id] = sorted(removed_markers)
     outputs: dict[str, list[str]] = {}
     for output in state.outputs:
         stripped = sorted(key for key in output.options if key in _PUBLIC_STORAGE_OPTION_KEYS or key == "blob_id")
         if stripped:
             outputs[output.name] = stripped
-    return {"sources": sources, "nodes": nodes, "outputs": outputs}
+    return {"sources": sources, "nodes": {}, "outputs": outputs}
 
 
 def sources_reading_uploaded_blobs(state: CompositionState) -> tuple[str, ...]:
@@ -715,31 +828,90 @@ def _marker_labels(keys: list[str]) -> str:
     return ",".join(sorted({_MARKER_LABELS[key] for key in keys}))
 
 
-def public_export_redaction_header(state: CompositionState) -> str:
-    """Marker block for a public export that leaves ELSPETH as a document.
+def omitted_options(state: CompositionState) -> list[str]:
+    """Name the first option missing on each path of the public projection, except stored data and uploaded files."""
+    storage = _storage_redaction(state)
+    files = uploaded_file_options(state)
+    public = generate_public_composition_dict(state)
 
-    Returns ``""`` when the projection stripped nothing. Apply this ONLY at
-    the user-download boundary (``GET /{session_id}/state/yaml``) and never
-    inside :func:`generate_public_yaml` — see that function for why the other
-    consumers keep bare bytes. Deterministic for a given state: the account is
-    derived from the same state the body is.
-    """
-    redaction = public_export_redaction(state)
-    if not redaction["sources"] and not redaction["nodes"] and not redaction["outputs"]:
-        return ""
+    def missing(value: _OptionValue, projected: JsonValue, path: str) -> Iterator[str]:
+        if isinstance(value, Mapping) and isinstance(projected, Mapping):
+            for key, child in value.items():
+                if not path and key in AUTHORING_METADATA_OPTION_KEYS:
+                    continue
+                location = f"{path}.{key}" if path else key
+                if key in projected:
+                    yield from missing(child, projected[key], location)
+                else:
+                    yield location
+        elif isinstance(value, (tuple, list)) and isinstance(projected, list):
+            for index, (item, exported) in enumerate(zip(value, projected, strict=True)):
+                yield from missing(item, exported, f"{path}[{index}]")
+        elif projected is None and value is not None:
+            yield path
+
+    omitted: list[str] = []
+
+    def compare(
+        kind: str, name: str, spec: SourceSpec | NodeSpec | OutputSpec, options: CompositionJsonObject, keys: Sequence[str] = ()
+    ) -> None:
+        listed = set(keys).union(files.get((kind, name), ()))
+        if isinstance(spec, SourceSpec) and _component_binds_source_mode(spec):
+            listed.add("mode")  # Restored by the source binding itself.
+        for path in missing(spec.options, options, ""):
+            if path not in listed:
+                omitted.append(f"{kind}:{name}.options.{path}")
+
+    for name, source in state.sources.items():
+        compare("source", name, source, public["sources"][name]["options"], storage["sources"].get(name, ()))
+    for node, step in zip(state.nodes, public["nodes"], strict=True):
+        compare("step", node.id, node, step["options"])
+    for sink, output in zip(state.outputs, public["outputs"], strict=True):
+        compare("output", sink.name, sink, output["options"], storage["outputs"].get(sink.name, ()))
+    return sorted(omitted)
+
+
+def public_export_notice(state: CompositionState) -> tuple[PublicExportRedaction, str, str]:
+    """Build the page's list and the download's comment lines from one inventory."""
+    redaction = _storage_redaction(state)
+    files = uploaded_file_options(state)
+    omitted = omitted_options(state)
+    if not redaction["sources"] and not redaction["outputs"] and not files and not omitted:
+        return redaction, "", ""
+    guidance = PUBLIC_EXPORT_REBIND_GUIDANCE
+    if files:
+        guidance = PUBLIC_EXPORT_FILE_REBIND_GUIDANCE
+        if redaction["sources"]:
+            guidance += " For source lines without options=, bind the source data with source_blob_ids or source_blob_rows."
+        if redaction["outputs"]:
+            guidance += " Set missing output paths after import or pass sink_path_bindings."
+    if omitted:
+        entered_again = f"Not exported: {json.dumps(omitted)}. Enter these options again after import."
+        guidance = f"{guidance} {entered_again}" if files or redaction["sources"] or redaction["outputs"] else entered_again
     lines = [PUBLIC_EXPORT_REDACTION_HEADER]
     for source_name, keys in redaction["sources"].items():
         lines.append(f"{PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX}{source_name} stripped={_marker_labels(keys)}")
-    for node_id in redaction["nodes"]:
-        # Option paths stay off the prose line (they are data on the
-        # structured route response); every node entry is blob linkage.
-        lines.append(f"{PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX}{node_id} stripped={_MARKER_LABELS['blob_ref']}")
     for output_name, keys in redaction["outputs"].items():
         lines.append(f"{PUBLIC_EXPORT_REDACTED_OUTPUT_MARKER_PREFIX}{output_name} stripped={_marker_labels(keys)}")
-    lines.append(f"# {PUBLIC_EXPORT_REBIND_GUIDANCE}")
-    if redaction["nodes"]:
-        lines.append(f"# {PUBLIC_EXPORT_NODE_REBIND_GUIDANCE}")
-    return "\n".join(lines) + "\n"
+    groups = {
+        "source": (redaction["sources"], PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX),
+        "step": (redaction["nodes"], PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX),
+        "output": (redaction["outputs"], PUBLIC_EXPORT_REDACTED_OUTPUT_MARKER_PREFIX),
+    }
+    for (kind, name), paths in files.items():
+        group, prefix = groups[kind]
+        group[name] = sorted(set(group.get(name, ())).union(paths))
+        lines.append(f"{prefix}{name} stripped=blob-linkage options={json.dumps(paths)}")
+    lines.append(f"# {guidance}")
+    return redaction, "\n".join(lines) + "\n", guidance
+
+
+def public_export_redaction(state: CompositionState) -> PublicExportRedaction:
+    return public_export_notice(state)[0]
+
+
+def public_export_redaction_header(state: CompositionState) -> str:
+    return public_export_notice(state)[1]
 
 
 def generate_public_yaml(state: CompositionState) -> str:
@@ -766,7 +938,7 @@ def generate_public_yaml(state: CompositionState) -> str:
     bare document.
     """
     doc = generate_public_pipeline_dict(state)
-    return yaml.dump(doc, default_flow_style=False, sort_keys=False)
+    return render_pipeline_yaml(doc)
 
 
 def public_projection_digest(state: CompositionState) -> str:

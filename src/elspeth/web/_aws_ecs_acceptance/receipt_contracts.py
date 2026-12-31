@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.plugins.infrastructure.clients.deadline import deadline_bound_client
 from elspeth.web._acceptance_common.errors import AcceptanceCheckError
 from elspeth.web._acceptance_common.identity import _MAX_IDENTITY_CHARS, SanitizedResourceIdentity
 from elspeth.web._acceptance_common.receipt_validation import _FORBIDDEN_RECEIPT_KEYS as _FORBIDDEN_RECEIPT_KEYS
@@ -478,7 +479,8 @@ def resolve_exec_receipt_env(
     if not valid:
         raise AcceptanceCheckError("exec_receipt_binding")
     try:
-        with httpx.Client(
+        with deadline_bound_client(
+            scoped=False,
             follow_redirects=False,
             timeout=httpx.Timeout(2.0),
             transport=transport,

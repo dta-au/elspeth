@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 
 from sqlalchemy import Connection, insert
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.sessions.models import session_operation_fences_table
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -457,7 +458,9 @@ async def create_blob_under_fence(
 
     sid = session_id if isinstance(session_id, _UUID) else _UUID(str(session_id))
     async with acquire_operation_context(sessions_service, sid, SessionOperationKind.CREATE) as context:
-        return await blob_service.create_blob(sid, filename, content, mime_type, session_operation_context=context, **fields)
+        return await blob_service.create_blob(
+            sid, filename, content, mime_type, session_operation_context=context, **fields, origin=UserRequest()
+        )
 
 
 async def get_blob_under_fence(sessions_service, blob_service, session_id, blob_id):

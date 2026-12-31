@@ -125,7 +125,7 @@ def _openrouter_http_reply(content: str) -> Iterator[list[dict[str, Any]]]:
         def __exit__(self, *_args: Any) -> bool:
             return False
 
-    with patch("httpx.Client", _Client):
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", _Client):
         yield requests
 
 
@@ -303,7 +303,7 @@ def _run_worker(
     lease: SessionOperationLease | None = None
     with (
         patch("elspeth.web.execution.service.open_landscape_db"),
-        patch("elspeth.web.execution.service.FilesystemPayloadStore"),
+        patch("elspeth.web.execution.service._stage_web_payloads"),
         patch("elspeth.web.execution.service.load_settings_from_config_dict", side_effect=provider_boundary),
     ):
         try:

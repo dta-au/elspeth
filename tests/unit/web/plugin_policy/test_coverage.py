@@ -57,7 +57,7 @@ def _node(
         plugin=plugin,
         input=input_stream,
         on_success=on_success,
-        on_error="discard" if node_type == "transform" else None,
+        on_error="discard" if node_type in ("transform", "gate") else None,
         options=options or {},
         condition=None,
         routes=routes,
@@ -80,6 +80,15 @@ def _row_union(
     return replace(
         _node("variant_union", None, next(iter(branches.values())), on_success, node_type="row_union"),
         branches=branches,
+    )
+
+
+def _coalesce(node_id: str, branches: dict[str, str], *, merge: str = "union") -> NodeSpec:
+    return replace(
+        _node(node_id, None, next(iter(branches.values())), None, node_type="coalesce"),
+        branches=branches,
+        policy="require_all",
+        merge=merge,
     )
 
 
@@ -751,7 +760,7 @@ def test_prompt_shield_cycle_fails_safe() -> None:
 
 def test_extracted_graph_preserves_error_stream_producers() -> None:
     producer = replace(_node("producer", "passthrough", "raw", "success"), on_error="failure")
-    graph = build_output_stream_graph((producer,))
+    graph = build_output_stream_graph((producer,), {})
 
     assert graph.producers_by_stream["failure"] == (producer,)
 
@@ -1029,6 +1038,30 @@ def test_llm_source_validation_failure_sink_is_unrepairable_even_when_success_is
     ]
 
 
+@pytest.mark.parametrize("name", ["stop", "discard", "quarantine"])
+@pytest.mark.parametrize("exists", [True, False], ids=["output_of_that_name", "no_output"])
+def test_llm_source_failure_target_counts_as_dropped_only_as_discard(
+    llm_source_policy_manager: PluginManager, name: str, exists: bool
+) -> None:
+    """A run drops failed rows at ``discard`` also beside an output of that name."""
+    state = _llm_source_state(
+        _safety("safety", "safe_in", "main"),
+        on_success="safe_in",
+        on_validation_failure=name,
+        sinks=("main", name) if exists else ("main",),
+    )
+
+    assert (control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()) is (name == "discard")
+
+
+@pytest.mark.parametrize("name", ["stop", "discard"])
+@pytest.mark.parametrize("exists", [True, False], ids=["output_of_that_name", "no_output"])
+def test_llm_source_success_stream_needs_the_control(llm_source_policy_manager: PluginManager, name: str, exists: bool) -> None:
+    state = _llm_source_state(on_success=name, sinks=("main", name) if exists else ("main",))
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+
+
 def test_llm_source_validation_failure_discard_is_accepted_when_success_is_covered(
     llm_source_policy_manager: PluginManager,
 ) -> None:
@@ -1087,21 +1120,18 @@ def test_llm_source_and_transform_findings_have_stable_mixed_order(
     ]
 
 
-def test_malformed_source_name_has_stable_typed_finding_without_sort_failure(
+def test_digit_only_text_source_key_keeps_its_policy_component_id(
     llm_source_policy_manager: PluginManager,
 ) -> None:
-    state = _llm_source_state(source_name="valid")
-    malformed = state.sources["valid"]
-    sources: dict[object, SourceSpec] = {
-        "rows": SourceSpec("csv", "unused", {}, "discard"),
-        7: malformed,
-    }
-    state = replace(state, sources=sources)  # type: ignore[arg-type]
+    state = _llm_source_state(
+        source_name="7",
+        other_sources={"rows": SourceSpec("csv", "unused", {}, "discard")},
+    )
 
     findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
 
     assert [(finding.component_id, finding.component_type) for finding in findings] == [
-        ("source:<invalid>", "source"),
+        ("source:7", "source"),
     ]
 
 
@@ -1133,6 +1163,276 @@ def test_content_safety_output_coverage_preserves_unmapped_fields() -> None:
     )
 
     assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+@pytest.mark.parametrize(
+    ("operations", "fields", "covered"),
+    [
+        ([{"target": "full_answer", "expression": "row['answer']"}], ("answer",), True),
+        ([{"target": "length", "expression": "len(row['answer'])"}], ("answer",), True),
+        (
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "answer", "expression": "'long' if 'REST' in row['answer'] else 'short'"},
+            ],
+            ("answer",),
+            False,
+        ),
+        (
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "answer", "expression": "'long' if 'REST' in row['answer'] else 'short'"},
+            ],
+            ("answer", "full_answer"),
+            True,
+        ),
+        (
+            [
+                {"target": "answer", "expression": "'short'"},
+                {"target": "later_copy", "expression": "row['answer']"},
+            ],
+            ("answer",),
+            True,
+        ),
+        (
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "answer", "expression": "'short'"},
+                {"target": "archive", "expression": "row['full_answer']"},
+            ],
+            ("answer", "full_answer"),
+            False,
+        ),
+        (
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "answer", "expression": "'short'"},
+                {"target": "full_answer", "expression": "len(row['full_answer'])"},
+            ],
+            ("answer",),
+            True,
+        ),
+        ([{"target": "answer", "expression": "strip(row['answer'])"}], ("answer",), True),
+    ],
+    ids=(
+        "copy",
+        "scalar",
+        "uncovered-copy",
+        "covered-copy",
+        "copy-after-write",
+        "copy-of-earlier-copy",
+        "earlier-copy-overwritten",
+        "rewrite-in-place",
+    ),
+)
+def test_content_safety_requires_copies_only_after_a_protected_field_write(
+    operations: list[dict[str, str]], fields: tuple[str, ...], covered: bool
+) -> None:
+    state = _state(
+        _llm(on_success="rewrite_in", response_field="answer"),
+        _value_transform("rewrite", "rewrite_in", "safe_in", operations),
+        _safety("safety", "safe_in", "main", fields=fields),
+    )
+
+    assert (control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()) is covered
+
+
+def test_content_safety_keeps_multi_query_copies_separate() -> None:
+    state = _state(
+        _node(
+            "judge",
+            "llm",
+            "llm_in",
+            "rewrite_in",
+            options={
+                "required_input_fields": ["prompt"],
+                "response_field": "answer",
+                "queries": {"first": {"input_fields": {}}, "second": {"input_fields": {}}},
+            },
+        ),
+        _value_transform(
+            "rewrite",
+            "rewrite_in",
+            "safe_in",
+            [
+                {"target": "first_copy", "expression": "row['first_answer']"},
+                {"target": "second_copy", "expression": "row['second_answer']"},
+                {"target": "first_answer", "expression": "'short'"},
+            ],
+        ),
+        _safety("safety", "safe_in", "main", fields=("first_answer", "second_answer", "first_copy")),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+@pytest.mark.parametrize(
+    ("expression", "carries_text"),
+    [
+        ("row['answer'] == 'x'", False),
+        ("'x' in row['answer']", False),
+        ("not row['answer']", False),
+        ("len(row['answer'])", False),
+        ("1 if row['answer'] else 2", False),
+        ("row['answer'] if row['flag'] else 'fallback'", True),
+        ("row['answer'] and 'fallback'", False),
+        ("'prefix' and row['answer']", True),
+        ("lower(row['answer'])", True),
+        ("row.get('answer')", True),
+        ("[row['answer']]", True),
+        ("{'value': row['answer']}", True),
+        ("row[row['key']]", True),
+    ],
+)
+def test_content_safety_follows_expression_values(expression: str, carries_text: bool) -> None:
+    state = _state(
+        _llm(on_success="rewrite_in", response_field="answer"),
+        _value_transform(
+            "rewrite",
+            "rewrite_in",
+            "safe_in",
+            [
+                {"target": "derived", "expression": expression},
+                {"target": "answer", "expression": "'short'"},
+            ],
+        ),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    assert bool(control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)) is carries_text
+
+
+def test_content_safety_applies_value_transform_operations_in_order() -> None:
+    operations = [
+        {"target": "full_answer", "expression": "row['answer']"},
+        {"target": "archive", "expression": "row['full_answer']"},
+        {"target": "answer", "expression": "'short'"},
+    ]
+    partial = _state(
+        _llm(on_success="rewrite_in", response_field="answer"),
+        _value_transform("rewrite", "rewrite_in", "safe_in", operations),
+        _safety("safety", "safe_in", "main", fields=("answer", "full_answer")),
+    )
+    covered = replace(
+        partial,
+        nodes=(*partial.nodes[:-1], replace(partial.nodes[-1], options={**partial.nodes[-1].options, "fields": "all"})),
+    )
+
+    assert control_coverage_findings(partial, PluginCapability.CONTENT_SAFETY)
+    assert control_coverage_findings(covered, PluginCapability.CONTENT_SAFETY) == ()
+
+
+def test_content_safety_forgets_a_copy_that_is_overwritten() -> None:
+    state = _state(
+        _llm(on_success="rewrite_in", response_field="answer"),
+        _value_transform(
+            "rewrite",
+            "rewrite_in",
+            "safe_in",
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "full_answer", "expression": "len(row['full_answer'])"},
+                {"target": "answer", "expression": "'short'"},
+            ],
+        ),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+@pytest.mark.parametrize(
+    ("mapping", "fields", "covered"),
+    [
+        ({"answer": "answer", "full_answer": "archive"}, ("answer",), False),
+        ({"answer": "answer", "full_answer": "archive"}, ("answer", "archive"), True),
+        ({"answer": "answer"}, ("answer",), True),
+    ],
+    ids=("renamed-copy-uncovered", "renamed-copy-covered", "copy-dropped"),
+)
+def test_content_safety_translates_copies_through_field_mapper(mapping: dict[str, str], fields: tuple[str, ...], covered: bool) -> None:
+    state = _state(
+        _llm(on_success="copy_in", response_field="answer"),
+        _value_transform("copy", "copy_in", "map_in", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _mapper("shape", "map_in", "rewrite_in", mapping, select_only=True),
+        _value_transform("rewrite", "rewrite_in", "safe_in", [{"target": "answer", "expression": "'short'"}]),
+        _safety("safety", "safe_in", "main", fields=fields),
+    )
+
+    assert (control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()) is covered
+
+
+def test_content_safety_tracks_a_copy_from_an_earlier_step() -> None:
+    state = _state(
+        _llm(on_success="copy_in", response_field="answer"),
+        _value_transform("copy", "copy_in", "rewrite_in", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _value_transform("rewrite", "rewrite_in", "safe_in", [{"target": "answer", "expression": "'short'"}]),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+
+    assert findings[0].protected_fields == ("full_answer",)
+
+
+def test_content_safety_counts_truncate_as_a_protected_field_write() -> None:
+    state = _state(
+        _llm(on_success="copy_in", response_field="answer"),
+        _value_transform("copy", "copy_in", "write_in", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _node("write", "truncate", "write_in", "safe_in", options={"schema": {"mode": "observed"}, "fields": {"answer": 5}}),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+
+
+def test_content_safety_treats_truncate_without_fields_as_a_no_op() -> None:
+    state = _state(
+        _llm(on_success="write_in", response_field="answer"),
+        _node("write", "truncate", "write_in", "safe_in", options={"schema": {"mode": "observed"}}),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+@pytest.mark.parametrize(
+    "operations",
+    [
+        [{"expression": "row['answer']"}],
+        [{"target": 7, "expression": "row['answer']"}],
+        [{"target": "copy"}],
+        [{"target": "copy", "expression": 7}],
+        [{"target": "copy", "expression": "str(row['answer'])"}],
+    ],
+)
+def test_content_safety_does_not_credit_unreadable_value_transform_operations(operations: object) -> None:
+    state = _state(
+        _llm(on_success="rewrite_in", response_field="answer"),
+        _value_transform("rewrite", "rewrite_in", "safe_in", operations),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+
+
+def test_content_safety_tracks_copies_from_an_llm_source(llm_source_policy_manager: PluginManager) -> None:
+    state = _llm_source_state(
+        _value_transform(
+            "rewrite",
+            "rewrite_in",
+            "safe_in",
+            [
+                {"target": "full_answer", "expression": "row['answer']"},
+                {"target": "answer", "expression": "'short'"},
+            ],
+        ),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+        on_success="rewrite_in",
+        response_field="answer",
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
 
 
 @pytest.mark.parametrize(
@@ -1203,7 +1503,7 @@ def test_content_safety_post_dominates_valid_coalesce_chain() -> None:
         _node("join", None, "branches", None, node_type="coalesce"),
         branches={"left": "left_done", "right": "right_done"},
         policy="require_all",
-        merge="nested",
+        merge="union",
     )
     state = _state(
         _llm(on_success="fanout_in"),
@@ -1220,6 +1520,287 @@ def test_content_safety_post_dominates_valid_coalesce_chain() -> None:
         _node("right_path", "passthrough", "right", "right_done"),
         coalesce,
         _safety("safety", "join", "main"),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+@pytest.mark.parametrize(
+    "branches",
+    [
+        {"copy": "copy_done", "updated": "updated_done"},
+        {"updated": "updated_done", "copy": "copy_done"},
+    ],
+)
+def test_content_safety_union_requires_copy_from_branch_when_peer_updates_protected_field(
+    branches: dict[str, str],
+) -> None:
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("copy_in", "updated_in")),
+        _value_transform("copy", "copy_in", "copy_done", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _value_transform("updated", "updated_in", "updated_done", [{"target": "answer", "expression": "'short'"}]),
+        _coalesce("join", branches),
+        _safety("safety", "join", "main", fields=("answer",)),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+    assert [finding.protected_fields for finding in findings] == [("full_answer",)]
+
+
+def test_content_safety_union_tracks_copy_through_an_earlier_union() -> None:
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node(
+            "fork",
+            None,
+            "fork_in",
+            None,
+            node_type="gate",
+            routes={"all": "fork"},
+            fork_to=("copy_in", "inner_peer_in", "updated_in"),
+        ),
+        _value_transform("copy", "copy_in", "copy_done", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _node("inner_peer", "passthrough", "inner_peer_in", "inner_peer_done"),
+        _coalesce("inner_join", {"copy": "copy_done", "peer": "inner_peer_done"}),
+        _value_transform("updated", "updated_in", "updated_done", [{"target": "answer", "expression": "'short'"}]),
+        _coalesce("outer_join", {"inner": "inner_join", "updated": "updated_done"}),
+        _safety("safety", "outer_join", "main", fields=("answer",)),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+    assert [finding.protected_fields for finding in findings] == [("full_answer",)]
+
+
+def test_content_safety_union_finds_protected_write_before_inner_fork() -> None:
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("copy_in", "updated_in")),
+        _value_transform("copy", "copy_in", "copy_done", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _value_transform("updated", "updated_in", "inner_fork_in", [{"target": "answer", "expression": "'short'"}]),
+        _node("inner_fork", None, "inner_fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("left", "right")),
+        _node("left", "passthrough", "left", "left_done"),
+        _node("right", "passthrough", "right", "right_done"),
+        _coalesce("join", {"copy": "copy_done", "left": "left_done", "right": "right_done"}),
+        _safety("safety", "join", "main", fields=("answer",)),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+    assert [finding.protected_fields for finding in findings] == [("full_answer",)]
+
+
+def test_content_safety_union_finds_protected_write_before_inner_join() -> None:
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("copy_in", "updated_in")),
+        _value_transform("copy", "copy_in", "copy_done", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _value_transform("updated", "updated_in", "inner_fork_in", [{"target": "answer", "expression": "'short'"}]),
+        _node("inner_fork", None, "inner_fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("left", "right")),
+        _node("left", "passthrough", "left", "left_done"),
+        _node("right", "passthrough", "right", "right_done"),
+        _coalesce("inner_join", {"left": "left_done", "right": "right_done"}),
+        _coalesce("join", {"copy": "copy_done", "updated": "inner_join"}),
+        _safety("safety", "join", "main", fields=("answer",)),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+    assert [finding.protected_fields for finding in findings] == [("full_answer",)]
+
+
+def test_content_safety_union_counts_peer_model_output_as_a_protected_write() -> None:
+    peer_model = replace(_llm(input_stream="peer_model_in", on_success="peer_done", response_field="answer"), id="peer_model")
+    state = _state(
+        _node(
+            "fork",
+            None,
+            "llm_in",
+            None,
+            node_type="gate",
+            routes={"all": "fork"},
+            fork_to=("model_in", "peer_model_in"),
+        ),
+        _llm(input_stream="model_in", on_success="copy_in", response_field="answer"),
+        peer_model,
+        _value_transform("copy", "copy_in", "copy_done", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _coalesce("join", {"copy": "copy_done", "peer": "peer_done"}),
+        _safety("safety", "join", "main", fields=("answer",)),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+    assert [finding.protected_fields for finding in findings] == [("full_answer",)]
+
+
+def test_content_safety_union_accepts_protected_write_before_common_fork() -> None:
+    state = _state(
+        _llm(on_success="updated_in", response_field="answer"),
+        _value_transform("updated", "updated_in", "fork_in", [{"target": "answer", "expression": "'short'"}]),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("copy_in", "peer_in")),
+        _value_transform("copy", "copy_in", "copy_done", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _node("peer", "passthrough", "peer_in", "peer_done"),
+        _coalesce("join", {"copy": "copy_done", "peer": "peer_done"}),
+        _safety("safety", "join", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+def test_content_safety_union_sees_protected_write_on_branch_before_model() -> None:
+    state = _state(
+        _node("fork", None, "llm_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("model_in", "updated_in")),
+        _llm(input_stream="model_in", on_success="copy_in", response_field="answer"),
+        _value_transform("copy", "copy_in", "copy_done", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _value_transform("updated", "updated_in", "updated_done", [{"target": "answer", "expression": "'branch value'"}]),
+        _coalesce("join", {"copy": "copy_done", "updated": "updated_done"}),
+        _safety("safety", "join", "main", fields=("answer",)),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+    assert [finding.protected_fields for finding in findings] == [("full_answer",)]
+
+
+def test_content_safety_union_requires_copy_when_peer_carries_the_field_from_the_source() -> None:
+    state = _state(
+        _node("fork", None, "llm_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("model_in", "peer_in")),
+        _llm(input_stream="model_in", on_success="copy_in", response_field="answer"),
+        _value_transform("copy", "copy_in", "copy_done", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _coalesce("join", {"copy": "copy_done", "peer": "peer_in"}),
+        _safety("safety", "join", "main", fields=("answer",)),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+    assert [finding.protected_fields for finding in findings] == [("full_answer",)]
+
+
+@pytest.mark.parametrize(
+    ("after_join", "fields", "required"),
+    [
+        ([], ("answer",), [("left", "right")]),
+        ([], ("answer", "left", "right"), []),
+        (
+            [("tidy", "field_mapper", {"mapping": {"answer": "answer", "left.answer": "full"}, "select_only": True})],
+            ("answer",),
+            [("full",)],
+        ),
+    ],
+)
+def test_content_safety_nested_join_requires_the_branch_objects(
+    after_join: list[tuple[str, str, dict[str, object]]], fields: tuple[str, ...], required: list[tuple[str, ...]]
+) -> None:
+    steps = [
+        replace(_node(name, plugin, "read_done", "tidy_done"), options={"schema": {"mode": "observed"}, **options})
+        for name, plugin, options in after_join
+    ]
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("left_in", "right_in")),
+        _node("left_step", "passthrough", "left_in", "left_done"),
+        _value_transform("right_step", "right_in", "right_done", [{"target": "answer", "expression": "'short'"}]),
+        _coalesce("join", {"left": "left_done", "right": "right_done"}, merge="nested"),
+        _value_transform("read", "join", "read_done", [{"target": "answer", "expression": "row['right']['answer']"}]),
+        *steps,
+        _safety("safety", "tidy_done" if steps else "read_done", "main", fields=fields),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+    assert [finding.protected_fields for finding in findings] == required
+
+
+def test_content_safety_union_requires_copy_when_no_step_writes_the_protected_field() -> None:
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("copy_in", "peer_in")),
+        _value_transform("copy", "copy_in", "copy_done", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _node("peer", "passthrough", "peer_in", "peer_done"),
+        _coalesce("join", {"copy": "copy_done", "peer": "peer_done"}),
+        _safety("safety", "join", "main", fields=("answer",)),
+    )
+
+    findings = control_coverage_findings(state, PluginCapability.CONTENT_SAFETY)
+    assert [finding.protected_fields for finding in findings] == [("full_answer",)]
+
+
+def test_content_safety_union_with_protected_write_and_no_copy_stays_covered() -> None:
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("peer_in", "updated_in")),
+        _node("peer", "passthrough", "peer_in", "peer_done"),
+        _value_transform("updated", "updated_in", "updated_done", [{"target": "answer", "expression": "'short'"}]),
+        _coalesce("join", {"peer": "peer_done", "updated": "updated_done"}),
+        _safety("safety", "join", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+def test_content_safety_copy_after_union_stays_covered() -> None:
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("peer_in", "updated_in")),
+        _node("peer", "passthrough", "peer_in", "peer_done"),
+        _value_transform("updated", "updated_in", "updated_done", [{"target": "answer", "expression": "'short'"}]),
+        _coalesce("join", {"peer": "peer_done", "updated": "updated_done"}),
+        _value_transform("copy", "join", "safe_in", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _safety("safety", "safe_in", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+def test_content_safety_controlled_copy_branch_stays_covered_after_union() -> None:
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("copy_in", "updated_in")),
+        _value_transform("copy", "copy_in", "copy_control_in", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _safety("copy_safety", "copy_control_in", "copy_done", fields=("answer",)),
+        _value_transform("updated", "updated_in", "updated_done", [{"target": "answer", "expression": "'short'"}]),
+        _coalesce("join", {"copy": "copy_done", "updated": "updated_done"}),
+        _safety("safety", "join", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+def test_content_safety_all_fields_covers_union_copy() -> None:
+    safety = _safety("safety", "join", "main")
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("copy_in", "updated_in")),
+        _value_transform("copy", "copy_in", "copy_done", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _value_transform("updated", "updated_in", "updated_done", [{"target": "answer", "expression": "'short'"}]),
+        _coalesce("join", {"copy": "copy_done", "updated": "updated_done"}),
+        replace(safety, options={**safety.options, "fields": "all"}),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+@pytest.mark.parametrize("join_type", ["queue", "row_union"])
+def test_content_safety_non_merging_join_with_copy_and_write_stays_covered(join_type: str) -> None:
+    left_done = "joined" if join_type == "queue" else "copy_done"
+    right_done = "joined" if join_type == "queue" else "updated_done"
+    join = (
+        _queue("joined") if join_type == "queue" else _row_union(branches={"copy": left_done, "updated": right_done}, on_success="joined")
+    )
+    state = _state(
+        _llm(on_success="fork_in", response_field="answer"),
+        _node("fork", None, "fork_in", None, node_type="gate", routes={"all": "fork"}, fork_to=("copy_in", "updated_in")),
+        _value_transform("copy", "copy_in", left_done, [{"target": "full_answer", "expression": "row['answer']"}]),
+        _value_transform("updated", "updated_in", right_done, [{"target": "answer", "expression": "'short'"}]),
+        join,
+        _safety("safety", "joined", "main", fields=("answer",)),
+    )
+
+    assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()
+
+
+def test_content_safety_routing_gate_queue_with_copy_and_write_stays_covered() -> None:
+    state = _state(
+        _llm(on_success="route_in", response_field="answer"),
+        _node("route", None, "route_in", None, node_type="gate", routes={"copy": "copy_in", "updated": "updated_in"}),
+        _value_transform("copy", "copy_in", "joined", [{"target": "full_answer", "expression": "row['answer']"}]),
+        _value_transform("updated", "updated_in", "joined", [{"target": "answer", "expression": "'short'"}]),
+        _queue("joined"),
+        _safety("safety", "joined", "main", fields=("answer",)),
     )
 
     assert control_coverage_findings(state, PluginCapability.CONTENT_SAFETY) == ()

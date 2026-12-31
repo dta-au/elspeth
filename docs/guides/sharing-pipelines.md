@@ -25,8 +25,8 @@ The owner can also tick **Let recipients import a copy** when creating the
 link. A recipient of such a link sees **Import a copy into my workspace**,
 which creates a new session of their own holding a copy of the graph and of
 every uploaded file it uses (see [Import-time](#import-time)). The shared
-session is never modified. Links created without that option, and links
-minted before it existed, stay view-only.
+session is never modified. Links created without that option stay view-only.
+ELSPETH 0.8.21 refuses links from earlier releases.
 
 ## Deployment requirements
 
@@ -53,11 +53,10 @@ The key must:
   shareable-link key has a different rotation cadence and a different
   blast radius.
 
-**Rotation invalidates every outstanding shareable link.** There is no
-dual-key acceptance window in v1; once you rotate, every link a user
-previously copied returns 401. Document the planned rotation cadence
-with your operations team, and prefer NOT to rotate unless the key has
-been leaked.
+**Rotation invalidates every outstanding shareable link.** Once you
+rotate, every link a user previously copied returns 401. Document the
+planned rotation cadence with your operations team, and prefer NOT to
+rotate unless the key has been leaked.
 
 ### Optional: `web.shareable_link_lifetime_seconds`
 
@@ -74,39 +73,37 @@ if the operator lowers it. It cannot extend the recorded expiry. The signer's
 signature. Operators may lower or raise this to match their review cadence;
 values must be `> 0`.
 
-New snapshots and frozen files live under `<web payload store base>/shares` on
-the existing payload volume. Nothing in the web application deletes them after
-the link expires (`payload_store_retention_days` does not apply). Identical
-share bytes are stored once. Reclamation is tracked in
-[#356](https://github.com/dta-au/elspeth/issues/356). Links minted before
-this namespace change still read from the parent payload store when a share
-object is absent. Those legacy bytes can be removed by `elspeth purge` when
-identical to a run payload, making the link answer 404 with an "ask the sender
-for a fresh link" message.
+Review snapshots and frozen files live under `<web payload store base>/shares`.
+See [payload storage and capacity](../runbooks/database-maintenance.md#payload-retention).
 
 ## First-deploy operator action
 
 Since 0.8.1, shareable-review state is part of the broader web session
-database contract. The 0.8.15 candidate expects `SESSION_SCHEMA_EPOCH=79`
-and `SQLITE_SCHEMA_EPOCH=51`; confirm both against the deployed service's
+database contract. ELSPETH 0.8.21 expects `SESSION_SCHEMA_EPOCH=85`
+and `SQLITE_SCHEMA_EPOCH=57`. Confirm both against the deployed service's
 live schema constants before a fresh installation.
 
-Epoch 79 adds prompt-file review snapshots and approval evidence to the session
-store; Landscape epoch 51 records the approved prompt file each Web run read.
-Earlier epochs remain in force: epoch 78 retains authoritative committed
-graph-review facts, quota custody and shared rate-limit policy binding, and
-Landscape epoch 50 binds run calls to provider attempts. Preserve epoch-78 and
-older session stores and epoch-50 and older Landscape stores with their
-compatible prior application, and provision separate epoch-79 Sessions and
-epoch-51 Landscape targets for the candidate.
-Drain and isolate old/new workers; they must
-not share these stores. Compatibility keys do not automatically evict old
-replicas.
+Sessions epoch 85 records the version of the credential check as 3 and stores
+advisor checkpoint records without `email_redactions`. Epoch 84 records the
+operation that every completed web Composer tool call was admitted as. Epoch 83 records the tools required
+by each post-call hint and omits hints from source and sink inventories.
+Epoch 82 records shared pipeline
+imports, their files and publication attempts. It retains the Composer tool
+effect receipts from epoch 80 and the private replay indexes from epoch 81.
+Finish imports and export pipelines with the original application.
+Preserve its stores together. Provision a fresh epoch-85 Sessions store,
+epoch-57 Landscape database and empty payload directory, including when
+upgrading from epoch 56 or an earlier epoch-85 Sessions build. The
+`shared_imports` layout changed. There is no migration.
+Only version 3 review links work. Discard older links, share again from
+the new deployment and republish any library entries you need.
+Drain and isolate old and new workers. They must never share these stores.
+Compatibility keys do not automatically evict old replicas.
 
 **Temporary deployment policy:** only fresh/new stores are supported until
 explicit revision; this policy has no fixed expiry. Preserve existing stores:
 do not delete, recreate, restamp, migrate or silently modify them to satisfy
-the candidate. A stale store or predecessor transition is a stop condition,
+the release. A stale store or predecessor transition is a stop condition,
 not permission to reset it. An approved historical compatibility receipt cannot
 override this policy.
 
@@ -166,7 +163,8 @@ before returning the service to users.
 
 ## Lifecycle of a shareable link
 
-A shareable link goes through three distinct lifecycle phases.
+The owner marks a snapshot once and can request a fresh link for that same
+snapshot. Reviewers can inspect the snapshot or, with permission, import it.
 
 ### Mark-time
 
@@ -193,14 +191,16 @@ The backend:
    `outputs/` or `blobs/` folder.
 4. Freezes the entire snapshot (composition + YAML + readiness panel, and
    for an import link the private file and sink-path manifests) into a
-   canonical-JSON blob and computes its sha256 content-address.
-5. **Stores each frozen file** in the payload store (import links only).
-6. **Inserts an audit row** into `composer_completion_events_table` with
-   `event_type='mark_ready_for_review'` (sync, crash-on-failure).
-7. **Writes the blob** to the payload store, addressed by the digest.
-8. **Signs a token** encoding `(session, state, expiry, digest, owner)`
-   with HMAC-SHA256 over the canonical envelope.
-9. Returns `{token, share_url, expires_at, payload_digest}` to the UI.
+   JSON blob and computes its sha256 content-address. The composition keeps
+   the order in which the pipeline declares its sources and branches.
+5. **Records the request** in Sessions as a `mark_ready_for_review` event.
+   Its ID identifies this share grant.
+6. **Stores the snapshot and files** in the dedicated `shares` directory
+   and commits the active grant in Landscape with all its dependencies.
+7. **Signs a version 3 link** for that grant ID, namespace, permission,
+   snapshot digest and expiry. The token also identifies the originating
+   session, composition state and owner.
+8. Returns `{token, share_url, expires_at, payload_digest}` to the UI.
 
 Before the owner confirms, the dialog reads
 `GET /api/sessions/{session_id}/shareable-files`: the files an import link
@@ -210,35 +210,32 @@ can be shared for import, `manifest_fingerprint`. The fingerprint covers
 each file's content hash, size, name, type and every place it is used. It
 judges each file from its stored record and reads no file content.
 
-The audit row carries the digest and the expiry. The token carries the
-same fields plus a random nonce that distinguishes two tokens minted at
-the same instant.
+The event records the digest and expiry. An interrupted request can leave
+this event without an active grant. In that case the server cannot issue a
+link and the owner must share again.
 
-### Re-mint-time (no new audit row)
+### Re-minting an existing grant
 
 `GET /api/sessions/{session_id}/shareable-link` mints a fresh token for
-the current composition state's existing mark-time snapshot. It reads the
-prior mark's `payload_digest` and requires that blob to still exist. The
-token string is fresh, but its expiry remains the recorded expiry (or an earlier
-expiry required by a lowered deployment maximum). It resolves to the same frozen blob.
+the current composition state's existing mark-time snapshot. It checks the
+event against the active grant and verifies the snapshot. A fresh nonce
+distinguishes each token. The original grant and expiry stay fixed.
+A lower deployment maximum can shorten the new link's lifetime.
+Re-minting creates no new completion event or snapshot and leaves the
+mark-time readiness results unchanged.
 
-No audit row or blob is written on re-mint, and readiness is not recomputed.
-The original mark-time write remains the auditable decision.
-
-If the current state has no mark, its marked blob is missing, or the recorded
-expiry has passed, re-mint returns HTTP 409. The owner must **Share for review** again: this reruns
-validation, completion and readiness gates, records a new audit event, and
-stores a snapshot. Clicking **Share inspect link** invokes that mark-time
-operation rather than the re-mint GET.
+If the current state has no mark, its grant or snapshot is unavailable, or
+the expiry has passed, re-minting returns HTTP 409. The owner must click
+**Share inspect link** to share again. This reruns the validation, completion
+and readiness gates, records a new audit event and stores a snapshot.
 
 ### Published library payloads
 
-Published library YAML lives under `<web payload store base>/library`. This is
-part of the web payload backup set; run purge must target the parent store,
-never `library/`. **Breaking change:** library entries published before this
-namespace change have payloads only in the parent store. They cannot be forked
-after deployment and must be republished. A fork of such an entry returns 409
-`library_payload_unavailable` with a republish instruction.
+Published library YAML lives under `<web payload store base>/library`. Include
+it in the web payload backup set. Republish the entries you need after the
+0.8.21 cutover. The new deployment has no record of entries in the old store.
+If an entry exists in the current deployment but its payload is unavailable,
+a fork returns 409 `library_payload_unavailable` with a republish instruction.
 
 ### Resolve-time
 
@@ -253,9 +250,10 @@ hash route `#/shared/{token}` and makes a backend call to
    Any tampering, signature mismatch, malformed envelope, or expired
    `expires_at` returns 401 with a generic "invalid or expired" message
    (the failure mode is deliberately not disclosed).
-3. **Reads the blob** from the payload store by `payload_digest`. If
-   the blob has been reaped by the retention policy, returns 404 with a
-   "ask the sender for a fresh link" message.
+3. **Checks the active grant** before and after reading the snapshot.
+   A closed grant returns 401. A missing local snapshot returns 404.
+   The server uses only the grant's dedicated store, even if the same
+   bytes exist in the run payload directory.
 4. **Returns the frozen snapshot** including the mark-time readiness
    panel, as a redacted public projection of what the owner saw. All
    six readiness rows are present, but the `secrets` row's `detail` is
@@ -281,9 +279,9 @@ backend:
 1. **Verifies and reads everything first:** the token (401 if tampered or
    expired), the import opt-in (403 for a view-only link), the snapshot and
    every frozen file (404 "ask the sender for a fresh link" if one is gone).
-   Nothing is created until these reads succeed.
-2. **Creates a new session** owned by the recipient, titled "Copy of
-   ‹pipeline name›".
+2. **Prepares a private copy** in Sessions and records its acceptance in
+   Landscape while the grant and link are valid. The recipient now has
+   an independent copy. The new session stays hidden until publication.
 3. **Copies each frozen file** into it as an ordinary upload, under the
    recipient's storage quotas (413 when over quota).
 4. **Seeds the graph** through the ordinary YAML importer, with its credential,
@@ -296,21 +294,25 @@ backend:
    import page names the component and why it is unavailable. The YAML
    size cap and the credential check also answer 422, and the seeder's other
    refusals answer 400 with a plain-language detail.
-5. **Records provenance** as `shared_import` in the new state's
-   `composer_meta` (the snapshot digest, the sharer, and each file's copy).
+5. **Publishes the new session** and records `shared_import` in the new
+   state's `composer_meta` (the snapshot digest, the sharer and each
+   file's copy). Failure before publication can archive an unfinished
+   draft. A lost response after publication leaves the result available.
 
-Any failure after step 2 archives the new session. Each import creates a new
-session; the owner is not notified and nothing is written on the owner's
-side.
+Each POST starts a distinct import unless the client supplies an
+`Idempotency-Key` header. Use one canonical UUID per intended copy.
+Retry with the same account, authentication provider, token and key to
+recover the accepted copy or retrieve its published session and state IDs,
+even after the original grant expires. The owner receives no notification.
 
 ## YAML export audit
 
-Every call to `GET /api/sessions/{session_id}/state/yaml` records an
+Every successful call to `GET /api/sessions/{session_id}/state/yaml` records an
 `event_type='export_yaml'` row in `composer_completion_events_table`.
 The row carries the actor (user_id), the composition_state_id, and the
 timestamp. `payload_digest` and `expires_at` stay NULL — YAML export
-does not mint a token or write a blob; the audit row is the entire side
-effect.
+does not mint a token or write a blob. The completion counter is updated
+after the audit write commits.
 
 Two YAML exports of the same state produce two distinct audit rows
 (append-only audit table, no deduplication).
@@ -319,10 +321,8 @@ Two YAML exports of the same state produce two distinct audit rows
 
 ### A signing key has been leaked
 
-**Symptoms:** unauthorized share URLs appearing; an attacker has
-unauthenticated access (note: they still need an account on your
-deployment to call the inspect route — the token grants *which session*
-they can read, not *whether they can read at all*).
+**Symptoms:** unexpected share URLs appearing. The inspect route still
+requires a signed-in user and an active grant.
 
 **Procedure:**
 
@@ -332,14 +332,12 @@ they can read, not *whether they can read at all*).
 3. **Restart the web service.** The service will load the new key and
    reject every outstanding token immediately.
 4. **Notify users** that previously shared links have been invalidated.
-   The re-mint API can issue a token under the new key while the recorded
-   expiry is still in the future and the marked blob exists. In the UI,
-   click **Share inspect link** to share for review again, subject to the
-   normal gates.
+   The re-mint API can issue a token under the new key while the grant
+   remains active, the snapshot is available and the link has time left.
+   In the UI, click **Share inspect link** to share for review again,
+   subject to the normal gates.
 
-There is no per-token revocation in v1 — rotation invalidates all.
-
-### The payload store has reaped a blob a user needs
+### A snapshot is missing from the current payload store
 
 **Symptoms:** the reviewer's GET returns 404 with "ask the sender for
 a fresh link."
@@ -351,24 +349,19 @@ a fresh link."
 2. The owner performs **Save for review** again by clicking **Share inspect
    link**. Resolve any validation, completion or readiness blockers first.
    This records a new mark-time audit event and stores a new snapshot;
-   re-minting alone cannot restore a deleted blob.
+   re-minting alone cannot restore a missing file.
 3. The owner sends the new URL to the reviewer.
 
-The new snapshot describes the current composition and newly computed
-readiness, not a recovery of the deleted historical snapshot. Send the URL
-returned by this new mark; the audit trail records both mark events.
+The new snapshot shows the current composition and readiness. The audit
+trail records both events.
 
-### The sessions DB has been deleted (data loss event)
+### The sessions database is lost
 
-Outstanding shareable links remain valid as long as:
-
-* The signing key has not rotated.
-* The payload store blob still exists.
-
-However, the `composer_completion_events_table` rows are lost. An
-operator cannot enumerate "who shared what" after a DB delete. If
-auditable provenance matters, **back up the sessions DB before any
-operator action that deletes it.**
+The `composer_completion_events_table` rows record who shared each
+snapshot. A signing key and the snapshot bytes cannot reconstruct that
+history. Keep the affected deployment offline and follow the
+[matched restore procedure](../runbooks/staging-session-db-recreation.md).
+Do not attach the old payload store to a fresh database.
 
 ## Troubleshooting
 
@@ -385,16 +378,15 @@ with `openssl rand -base64 32` and replace.
 ### Service refuses to start with "shareable_link_signing_key string inputs must be base64-encoded"
 
 The configured value is a string that is not valid base64. String inputs
-are base64-decoded at the boundary — never utf-8-encoded — so a
-passphrase or a hex string is refused outright. Regenerate with
+are always decoded as base64, even if they look like hex. Regenerate with
 `openssl rand -base64 32` and replace.
 
 ### Service refuses to start with a `SESSION_SCHEMA_EPOCH` mismatch
 
-The sessions DB predates the running code. Stop the candidate deployment and
+The sessions DB predates the running code. Stop the deployment and
 preserve both stores. Under the temporary fresh-store-only policy, do not
 delete, recreate, restamp, migrate or silently modify either store to satisfy
-the candidate. Writable, read-only and inspection opens do not migrate any
+the release. Writable, read-only and inspection opens do not migrate any
 predecessor Landscape epoch. Do not roll older code over a database initialized
 by newer code. Diagnose the incompatibility with read-only inspection; a reset
 or predecessor transition is outside the current policy.
@@ -451,8 +443,8 @@ The re-mint route refuses when the current state has never been marked
 ready ("mark this composition ready for review before requesting a
 shareable link"), when the recorded expiry has passed ("This share link
 has expired. Share for review again to create a new link."), or when the
-mark-time audit row exists but its snapshot blob is gone from the payload
-store ("current composition state has not been marked ready for review").
+mark-time event has no matching active grant or available snapshot
+("This review is unavailable. Share for review again to create a new link.").
 All require **Share for review** again
 (the **Share inspect link** button), with its normal gates and audit write.
 
@@ -530,8 +522,8 @@ The user-facing entry points landed by Phase 6B:
 * **Shared inspect view** — `components/shared/SharedInspectView.tsx`.
   Mounted at app-root by a top-level branch in `App.tsx` when the URL
   hash matches `#/shared/{token}`. Renders read-only: pipeline
-  metadata, the six-row audit-readiness panel served verbatim from the
-  frozen blob, and the rendered YAML. The composer chat panel, run
+  metadata, the six-row audit-readiness panel with the secrets detail withheld from the
+  frozen snapshot, and the rendered YAML. The composer chat panel, run
   controls, and edit affordances are deliberately absent. On a link that
   allows import it shows the files that come with it and **Import a copy
   into my workspace**, which navigates to the new session on success and
@@ -542,8 +534,8 @@ The user-facing entry points landed by Phase 6B:
 * **Narrative results panel** —
   `components/composer/NarrativeResults.tsx`, conditionally rendered
   by `InlineRunResults` when `useNarrativeMode().narrativeMode` is
-  true. Surfaces the plugin-emitted `summary` field; the tabular
-  `RunOutputsPanel` remains visible alongside.
+  true. Surfaces the plugin-emitted `summary` field; otherwise `InlineRunResults`
+  renders the tabular `RunOutputsPanel`.
 
 The hash-router extension (`useSharedToken` + `useHashRouter` guards)
 ensures the shared-route URL is preserved across the entire shared-view

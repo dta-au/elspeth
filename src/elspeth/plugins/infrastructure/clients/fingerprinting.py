@@ -5,7 +5,8 @@ HTTP calls to the audit trail (e.g., DataverseClient callers). Both
 AuditedHTTPClient and direct-httpx callers import from this module.
 
 The fingerprinting logic ensures:
-1. Raw secrets (bearer tokens, API keys) are NEVER stored in the audit trail
+1. Raw secrets (bearer tokens, API keys) are never stored in the audit trail,
+   unless ELSPETH_ALLOW_RAW_SECRETS=true, which is for development only
 2. Different credentials produce different fingerprints (HMAC-SHA256)
 3. Replay/verify can distinguish requests by credential identity
 """
@@ -14,73 +15,100 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Mapping
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from enum import Enum, auto
+from urllib.parse import urlsplit
 
-from elspeth.contracts.errors import FrameworkBugError
+import httpx
 
-# Well-known sensitive headers (exact match, case-insensitive).
-# Checked first for O(1) lookup before falling back to word matching.
-SENSITIVE_HEADERS_EXACT = frozenset(
-    {
-        # Request headers
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "x-api-key",
-        "api-key",
-        "x-auth-token",
-        "x-access-token",
-        "x-csrf-token",
-        "x-xsrf-token",
-        "ocp-apim-subscription-key",
-        # Response headers
-        "set-cookie",
-        "www-authenticate",
-        "proxy-authenticate",
-    }
+from elspeth.contracts.audited_url import (
+    MAX_AUDIT_QUERY_CHARS,
+    MAX_AUDIT_QUERY_FIELDS,
+    MAX_AUDIT_QUERY_FINGERPRINTS,
+    NO_ADDRESS,
+    SENSITIVE_HEADER_WORDS,
+    SENSITIVE_HEADERS_EXACT,
+    AuditedURL,
+    QueryFieldJudge,
+    audited_url,
+    clean_url,
+    fingerprint_url,
+    is_sensitive_query_param,
+    printable,
+    query_has_sensitive_field,
+    query_redaction_sentinel,
 )
+from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
+from elspeth.contracts.http_header_values import is_admissible_http_header_value
+from elspeth.contracts.security import fingerprint_key_available
+from elspeth.plugins.infrastructure.clients.link_header import LinkGrammarError, LinkHeader, LinkParseLimit, LinkValue, parse_link_header
 
-# Words that indicate sensitive content when they appear as complete
-# delimiter-separated segments in header names.
-# e.g. "X-Auth-Token" splits to {"x","auth","token"} → matches "auth","token"
-# but "X-Author" splits to {"x","author"} → no match (avoids false positives)
-SENSITIVE_HEADER_WORDS = frozenset(
-    {
-        "auth",
-        "authkey",
-        "authtoken",
-        "accesstoken",
-        "apikey",
-        "authorization",
-        "key",
-        "secret",
-        "token",
-        "password",
-        "credential",
-    }
-)
-
-SENSITIVE_QUERY_PARAM_WORDS = SENSITIVE_HEADER_WORDS | frozenset({"sig", "signature", "pwd", "pass", "sid"})
-
-# Query redaction is an audit-safety boundary, not an unbounded parser. These
-# budgets prevent attacker-controlled URLs and redirect Location values from
-# forcing one expensive fingerprint per query field before the HTTP call is
-# recorded.
-MAX_AUDIT_QUERY_FIELDS = 256
-MAX_AUDIT_QUERY_CHARS = 4096
-MAX_AUDIT_QUERY_FINGERPRINTS = 64
-_QUERY_REDACTION_SENTINEL_KEY = "__elspeth_query_redacted"
-_QUERY_REDACTION_SENTINEL_VALUE = "too_many_fields"
-_URL_BEARING_RESPONSE_HEADERS = frozenset({"content-location", "location"})
+_OPERATION_RESPONSE_HEADERS = frozenset({"azure-asyncoperation", "operation-location"})
+_URL_BEARING_RESPONSE_HEADERS = frozenset({"content-location", "location"}) | _OPERATION_RESPONSE_HEADERS
+_HTTP_WHITESPACE = re.compile(r"[ \t\r\n\f\v]+")
+_HTTP_URL_IN_TEXT = re.compile(r"https?://\S+", re.IGNORECASE)
 # Query keys whose value is a navigable capability (a session, an OAuth state,
 # or an opaque continuation handle) rather than a credential word. A URL that
 # carries one cannot be persisted as-is, and cannot be fingerprinted in place
 # when the URL itself must stay navigable, so callers refuse or redact it.
 _CAPABILITY_QUERY_KEYS = frozenset({"cursor", "continuation", "next_token", "page_token", "session", "state"})
-_LINK_ITEM = r'<[^<>\r\n]+>\s*;\s*rel\s*=\s*(?:"[a-z ]+"|[a-z]+)'
-_SAFE_LINK_HEADER = re.compile(rf"{_LINK_ITEM}(?:\s*,\s*{_LINK_ITEM})*", re.IGNORECASE)
-_LINK_URL = re.compile(r"<([^<>\r\n]+)>")
+
+
+class LinkRetention(Enum):
+    AUDIT_BOUND = auto()
+    LINK_RELATION = auto()
+    LINK_PARAMETERS = auto()
+    LINK_WHITESPACE = auto()
+    CAPABILITY_QUERY = auto()
+    QUERY_FIELDS = auto()
+    EMPTY_QUERY_KEY = auto()
+    REPLAY_UNSAFE = auto()
+
+
+@dataclass(frozen=True, slots=True)
+class Retained:
+    value: str
+
+
+@dataclass(frozen=True, slots=True)
+class NotRetained:
+    limit: LinkRetention
+    request_side: bool = False
+
+
+# A reader ignores the parameters and relations that it does not know (RFC 8288).
+# ``retain_link`` gives these limits last, so nothing else is wrong with the link.
+IGNORED_LINK_LIMITS = frozenset({LinkRetention.LINK_PARAMETERS, LinkRetention.LINK_RELATION})
+_LEFT_OUT = "not-retained"
+
+
+@dataclass(frozen=True, slots=True)
+class LinkAssessment:
+    raw: str
+    header: LinkHeader | LinkGrammarError | LinkParseLimit
+    evidence: tuple[Retained | NotRetained, ...]
+
+    @property
+    def audited(self) -> str:
+        """The field for the audit record, which leads to the same evidence as the received one."""
+        if not isinstance(self.header, LinkHeader):
+            return self.raw
+        written, end = "", 0
+        for item in self.header.values:
+            start, stop = item.span
+            written += self.raw[end:start] + _audited_link(item)
+            end = stop
+        return written + self.raw[end:]
+
+    @property
+    def exact(self) -> bool:
+        return (
+            isinstance(self.header, LinkHeader)
+            and len(self.audited) <= MAX_AUDIT_QUERY_CHARS
+            and not self.header.has_tab
+            and all(isinstance(item, Retained) or item.limit in IGNORED_LINK_LIMITS for item in self.evidence)
+        )
 
 
 def is_capability_query_param(name: str) -> bool:
@@ -88,49 +116,90 @@ def is_capability_query_param(name: str) -> bool:
     return name.lower() in _CAPABILITY_QUERY_KEYS
 
 
-def safe_link_header_for_audit(value: str, *, honor_development_mode: bool = True) -> str:
-    """Keep only simple page links whose full value is safe to replay."""
-    if (
-        len(value) > MAX_AUDIT_QUERY_CHARS
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
-        or _SAFE_LINK_HEADER.fullmatch(value) is None
+def _has_other_parameters(item: LinkValue) -> bool:
+    # Only the first rel was screened. Never retain an ignored later parameter.
+    return len(item.params) != 1 or item.params[0].name != "rel" or not item.ascii_only
+
+
+def is_next_link(item: LinkValue) -> bool:
+    """Whether the link names the next page of this page; with ``anchor`` it belongs to another one."""
+    return not _is_anchored(item) and any(relation.name.casefold() == "next" for relation in item.relations)
+
+
+def _is_anchored(item: LinkValue) -> bool:
+    return any(param.name == "anchor" for param in item.params)
+
+
+def _audited_link(item: LinkValue) -> str:
+    """The link without its fragment, and with a marker for each parameter or relation left out."""
+    fragment = item.target.fragment
+    target = item.target.raw if fragment is None else item.target.raw[: -len(fragment) - 1]
+    relations = [relation.name if relation.name.isalpha() and not _is_anchored(item) else _LEFT_OUT for relation in item.relations]
+    if _has_other_parameters(item):
+        return f'<{target}>; rel="{" ".join(relations)}"; {_LEFT_OUT}'
+    if _LEFT_OUT in relations:
+        return f'<{target}>; rel="{" ".join(relations)}"'
+    # The value starts with "<" and its target.
+    return "<" + target + item.raw[1 + len(item.target.raw) :]
+
+
+def retain_link(item: LinkValue) -> Retained | NotRetained:
+    """A navigable target must survive audit without a hidden part, in either client mode."""
+    if item.has_tab:
+        return NotRetained(LinkRetention.LINK_WHITESPACE)
+    uri = item.target
+    if uri.host_kind == "scoped":
+        return NotRetained(LinkRetention.REPLAY_UNSAFE)
+    audited = _audited_link(item)
+    if len(audited) > MAX_AUDIT_QUERY_CHARS:
+        return NotRetained(LinkRetention.AUDIT_BOUND)
+    if uri.field_count > MAX_AUDIT_QUERY_FIELDS:
+        return NotRetained(LinkRetention.QUERY_FIELDS)
+    # RFC 3986 allows either case. The replay URL reader accepts only lowercase v.
+    if uri.host_kind == "future" and uri.host is not None and uri.host.startswith("V"):
+        return NotRetained(LinkRetention.REPLAY_UNSAFE)
+    # These values are never navigable after fingerprinting. Classify them from the
+    # parsed fields, independently of whether the client has a fingerprint key.
+    if query_has_sensitive_field(uri.host, uri.query or "") or any(
+        is_sensitive_query_param(key) or is_capability_query_param(key) for key, _ in uri.record_query_fields(MAX_AUDIT_QUERY_CHARS)
     ):
-        return "<redacted-http-link>"
+        return NotRetained(LinkRetention.CAPABILITY_QUERY)
+    if any(not key for key, _ in uri.fields):
+        return NotRetained(LinkRetention.EMPTY_QUERY_KEY)
+    # The last part that ``audited_url`` hides. The checks above cover the others.
+    if uri.userinfo is not None:
+        return NotRetained(LinkRetention.REPLAY_UNSAFE, request_side=True)
+    if _has_other_parameters(item):
+        return NotRetained(LinkRetention.LINK_PARAMETERS)
+    if any(not relation.name.isalpha() for relation in item.relations):
+        return NotRetained(LinkRetention.LINK_RELATION)
+    return Retained(audited)
+
+
+def assess_links(raw: str, response: httpx.Response | None = None, *, honor_development_mode: bool = True) -> LinkAssessment:
+    """Reuse only the same field assessment under the same client policy."""
+    key = "elspeth_link_assessment" if honor_development_mode else "elspeth_link_assessment_strict"
+    if response is not None and key in response.extensions:
+        cached = response.extensions[key]
+        if isinstance(cached, LinkAssessment) and cached.raw == raw:
+            return cached
     try:
-        for match in _LINK_URL.finditer(value):
-            url = match.group(1)
-            parsed = urlsplit(url)
-            if fingerprint_url(url, honor_development_mode=honor_development_mode) != url:
-                return "<redacted-http-link>"
-            if len(parsed.query) > MAX_AUDIT_QUERY_CHARS:
-                return "<redacted-http-link>"
-            pairs = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS)
-            if any(
-                not key or is_sensitive_query_param(key) or is_capability_query_param(key) or len(key) + len(val) > MAX_AUDIT_QUERY_CHARS
-                for key, val in pairs
-            ):
-                return "<redacted-http-link>"
-    except (ValueError, UnicodeError, FrameworkBugError):
-        return "<redacted-http-link>"
-    return value
+        header = parse_link_header(raw)
+    except (LinkGrammarError, LinkParseLimit) as error:
+        assessment = LinkAssessment(raw, type(error)(), ())
+    else:
+        evidence = tuple(retain_link(item) for item in header.values)
+        assessment = LinkAssessment(raw, header, evidence)
+    if response is not None:
+        response.extensions[key] = assessment
+    return assessment
 
 
-def _query_redaction_sentinel() -> dict[str, str | int | float]:
-    return {_QUERY_REDACTION_SENTINEL_KEY: _QUERY_REDACTION_SENTINEL_VALUE}
-
-
-def _query_redaction_sentinel_string() -> str:
-    return urlencode(_query_redaction_sentinel())
-
-
-def _too_many_sensitive_query_params(names: list[str]) -> bool:
-    sensitive_count = 0
-    for name in names:
-        if is_sensitive_query_param(name):
-            sensitive_count += 1
-            if sensitive_count > MAX_AUDIT_QUERY_FINGERPRINTS:
-                return True
-    return False
+def safe_link_header_for_audit(value: str, *, response: httpx.Response | None = None, honor_development_mode: bool = True) -> str:
+    assessment = assess_links(value, response, honor_development_mode=honor_development_mode)
+    if assessment.exact:
+        return assessment.audited
+    return "<redacted-http-link>" if value.isascii() else NOT_RETAINED_NON_ASCII_HEADER_VALUE
 
 
 def _param_payload_too_large(params: Mapping[str, str | int | float]) -> bool:
@@ -158,6 +227,20 @@ def is_sensitive_header(header_name: str) -> bool:
     if any(seg in SENSITIVE_HEADER_WORDS for seg in segments):
         return True
     return lower_name.startswith("x") and lower_name[1:] in SENSITIVE_HEADER_WORDS
+
+
+def _refused_header_fingerprint(value: object) -> str:
+    """Use the standard credential identity where the input is UTF-8 text."""
+    from elspeth.core.security import secret_fingerprint
+
+    if type(value) is str:
+        if any(0xD800 <= ord(char) <= 0xDFFF for char in value):
+            material = value.encode("utf-8", "surrogatepass").hex()
+            return f"<surrogate-fingerprint:{secret_fingerprint(material)}>"
+        return f"<fingerprint:{secret_fingerprint(value)}>"
+    if type(value) is bytes:
+        return f"<bytes-fingerprint:{secret_fingerprint(value.hex())}>"
+    return "<invalid-header-type>"
 
 
 def fingerprint_headers(
@@ -206,6 +289,19 @@ def fingerprint_headers(
     result: dict[str, str] = {}
 
     for k, v in headers.items():
+        if not is_admissible_http_header_value(v):
+            # Bind refused fields to their request identity before dispatch.
+            forced = k.casefold() in force_fingerprint_names
+            sensitive = is_sensitive_header(k)
+            if sensitive and allow_raw and not forced:
+                continue
+            if have_key:
+                result[k] = _refused_header_fingerprint(v)
+            elif forced or sensitive:
+                raise FrameworkBugError("Configured request headers require ELSPETH_FINGERPRINT_KEY")
+            else:
+                result[k] = "<invalid-header-value>"
+            continue
         if k.casefold() in force_fingerprint_names:
             if have_key:
                 result[k] = f"<fingerprint:{secret_fingerprint(v)}>"
@@ -234,53 +330,153 @@ def fingerprint_headers(
     return result
 
 
-def filter_response_headers(headers: dict[str, str], *, honor_development_mode: bool = True) -> dict[str, str]:
-    """Filter out sensitive response headers from audit recording.
+NOT_RETAINED_NON_ASCII_HEADER_VALUE = "<not-retained-non-ascii-header-value>"
 
-    Response headers that may contain secrets (cookies, auth challenges)
-    are not recorded. Uses the same word-boundary matching as request
-    header filtering.
 
-    Args:
-        headers: Full headers dict
+def safe_http_error_text(message: str) -> str:
+    """The text of an HTTP error for a record or a row reason, with each address as the audit record holds it."""
 
-    Returns:
-        Headers dict with sensitive headers removed
+    def sanitize_match(match: re.Match[str]) -> str:
+        candidate = match.group(0)
+        try:
+            return fingerprint_url(candidate)
+        except (ValueError, UnicodeError, FrameworkBugError):
+            # Audit persistence must neither leak an unparseable URL nor mask
+            # the original transport exception with a sanitization failure.
+            return "<redacted-http-url>"
+
+    return _HTTP_URL_IN_TEXT.sub(sanitize_match, message)
+
+
+@dataclass(frozen=True, slots=True)
+class AuditedHeaders:
+    """The received header fields, each in the form that the audit record may hold."""
+
+    fields: tuple[tuple[str, str], ...]
+    exact: bool
+
+    def joined(self) -> dict[str, str]:
+        """One value for each name; a repeated field is joined as HTTPX joins it."""
+        found: dict[str, str] = {}
+        for name, value in self.fields:
+            found[name] = f"{found[name]}, {value}" if name in found else value
+        return found
+
+
+def audited_response_headers(
+    fields: Iterable[tuple[str, str]], *, response: httpx.Response | None = None, honor_development_mode: bool = True
+) -> AuditedHeaders:
+    """Judge each received header field by itself.
+
+    A name can come more than once. Its values are judged before anything joins
+    them, because a joined value reads as one address. ``exact`` is false when a
+    field is left out or a part of it is hidden. Uses the same word-boundary
+    matching as request header filtering.
     """
-    result: dict[str, str] = {}
-    for key, value in headers.items():
-        if is_sensitive_header(key):
-            continue
-        if key.lower() == "link":
-            result[key] = safe_link_header_for_audit(value, honor_development_mode=honor_development_mode)
-            continue
-        if key.lower() in _URL_BEARING_RESPONSE_HEADERS:
-            try:
-                result[key] = fingerprint_url(value, honor_development_mode=honor_development_mode)
-            except (ValueError, UnicodeError, FrameworkBugError):
-                # A remote response cannot force raw URL material into audit
-                # evidence or mask the transport outcome when fingerprinting
-                # configuration/parsing is unavailable.
-                result[key] = "<redacted-http-url>"
-            continue
-        result[key] = value
-    return result
+    received = tuple(fields)
+    links = [value for name, value in received if name.lower() == "link"]
+    # The caller reads all links as one list, so the whole list has to pass too.
+    exact = len(links) < 2 or assess_links(", ".join(links), response, honor_development_mode=honor_development_mode).exact
+    found: list[tuple[str, str]] = []
+    for name, value in received:
+        if is_sensitive_header(name):
+            exact = False
+        elif name.lower() == "link":
+            # The response keeps the assessment of the whole list.
+            own = response if len(links) == 1 else None
+            found.append((name, safe_link_header_for_audit(value, response=own, honor_development_mode=honor_development_mode)))
+            # The received text can be equal to the marker, so ask the assessment.
+            exact = exact and assess_links(value, own, honor_development_mode=honor_development_mode).exact
+        elif not value.isascii():
+            # Mark before URL fingerprinting can percent-encode a guessed charset.
+            found.append((name, NOT_RETAINED_NON_ASCII_HEADER_VALUE))
+            exact = False
+        elif is_url_header(name):
+            address = (
+                NO_ADDRESS if names_second_address(value) else audited_header_url(value, honor_development_mode=honor_development_mode)
+            )
+            if address.rewritten and not address.withheld and name.lower() in _OPERATION_RESPONSE_HEADERS:
+                # A control character makes the address unusable, and replay repeats that.
+                address = AuditedURL(value.partition("#")[0], withheld=False, rewritten=False)
+            found.append((name, address.value))
+            exact = exact and not address.hidden
+        else:
+            found.append((name, value))
+    return AuditedHeaders(tuple(found), exact)
 
 
-def is_sensitive_query_param(param_name: str) -> bool:
-    """Check if a query parameter name indicates sensitive content."""
-    lower_name = param_name.lower()
-    if lower_name in SENSITIVE_HEADERS_EXACT:
+def filter_response_headers(fields: Iterable[tuple[str, str]]) -> dict[str, str]:
+    """The received header fields for an audit record, without the sensitive ones."""
+    return audited_response_headers(fields).joined()
+
+
+def is_url_header(name: str) -> bool:
+    """Whether the value of this response header is one URL reference."""
+    return name.lower() in _URL_BEARING_RESPONSE_HEADERS
+
+
+def names_second_address(reference: str) -> bool:
+    """Whether another absolute address follows after whitespace. A valid URL reference holds no whitespace.
+
+    Some control characters count as whitespace, so the text is read with each as a separator, and without them.
+    """
+    pieces = reference.split()[1:] + [printable(piece) for piece in _HTTP_WHITESPACE.split(reference.strip())[1:]]
+    try:
+        return any(parsed.scheme and parsed.netloc for parsed in map(urlsplit, pieces))
+    except ValueError:
+        # Only the host part of an address can be this malformed.
         return True
-    segments = [seg for seg in re.split(r"[^a-z0-9]+", lower_name) if seg]
-    if any(seg in SENSITIVE_QUERY_PARAM_WORDS for seg in segments):
-        return True
-    return lower_name.startswith("x") and lower_name[1:] in SENSITIVE_QUERY_PARAM_WORDS
+
+
+def audited_header_url(value: str, *, honor_development_mode: bool) -> AuditedURL:
+    """The URL reference of a response header for the audit record."""
+    try:
+        return audited_url(value, honor_development_mode=honor_development_mode)
+    except (ValueError, UnicodeError, FrameworkBugError):
+        # A remote response cannot force raw URL material into audit
+        # evidence or mask the transport outcome when fingerprinting
+        # configuration/parsing is unavailable.
+        return NO_ADDRESS
+
+
+def _judged_params(params: Mapping[str, str | int | float], *, request_url: str) -> tuple[tuple[str, str | int | float, bool], ...] | None:
+    """Classify query fields, or return None when the audit withholds the whole query."""
+    if len(params) > MAX_AUDIT_QUERY_FIELDS or _param_payload_too_large(params):
+        return None
+    judge = QueryFieldJudge.for_address(request_url)
+    fields = tuple((name, value, judge.is_sensitive(name, str(value))) for name, value in params.items())
+    if sum(sensitive for _name, _value, sensitive in fields) > MAX_AUDIT_QUERY_FINGERPRINTS:
+        return None
+    return fields
+
+
+def row_url_fingerprint_refusal(url: str, params: Mapping[str, str | int | float] | None = None) -> TransformErrorReason | None:
+    """Check row-supplied addresses and query values before DNS or request recording."""
+    if fingerprint_key_available() or os.environ.get("ELSPETH_ALLOW_RAW_SECRETS", "").lower() == "true":
+        return None
+
+    # Ask the audit cleaner which fields actually need a fingerprint. It can
+    # withhold an entire oversized query without fingerprinting any field.
+    needs_key = False
+
+    def withhold(_name: str, _value: str) -> None:
+        nonlocal needs_key
+        needs_key = True
+
+    clean_url(url, withhold, bounded=True)
+    if params:
+        fields = _judged_params(params, request_url=url)
+        if fields is not None:
+            needs_key |= any(sensitive for _name, _value, sensitive in fields)
+    if needs_key:
+        return {"reason": "validation_failed", "error": "Set ELSPETH_FINGERPRINT_KEY to fingerprint this row's web address."}
+    return None
 
 
 def fingerprint_params(
     params: Mapping[str, str | int | float] | None,
     *,
+    request_url: str,
     honor_development_mode: bool = True,
 ) -> dict[str, str | int | float] | None:
     """Fingerprint sensitive query parameters for audit recording.
@@ -288,16 +484,16 @@ def fingerprint_params(
     Values are scalar query-parameter values (the call sites in ``http.py``
     pass ``dict[str, str | int | float]``). Sensitive values are replaced with
     a ``<fingerprint:...>`` string; non-sensitive values pass through
-    unchanged. The value type is therefore statically ``str | int | float`` —
-    not ``Any`` — so this builds deterministic, precisely-typed audit hash
-    material rather than an untyped Tier-3 boundary.
+    unchanged. The host of ``request_url`` decides on some names. The
+    value type is therefore statically ``str | int | float`` — not ``Any`` —
+    so this builds deterministic, precisely-typed audit hash material rather
+    than an untyped Tier-3 boundary.
     """
     if params is None:
         return None
-    if len(params) > MAX_AUDIT_QUERY_FIELDS or _param_payload_too_large(params):
-        return _query_redaction_sentinel()
-    if _too_many_sensitive_query_params(list(params.keys())):
-        return _query_redaction_sentinel()
+    fields = _judged_params(params, request_url=request_url)
+    if fields is None:
+        return query_redaction_sentinel()
 
     from elspeth.core.security import get_fingerprint_key, secret_fingerprint
 
@@ -311,8 +507,8 @@ def fingerprint_params(
 
     result: dict[str, str | int | float] = {}
 
-    for k, v in params.items():
-        if is_sensitive_query_param(k):
+    for k, v, sensitive in fields:
+        if sensitive:
             if allow_raw:
                 continue
             if have_key:
@@ -328,59 +524,3 @@ def fingerprint_params(
         result[k] = v
 
     return result
-
-
-def fingerprint_url(url: str, *, honor_development_mode: bool = True) -> str:
-    """Return a persistence-safe URL with sensitive query values fingerprinted.
-
-    Userinfo and fragments are never required to identify an HTTP resource in
-    audit/output metadata.  Both can carry credentials, so remove them before
-    handling the query string.
-    """
-    parsed = urlsplit(url)
-    # urlsplit().netloc includes ``userinfo@`` while hostname/port parsing can
-    # raise for malformed external input.  The last ``@`` is the RFC 3986
-    # authority delimiter, so removing the prefix is both bounded and preserves
-    # the original host/port spelling (including bracketed IPv6 literals).
-    safe_netloc = parsed.netloc.rsplit("@", 1)[-1]
-    parsed = parsed._replace(netloc=safe_netloc, fragment="")
-    if not parsed.query:
-        return urlunsplit(parsed)
-    if len(parsed.query) > MAX_AUDIT_QUERY_CHARS:
-        return urlunsplit(parsed._replace(query=_query_redaction_sentinel_string()))
-
-    try:
-        query_pairs = parse_qsl(parsed.query, keep_blank_values=True, max_num_fields=MAX_AUDIT_QUERY_FIELDS)
-    except ValueError:
-        return urlunsplit(parsed._replace(query=_query_redaction_sentinel_string()))
-    if _too_many_sensitive_query_params([name for name, _value in query_pairs]):
-        return urlunsplit(parsed._replace(query=_query_redaction_sentinel_string()))
-
-    from elspeth.core.security import get_fingerprint_key, secret_fingerprint
-
-    allow_raw = honor_development_mode and os.environ.get("ELSPETH_ALLOW_RAW_SECRETS", "").lower() == "true"
-
-    try:
-        get_fingerprint_key()
-        have_key = True
-    except ValueError:
-        have_key = False
-
-    fingerprinted_query: list[tuple[str, str]] = []
-    for k, v in query_pairs:
-        if is_sensitive_query_param(k):
-            if allow_raw:
-                continue
-            if have_key:
-                fp = secret_fingerprint(v)
-                fingerprinted_query.append((k, f"<fingerprint:{fp}>"))
-                continue
-            raise FrameworkBugError(
-                f"Sensitive URL query parameter '{k}' cannot be fingerprinted: "
-                f"ELSPETH_FINGERPRINT_KEY is not set and ELSPETH_ALLOW_RAW_SECRETS is not 'true'. "
-                f"Authenticated HTTP calls require a fingerprint key for audit integrity. "
-                f"Set ELSPETH_FINGERPRINT_KEY or ELSPETH_ALLOW_RAW_SECRETS=true for dev mode."
-            )
-        fingerprinted_query.append((k, v))
-
-    return urlunsplit(parsed._replace(query=urlencode(fingerprinted_query)))

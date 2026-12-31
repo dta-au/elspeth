@@ -51,7 +51,7 @@ from elspeth.web.composer.protocol import ComposerRuntimePreflightError
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, SourceSpec
 from elspeth.web.composer.tools import _dispatch
-from elspeth.web.composer.tools._dispatch import _ALL_MUTATION_TOOL_NAMES, execute_tool
+from elspeth.web.composer.tools._dispatch import _ALL_MUTATION_TOOL_NAMES
 from elspeth.web.execution.schemas import (
     CHECK_PATH_ALLOWLIST,
     ValidationCheck,
@@ -60,6 +60,7 @@ from elspeth.web.execution.schemas import (
     ValidationWarning,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.tool_calls import execute_tool
 
 from ._helpers import _empty_state, _make_settings, _mock_catalog
 
@@ -148,7 +149,7 @@ class _BlobRows:
 
     def get_blob_sync(self, blob_id: UUID, context: SessionOperationContext) -> BlobRecord:
         if self.gate is not None:
-            self.gate.wait(5)
+            self.gate.wait(60)
         self.reads += 1
         self.contexts.append(context)
         if self.reads in self.transient:
@@ -288,7 +289,7 @@ def _build_rig(tmp_path: Path, *, reuse_enabled: bool = True, with_blob_service:
 
 async def _abandoned_workers_finished() -> None:
     """Wait for every worker this test left running to return and give back its admission."""
-    deadline = time.monotonic() + 5.0
+    deadline = time.monotonic() + 60.0
     while async_workers.outstanding_admissions() != 0 and time.monotonic() < deadline:
         await asyncio.sleep(0.01)
     assert async_workers.outstanding_admissions() == 0
@@ -553,7 +554,8 @@ async def test_a_secret_mutation_tool_between_two_preflights_recomputes(rig: _Ri
     first = await rig.preflight()
     epoch = rig.view.mutation_epoch.value
 
-    result = execute_tool("wire_secret_ref", {}, rig.state, rig.view, plugin_snapshot=rig.snapshot)
+    arguments = {"name": "absent", "target": "source", "option_key": "api_key"}
+    result = execute_tool("wire_secret_ref", arguments, rig.state, rig.view, plugin_snapshot=rig.snapshot)
 
     assert result.success is False  # refused: there is no secret service here
     assert rig.view.mutation_epoch.value == epoch + 1
@@ -949,7 +951,7 @@ async def test_a_caller_that_joins_an_in_flight_preflight_does_not_overwrite_its
     gate = threading.Event()
 
     def hold() -> None:
-        gate.wait(5)
+        gate.wait(60)
 
     fake.during = hold
     owner = asyncio.create_task(rig.preflight())

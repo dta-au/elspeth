@@ -22,6 +22,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from elspeth import __version__ as _elspeth_version
+from elspeth.contracts.events import RunStarted
 
 if TYPE_CHECKING:
     from elspeth.contracts.events import TelemetryEvent
@@ -122,6 +123,12 @@ _OTLP_ATTRIBUTE_ALLOWLIST = frozenset(
         "operation_id",
         "config_hash",
         "source_plugin",
+        "rate_limit_enabled",
+        "rate_limit_default_requests_per_minute",
+        "rate_limit_default_limiter_wait_seconds",
+        "rate_limit_service_count",
+        "rate_limit_services",
+        "rate_limit_truncated",
         "plugin_name",
         "status",
         "duration_ms",
@@ -140,6 +147,7 @@ _OTLP_ATTRIBUTE_ALLOWLIST = frozenset(
         "sink_name",
         "call_type",
         "latency_ms",
+        "limiter_wait_ms",
         "request_hash",
         "response_hash",
         "token_usage",
@@ -192,6 +200,35 @@ def serialize_otlp_event_attributes(event: TelemetryEvent) -> dict[str, Any]:
     OTLP boundary.
     """
     serialized = serialize_event_attributes(event)
+    if isinstance(event, RunStarted):
+        # One JSON string per service keeps the list within the existing OTLP
+        # bounds. Check each raw name too, before JSON escaping can obscure it.
+        policy = event.rate_limit_policy
+        services = []
+        for service in policy.services:
+            if not _safe_otlp_attribute_value(service.name):
+                continue
+            value = json.dumps(
+                {
+                    "name": service.name,
+                    "requests_per_minute": service.requests_per_minute,
+                    "limiter_wait_seconds": service.limiter_wait_seconds,
+                },
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            if _safe_otlp_attribute_value(value):
+                services.append(value)
+        serialized.update(
+            rate_limit_enabled=policy.enabled,
+            rate_limit_default_requests_per_minute=policy.default_requests_per_minute,
+            rate_limit_default_limiter_wait_seconds=(
+                policy.default_limiter_wait_seconds if policy.default_limiter_wait_seconds is not None else "none"
+            ),
+            rate_limit_service_count=policy.service_count,
+            rate_limit_services=services,
+            rate_limit_truncated=policy.truncated or len(services) != policy.service_count,
+        )
     return {key: value for key, value in serialized.items() if key in _OTLP_ATTRIBUTE_ALLOWLIST and _safe_otlp_attribute_value(value)}
 
 

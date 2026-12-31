@@ -1,9 +1,7 @@
 """Reverted-guard meta-check: find commits whose production additions
 vanished from HEAD while their test additions survived.
 
-The target failure mode (it has happened on this repo — see
-docs/agents/recent-code-hints.md on file-level restores): a commit lands a
-guard plus its test; a later restore or merge reverts the guard file while
+A commit adds a guard and its test. A later restore or merge can revert the guard while
 the test file survives. The test either fails only in selections nobody
 runs, or passes for the wrong reason. Orphaned tests are the tell.
 

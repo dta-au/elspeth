@@ -8,6 +8,7 @@ import pytest
 from elspeth.contracts.config.alignment import (
     EXEMPT_SETTINGS,
     FIELD_MAPPINGS,
+    NESTED_SETTINGS_TO_RUNTIME,
     RUNTIME_TO_SUBSYSTEM,
     SETTINGS_TO_RUNTIME,
     get_runtime_field_name,
@@ -124,6 +125,10 @@ class TestSettingsToRuntime:
 
 
 class TestExemptSettings:
+    def test_service_overrides_have_their_own_mapping(self) -> None:
+        assert NESTED_SETTINGS_TO_RUNTIME["ServiceRateLimit"] == "RuntimeServiceRateLimit"
+        assert not is_exempt_settings("ServiceRateLimit")
+
     EXPECTED_EXEMPT: ClassVar[set[str]] = {
         "SourceSettings",
         "TransformSettings",
@@ -136,7 +141,6 @@ class TestExemptSettings:
         "LandscapeSettings",
         "LandscapeExportSettings",
         "PayloadStoreSettings",
-        "ServiceRateLimit",
         "ExporterSettings",
         "ElspethSettings",
     }

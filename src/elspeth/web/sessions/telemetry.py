@@ -62,9 +62,12 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Literal, Protocol
 
+import structlog
 from opentelemetry.context import Context
+
+from elspeth.contracts import errors as contract_errors
 
 type _AttributeValue = str | bool | int | float | Sequence[str] | Sequence[bool] | Sequence[int] | Sequence[float]
 type _Attributes = Mapping[str, _AttributeValue]
@@ -205,6 +208,18 @@ class _SessionsTelemetry:
     # permanent record of the cancellation, while this counter exposes cleanup
     # pressure by source without turning logs into a lifecycle channel.
     orphaned_runs_cancelled_total: _Counter
+    # Import archive failures expose operational cleanup pressure. The
+    # unarchived session row is the permanent record. Attributes: route, exc_class.
+    import_archive_failed_total: _Counter
+    # Fork lease close failures expose operational cleanup pressure after
+    # settlement. The completed receipt is the permanent record. Attribute: exc_class.
+    fork_settled_close_failed_total: _Counter
+    # Settlement errors observed after commit expose operational write pressure.
+    # The completed fork receipt is the permanent record. Attribute: exc_class.
+    fork_settle_error_after_commit_total: _Counter
+    # Receipt reread failures expose operational read pressure when a settlement
+    # error leaves the fork outcome unknown. Attribute: exc_class.
+    fork_settle_reread_failed_total: _Counter
     # ── Phase 8 (session-switched / tutorial / B3 cohort / B5) ──
     # Counters added unconditionally to the container even when the
     # consuming emit-site is conditional on an earlier-phase surface
@@ -278,6 +293,10 @@ def build_sessions_telemetry(*, meter: _Meter | None = None) -> _SessionsTelemet
             progress_broadcast_dropped_total=_FakeCounter(),
             execution_loop_bridge_slow_total=_FakeCounter(),
             orphaned_runs_cancelled_total=_FakeCounter(),
+            import_archive_failed_total=_FakeCounter(),
+            fork_settled_close_failed_total=_FakeCounter(),
+            fork_settle_error_after_commit_total=_FakeCounter(),
+            fork_settle_reread_failed_total=_FakeCounter(),
             # Phase 8 counters.
             session_switched_total=_FakeCounter(),
             tutorial_started_total=_FakeCounter(),
@@ -320,6 +339,22 @@ def build_sessions_telemetry(*, meter: _Meter | None = None) -> _SessionsTelemet
             description=(
                 "Runs cancelled by startup or periodic orphan cleanup. Attributes: source, excluded_live_runs for periodic cleanup."
             ),
+        ),
+        import_archive_failed_total=meter.create_counter(
+            "web.session.import_archive_failed_total",
+            description="Failed attempts to archive partially imported sessions. Attributes: route, exc_class.",
+        ),
+        fork_settled_close_failed_total=meter.create_counter(
+            "web.session.fork_settled_close_failed_total",
+            description="Lease close failure leaves after fork settlement. Attribute: exc_class.",
+        ),
+        fork_settle_error_after_commit_total=meter.create_counter(
+            "web.session.fork_settle_error_after_commit_total",
+            description="Settlement error leaves when a fresh read confirms the fork completed. Attribute: exc_class.",
+        ),
+        fork_settle_reread_failed_total=meter.create_counter(
+            "web.session.fork_settle_reread_failed_total",
+            description="Receipt read errors and failed or missing receipts after fork settlement errors. Attributes: outcome, exc_class.",
         ),
         # ── Phase 8 wire names (real-meter branch) ──
         # Naming: ``composer.<domain>.<verb>_total``. The
@@ -382,4 +417,62 @@ def build_sessions_telemetry(*, meter: _Meter | None = None) -> _SessionsTelemet
             "composer.source.dynamic_created_total",
             description="Dynamic source created from chat (B5 — Phase 5a surface).",
         ),
+    )
+
+
+def _record_counter_with_fallback(counter: _Counter, *, name: str, attributes: _Attributes) -> None:
+    try:
+        counter.add(1, attributes=attributes)
+    except contract_errors.TIER_1_ERRORS:
+        raise
+    except Exception as error:
+        try:
+            structlog.get_logger(__name__).error("sessions_telemetry_emit_failed", counter=name, exc_class=type(error).__name__)
+        except contract_errors.TIER_1_ERRORS:
+            raise
+        except Exception:
+            # The logging backend is the last resort. An ordinary failure
+            # there must preserve the route outcome.
+            return
+
+
+def record_import_archive_failed(telemetry: _SessionsTelemetry, *, route: str, archive_error: BaseException) -> None:
+    """Record cleanup pressure without replacing the import outcome on exporter failure."""
+    _record_counter_with_fallback(
+        telemetry.import_archive_failed_total,
+        name="import_archive_failed_total",
+        attributes={"route": route, "exc_class": type(archive_error).__name__},
+    )
+
+
+def record_fork_settled_close_failed(telemetry: _SessionsTelemetry, *, leaf: BaseException) -> None:
+    """Record one lease close failure leaf after the fork receipt completes."""
+    _record_counter_with_fallback(
+        telemetry.fork_settled_close_failed_total,
+        name="fork_settled_close_failed_total",
+        attributes={"exc_class": type(leaf).__name__},
+    )
+
+
+def record_fork_settle_error_after_commit(telemetry: _SessionsTelemetry, *, leaf: BaseException) -> None:
+    """Record one ordinary settlement error leaf after confirming the fork committed."""
+    _record_counter_with_fallback(
+        telemetry.fork_settle_error_after_commit_total,
+        name="fork_settle_error_after_commit_total",
+        attributes={"exc_class": type(leaf).__name__},
+    )
+
+
+def record_fork_settle_reread_failed(
+    telemetry: _SessionsTelemetry, *, outcome: Literal["read_error", "failed", "missing"], error: Exception
+) -> None:
+    """Record a receipt read error or a failed or missing receipt after settlement fails.
+
+    Use the re-read exception for ``read_error`` and the settlement exception
+    for ``failed`` and ``missing``.
+    """
+    _record_counter_with_fallback(
+        telemetry.fork_settle_reread_failed_total,
+        name="fork_settle_reread_failed_total",
+        attributes={"outcome": outcome, "exc_class": type(error).__name__},
     )

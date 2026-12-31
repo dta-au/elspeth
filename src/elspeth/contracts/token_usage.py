@@ -24,6 +24,10 @@ from typing import Any
 from elspeth.contracts.freeze import require_int
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 
+# Landscape persists observed counters in signed BIGINT columns, including
+# when the rest of the provider reply cannot be retained as canonical JSON.
+_MAX_RECORDED_TOKENS = 2**63 - 1
+
 
 @dataclass(frozen=True, slots=True)
 class TokenUsage:
@@ -194,6 +198,7 @@ class TokenUsage:
         - Missing keys  → ``None``
         - ``None`` values → ``None``
         - Non-int types (``float``, ``str``, …) → ``None``
+        - Counts outside the non-negative signed BIGINT range → ``None``
         - Empty / non-dict input → fully unknown
 
         Cache token capture (Tier 3 boundary):
@@ -277,7 +282,7 @@ UNKNOWN_TOKEN_USAGE = TokenUsage()
     source_param="value",
     suppresses=(),
     invariant=(
-        "returns an exact int only when the value is a non-negative, non-bool int; every other shape "
+        "returns an exact int only for a non-negative, non-bool int in the signed BIGINT range; every other shape "
         "(str, float, bool, None, absent key, negative int) returns None so an unreported count "
         "stays unknown rather than being fabricated as zero; an int subclass is converted to an exact "
         "int before it is compared, so none of its own methods run; never raises on external data"
@@ -297,4 +302,4 @@ def _coerce_nonneg_int(value: Any) -> int | None:
     if issubclass(value_type, bool) or not issubclass(value_type, int):
         return None
     exact = int.__int__(value)
-    return exact if exact >= 0 else None
+    return exact if 0 <= exact <= _MAX_RECORDED_TOKENS else None

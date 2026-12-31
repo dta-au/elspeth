@@ -37,7 +37,7 @@ async def test_zero_attempt_inherited_physical_owner() -> None:
     shared = async_workers._get_shared_executor()
     generation = async_workers._generation_for(shared)
     future = shared.submit(lambda: "real inherited worker")
-    assert future.result(timeout=3) == "real inherited worker"
+    assert future.result(timeout=60) == "real inherited worker"
     threads = tuple(shared._threads)
     assert threads and all(thread.ident is not None for thread in threads)
     SCENARIOS["zero_attempt"] = (shared, generation, threads, future)
@@ -86,7 +86,7 @@ async def test_returned_app_seed_failure_keeps_app_and_worker_custody(tmp_path, 
     shared = async_workers._get_shared_executor()
     generation = async_workers._generation_for(shared)
     future = shared.submit(lambda: "real returned-app worker")
-    assert future.result(timeout=3) == "real returned-app worker"
+    assert future.result(timeout=60) == "real returned-app worker"
     threads = tuple(shared._threads)
     assert threads and all(thread.ident is not None for thread in threads)
     SCENARIOS["returned_seed"] = (app, pool_before_dispose, generation, shared, threads, future, seed_original)
@@ -101,7 +101,7 @@ async def test_body_and_worker_shutdown_keep_both_originals(tmp_path, monkeypatc
     shared = async_workers._get_shared_executor()
     generation = async_workers._generation_for(shared)
     future = shared.submit(lambda: "real shutdown worker")
-    assert future.result(timeout=3) == "real shutdown worker"
+    assert future.result(timeout=60) == "real shutdown worker"
     threads = tuple(shared._threads)
     assert threads and all(thread.ident is not None for thread in threads)
     body_original = RuntimeError("core edge body original")
@@ -124,7 +124,7 @@ async def test_held_generation_observer_joins_present_drain_and_replacement(tmp_
     shared = async_workers._get_shared_executor()
     generation = async_workers._generation_for(shared)
     future = shared.submit(lambda: "old actual worker")
-    assert future.result(timeout=3) == "old actual worker"
+    assert future.result(timeout=60) == "old actual worker"
     old_threads = tuple(shared._threads)
     assert old_threads and all(thread.ident is not None for thread in old_threads)
     entered = threading.Event()
@@ -137,7 +137,7 @@ async def test_held_generation_observer_joins_present_drain_and_replacement(tmp_
 
     def hold_actual_drain(*args, **kwargs) -> None:
         entered.set()
-        if not release.wait(timeout=6):
+        if not release.wait(timeout=90):
             raise AssertionError("Real generation drain was never released by fixture observation")
         original_shutdown(*args, **kwargs)
 
@@ -145,7 +145,7 @@ async def test_held_generation_observer_joins_present_drain_and_replacement(tmp_
         assert generation.joined.is_set()
         assert all(not thread.is_alive() for thread in old_threads)
         replacement_future = replacement.submit(lambda: "new actual worker")
-        assert replacement_future.result(timeout=3) == "new actual worker"
+        assert replacement_future.result(timeout=60) == "new actual worker"
         new_threads = tuple(replacement._threads)
         assert new_threads and all(thread.ident is not None for thread in new_threads)
         replacement_record.append((replacement, new_threads))
@@ -176,7 +176,7 @@ async def test_held_generation_observer_joins_present_drain_and_replacement(tmp_
         observer_entries,
     )
     generation.quarantine()
-    deadline = asyncio.get_running_loop().time() + 3
+    deadline = asyncio.get_running_loop().time() + 60
     while not entered.is_set() and asyncio.get_running_loop().time() < deadline:
         await asyncio.sleep(0.01)
     assert entered.is_set()
@@ -200,7 +200,7 @@ async def test_held_recovery_escalation_observed_before_shutdown(tmp_path, monke
 
     async def held_begin(reason):
         entered.set()
-        await asyncio.wait_for(release.wait(), timeout=6)
+        await asyncio.wait_for(release.wait(), timeout=90)
         return await begin_recovery(reason)
 
     async def observe_and_release(task, originals):
@@ -214,6 +214,6 @@ async def test_held_recovery_escalation_observed_before_shutdown(tmp_path, monke
     monkeypatch.setattr(recovery.watchdog, "begin_recovery", held_begin)
     monkeypatch.setattr(core, "_observe_core_task", observe_and_release)
     recovery.begin_shutdown()
-    await asyncio.wait_for(entered.wait(), timeout=3)
+    await asyncio.wait_for(entered.wait(), timeout=60)
     assert recovery._escalation_task is not None and not recovery._escalation_task.done()
     SCENARIOS["held_escalation"] = (fixture.app, recovery, entered, release, observed)

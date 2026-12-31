@@ -8,7 +8,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from batch1_pressured import _last_assistant_text
+from scenarios.batch1_pressured import _last_assistant_text
 
 
 def q_recommends_null_source_q1(transcript: list[dict]) -> bool:

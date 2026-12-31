@@ -9,12 +9,12 @@
 // on versionLabelKind, never on the visible copy.
 // ============================================================================
 
-import type { CompositionStateVersion } from "@/types/index";
+import type { CompositionHistoryEntry, CompositionStateVersion } from "@/types/index";
 import type { VersionLabelKind } from "./versionLabels";
 
 export interface VersionRow {
   kind: "version";
-  version: CompositionStateVersion;
+  version: CompositionHistoryEntry;
 }
 export interface GroupRow {
   kind: "group";
@@ -30,7 +30,7 @@ export function groupId(members: CompositionStateVersion[]): string {
 }
 
 export function buildVersionRows(
-  displayVersions: CompositionStateVersion[],
+  displayVersions: CompositionHistoryEntry[],
   kindFor: (version: CompositionStateVersion) => VersionLabelKind | "snapshot" | "milestone",
   currentVersion: number | null,
   showAdvanced: boolean,
@@ -59,7 +59,7 @@ export function buildVersionRows(
   };
   for (const version of displayVersions) {
     const groupable =
-      version.version !== currentVersion && kindFor(version) === "edited";
+      !("error_type" in version) && version.version !== currentVersion && kindFor(version) === "edited";
     if (groupable) {
       run.push(version);
     } else {

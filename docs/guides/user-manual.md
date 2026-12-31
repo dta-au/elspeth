@@ -23,7 +23,7 @@ building and running auditable pipelines.
 
 ### Installation
 
-Install Python 3.14 or newer and `uv`, then synchronize the locked source
+Install Python 3.14 and `uv`, then synchronize the locked source
 checkout:
 
 ```bash
@@ -46,7 +46,7 @@ elspeth --help
 
 See [Environment Variables Reference](../reference/environment-variables.md) for the complete list of supported variables, including LLM provider keys, Azure service credentials, and security settings.
 
-**Quick start:** Create a `.env` file if you want local environment-based configuration, then fill in the required keys. ELSPETH automatically loads `.env` files from the current or parent directories.
+**Quick start:** Create a `.env` file if you want local environment-based configuration, then fill in the required keys. ELSPETH loads the `.env` of the folder you start it in and prints its path to stderr. To use a file elsewhere, name it with `--env-file`.
 
 ---
 
@@ -59,8 +59,8 @@ elspeth [OPTIONS] COMMAND [ARGS]
 
 Options:
   --version, -V    Show version and exit
-  --no-dotenv      Skip loading .env file
-  --env-file PATH  Path to .env file (skips automatic search)
+  --no-dotenv      Load no .env file
+  --env-file PATH  Load this file instead of the .env in the folder you start from
   --verbose, -v    Enable verbose/debug logging
   --json-logs      Output structured JSON logs (for machine processing)
   --install-completion  Install completion for the current shell
@@ -76,7 +76,6 @@ Options:
 | `validate` | Validate configuration without running |
 | `explain` | Explain lineage for a row or token |
 | `plugins list` | List available plugins |
-| `purge` | Delete old payloads to free storage |
 | `resume` | Resume a failed run from checkpoint |
 | `export-resume` | Resume a finalized run's unfinished audit export |
 | `audit-export verify` | Verify a bounded private snapshot of a delivered JSON file or portable CSV bundle without its Landscape database, and report its artifact digest |
@@ -129,6 +128,7 @@ a single summary line. From
 
 ```
 [DATABASE] Connecting...
+Rate limits: 60/min default, no wait cap; 0 services configured
 [DATABASE] ✓ Completed in 0.17s
 [GRAPH] Building...
 [GRAPH] ✓ Completed in 0.00s
@@ -145,10 +145,122 @@ a single summary line. From
 The `→N routed` clause appears only when the run routed rows; the destination
 order and the elapsed times vary per run.
 
+The numbers of the summary line add up. `succeeded`, `failed` and `sent to a
+fallback output` name every row that ended once, and `quarantined` is a part of
+`failed`, as the routed rows are a part of `succeeded` or `failed`:
+
+```
+⚠ Run PARTIAL: 6 rows processed | ✓1 succeeded | ✗4 failed | ⚠3 quarantined (part of the failed) | ⤷1 sent to a fallback output | 0.52s total
+```
+
+- `⤷N sent to a fallback output` counts rows that an output refused and that
+  the output named in its `on_write_failure` took. A row that was refused and
+  discarded is a failed one. So is a row that a source had rejected or a step
+  had failed, also if the output for such rows refused it and a fallback took it.
+- Where a pipeline forks, expands or batches rows, the counts are results and
+  not rows: 12 rows in batches of 3 give 4 results. When the number of results differs from the row count, the line includes
+  `rows were split or combined: the counts are results`.
+- In an interrupted or failed run the rows that had not ended are missing from
+  the sum. The report of an interrupted run names how many were in work.
+- `N discarded by the source` appears when a source dropped records, mostly
+  through `on_validation_failure: discard`. It counts records, not rows: all the
+  blank lines that a `text` source skips in a file are one record. They were
+  never processed, so they are in none of the other numbers, not in the rows
+  processed either. If a run took no row at all, the line says `Run EMPTY`, as the
+  audit record does, and gives the cause: the source discarded all it read, or
+  it gave none:
+
+```
+⚠ Run EMPTY: 0 rows processed, no row was taken | 2 discarded by the source | 0.10s total
+```
+
+If a source could not be read to its end, the next line names it, the reason and
+the place. The rows before that place are written. The run ends `PARTIAL` with
+exit code 1, or `FAILED` with exit code 2 if no row succeeded:
+
+```
+source 'orders' was not read to its end: CSV parse error: the quoted field in the record that starts at line 12 is never closed. Reading stopped there; the rest was not read.
+```
+
+Correct the file and start a new run. A resume cannot read the rest. See [When a
+source is not read to its
+end](../reference/configuration.md#when-a-source-is-not-read-to-its-end).
+
+In JSON the `run_completed` event has the same numbers as `succeeded`, `failed`,
+`quarantined`, `sent_to_fallback` and `rows_split_or_combined`, and the
+discarded records as `discarded_by_source`. `sources_cut_short` lists the sources
+that were not read to their end, with `source_name` and `reason`. The result of `elspeth resume` names
+`rows_quarantined` and `rows_sent_to_fallback` too, and the discarded records as
+`rows_discarded_by_source`.
+
+The **Rows not completed** section groups failed results by step or output and
+reason, then lists the first five in source order. For example, if output
+`checked_numbers` discards a row because it needs an integer, the report says
+`at output checked_numbers — A value had the wrong type.`
+When a batch or collector leaves a row out of its result, the report uses
+`step_omitted_row` and names the step, or shows `unknown` if the audit record
+cannot identify it. The row still counts as quarantined.
+
+In JSON, `execution_result` and the `result` of `resume` report the same
+`rows_failed` and `rows_not_completed_total`. The counts in
+`rows_not_completed_by_reason` cover the whole run. Each entry in
+`rows_not_completed` identifies a row by `row_id`, zero-based
+`source_row_index` and `token_id`. Both lists include `node_id` and a
+`reason` code. For output failures they also include the settings name in
+`output_name` and an explanation in `reason_text`. If only a digest of the
+refusal survives an interruption, recovery records `output_rejected`.
+Neither list includes row values or exception text.
+Outputs record `output_type_mismatch`, `output_missing_field` or
+`output_schema_mismatch` in that order of priority for schema errors, and
+`output_encoding_failed`, `output_constraint_failed` or `output_rejected`
+for encoding failures, database constraints or other refusals.
+
+Retries and resume count each failed result once. The `interrupted` event
+lists failures recorded so far and counts unfinished work separately in
+`rows_waiting_for_resume`. If failure details cannot be read, check
+`rows_not_completed_error` before interpreting an empty or absent list.
+
 Console mode does not print the run ID. To capture it for querying the audit
 trail later, use `--format json` — the `run_completed` and `execution_result`
 events both carry `run_id` — or query the most recent run with
 `elspeth explain --run latest`.
+
+### Errors in JSON Mode
+
+`run`, `resume`, `export-resume`, `abandon` and `join` take `--format json`.
+Standard output then carries only the result document or event stream. Error
+events go to stderr, one JSON object per line, and share that stream with
+diagnostics. Read stderr line by line:
+
+- An **error event** is a line with a JSON object that has `event` and no
+  `level`. One failure can write more than one, such as `phase_error` and then
+  `error` from `run`.
+- A **log record** is a JSON object with `event`, `level` and `timestamp`. It
+  can come before or after an error event.
+- **Skip every other line.** Console telemetry has its own format, and a
+  library or Python itself can write a warning as text.
+
+```bash
+elspeth run --settings settings.yaml --execute --format json 2>run.err
+jq -cR 'fromjson? | objects | select(has("event") and (has("level") | not))' run.err
+```
+
+A failure found before the work starts, such as a missing settings file or an
+invalid setting, is still reported as text with a nonzero exit code and no
+error event. So is `run --format json` without `--execute` or with
+`--dry-run`: it checks the configuration, runs nothing and exits with code 1.
+
+Both `run` and `resume` wait for a locked audit database, from the start on.
+Without a stop the wait has no time limit. The command reports it about once a
+minute, as a warning in console mode or a record with `"level": "warning"`
+in JSON mode.
+
+Ctrl-C ends a wait at startup. Once the run is reading rows, the wait then gets
+80 seconds more, so that finished work can be saved. Allow up to about 90 seconds
+for one wait, because a request already sent to the database has to end first.
+Each closing write after that is tried once. A second Ctrl-C can end the wait
+sooner. See
+[Resume a failed run](../runbooks/resume-failed-run.md).
 
 ### Exit Codes
 
@@ -166,8 +278,11 @@ result:
 
 Rows a source drops via a configured `on_validation_failure: discard` never
 enter the pipeline: the validation error is still recorded in the audit
-trail, but the run exits `0` when every ingested row succeeds. A transform's
-`on_error: discard` is different — the dropped row is recorded as a
+trail, but the run exits `0` when every ingested row succeeds. The web shows
+such rows as rejected by the source. A rejected row that the source sends to an
+output did enter the run: it counts as failed and quarantined wherever it ends,
+also when that output refuses it and it is discarded there. A transform's
+`on_error: discard` is different — the row goes to no output and is recorded as a
 quarantined outcome, so the run reports completed-with-failures (exit `1`).
 
 ---
@@ -190,6 +305,7 @@ SOURCES:
   dataverse            - Load rows from Microsoft Dataverse via OData v4 REST API.
   json                 - Load rows from a JSON file.
   null                 - A source that yields no rows.
+  power_automate       - Read a finite sequence of audited JSON pages, then admit each candidate row.
   text                 - Load one output row per text line into a configured column.
   llm                  - Issue one authored prompt and emit at most one validated source row.
 
@@ -198,6 +314,7 @@ TRANSFORMS:
   batch_data_quality_report - Report field-level batch quality counts and rates.
   batch_distribution_profile - Compute distribution summaries over aggregation batches.
   batch_drift_compare  - Compare baseline and current cohort distributions over a batch.
+  batch_duplicate_annotator - Annotate every exact duplicate participant after complete source exhaustion.
   batch_effect_size    - Compute Cohen's d and Hedges' g for batch variant comparisons.
   batch_experiment_compare - Compare experiment variants over a batch using mean deltas.
   batch_outlier_annotator - Annotate batch rows with z-score and robust-z outlier signals.
@@ -239,10 +356,11 @@ SINKS:
   aws_s3               - Write bounded cumulative CSV, JSON, or JSONL objects to AWS S3.
   azure_blob           - Write rows to Azure Blob Storage.
   csv                  - Write rows to a CSV file.
-  database             - Write rows to a database table.
+  database             - Append rows to an existing table.
   dataverse            - Write rows to Microsoft Dataverse via OData v4 REST API.
   document             - Write one configured field's whole value to a file, byte-for-byte.
   json                 - Write rows to a JSON file.
+  power_automate       - Publish each engine delivery once under the flow's atomic dedup contract.
   text                 - Write one configured string field per canonical LF-delimited record.
 ```
 
@@ -272,6 +390,8 @@ and composer knob schema for one plugin.
 
 ### Query by Run ID
 
+Use Landscape row and token IDs for `ROW_ID` and `TOKEN_ID` below.
+
 ```bash
 # Explain the latest run
 elspeth explain --run latest --database <path/to/audit.db>
@@ -284,10 +404,10 @@ elspeth explain --run e58480edd52a4292809928bd6425f4ed --database <path/to/audit
 
 ```bash
 # Explain a specific row
-elspeth explain --run latest --row 42 --database <path/to/audit.db>
+elspeth explain --run latest --row "$ROW_ID" --database <path/to/audit.db>
 
 # Explain by token ID (for forked rows)
-elspeth explain --run latest --token abc123 --database <path/to/audit.db>
+elspeth explain --run latest --token "$TOKEN_ID" --database <path/to/audit.db>
 ```
 
 ### Output Formats
@@ -297,13 +417,13 @@ elspeth explain --run latest --token abc123 --database <path/to/audit.db>
 elspeth explain --run latest --database <path/to/audit.db>
 
 # Plain text (for non-interactive terminals or CI/CD)
-elspeth explain --run latest --no-tui --database <path/to/audit.db>
+elspeth explain --run latest --row "$ROW_ID" --no-tui --database <path/to/audit.db>
 
 # JSON output
-elspeth explain --run latest --json --database <path/to/audit.db>
+elspeth explain --run latest --row "$ROW_ID" --json --database <path/to/audit.db>
 
 # Disambiguate when a row has multiple terminal tokens (e.g., forked rows)
-elspeth explain --run latest --row 42 --sink high_values --database <path/to/audit.db>
+elspeth explain --run latest --row "$ROW_ID" --sink high_values --database <path/to/audit.db>
 ```
 
 The interactive TUI shows a selectable lineage tree and detail panel. Use arrow
@@ -316,25 +436,16 @@ terminals or CI, prefer `--no-tui` or `--json`.
 
 ## Managing Storage
 
-### Purge Old Payloads
+If a script supplies files for a later CLI run, register them in a
+[preparation run](../../examples/prepare_payloads.py). It appears as
+`empty` because it processes no rows. Keep the same Landscape database
+and payload folder for the pipeline run.
 
-Over time, payload storage grows. Purge old data while preserving audit metadata:
+A row or call marked `missing` has a recorded file reference but the
+file is absent. The hash remains available.
 
-```bash
-# See what would be deleted (dry run)
-elspeth purge --dry-run --retention-days 90
-
-# Actually delete (with confirmation)
-elspeth purge --retention-days 90
-
-# Skip confirmation prompt
-elspeth purge --retention-days 90 --yes
-
-# Specify database and payload directory explicitly
-elspeth purge --database ./runs/audit.db --payload-dir ./runs/payloads --retention-days 30
-```
-
-**Note:** Purging deletes payload blobs but preserves hashes in the audit trail. You can still verify what data existed, you just can't retrieve the content.
+See [payload storage and capacity](../runbooks/database-maintenance.md#payload-retention)
+for local and shared deployments.
 
 ---
 
@@ -398,10 +509,15 @@ Output:
     Has barrier scalars: No
     Blocked barrier rows (journal): 0
     Scheduler work items (to re-drive): 55
+    Rows in work, waiting for resume: 55
 
   Dry run - use --execute to actually resume processing.
   Topology validation passed - checkpoint is compatible with current config.
 ```
+
+`Rows in work, waiting for resume` counts the rows that the run had taken
+from its sources and not finished. Rows that it had not read yet are not in
+this number.
 
 ### Execute Resume
 
@@ -416,9 +532,23 @@ Resume mode:
 
 - Uses stored row payloads and, when enabled and sealed, the source snapshot;
   it does not reload the original input file
-- Appends to existing output files (doesn't overwrite)
+- Writes each output in its configured `mode` and with its configured
+  `collision_policy`, and leaves the files a run without the interruption
+  would have left. With `mode: write` (the default) the rows are not added to
+  an earlier run's file; with `mode: append` they are
 - Continues from last successful checkpoint
 - Exits with the same [exit codes](#exit-codes) as `elspeth run --execute`
+- Refuses a run that is already complete with `Run already completed
+  successfully` and exit code 1, and changes nothing. This is also the answer
+  when the process ended just after the run's last row was recorded: nothing is
+  missing then
+
+A run that a web server started and that is still `running` belongs to the web
+service: a web server continues it, also after a restart. `elspeth resume
+--execute` refuses it with the reason `run_owned_by_admitting_service` and
+writes nothing; the dry run says so too. To take such a run over, end
+it first with [`elspeth abandon`](#leaderless-runs-abandon), then resume it. A
+web run that is already `failed` or `interrupted` can be resumed directly.
 
 ### Leaderless Runs (`abandon`)
 
@@ -464,7 +594,9 @@ elspeth abandon run-abc123 --settings settings.yaml --database ./runs/audit.db -
 or is led by a live seat — a live-led run should be joined, not abandoned.
 When the dry run reports `Resumable: yes`, prefer `elspeth resume`; abandoning
 a resumable run finalizes it as `interrupted` without abandoning any token,
-and it stays resumable.
+and it stays resumable. For a `running` run that a web server started, the dry
+run reports `Resumable: not while it is running`: a web server continues it by
+itself, and `elspeth resume` takes it only after `elspeth abandon --execute`.
 
 ---
 
@@ -502,23 +634,23 @@ elspeth health --json
 - **config_dir**: Configuration directory
 - **output_dir**: Output directory
 - **plugins**: Plugin availability
-- **web**: Web interface reachability (skipped unless `--check-web` is passed)
+- **web**: Web interface reachability (passing `--check-web`, `--host` or `--port` enables the check unless you specify `--skip-web`)
 
 ### Example JSON Output
 
 ```json
 {
   "status": "healthy",
-  "version": "0.8.0",
+  "version": "0.8.21",
   "commit": "abc123f",
   "checks": {
-    "version": {"status": "ok", "value": "0.8.0"},
+    "version": {"status": "ok", "value": "0.8.21"},
     "commit": {"status": "ok", "value": "abc123f"},
     "python": {"status": "ok", "value": "3.14.10"},
     "database": {"status": "ok", "value": "connected"},
     "config_dir": {"status": "ok", "value": "./config"},
     "output_dir": {"status": "ok", "value": "./output"},
-    "plugins": {"status": "ok", "value": "9 sources, 37 transforms, 9 sinks"},
+    "plugins": {"status": "ok", "value": "10 sources, 41 transforms, 9 sinks"},
     "web": {"status": "skip", "value": "skipped via --skip-web"}
   }
 }
@@ -539,7 +671,9 @@ elspeth run -s examples/boolean_routing/settings.yaml --execute
 ```
 
 **Input:** CSV with `approved` column (true/false)
-**Output:** Separate CSVs for approved and rejected rows
+**Output:** Separate CSVs for approved and rejected rows.
+The required `on_error: gate_errors` keeps any row the gate cannot route
+in `gate_errors.csv`. All ten example rows have a route.
 
 **Verify:**
 ```bash
@@ -557,14 +691,16 @@ elspeth run -s examples/threshold_gate/settings.yaml --execute
 ```
 
 **Input:** CSV with `amount` column
-**Output:** High values (>1000) and normal values in separate files
+**Output:** High values (>1000) and normal values in separate files.
+The gate sends only rows it cannot judge to `gate_errors.csv`. All eight
+example rows have numeric amounts.
 
 **Verify:**
 ```bash
-cat examples/threshold_gate/output/high_values.csv | head -3
-# id,amount,description
-# 2,1500,Large purchase
-# 4,2000,Premium service
+cut -d, -f1,3,4 examples/threshold_gate/output/high_values.csv | head -3
+# id,amount,category
+# 2,1500,wholesale
+# 4,3000,wholesale
 ```
 
 ### 3. Batch Aggregation
@@ -581,10 +717,10 @@ elspeth run -s examples/batch_aggregation/settings.yaml --execute
 **Verify:**
 ```bash
 cat examples/batch_aggregation/output/batch_summaries.csv
-# category,count,sum,mean
-# electronics,5,2750,550.0
-# clothing,5,1250,250.0
-# groceries,5,375,75.0
+# count,sum,batch_size,mean,category
+# 5,1279,5,255.8,electronics
+# 5,307,5,61.4,clothing
+# 5,608,5,121.6,groceries
 ```
 
 ### 4. Deaggregation
@@ -642,8 +778,8 @@ elspeth run -s examples/audit_export/settings.yaml --execute
 ```bash
 # Check routed outputs
 wc -l examples/audit_export/output/*.csv
-#   5 corporate.csv      (4 data rows + header)
-#   5 non_corporate.csv  (4 data rows + header)
+#   3 corporate.csv      (2 data rows + header)
+#   7 non_corporate.csv  (6 data rows + header)
 
 # Check audit trail exists and has content
 ls -la examples/audit_export/output/audit_trail.json
@@ -665,7 +801,7 @@ See [Configuration Reference](../reference/configuration.md) for the complete se
 ## Web Composer
 
 The Web Composer is a browser-based authoring surface for building ELSPETH
-pipelines without hand-editing YAML. Start it with:
+pipelines without hand-editing YAML. Follow the [local web setup guide](web-local-development.md) to build the frontend, configure the server and create a user. Start it with:
 
 ```bash
 elspeth web
@@ -683,25 +819,34 @@ the conversation.
 - Drag the divider to resize the authoring pane. You can also focus the divider
   and use Left/Right Arrow, Shift+Left/Right Arrow for larger steps, or Home/End
   for its minimum or maximum width.
-- Select **Collapse authoring pane** when you want more room for the pipeline.
-  **Restore authoring pane** reopens it; the collapsed control continues to
+- Select **Hide conversation** when you want more room for the pipeline.
+  **Show conversation** reopens it; the collapsed control continues to
   report busy, error, or unread authoring status.
-- Use **Graph**, **Spec**, **YAML**, **Checks**, and **Run** to switch the
-  persistent pipeline view. Graph and Run are always available; Spec, YAML, and
+- Use **Workflow**, **Approvals**, **Spec**, **YAML**, **Checks**, and **Run** to switch the
+  persistent pipeline view. Workflow and Run are always available; Approvals, Spec, YAML, and
   Checks become available once the pipeline has content, and YAML also appears
   while a YAML proposal is pending review. Spec summarizes its
   components and configuration, YAML provides the current export controls,
   Checks carries a status badge and renders validation and audit content
   inline, and Run shows current or recent execution results.
-- Use **Focus Graph** for an optional full-screen graph. The persistent Graph
+- Use **Fullscreen** for an optional full-screen graph. The persistent Workflow
   tab remains the normal working view.
 
-The workspace action bar keeps state-dependent actions such as **Save for
-review** and **Run pipeline** reachable without scrolling the conversation.
+The workspace action bar keeps state-dependent actions such as **Share inspect
+link** and **Run pipeline** reachable without scrolling the conversation.
 **Import YAML** sits between them when the **Detail level** preference is set
 to **Show technical detail**, which is not the default. Export is not on the
 bar: the YAML tab's **Copy** and **Download** controls carry it. The plugin
 catalog opens from the artifact workspace toolbar.
+
+An export holds no uploaded files and no local paths. Choose **Import** once,
+and **Import YAML** lists what the pipeline needs: input files, prompt files and
+the names of output files. Add all prompt files at once and choose **Match by
+file name**: a file `q01.txt` goes to the query `q01`. Check each row and choose
+the rest yourself, then choose **Import** again. Every source needs its file, and
+a query of a step with a common prompt needs its file or the choice **Uses the
+common prompt**. The rest may stay open: the draft names it and cannot run until
+it is there.
 
 When the workspace is too narrow for both main panes, use the **Compose** and
 **Pipeline** switcher to choose which pane is visible. Pane resizing is disabled
@@ -711,10 +856,10 @@ Two global shortcuts select and focus persistent artifact tabs:
 
 | Shortcut | Result |
 | --- | --- |
-| `Ctrl/Cmd+Shift+G` | Select Graph. |
+| `Ctrl/Cmd+Shift+G` | Select Workflow. |
 | `Ctrl/Cmd+Shift+Y` | Select YAML when the pipeline has content. |
 
-These shortcuts select the workspace tab; they do not open Focus Graph. Press
+These shortcuts select the workspace tab; they do not open the full-screen graph. Press
 `?` outside a text field to see the complete keyboard-shortcut reference.
 
 The saved pane width and collapsed state are local interface preferences. They
@@ -826,7 +971,7 @@ What Composer will not do:
   so is a copy, in a forked session, of a file the LLM created.
 - **Use `default_content`.** A fallback value for rows that match no entry is
   not available in Composer. Ask for unmatched rows to fail and go to an error
-  output (`on_miss: fail`, the default) or to carry a null (`on_miss: null`).
+  output (`on_miss: fail`, the default) or to carry a null (`on_miss: "null"`, quoted).
 - **Import literal content.** **Import YAML** refuses a `file_inject` node
   whose `content` is written out as text, or that sets `default_content`. The
   message names the node and the option. Remove that option from the YAML,

@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from elspeth.contracts.composer_messages import UserMessage
 from elspeth.core.canonical import canonical_json
 from elspeth.web.catalog.schemas import PluginSchemaInfo
 from elspeth.web.composer import pipeline_planner
@@ -16,8 +17,9 @@ from elspeth.web.composer.anti_anchor import build_drift_hint
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
 from elspeth.web.composer.planning_application import _freeform_planner_conversation_context
-from elspeth.web.composer.protocol import COMPOSER_HISTORY_USER_AUTHORED_KEY
+from elspeth.web.composer.protocol import ComposerHistoryMessage
 from elspeth.web.composer.state import CompositionState
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from tests.unit.web.composer.test_pipeline_planner import _budget, _invalid_pipeline, _pipeline, _plan, _response, _ScriptedCompletion
@@ -25,12 +27,10 @@ from tests.unit.web.composer.test_pipeline_planner import _budget, _invalid_pipe
 
 @pytest.mark.parametrize("message", ["Build the requested pipeline.", "Build a pipeline that reads CSV and writes JSON."])
 def test_every_authenticated_amendment_reaches_planner(message: str) -> None:
-    messages = [
-        {"role": "user", "content": f"mandatory amendment {index}", COMPOSER_HISTORY_USER_AUTHORED_KEY: True} for index in range(12)
-    ]
+    messages: list[ComposerHistoryMessage] = [UserMessage(f"mandatory amendment {index}", user_authored=True) for index in range(12)]
     context = _freeform_planner_conversation_context(message, messages)
     assert context is not None
-    assert [request.content for request in context.prior_user_requests] == [row["content"] for row in messages]
+    assert [request.content for request in context.prior_user_requests] == [row.content for row in messages]
     assert context.additional_prior_user_requests_omitted == 0
 
 
@@ -56,7 +56,7 @@ async def test_all_amendments_reach_the_actual_prepared_planner_request(tmp_path
     requirements = [f"mandatory amendment {index}" for index in range(12)]
     context = _freeform_planner_conversation_context(
         intent,
-        [{"role": "user", "content": requirement, COMPOSER_HISTORY_USER_AUTHORED_KEY: True} for requirement in requirements],
+        [UserMessage(requirement, user_authored=True) for requirement in requirements],
     )
     completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
     await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, intent=intent, conversation_context=context)
@@ -100,14 +100,16 @@ def test_changed_arguments_hint_does_not_invent_measured_nonprogress() -> None:
 
 @pytest.mark.parametrize("compact_supported", [False, True])
 @pytest.mark.asyncio
-async def test_schema_fallback_delivers_full_admitted_contract_and_can_be_reread(
+async def test_schema_read_can_be_repeated_with_or_without_compact_projection(
     tmp_path: Path, tool_context: ToolContext, monkeypatch: pytest.MonkeyPatch, compact_supported: bool
 ) -> None:
     original = pipeline_planner.execute_discovery_tool_with_context
     sentinel = "schema-tail-remains-available"
 
-    def schema_with_large_value(name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
-        result = original(name, arguments, state, context)
+    def schema_with_large_value(
+        name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext, *, admission: AdmissionCapture
+    ) -> ToolResult:
+        result = original(name, arguments, state, context, admission=admission)
         if name != "get_plugin_schema":
             return result
         return replace(
@@ -141,10 +143,13 @@ async def test_schema_fallback_delivers_full_admitted_contract_and_can_be_reread
     )
     payloads = [json.loads(message["content"]) for message in completion.requests[-1]["messages"] if message["role"] == "tool"]
     assert len(payloads) == 2
-    assert all(payload["success"] and payload["data"]["name"] == "csv" for payload in payloads)
+    assert all(payload["success"] is True for payload in payloads)
     assert all(payload["data"]["json_schema"]["type"] == "object" for payload in payloads)
     if not compact_supported:
+        assert all(payload["data"]["name"] == "csv" for payload in payloads)
         assert all(payload["data"]["json_schema"]["description"].endswith(sentinel) for payload in payloads)
+    else:
+        assert all(payload["data"]["plugin_id"] == "source/csv" and "schema_hash" in payload["data"] for payload in payloads)
     assert loaded == [("source", "csv"), ("source", "csv")]
 
 
@@ -165,7 +170,7 @@ async def test_senior_discovery_does_not_extend_total_provider_allowance(tmp_pat
             budget=replace(_budget(), max_total_provider_calls=3),
             model_overrides={"max_discovery_turns": 1, "escape_hatch_model": "openrouter/senior", "escape_hatch_provider": "openrouter"},
         )
-    assert failure.value.code == "DISCOVERY_EXHAUSTED"
+    assert failure.value.code == "discovery_exhausted"
     assert len(completion.requests) == len(recorder.llm_calls) == 3
 
 
@@ -173,12 +178,12 @@ async def test_senior_discovery_does_not_extend_total_provider_allowance(tmp_pat
 async def test_oversized_authored_history_refuses_before_any_provider_call(tmp_path: Path, tool_context: ToolContext) -> None:
     context = _freeform_planner_conversation_context(
         "Build a CSV pipeline.",
-        [{"role": "user", "content": "A" * 1_100_000, COMPOSER_HISTORY_USER_AUTHORED_KEY: True}],
+        [UserMessage("A" * 1_100_000, user_authored=True)],
     )
     completion = _ScriptedCompletion()
     with pytest.raises(PipelinePlannerError) as failure:
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, conversation_context=context)
-    assert failure.value.code == "REQUEST_BYTES_EXHAUSTED"
+    assert failure.value.code == "request_bytes_exhausted"
     assert completion.requests == []
 
 
@@ -191,8 +196,10 @@ async def test_schema_not_marked_loaded_when_whole_request_refuses_delivery(
     initial_bytes = len(canonical_json({"messages": probe.requests[0]["messages"], "tools": probe.requests[0]["tools"]}).encode("utf-8"))
     original = pipeline_planner.execute_discovery_tool_with_context
 
-    def large_schema(name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
-        result = original(name, arguments, state, context)
+    def large_schema(
+        name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext, *, admission: AdmissionCapture
+    ) -> ToolResult:
+        result = original(name, arguments, state, context, admission=admission)
         return replace(
             result,
             data=PluginSchemaInfo(
@@ -207,6 +214,7 @@ async def test_schema_not_marked_loaded_when_whole_request_refuses_delivery(
     monkeypatch.setattr(pipeline_planner, "execute_discovery_tool_with_context", large_schema)
     loaded: list[tuple[str, str]] = []
     completion = _ScriptedCompletion(_response(("get_plugin_schema", {"plugin_type": "source", "name": "csv"})))
+    recorder = BufferingRecorder()
     with pytest.raises(PipelinePlannerError) as failure:
         await _plan(
             tmp_path=tmp_path,
@@ -214,10 +222,13 @@ async def test_schema_not_marked_loaded_when_whole_request_refuses_delivery(
             completion=completion,
             budget=replace(_budget(), max_request_bytes=initial_bytes + 10_000),
             mark_schema_loaded=lambda kind, name: loaded.append((kind, name)),
+            recorder=recorder,
         )
-    assert failure.value.code == "REQUEST_BYTES_EXHAUSTED"
+    assert failure.value.code == "request_bytes_exhausted"
     assert len(completion.requests) == 1
     assert loaded == []
+    (attempt,) = recorder.planner_attempts
+    assert attempt.requested_information and attempt.new_information == ()
 
 
 @pytest.mark.asyncio
@@ -246,8 +257,10 @@ async def test_full_schema_fallback_does_not_bypass_credential_refusal(
     original = pipeline_planner.execute_discovery_tool_with_context
     credential = "ghp_" + "a" * 36
 
-    def schema_with_credential(name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
-        result = original(name, arguments, state, context)
+    def schema_with_credential(
+        name: str, arguments: Mapping[str, Any], state: CompositionState, context: ToolContext, *, admission: AdmissionCapture
+    ) -> ToolResult:
+        result = original(name, arguments, state, context, admission=admission)
         return replace(
             result,
             data=PluginSchemaInfo(
@@ -262,13 +275,17 @@ async def test_full_schema_fallback_does_not_bypass_credential_refusal(
     monkeypatch.setattr(pipeline_planner, "execute_discovery_tool_with_context", schema_with_credential)
     loaded: list[tuple[str, str]] = []
     completion = _ScriptedCompletion(_response(("get_plugin_schema", {"plugin_type": "source", "name": "csv"})))
+    recorder = BufferingRecorder()
     with pytest.raises(CredentialMaterialRefused):
         await _plan(
             tmp_path=tmp_path,
             tool_context=tool_context,
             completion=completion,
             mark_schema_loaded=lambda kind, name: loaded.append((kind, name)),
+            recorder=recorder,
         )
     assert len(completion.requests) == 1
     assert credential not in canonical_json(completion.requests)
     assert loaded == []
+    (attempt,) = recorder.planner_attempts
+    assert attempt.requested_information and attempt.new_information == ()

@@ -34,9 +34,11 @@ from __future__ import annotations
 import logging
 from typing import Literal
 
+from elspeth.contracts.literal_values import literal_values
+
 ReasoningEffort = Literal["low", "medium", "high"]
 
-_EFFORT_VALUES = ("low", "medium", "high")
+_EFFORT_VALUES = literal_values(ReasoningEffort)
 
 _logger = logging.getLogger(__name__)
 

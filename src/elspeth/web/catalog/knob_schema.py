@@ -17,7 +17,7 @@ from enum import Enum
 from inspect import isclass
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, Union, cast, get_args, get_origin
 
-from pydantic import BaseModel
+from pydantic import BaseModel, JsonValue, TypeAdapter
 from pydantic.fields import FieldInfo
 from pydantic_core import PydanticUndefined
 
@@ -60,7 +60,7 @@ class KnobField(TypedDict):
     kind: FieldKind
     tier: FieldTier
     required: bool
-    default: NotRequired[object]
+    default: NotRequired[JsonValue]
     nullable: bool
     enum: NotRequired[list[str]]
     item_kind: NotRequired[Literal["text", "number-int", "number-float"]]
@@ -346,17 +346,14 @@ def _lower_field(
 def _attach_default(field: KnobField, info: FieldInfo) -> None:
     if info.is_required() or info.default is PydanticUndefined:
         return
-    default = info.default
-    if isinstance(default, Enum):
-        # The knob schema is a wire/persisted projection and may hold only
-        # plain JSON values. Lower the member exactly as _kind_for_scalar
-        # lowers the choice set, so ``default`` stays inside ``enum``.
-        # isinstance, not the house type()-is idiom: a member's concrete type
-        # is always the plugin-authored subclass, never Enum itself, so
-        # ``type(default) is Enum`` is unconditionally False and would ship
-        # the member unlowered. _kind_for_scalar asks the same question with
-        # issubclass on the class side.
-        default = str(default.value)
+    raw_default = info.default
+    default: JsonValue = TypeAdapter(info.rebuild_annotation()).dump_python(raw_default, mode="json", warnings="error")
+    # Match the strings _kind_for_scalar emits for Enum members and Literals.
+    # A nullable enum can also use None to represent an unset value.
+    if isinstance(raw_default, Enum):
+        default = str(raw_default.value)
+    elif field["kind"] == "enum" and raw_default is not None:
+        default = str(raw_default)
     field["default"] = default
 
 

@@ -15,7 +15,7 @@ from uuid import UUID, uuid4
 
 import pytest
 from sqlalchemy import Engine, select, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import ProgrammingError
 from tests.fixtures.identities import ensure_test_identity
 
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
@@ -82,7 +82,7 @@ def _as_utc(value: datetime) -> datetime:
 
 
 class _FailingRenewal:
-    """Lease authority stand-in whose renewals raise a non-fence database error."""
+    """Lease authority stand-in whose renewals raise a database error that is an answer, so none is tried again."""
 
     def __init__(self, real: SQLiteLocalSessionOperationAuthority) -> None:
         self._real = real
@@ -90,7 +90,7 @@ class _FailingRenewal:
 
     def renew(self, context: SessionOperationContext, *, lease_seconds: int) -> SessionOperationContext:
         self.renewals += 1
-        raise OperationalError("renew", {}, ConnectionError("database unavailable"))
+        raise ProgrammingError("renew", {}, Exception("no such column"))
 
     def release_at_close(self, context: SessionOperationContext) -> object:
         return self._real.release_at_close(context)
@@ -137,7 +137,7 @@ async def test_close_after_a_failed_renewal_releases_the_live_fence(
     lease = await _lease_with_failing_renewal(authority, session_id, monkeypatch, required=required)
     try:
         await _until(lambda: lease.renewal_error is not None)
-        with pytest.raises(OperationalError):
+        with pytest.raises(ProgrammingError):
             await asyncio.wait_for(lease.close(), timeout=10)
 
         assert lease.disposition is SessionOperationLeaseDisposition.LOST
@@ -162,7 +162,7 @@ async def test_close_after_a_failed_renewal_and_a_passed_deadline_releases_witho
     try:
         await _until(lambda: lease.renewal_error is not None)
         _expire(engine, session_id)
-        with pytest.raises(OperationalError):
+        with pytest.raises(ProgrammingError):
             await asyncio.wait_for(lease.close(), timeout=10)
 
         assert lease.disposition is SessionOperationLeaseDisposition.LOST
@@ -268,7 +268,7 @@ async def test_every_lease_kind_past_its_deadline_after_a_renewal_error_leaves_t
     try:
         await _until(lambda: lease.renewal_error is not None)
         _expire_own_authority_row(engine, lease.context)
-        with pytest.raises(OperationalError):
+        with pytest.raises(ProgrammingError):
             await asyncio.wait_for(lease.close(), timeout=10)
 
         assert lease.disposition is SessionOperationLeaseDisposition.LOST
@@ -297,7 +297,7 @@ async def test_close_after_a_failed_renewal_never_releases_a_successor_that_took
         _expire(engine, session_id)
         successor = _acquire(authority, session_id, "owner-b")
 
-        with pytest.raises(OperationalError):
+        with pytest.raises(ProgrammingError):
             await asyncio.wait_for(lease.close(), timeout=10)
 
         assert lease.disposition is SessionOperationLeaseDisposition.LOST
@@ -335,7 +335,7 @@ async def test_every_lease_kind_releases_at_close_after_a_renewal_error(
     monkeypatch.setattr(lease, "_upkeep_authority", _FailingRenewal(authority))
     try:
         await _until(lambda: lease.renewal_error is not None)
-        with pytest.raises(OperationalError):
+        with pytest.raises(ProgrammingError):
             await asyncio.wait_for(lease.close(), timeout=10)
 
         assert lease.disposition is SessionOperationLeaseDisposition.LOST

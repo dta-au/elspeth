@@ -78,8 +78,8 @@ export function ComposerWorkspace({
   const compositionHasContent = useSessionStore((state) =>
     hasCompositionContent(state.compositionState),
   );
-  const hasPendingYamlProposal = useSessionStore((state) =>
-    state.compositionProposals.some(
+  const hasYamlArtifact = useSessionStore((state) =>
+    state.earlierReleaseConversation !== null || state.compositionProposals.some(
       (proposal) =>
         proposal.session_id === state.activeSessionId &&
         proposal.status === "pending" &&
@@ -88,7 +88,7 @@ export function ComposerWorkspace({
   );
   const availableArtifactTabs = compositionHasContent
     ? ARTIFACT_TABS
-    : hasPendingYamlProposal
+    : hasYamlArtifact
       ? PENDING_PIPELINE_ARTIFACT_TABS
       : EMPTY_ARTIFACT_TABS;
   const [workspaceWidth, setWorkspaceWidth] = useState(0);

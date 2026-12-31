@@ -1,0 +1,6 @@
+schema_version: 1
+namespace: remove_edge
+claims:
+  - id: qualification.complete
+    kind: inventory
+    ruling: Initial reviewed inventory obligation.

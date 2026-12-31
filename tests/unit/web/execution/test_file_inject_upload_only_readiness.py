@@ -183,14 +183,16 @@ def _run_admission(
     config = yaml.safe_load(pipeline_yaml)
     assert type(config) is dict
     frozen_run_settings = (
-        FrozenRunSettings(PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service()), config, config) if governed else None
+        FrozenRunSettings(PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service()), config, config, None)
+        if governed
+        else None
     )
     raised: BaseException | None = None
     with (
         patch("elspeth.web.execution.service.Orchestrator"),
         patch("elspeth.web.execution.service.load_settings_from_config_dict"),
         patch("elspeth.web.execution.service.open_landscape_db"),
-        patch("elspeth.web.execution.service.FilesystemPayloadStore"),
+        patch("elspeth.web.execution.service._stage_web_payloads"),
     ):
         lease: SessionOperationLease | None = None
         try:
@@ -595,10 +597,10 @@ def test_validate_and_run_admission_both_refuse_file_inject_default_content(
 
     error = _assert_validate_refuses(result, option_path="default_content", cause="default_content")
     assert "default_content is not accepted in the composer" in error.message
-    assert error.suggestion == "Use on_miss: null or on_miss: fail and handle the miss downstream."
+    assert error.suggestion == 'Use on_miss: "null" (that string) or on_miss: "fail" and handle the miss downstream.'
     assert "Fallback wording" not in error.message + error.suggestion
     _assert_admission_refuses(raised, blob_service, session_service, option_path="default_content")
-    assert "Remove default_content and use on_miss: null or on_miss: fail." in str(raised)
+    assert 'Remove default_content and use on_miss: "null" (that string) or on_miss: "fail".' in str(raised)
 
 
 def test_validate_and_run_admission_both_accept_on_miss_null(tmp_path: Path, execution_fixture: ExecutionTestCustody) -> None:

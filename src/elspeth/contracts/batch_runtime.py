@@ -23,7 +23,37 @@ if TYPE_CHECKING:
     from elspeth.contracts.schema_contract import PipelineRow
 
 
-class BatchTransformRuntime:
+class BatchCompletionSink:
+    """Optional output capability for verified worker successes awaiting FIFO delivery."""
+
+    def record_completed_success(self, *, token_id: str, state_id: str, flight_id: str, replay_timeout: bool) -> None:
+        """Publish once after final audit, before releasing this attempt's result.
+
+        The flight identifies the producing attempt, which may be a different
+        row or a prior retry. Only a validated replay decision sets replay_timeout.
+        Publication does not wake the waiter.
+        """
+        raise NotImplementedError
+
+
+class TimeBoundedCall:
+    """Nominal opt-in of a transform that states how long one call of it can take.
+
+    The leader derives from it how long a living worker may keep a row without
+    a sign of progress (``engine/item_stall.py``). A transform that can work on
+    one row for longer than quick local work states it.
+    """
+
+    @property
+    def longest_call_seconds(self) -> float:
+        """Upper bound of one call for one row, with every retry inside the call.
+
+        Time spent waiting for the local rate limiter is not part of it.
+        """
+        raise NotImplementedError
+
+
+class BatchTransformRuntime(TimeBoundedCall):
     """Nominal opt-in consumed by the engine's single-row transform executor.
 
     Subclasses must implement every member; the defaults raise so a partial

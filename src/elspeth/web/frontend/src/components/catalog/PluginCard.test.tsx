@@ -24,8 +24,7 @@ beforeEach(() => resetStore(usePreferencesStore));
 // union tightens in-repo construction so a typo'd flag cannot compile. A
 // fixture simulating an out-of-vocabulary flag arriving over the wire —
 // exactly the drift lookupAuditCharacteristic tolerates at runtime — has to
-// go around that same narrowing, the same way this file already does for
-// PluginSchemaInfo (`as unknown as` below, e.g. :943).
+// go around that same narrowing.
 function withWireDriftFlag(flags: string[]): AuditCharacteristicFlag[] {
   return flags as unknown as AuditCharacteristicFlag[];
 }
@@ -41,6 +40,7 @@ function makePlugin(overrides: Partial<PluginSummary> = {}): PluginSummary {
     example_use: null,
     capability_tags: [],
     audit_characteristics: [],
+    composer_hints: [],
     ...overrides,
   };
 }
@@ -57,6 +57,7 @@ const FLAT_SCHEMA: PluginSchemaInfo = {
     required: ["path"],
   },
   knob_schema: { fields: [] },
+  composer_hints: [],
 };
 
 // Minimal Pydantic-shaped discriminated union (real LLM transform shape,
@@ -97,6 +98,7 @@ const DISCRIMINATED_SCHEMA: PluginSchemaInfo = {
     },
   },
   knob_schema: { fields: [] },
+  composer_hints: [],
 };
 
 // Fixtures for the detail-level describe block below (elspeth-8555a6a9e0).
@@ -116,6 +118,7 @@ const CARD_SCHEMA: PluginSchemaInfo = {
     required: ["profile"],
   },
   knob_schema: { fields: [] },
+  composer_hints: [],
 };
 
 describe("PluginCard — collapsed header", () => {
@@ -951,7 +954,9 @@ describe("PluginCard — Phase 7B reshape", () => {
         properties: { path: { type: "string", description: "Path to file" } },
         required: ["path"],
       },
-    } as unknown as PluginSchemaInfo;
+      knob_schema: { fields: [] },
+      composer_hints: [],
+    };
     render(<PluginCard plugin={makePlugin({ name: "csv" })} schema={schema} onExpand={() => {}} initialExpanded />);
     expect(screen.getByText("path")).toBeInTheDocument();
   });

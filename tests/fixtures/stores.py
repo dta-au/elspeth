@@ -11,10 +11,10 @@ import hmac
 
 import pytest
 
-from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError, PayloadStore
+from elspeth.contracts.payload_store import EphemeralPayloadStore, IntegrityError, PayloadNotFoundError, PayloadStore
 
 
-class MockPayloadStore:
+class MockPayloadStore(EphemeralPayloadStore):
     """In-memory PayloadStore for testing.
 
     Implements PayloadStore protocol with integrity verification.

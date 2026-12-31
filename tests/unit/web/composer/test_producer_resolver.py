@@ -107,7 +107,7 @@ class TestProducerResolverBuild:
         assert resolver.find_producer_for("dup") is None  # ambiguous
 
     def test_routes_register_producers(self):
-        nodes = (_node("g", plugin="gate1", node_type="gate", input="src", routes={"yes": "yes_out", "no": "no_out"}),)
+        nodes = (_node("g", plugin="gate1", node_type="gate", on_error="discard", input="src", routes={"yes": "yes_out", "no": "no_out"}),)
         resolver = ProducerResolver.build(source=None, nodes=nodes, sink_names=frozenset())
 
         for connection in ("yes_out", "no_out"):
@@ -115,7 +115,7 @@ class TestProducerResolverBuild:
             assert producer is not None and producer.producer_id == "g"
 
     def test_fork_to_registers_producers(self):
-        nodes = (_node("g", plugin="fork1", node_type="gate", input="src", fork_to=("a", "b")),)
+        nodes = (_node("g", plugin="fork1", node_type="gate", on_error="discard", input="src", fork_to=("a", "b")),)
         resolver = ProducerResolver.build(source=None, nodes=nodes, sink_names=frozenset())
 
         for branch in ("a", "b"):
@@ -129,8 +129,8 @@ class TestProducerResolverBuild:
         RouteDestination.fork() and never registers it as a connection.
         """
         nodes = (
-            _node("g1", plugin="gate1", node_type="gate", input="src", routes={"true": "fork"}, fork_to=("a1", "a2")),
-            _node("g2", plugin="gate2", node_type="gate", input="mid", routes={"true": "fork"}, fork_to=("b1", "b2")),
+            _node("g1", plugin="gate1", node_type="gate", on_error="discard", input="src", routes={"true": "fork"}, fork_to=("a1", "a2")),
+            _node("g2", plugin="gate2", node_type="gate", on_error="discard", input="mid", routes={"true": "fork"}, fork_to=("b1", "b2")),
         )
         resolver = ProducerResolver.build(source=None, nodes=nodes, sink_names=frozenset())
 
@@ -149,7 +149,7 @@ class TestProducerResolverWalkBack:
     def test_walk_through_gate_returns_real_producer(self):
         nodes = (
             _node("scrape", plugin="web_scrape", input="src_out", on_success="gate_in"),
-            _node("g", plugin="gate1", node_type="gate", input="gate_in", on_success="explode_in"),
+            _node("g", plugin="gate1", node_type="gate", on_error="discard", input="gate_in", on_success="explode_in"),
             _node("explode", plugin="line_explode", input="explode_in", on_success="sink"),
         )
         resolver = ProducerResolver.build(source=None, nodes=nodes, sink_names=frozenset({"sink"}))
@@ -161,8 +161,8 @@ class TestProducerResolverWalkBack:
 
     def test_walk_returns_none_on_routing_loop(self):
         nodes = (
-            _node("g1", plugin=None, node_type="gate", input="loop_b", on_success="loop_a"),
-            _node("g2", plugin=None, node_type="gate", input="loop_a", on_success="loop_b"),
+            _node("g1", plugin=None, node_type="gate", on_error="discard", input="loop_b", on_success="loop_a"),
+            _node("g2", plugin=None, node_type="gate", on_error="discard", input="loop_a", on_success="loop_b"),
         )
         resolver = ProducerResolver.build(source=None, nodes=nodes, sink_names=frozenset())
 
@@ -213,7 +213,7 @@ class TestProducerResolverWalkBack:
             },
             on_validation_failure="quarantine",
         )
-        nodes = (_node("g", plugin="gate1", node_type="gate", input="gate_in", on_success="explode_in"),)
+        nodes = (_node("g", plugin="gate1", node_type="gate", on_error="discard", input="gate_in", on_success="explode_in"),)
         resolver = ProducerResolver.build(
             source=source,
             nodes=nodes,
@@ -272,7 +272,7 @@ class TestProducerResolverQueue:
 
     def test_repeated_predecessor_registration_is_deduplicated(self):
         # One gate routing two labels to the queue is a single predecessor.
-        gate = _node("g", plugin="gate", node_type="gate", input="src", routes={"a": "inbound", "b": "inbound"})
+        gate = _node("g", plugin="gate", node_type="gate", on_error="discard", input="src", routes={"a": "inbound", "b": "inbound"})
         src = {"s": SourceSpec(plugin="csv", on_success="src", options={}, on_validation_failure="discard")}
         resolver = ProducerResolver.build(source=None, sources=src, nodes=(gate, _queue("inbound")), sink_names=frozenset())
         assert [entry.producer_id for entry in resolver.queue_predecessors("inbound")] == ["g"]
@@ -360,7 +360,7 @@ class TestProducerResolverWalkEntry:
         source = SourceSpec(plugin="csv", on_success="raw", options={}, on_validation_failure="discard")
         nodes = (
             _node("worker", plugin="t", input="raw", on_success="gate_in"),
-            _node("router", plugin=None, node_type="gate", input="gate_in", routes={"pass": "out"}),
+            _node("router", plugin=None, node_type="gate", on_error="discard", input="gate_in", routes={"pass": "out"}),
         )
         resolver = ProducerResolver.build(source=source, nodes=nodes, sink_names=frozenset({"out"}))
 
@@ -373,7 +373,7 @@ class TestProducerResolverWalkEntry:
 
     def test_walk_entry_returns_a_source_root_without_a_node_lookup(self):
         source = SourceSpec(plugin="csv", on_success="gate_in", options={}, on_validation_failure="discard")
-        nodes = (_node("router", plugin=None, node_type="gate", input="gate_in", routes={"pass": "out"}),)
+        nodes = (_node("router", plugin=None, node_type="gate", on_error="discard", input="gate_in", routes={"pass": "out"}),)
         resolver = ProducerResolver.build(source=source, nodes=nodes, sink_names=frozenset({"out"}))
 
         actual = resolver.walk_entry_to_real_producer(resolver.sink_producers("out")[0])
@@ -382,8 +382,8 @@ class TestProducerResolverWalkEntry:
 
     def test_walk_entry_abstains_on_a_routing_loop(self):
         nodes = (
-            _node("gate_a", plugin=None, node_type="gate", input="b_out", routes={"pass": "a_out"}),
-            _node("gate_b", plugin=None, node_type="gate", input="a_out", routes={"pass": "out"}),
+            _node("gate_a", plugin=None, node_type="gate", on_error="discard", input="b_out", routes={"pass": "a_out"}),
+            _node("gate_b", plugin=None, node_type="gate", on_error="discard", input="a_out", routes={"pass": "out"}),
         )
         resolver = ProducerResolver.build(source=None, nodes=nodes, sink_names=frozenset({"out"}))
 
@@ -439,6 +439,7 @@ class TestPublishedSuccessConnection:
             "fan_out",
             plugin=None,
             node_type="gate",
+            on_error="discard",
             input="rows",
             routes={"true": "fork", "false": "fork"},
             fork_to=("left", "right"),

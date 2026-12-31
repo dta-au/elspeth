@@ -32,6 +32,7 @@ from fastapi.responses import JSONResponse
 from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.web.auth.middleware import get_current_user, require_pipeline_user
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.composer.state import CompositionRestoreError
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.middleware.rate_limit import (
@@ -39,9 +40,16 @@ from elspeth.web.middleware.rate_limit import (
     get_rate_limiter,
     get_write_rate_limiter,
 )
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.protocol import SessionServiceProtocol
-from elspeth.web.shareable_reviews.importer import ImportNotAllowedError, import_shared_snapshot
+from elspeth.web.sessions.telemetry import record_import_archive_failed
+from elspeth.web.shareable_reviews.importer import (
+    ImportArchiveFailed,
+    ImportNotAllowedError,
+    import_shared_snapshot,
+    unreadable_shared_composition,
+)
 from elspeth.web.shareable_reviews.models import (
     MarkReadyForReviewRequest,
     MarkReadyForReviewResponse,
@@ -57,6 +65,16 @@ from elspeth.web.shareable_reviews.service import (
 from elspeth.web.shareable_reviews.signer import InvalidToken
 
 _NO_STORE = "no-store"
+
+
+def _record_archive_failure(request: Request, error: BaseException) -> None:
+    archive_failure = error.__cause__
+    if isinstance(archive_failure, ImportArchiveFailed):
+        record_import_archive_failed(
+            request.app.state.sessions_telemetry,
+            route=http_route_template(request),
+            archive_error=archive_failure.archive_error,
+        )
 
 
 def create_shareable_reviews_router() -> APIRouter:
@@ -144,7 +162,14 @@ def create_shareable_reviews_router() -> APIRouter:
                 headers={"Cache-Control": _NO_STORE},
             )
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     @router.get(
         "/api/sessions/{session_id}/shareable-link",
@@ -212,7 +237,14 @@ def create_shareable_reviews_router() -> APIRouter:
         try:
             result = await service.preview_shareable_files(session_id=session_id, session_operation_context=lease.context)
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
         return JSONResponse(
             content=result.model_dump(mode="json"),
             headers={"Cache-Control": _NO_STORE},
@@ -240,6 +272,8 @@ def create_shareable_reviews_router() -> APIRouter:
         ``PayloadNotFoundError`` (token verifies but the payload-store
         blob has been reaped under retention) → 404 with a message
         directing the recipient to request a fresh link.
+        ``CompositionRestoreError`` (the stored snapshot cannot be read)
+        → the same 422 the import route answers.
         """
         await rate_limiter.check(user.user_id)
         service: ShareableReviewService = request.app.state.shareable_review_service
@@ -252,6 +286,8 @@ def create_shareable_reviews_router() -> APIRouter:
                 status_code=404,
                 detail="Shared snapshot is no longer available; ask the sender for a fresh link",
             ) from None
+        except CompositionRestoreError as exc:
+            raise unreadable_shared_composition(exc) from exc
         return JSONResponse(
             content=result.model_dump(mode="json"),
             headers={"Cache-Control": _NO_STORE},
@@ -261,6 +297,25 @@ def create_shareable_reviews_router() -> APIRouter:
         "/api/sessions/shared/{token}/import",
         status_code=201,
         response_model=SharedImportResponse,
+        openapi_extra={
+            "parameters": [
+                {
+                    "name": "Idempotency-Key",
+                    "in": "header",
+                    "required": False,
+                    "description": (
+                        "Use one canonical UUID on the first request and the same UUID, recipient and exact link on retries. "
+                        "Omit this header to start a distinct import on every request."
+                    ),
+                    "schema": {"type": "string", "format": "uuid"},
+                }
+            ]
+        },
+        responses={
+            409: {"description": "The import decision is pending or the key already identifies a different link."},
+            410: {"description": "The original destination was deleted or the transfer was discarded."},
+            422: {"description": "The key is invalid or the shared composition failed validation."},
+        },
     )
     async def import_shared_pipeline(
         token: str,
@@ -276,27 +331,38 @@ def create_shareable_reviews_router() -> APIRouter:
         ownership check applies. Nothing is created unless the token, the
         snapshot and every frozen file read cleanly.
 
-        ``InvalidToken`` → 401; a view-only link → 403; a snapshot or frozen
-        file no longer stored → 404 (ask the sender for a fresh link). Quota
-        refusals and seeding refusals surface as their own errors, and the
-        half-built session is archived.
+        A new import needs a valid link (401), permission to import (403)
+        and all frozen files (404 if missing). The recipient can finish an
+        accepted keyed import after the grant expires. A retry returns the
+        original session and state. Quota and seeding refusals retain their
+        own errors and withdraw any unpublished session.
         """
         await rate_limiter.check(user.user_id)
         try:
             result = await import_shared_snapshot(token=token, request=request, user=user)
-        except InvalidToken:
-            raise HTTPException(status_code=401, detail="Invalid or expired share token") from None
-        except ImportNotAllowedError:
-            raise HTTPException(status_code=403, detail="This share link does not allow import") from None
-        except PayloadNotFoundError:
+        except BaseExceptionGroup as group:
+            _record_archive_failure(request, group)
+            import_group = group
+        except (InvalidToken, ImportNotAllowedError, PayloadNotFoundError) as error:
+            _record_archive_failure(request, error)
+            if isinstance(error, InvalidToken):
+                raise HTTPException(status_code=401, detail="Invalid or expired share token") from None
+            if isinstance(error, ImportNotAllowedError):
+                raise HTTPException(status_code=403, detail="This share link does not allow import") from None
             raise HTTPException(
                 status_code=404,
                 detail="Shared snapshot is no longer available; ask the sender for a fresh link",
             ) from None
-        return JSONResponse(
-            status_code=201,
-            content=result.model_dump(mode="json"),
-            headers={"Cache-Control": _NO_STORE},
-        )
+        except BaseException as error:
+            _record_archive_failure(request, error)
+            raise
+        else:
+            return JSONResponse(
+                status_code=201,
+                content=result.model_dump(mode="json"),
+                headers={"Cache-Control": _NO_STORE},
+            )
+        with preserve_http_exception_context(import_group):
+            raise reduce_for_http(import_group, method=request.method, route=http_route_template(request))
 
     return router

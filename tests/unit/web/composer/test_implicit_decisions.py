@@ -17,14 +17,18 @@ enters ``composer_meta``, so no outbound serializer can regress field-by-field.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import pytest
 
 from elspeth.contracts.freeze import deep_freeze
+from elspeth.contracts.literal_values import literal_values
+from elspeth.plugins.infrastructure.config_base import OutputCollisionPolicy
+from elspeth.plugins.sinks.csv_sink import CSVSink, CSVSinkConfig
 from elspeth.web.composer.implicit_decisions import build_implicit_decisions_report, merge_implicit_decisions_meta
 from elspeth.web.composer.redaction import REDACTED_BLOB_SOURCE_PATH
 from elspeth.web.composer.source_demand import build_source_data_contract_draft, source_data_contract_artifact_hash
-from elspeth.web.composer.state import CompositionState, NodeSpec, PipelineMetadata, SourceSpec
+from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 
 _BLOB_REF = "9f2b3c1d-4e5a-4b6c-8d7e-0f1a2b3c4d5e"
 _STORAGE_PATH = "/var/lib/elspeth/blobs/9f2b3c1d-4e5a-4b6c-8d7e-0f1a2b3c4d5e/input.csv"
@@ -61,6 +65,64 @@ def test_report_discloses_state_decisions_without_claiming_normalization_history
         "source.path": "data/input.csv",
         "source.on_validation_failure": "discard",
     }
+
+
+@pytest.mark.parametrize(
+    ("mode", "collision_policy"),
+    [("write", "fail_if_exists"), ("write", "auto_increment"), ("append", "append_or_create")],
+)
+def test_file_output_discloses_the_owned_collision_policy_vocabulary(mode: str, collision_policy: OutputCollisionPolicy) -> None:
+    config = CSVSinkConfig.from_dict(
+        {"path": "output.csv", "schema": {"mode": "observed"}, "mode": mode, "collision_policy": collision_policy}
+    )
+    output = OutputSpec(
+        name="file",
+        plugin=CSVSink.name,
+        options=config.model_dump(by_alias=True, mode="json", exclude_unset=True),
+        on_write_failure="discard",
+    )
+    entries = _entries_by_path(replace(_state_with_source_options({"path": "input.csv"}), outputs=(output,)))
+
+    entry = entries["output.file.options.collision_policy"]
+    assert entry["value"] == collision_policy
+    assert entry["candidate_alternatives"] == list(literal_values(OutputCollisionPolicy))
+
+
+def test_node_collision_policy_option_has_no_file_sink_alternatives() -> None:
+    node = NodeSpec(
+        id="custom",
+        node_type="transform",
+        plugin="custom_transform",
+        input="rows",
+        on_success="out",
+        on_error="discard",
+        options={"collision_policy": "merge_records"},
+        condition=None,
+        routes=None,
+        fork_to=None,
+        branches=None,
+        policy=None,
+        merge=None,
+    )
+    entries = _entries_by_path(replace(_state_with_source_options({"path": "input.csv"}), nodes=(node,)))
+
+    entry = entries["node.custom.options.collision_policy"]
+    assert entry["value"] == "merge_records"
+    assert "candidate_alternatives" not in entry
+
+
+def test_non_file_output_collision_policy_option_has_no_file_sink_alternatives() -> None:
+    output = OutputSpec(
+        name="custom",
+        plugin="custom_sink",
+        options={"collision_policy": "merge_records"},
+        on_write_failure="discard",
+    )
+    entries = _entries_by_path(replace(_state_with_source_options({"path": "input.csv"}), outputs=(output,)))
+
+    entry = entries["output.custom.options.collision_policy"]
+    assert entry["value"] == "merge_records"
+    assert "candidate_alternatives" not in entry
 
 
 def test_report_merge_replaces_prior_disclosure_without_mutating_prior_metadata() -> None:

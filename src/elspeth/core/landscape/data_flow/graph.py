@@ -22,7 +22,8 @@ from elspeth.contracts import (
     RoutingMode,
 )
 from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.errors import AuditIntegrityError, ContractMergeError, FrameworkBugError
+from elspeth.contracts.errors import AuditIntegrityError, ContractMergeError, FrameworkBugError, PluginContractViolation
+from elspeth.contracts.header_modes import merge_original_header_contracts, with_rendered_headers
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.config import sanitize_node_config_for_audit
@@ -395,12 +396,17 @@ class GraphAuditRepository:
         contract: SchemaContract,
         *,
         member_token: WorkerMembershipToken,
-    ) -> None:
+        rendered_headers: Mapping[str, str] | None = None,
+    ) -> SchemaContract:
         """Update a node's output_contract after first-row inference or schema evolution.
 
-        Called in two scenarios:
+        Called for:
         1. Source infers schema from first valid row during OBSERVED mode
         2. Transform adds fields during execution (schema evolution)
+        3. Original-header sinks bind the names used to render a durable effect.
+           The sink node accumulates spellings across producers under the same
+           row lock. A rendered column without upstream provenance keeps its
+           identity spelling in every subsequent publication.
 
         Args:
             run_id: Run containing the node
@@ -433,7 +439,7 @@ class GraphAuditRepository:
         candidate_hash = contract.version_hash()
         with fenced_member_transaction(self._db.engine, member_token=member_token, verb="update_node_output_contract") as conn:
             row = conn.execute(
-                select(nodes_table.c.output_contract_json, nodes_table.c.output_contract_hash)
+                select(nodes_table.c.node_type, nodes_table.c.output_contract_json, nodes_table.c.output_contract_hash)
                 .where((nodes_table.c.run_id == run_id) & (nodes_table.c.node_id == node_id))
                 .with_for_update()
             ).fetchone()
@@ -455,17 +461,31 @@ class GraphAuditRepository:
                         f"stored={row.output_contract_hash!r}, recomputed={current_hash!r}."
                     )
                 if current_hash == candidate_hash:
-                    return
+                    merged_contract = current_contract
+                elif row.node_type == NodeType.SINK:
+                    try:
+                        merged_contract = merge_original_header_contracts(current_contract, contract)
+                    except ValueError as conflict:
+                        raise PluginContractViolation(str(conflict)) from conflict
+                else:
+                    try:
+                        merged_contract = current_contract.merge_for_node_evolution(contract)
+                    except ContractMergeError as conflict:
+                        raise FrameworkBugError(
+                            f"Node {node_id!r} in run {run_id!r} emitted a contract that types a recorded field "
+                            f"differently: {conflict}. A node's emissions carry one declared type per field "
+                            f"(ADR-050); an emission that bypassed the declaration stamp is a bug in owned code."
+                        ) from conflict
+
+            if rendered_headers:
                 try:
-                    merged_contract = current_contract.merge_for_node_evolution(contract)
-                except ContractMergeError as conflict:
-                    raise FrameworkBugError(
-                        f"Node {node_id!r} in run {run_id!r} emitted a contract that types a recorded field "
-                        f"differently: {conflict}. A node's emissions carry one declared type per field "
-                        f"(ADR-050); an emission that bypassed the declaration stamp is a bug in owned code."
-                    ) from conflict
+                    merged_contract = with_rendered_headers(merged_contract, rendered_headers, rendered_headers)
+                except ValueError as conflict:
+                    raise PluginContractViolation(str(conflict)) from conflict
 
             merged_hash = merged_contract.version_hash()
+            if merged_hash == row.output_contract_hash:
+                return merged_contract
             previous_hash_matches = (
                 nodes_table.c.output_contract_hash.is_(None)
                 if row.output_contract_hash is None
@@ -486,3 +506,4 @@ class GraphAuditRepository:
                     f"Output contract compare-and-swap failed for node {node_id!r} in run {run_id!r}: "
                     f"expected hash {row.output_contract_hash!r}, affected {result.rowcount} rows."
                 )
+            return merged_contract

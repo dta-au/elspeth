@@ -1,8 +1,8 @@
 # 04 — Threat model
 
 **Status:** product threat model and method complete; deployment decisions and
-risk acceptance open · **Product source reviewed against:** `release/0.8.1` @
-`487ac85a377f135e012bb206e3769cd65f6fadb8` (2026-10-01) · **Owner:**
+risk acceptance open · **Product source compared with:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:**
 DTA Cloud Engineering
 
 Identifies what is worth protecting, who controls each input, where an
@@ -141,7 +141,7 @@ controls on this channel are in [09](09-secure-development-lifecycle.md) and
   where required; ELSPETH does not read IdP group or role claims
   ([06 § 1.1](06-identity-and-access.md#11-providers)).
 - Operators hold the keys in § 2 and do not expose them to users.
-- Unattended machine-to-Web-API access is excluded from the 0.8.1 assessed
+- Unattended machine-to-Web-API access is excluded from the 0.8.21 assessed
   use case. The reserved `service` identity kind has no credential or
   service-authenticated route, and a human bearer token is not treated as a
   service credential [EV-104].
@@ -166,7 +166,8 @@ Controls:
 
 - Five providers behind one registry; ELSPETH is a confidential OIDC client
   with PKCE, the browser never receives IdP tokens, and a one-time handoff
-  code in the URL fragment is exchanged for an ELSPETH session token
+  code in the URL fragment is exchanged for an ELSPETH session token, only in
+  the browser that started the sign-in
   ([06 § 1.2](06-identity-and-access.md#12-sso-sign-in)) [EV-012] [EV-101].
 - ID-token algorithms are fixed per provider profile and never read from the
   token header; `exp`, `iat`, `iss`, `sub` and `aud` are required.
@@ -271,9 +272,11 @@ Model output is Tier 3. Controls:
   planner (composer invariants,
   [AGENTS.md](../../AGENTS.md#composer-invariants-non-negotiable)).
 - **Bounded authority over connectors.** Web-authored pipelines may use only
-  plugins in the operator's policy; cloud targets, LLM endpoints and search
-  services are reached only through operator profiles whose endpoints and
-  credentials the author cannot set; LLM nodes cannot set a base URL
+  plugins in the operator's policy; LLM endpoints and search services are
+  reached only through operator profiles whose endpoints and credentials the
+  author cannot set; LLM nodes cannot set a base URL. Azure Blob with SAS,
+  service-principal or managed-identity authentication reaches only the exact
+  origin that an operator's rule names, and follows no redirect
   ([02 § 4.2](02-data-flows-and-trust-boundaries.md#42-operator-profiles-for-web-authored-pipelines))
   [EV-013] [EV-503].
 - **Data minimisation.** A prompt or query template can read only the
@@ -342,10 +345,12 @@ Controls:
 - `${VAR}` is refused in plugin options whose value reaches output, derived
   from plugin declarations.
 - Server secrets come only from the operator allowlist and never include
-  `ELSPETH_*` internal names; wiring a secret into an option is denied
-  unless the operator's wiring allowlist names that exact destination; the
-  user must acknowledge the exact wiring set immediately before launch; the
-  model sees secret names, never values
+  `ELSPETH_*` internal names. The operator's wiring allowlist must name each
+  exact destination. Azure Blob rules for SAS, service principals and
+  managed identity also require the storage account origin. Connection
+  string rules omit it. The user approves the exact set of secret references
+  and destinations immediately before launch. The model sees secret names,
+  never values
   ([07 § 2.3](07-secrets-and-key-management.md#23-secrets-used-by-web-authored-pipelines))
   [EV-211] [EV-214] [EV-215].
 - A finite, versioned detector refuses credential-named control fields,
@@ -526,19 +531,21 @@ path can alter operator configuration.
 
 Local email verification stores only a hash in the lookup table, but stores
 the raw 24-hour bearer token and URL in both the `auth.db` outbox payload and
-mode-0600 JSONL for delivery. A transactionally successful claim is single-use,
-rate-limited and audit-coupled. Theft before claim lets the reader consume the
-recipient's one verification claim; any session-token issuance still passes
-the separate identity admission/active-state wall. Recipient correctness,
-delivery/mailbox security and outbox lifecycle remain deployment controls
-[EV-018].
+mode-0600 JSONL for delivery. A transactionally successful claim is single-use
+and rate-limited, and a refused one is audited. The claim verifies the address
+and does nothing else: it issues no session token, and the person then signs in
+with the account's password and passes the identity admission wall. Theft
+before claim lets the reader consume the recipient's one verification claim.
+Recipient correctness, delivery/mailbox security and outbox lifecycle remain
+deployment controls [EV-018].
 
-A share link is intentionally replayable by any active signed-in identity that
-holds it. HMAC integrity, expiry, rate limiting, no-referrer policy and a
-digest-bound read-only snapshot constrain it, but the nonce is not replay
-defence and there is no intended-recipient binding, one-time use, per-token
-revocation or invalidation of older tokens on re-mint. Payload removal or
-global signing-key rotation invalidates access [EV-117].
+An active signed-in identity can reuse a version 3 link while the link
+and its grant are valid. The service checks the signature, scope, expiry
+and snapshot digest. It rate-limits requests and serves the review page
+with a no-referrer policy.
+Re-minting leaves existing links valid. Global signing-key rotation
+invalidates them [EV-117]. [Stored payload files](../runbooks/database-maintenance.md#payload-retention)
+cannot currently be removed.
 
 Risk references: `R-017` for share-capability theft/replay and `R-018` for
 email-verification token theft/substitution.
@@ -638,8 +645,8 @@ controlled register.
 | T-027 | S, T, R, D, E | Compromised dependency, action or image | 4.11 | Release artefacts and runtime (I, A) | SHA and digest pinning, scanning, provenance and signing | Residual | Critical — a compromised artefact executes with product authority | `R-015` |
 | T-028 | S, T, I, D, E | Unsafe deployment configuration undermines a product control | 4.12 | All deployment assets (C, I, A) | Fail-closed profiles, start-up checks and readiness | Deployment | Critical — the affected control may be a primary trust boundary | `R-016` if applicable |
 | T-029 | S, E | Reuse of a valid stolen session token | 4.1 | Identities and session tokens (C, I) | Bounded token/refresh lifetime and per-request identity-state check | Residual | High — the bearer can impersonate the identity until the credential loses authority | `R-001` |
-| T-030 | S, I | Stolen share capability replayed by another active identity | 4.14 | Frozen review content and participant privacy (C) | HMAC, sign-in/active check, expiry, rate limit, digest-bound read-only view, payload removal/global rotation | Residual | High — a bearer can repeatedly disclose sensitive review content during the capability lifetime | `R-017` |
-| T-031 | S, I, E | Email-verification token theft or substitution wins the one valid claim | 4.14 | Verification attribution and, when separately admitted, session authority (C, I) | 24-hour expiry, transactional single-use claim, rate limit, owner-only outbox, audit-coupled issuance and identity admission wall | Residual | High — the wrong actor can consume the verification claim and, if admitted, receive session authority | `R-018` |
+| T-030 | S, I | Stolen share capability replayed by another active identity | 4.14 | Frozen review content and participant privacy (C) | HMAC, sign-in/active check, expiry, rate limit, digest-bound read-only view, grant checks and global key rotation | Residual | High — a bearer can repeatedly disclose sensitive review content during the capability lifetime | `R-017` |
+| T-031 | S, I | Email-verification token theft or substitution wins the one valid claim | 4.14 | Verification attribution (I) | 24-hour expiry, transactional single-use claim, rate limit, owner-only outbox; a claim issues no session token, and sign-in needs the password and admission | Residual | Medium — the wrong actor can mark an address as verified | `R-018` |
 | T-032 | T, I, D, E | Untrusted MCP host/model abuses trained-operator mutation authority | 4.15 | Composition state and generated pipeline (C, I, A) | Local stdio, closed schemas, path guards, no blob/secret tools; dedicated host/scratch is deployment-controlled | Deployment | High — no app identity separates the host from all sessions in its scratch directory | `R-019` if applicable |
 | T-033 | T, R, I | Filesystem actor coherently tampers with Composer MCP state or evidence | 4.15 | Composition and local event evidence (C, I) | CAS, atomic replacement and byte/hash consistency checks | Deployment | High — coherent state/hash rewriting or shared writers defeats the application checks | `R-020` if applicable |
 | T-034 | T, I, E | Tampered YAML, environment or template executes with CLI operator authority | 4.13 | Host files, secrets, network and sink targets (C, I) | Safe/strict parsing, targeted guards, explicit execution, graph/replay/effect preflight | Deployment | Critical — substituted configuration can exercise the operator account's full intended runtime authority | `R-021` if applicable |

@@ -27,7 +27,7 @@ from sqlalchemy import select
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.core.canonical import canonical_json, stable_hash
-from elspeth.web.composer.audit import begin_dispatch, finish_success, rebind_dispatch_arguments
+from elspeth.web.composer.audit import finish_success, rebind_dispatch_arguments
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.authority_hashing import (
     composer_authority_canonical_json,
@@ -53,6 +53,8 @@ from elspeth.web.sessions.proposal_authority import (
     _pipeline_private_arguments_hash,
 )
 from elspeth.web.sessions.protocol import CompositionStateData
+from tests.helpers.proposal_admission import admitted
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.composer.conftest import _fake_llm_response
 
 _COALESCE_TAG = "composer.coalesce-ordered-branches.v1"
@@ -198,7 +200,7 @@ def _dispatch_result() -> dict[str, object]:
 def _persisted_envelope(pipeline: dict[str, Any], call_id: str) -> dict[str, Any]:
     audit = begin_dispatch(call_id, "set_pipeline", pipeline, version_before=1, actor="test")
     invocation = finish_success(audit, result_payload=_dispatch_result(), version_after=2)
-    _content, envelope = redacted_tool_invocation_content_and_envelope(invocation)
+    _content, envelope = redacted_tool_invocation_content_and_envelope(admitted(invocation))
     return envelope
 
 
@@ -430,7 +432,7 @@ def test_restore_accepts_any_json_branch_value(node_type: str, value: object) ->
 
 _LOOP_SOURCE = {"plugin": "csv", "on_success": "rows", "options": {"path": "x.csv", "schema": {"mode": "observed"}}}
 _LOOP_OUTPUTS = [{"sink_name": "out", "plugin": "json", "options": {"path": "o.json", "schema": {"mode": "observed"}}}]
-_LOOP_GATE = {"id": "g", "node_type": "gate", "input": "rows", "condition": "True", "fork_to": ["zb", "ab"]}
+_LOOP_GATE = {"id": "g", "node_type": "gate", "input": "rows", "condition": "True", "fork_to": ["zb", "ab"], "on_error": "discard"}
 
 
 def _loop_pipeline(node: dict[str, Any]) -> dict[str, Any]:

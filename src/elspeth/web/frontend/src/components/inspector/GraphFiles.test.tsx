@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
 import { act, cleanup, render, screen, within, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import postcss from "postcss";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "@/api/client";
 import { BlobListTruncatedError } from "@/api/blobListing";
@@ -71,7 +73,17 @@ describe("GraphFiles", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     const user = userEvent.setup();
     await user.click(screen.getByText(filesSummary()));
-    expect(screen.getByRole("alert")).toHaveTextContent("File mappings table encountered an error");
+    const alert = screen.getByRole("alert");
+    expect(alert).toHaveTextContent("File mappings table encountered an error");
+    const icon = alert.querySelector('[data-icon="status-error"]');
+    expect(icon).toHaveAttribute("aria-hidden", "true");
+    expect(icon).toHaveClass("error-boundary-icon");
+    const css = postcss.parse(readFileSync("src/styles/common.css", "utf8"));
+    const colors: string[] = [];
+    css.walkRules(".error-boundary-icon", (rule) => {
+      rule.walkDecls("color", ({ value }) => { colors.push(value); });
+    });
+    expect(colors).toEqual(["var(--color-error)"]);
     view.rerender(<GraphFiles state={{ ...state, id: "repaired-state" }} onShowNode={vi.fn()} />);
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
     expect(screen.getByRole("table")).toBeInTheDocument();

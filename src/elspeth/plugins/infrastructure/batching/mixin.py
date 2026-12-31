@@ -11,6 +11,7 @@ to its output port. Could be a sink, could be another transform.
 from __future__ import annotations
 
 import threading
+import time
 import traceback
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -21,6 +22,7 @@ import structlog
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts.batch_runtime import BatchTransformRuntime
 from elspeth.contracts.errors import FrameworkBugError, SchedulerLeaseLostError
+from elspeth.contracts.limiter_wait import bind_limiter_waits
 from elspeth.plugins.infrastructure.batching.ports import OutputPort
 from elspeth.plugins.infrastructure.batching.row_reorder_buffer import (
     RowReorderBuffer,
@@ -101,6 +103,8 @@ class BatchTransformMixin(BatchTransformRuntime):
     _batch_executor: ThreadPoolExecutor
     _batch_output: OutputPort
     _batch_release_thread: threading.Thread
+    _batch_emit_condition: threading.Condition
+    _batch_finished_emits: int
     _batch_shutdown: threading.Event
     _batch_name: str
     _batch_submissions: dict[tuple[str, str], RowTicket]
@@ -119,6 +123,11 @@ class BatchTransformMixin(BatchTransformRuntime):
     def batch_pool_size(self) -> int:
         """Preferred max pending submissions for the engine output adapter."""
         return self._pool_size
+
+    @property
+    def longest_call_seconds(self) -> float:
+        """Upper bound of one row's call, readable before ``connect_output()``."""
+        return DEFAULT_BATCH_WAIT_TIMEOUT_SECONDS
 
     @property
     def batch_wait_timeout(self) -> float:
@@ -163,8 +172,14 @@ class BatchTransformMixin(BatchTransformRuntime):
             name: Name for logging/metrics (default: class name)
             max_workers: Worker threads (default: max_pending)
             batch_wait_timeout: Max seconds for executor to wait for row result.
-                Should match max_capacity_retry_seconds from pool config (default 3600).
+                A transform that needs more than the default overrides
+                ``longest_call_seconds`` and passes that value here.
         """
+        if batch_wait_timeout > self.longest_call_seconds:
+            raise FrameworkBugError(
+                f"{self.__class__.__name__} waits {batch_wait_timeout:g} s for a row but states a longest call of "
+                f"{self.longest_call_seconds:g} s; another worker could take the row during the call."
+            )
         self._batch_name = name or self.__class__.__name__
         self._batch_output = output
         self._batch_shutdown = threading.Event()
@@ -190,6 +205,8 @@ class BatchTransformMixin(BatchTransformRuntime):
         )
 
         # Release thread - emits results in FIFO order
+        self._batch_emit_condition = threading.Condition()
+        self._batch_finished_emits = 0
         self._batch_release_thread = threading.Thread(
             target=self._run_release_loop,
             name=f"{self._batch_name}-release",
@@ -243,7 +260,7 @@ class BatchTransformMixin(BatchTransformRuntime):
         # Submit to worker pool
         try:
             future = self._batch_executor.submit(
-                self._process_and_complete,
+                bind_limiter_waits(self._process_and_complete),
                 ticket,
                 token,
                 row,
@@ -379,9 +396,8 @@ class BatchTransformMixin(BatchTransformRuntime):
 
             if isinstance(result, ExceptionResult):
                 if isinstance(result.exception, SchedulerLeaseLostError):
-                    # The evicted attempt's own lease is gone; its row is
-                    # already recorded as timed out, so this loss belongs to
-                    # no live row and is not a run-level fence failure
+                    # The evicted attempt's own lease is gone and its waiter
+                    # has timed out. This loss belongs to no live row
                     # (staging 0.8.12, 2026-11-16).
                     _logger.debug(
                         "late_result_discarded",
@@ -412,8 +428,8 @@ class BatchTransformMixin(BatchTransformRuntime):
     def _raise_orphaned_late_failure(self, late: BaseException, token: TokenInfo, state_id: str | None) -> NoReturn:
         """Raise a timed-out (evicted) row's late worker failure without misattributing it.
 
-        The row this failure belongs to was evicted: its waiter timed out and
-        it is already recorded FAILED. Re-raised as-is, a non-Tier-1 failure
+        The row this failure belongs to was evicted after its waiter timed out.
+        Re-raised as-is, a non-Tier-1 failure
         would surface from the NEXT accept() under the next token's
         NodeStateGuard and be recorded as that row's own failure. As a Tier-1
         framework failure naming its origin, it ends the run instead of being
@@ -427,7 +443,7 @@ class BatchTransformMixin(BatchTransformRuntime):
             raise FrameworkBugError(
                 f"Worker for evicted submission token_id={token.token_id!r} state_id={state_id!r} of "
                 f"{self._batch_name} raised {type(orphaned).__name__}: {orphaned} after its waiter timed out. "
-                f"That row is already recorded as timed out; this failure belongs to no later row."
+                "This failure belongs to the evicted attempt."
             ) from orphaned
 
     def _release_loop(self) -> None:
@@ -508,6 +524,12 @@ class BatchTransformMixin(BatchTransformRuntime):
                         f"Original error: {e!r}. Emit error: {emit_err!r}"
                     ) from emit_err
 
+            # Count each release once, after either the result or its
+            # ExceptionResult was delivered. A crash must reach flush first.
+            with self._batch_emit_condition:
+                self._batch_finished_emits += 1
+                self._batch_emit_condition.notify_all()
+
     def flush_batch_processing(self, timeout: float = 300.0) -> None:
         """Wait for all pending rows to complete and emit.
 
@@ -519,28 +541,22 @@ class BatchTransformMixin(BatchTransformRuntime):
         Raises:
             TimeoutError: If not all rows complete in time
         """
-        self._raise_batch_worker_failure()
-        deadline = threading.Event()
-        start = threading.Event()
-
-        def check_empty() -> None:
-            start.wait()
-            while self._batch_buffer.pending_count > 0:
-                if deadline.is_set():
+        deadline = time.monotonic() + timeout
+        with self._batch_emit_condition:
+            while True:
+                # Removal and release are atomic in the buffer. Evictions
+                # remove a row without creating an obligation to emit it.
+                metrics = self._batch_buffer.get_metrics()
+                pending = metrics["current_pending"]
+                emitting = metrics["total_released"] - self._batch_finished_emits
+                self._raise_batch_worker_failure()
+                if pending == 0 and emitting == 0:
                     return
-                threading.Event().wait(0.1)  # Poll every 100ms
-
-        checker = threading.Thread(target=check_empty)
-        checker.start()
-        start.set()
-        checker.join(timeout=timeout)
-
-        if self._batch_buffer.pending_count > 0:
-            # Signal checker thread to exit before raising
-            deadline.set()
-            checker.join(timeout=1.0)  # Give it a moment to exit cleanly
-            raise TimeoutError(f"Flush timeout: {self._batch_buffer.pending_count} rows still pending")
-        self._raise_batch_worker_failure()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Flush timeout: {pending} rows still pending, unfinished emits: {emitting}")
+                # Evictions and worker failures do not signal an emit.
+                self._batch_emit_condition.wait(timeout=min(remaining, 0.1))
 
     def evict_submission(self, token_id: str, state_id: str) -> bool:
         """Evict a submission from the buffer.

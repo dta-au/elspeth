@@ -10,8 +10,10 @@ from unittest.mock import patch
 
 import pytest
 
+from elspeth.contracts.composer_audit import SchemaViolationCode
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext
+from elspeth.web.blobs.service import LockedBlobContent
 from elspeth.web.catalog.schemas import PluginSummary
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec
 from elspeth.web.composer.tools import _prevalidate_plugin_options
@@ -20,6 +22,8 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.execution.schemas import ValidationCheck, ValidationError, ValidationReadiness, ValidationResult
 from elspeth.web.sessions.models import blobs_table
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.source_proof import checked_source_proof
 from tests.unit.web.composer.test_tools import (
     _PREVIEW_DATA_KEYS,
     _blob_operation,
@@ -86,6 +90,7 @@ def _apply_model_built_fork(
         {
             "id": gate_id,
             "node_type": "gate",
+            "on_error": "discard",
             "input": connection,
             "condition": "True",
             "routes": {"true": "fork", "false": "fork"},
@@ -110,11 +115,10 @@ class TestPreviewPipelineSemanticContracts:
     """A preview's envelope ``validation`` carries semantic_contracts; ``data`` does not twin them (R4)."""
 
     def test_envelope_validation_includes_semantic_contracts(self) -> None:
-        from elspeth.web.composer.tools import _execute_preview_pipeline
         from tests.unit.web.composer.test_semantic_validator import _wardline_state
 
         state = _wardline_state(text_separator=" ")
-        result = _execute_preview_pipeline({}, state, _trained_tool_context())
+        result = call_declared_tool("preview_pipeline", {}, state, _trained_tool_context())
         contracts = result.to_dict()["validation"]["semantic_contracts"]
         assert len(contracts) == 1
         assert contracts[0]["outcome"] == "conflict"
@@ -149,7 +153,7 @@ class TestPreviewPipeline:
             plugin=None,
             input="inbound",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="True",
             routes={"true": "fork", "false": "fork"},
@@ -176,7 +180,7 @@ class TestPreviewPipeline:
                         node_type="gate",
                         plugin=None,
                         on_success=None,
-                        on_error=None,
+                        on_error="discard",
                         options={},
                         condition="True",
                         routes={"true": f"{side}_out", "false": f"{side}_out"},
@@ -429,7 +433,7 @@ class TestPreviewPipeline:
             Duplicate producer for connection 'shared_to_t1':
             aggregation 'shared_to_t1' and gate 'fork_shared' fork 'shared_to_t1'
 
-        Now the entry states the connection and its consumers and nothing else.
+        The error names the connection and its readers. The hint states only the rule.
         """
         from elspeth.web.composer.tools._common import _graph_repair_suggestions
 
@@ -486,14 +490,15 @@ class TestPreviewPipeline:
         )
 
         validation = state.validate()
-        assert any(error.error_code == "duplicate_connection_consumer" for error in validation.errors)
+        [error] = [entry for entry in validation.errors if entry.error_code == "duplicate_connection_consumer"]
+        assert error.component == "connection:shared"
+        assert "node 't1' (t1), node 't2' (t2) and node 'feeder' (feeder)" in error.message
 
-        assert _graph_repair_suggestions(state, validation) == [
+        assert _graph_repair_suggestions(validation) == [
             {
                 "code": "duplicate_connection_consumer",
-                "connection": "shared",
-                "reason": "One connection can feed one processing node; every node listed reads this one. Change only the input bindings; a routing_only rewire keeps a transform's options.",
-                "affected_consumers": [{"id": "t1"}, {"id": "t2"}, {"id": "feeder"}],
+                "reason": "One connection feeds one processing node; each duplicate_connection_consumer error names its connection and readers. "
+                "A routing_only rewire preserves a transform's options.",
             }
         ]
 
@@ -557,13 +562,15 @@ class TestPreviewPipeline:
         payload = result.to_dict()["validation"]
 
         assert result.success is True
-        assert any("Duplicate consumer for connection 'classified_rows'" in err["message"] for err in payload["errors"])
+        [error] = [err for err in payload["errors"] if err.get("error_code") == "duplicate_connection_consumer"]
+        assert error["component"] == "connection:classified_rows"
+        assert error["message"].startswith("Duplicate consumer for connection 'classified_rows': ")
+        assert "node 'fraud_filter' (fraud_filter) and node 'regular_filter' (regular_filter)" in error["message"]
         assert payload["graph_repair_suggestions"] == [
             {
                 "code": "duplicate_connection_consumer",
-                "connection": "classified_rows",
-                "reason": "One connection can feed one processing node; every node listed reads this one. Change only the input bindings; a routing_only rewire keeps a transform's options.",
-                "affected_consumers": [{"id": "fraud_filter"}, {"id": "regular_filter"}],
+                "reason": "One connection feeds one processing node; each duplicate_connection_consumer error names its connection and readers. "
+                "A routing_only rewire preserves a transform's options.",
             }
         ]
 
@@ -611,7 +618,7 @@ class TestPreviewPipeline:
                     plugin=None,
                     input="rows",
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="True",
                     routes={"true": "fork", "false": "fork"},
@@ -726,8 +733,10 @@ class TestPreviewPipeline:
 
         preview = execute_tool("preview_pipeline", {}, state, _mock_catalog())
         [repair] = preview.to_dict()["validation"]["graph_repair_suggestions"]
-        assert repair["connection"] == duplicate_connection
-        assert repair["affected_consumers"] == [{"id": "duplicate_reader"}, {"id": "variant_union"}]
+        assert set(repair) == {"code", "reason"}
+        [error] = [entry for entry in preview.validation.errors if entry.error_code == repair["code"]]
+        assert error.component == f"connection:{duplicate_connection}"
+        assert f"node 'duplicate_reader' (duplicate_reader) and {barrier} 'variant_union' mapped branch (variant_union)" in error.message
         before = sorted((entry.error_code, entry.component) for entry in preview.validation.errors)
 
         repaired_state = _apply_model_built_fork(
@@ -825,17 +834,16 @@ class TestPreviewPipeline:
         assert "ordinary_b" in duplicate_error["message"]
         assert "variant_union" not in duplicate_error["message"]
 
-        repair = next(entry for entry in preview_validation["graph_repair_suggestions"] if entry["connection"] == "control")
-        assert [consumer["id"] for consumer in repair["affected_consumers"]] == [
-            "ordinary_a",
-            "ordinary_b",
-        ]
+        [repair] = preview_validation["graph_repair_suggestions"]
+        assert set(repair) == {"code", "reason"}
+        assert repair["code"] == duplicate_error["error_code"]
+        assert duplicate_error["component"] == "connection:control"
+        assert "node 'ordinary_a' (ordinary_a) and node 'ordinary_b' (ordinary_b)" in duplicate_error["message"]
 
-    def test_duplicate_consumer_facts_name_one_node_once_for_two_branch_bindings(self) -> None:
-        """Two aliases of one row_union sharing a connection: the node is one consumer in the facts.
+    def test_duplicate_consumer_error_names_both_branch_bindings(self) -> None:
+        """Two aliases of one row_union share a connection.
 
-        The error names each binding (it counts claims); the facts name the
-        node once. A model-built fork that gives each alias its own branch in
+        The error names each binding. A model-built fork that gives each alias its own branch in
         one ``upsert_node`` of the row_union clears the duplicate.
         """
         state = (
@@ -855,7 +863,7 @@ class TestPreviewPipeline:
                     plugin=None,
                     input="rows",
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="True",
                     routes={"true": "fork", "false": "fork"},
@@ -965,9 +973,10 @@ class TestPreviewPipeline:
 
         preview_validation = execute_tool("preview_pipeline", {}, state, _mock_catalog()).to_dict()["validation"]
         assert "duplicate_connection_consumer" in {entry["error_code"] for entry in preview_validation["errors"]}
-        repair = next(entry for entry in preview_validation["graph_repair_suggestions"] if entry["connection"] == "union_out")
-        assert repair["affected_consumers"] == [{"id": "outer_union"}]
-        duplicate_error = next(entry for entry in preview_validation["errors"] if entry["error_code"] == "duplicate_connection_consumer")
+        [repair] = preview_validation["graph_repair_suggestions"]
+        assert set(repair) == {"code", "reason"}
+        [duplicate_error] = [entry for entry in preview_validation["errors"] if entry["error_code"] == repair["code"]]
+        assert duplicate_error["component"] == "connection:union_out"
         assert duplicate_error["message"].count("row_union 'outer_union' mapped branch (outer_union)") == 2
 
         nodes = {
@@ -979,6 +988,7 @@ class TestPreviewPipeline:
         gate = {
             "id": "split_union_out",
             "node_type": "gate",
+            "on_error": "discard",
             "input": "union_out",
             "condition": "True",
             "routes": {"true": "fork", "false": "fork"},
@@ -1650,9 +1660,9 @@ class TestPrevalidatePluginOptions:
         )
         assert "anthropic/claude-3-opus" not in result
 
-    def test_unreachable_plugin_type_raises_assertion(self) -> None:
-        """Passing an invalid plugin_type triggers the unreachable-branch assertion (not silent bypass)."""
-        with pytest.raises(AssertionError, match="unexpected plugin_type"):
+    def test_unreachable_plugin_type_is_refused_loudly(self) -> None:
+        """An invalid plugin_type raises (not silent bypass); the secret-placement check runs first and names it."""
+        with pytest.raises(ValueError, match="secret placement: unknown component type 'unknown_kind'"):
             _prevalidate_plugin_options(
                 "unknown_kind",  # type: ignore[arg-type]
                 "csv",
@@ -2443,8 +2453,6 @@ class TestInspectSourceTool:
         assert result.success is False
 
     def test_missing_blob_id_raises_tool_argument_error(self) -> None:
-        from pydantic import ValidationError as PydanticValidationError
-
         from elspeth.web.composer.protocol import ToolArgumentError
 
         with (
@@ -2452,7 +2460,7 @@ class TestInspectSourceTool:
                 ToolArgumentError,
                 # A missing field is not a JSON-type fault, so the type
                 # guidance is not appended (only *_type/json_* causes get it).
-                match=(r"^'inspect_source arguments' must be object conforming to InspectSourceArgumentsModel, got ValidationError$"),
+                match=(r"^'inspect_source arguments' must be object conforming to InspectSourceArgumentsModel, got invalid_schema$"),
             ) as exc_info,
             _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context),
         ):
@@ -2467,7 +2475,10 @@ class TestInspectSourceTool:
                 session_operation_authority=blob_authority,
                 session_operation_context=blob_operation_context,
             )
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        assert exc_info.value.code == "schema_validation"
+        assert [(violation.loc, violation.code) for violation in exc_info.value.schema_violations] == [
+            (("blob_id",), SchemaViolationCode.MISSING)
+        ]
 
     @pytest.mark.parametrize("encoding_options", [{}, {"encoding": "utf-8"}], ids=["default", "explicit"])
     def test_inspect_source_does_not_use_unbounded_read_bytes(
@@ -2485,14 +2496,16 @@ class TestInspectSourceTool:
                 .values(size_bytes=len(large_content), content_hash=_content_hash(large_content))
             )
 
-        original_read_bytes = Path.read_bytes
+        read_verified = LockedBlobContent.read_verified
+        kept: list[int] = []
 
-        def _forbid_storage_read_bytes(path: Path) -> bytes:
-            if path == self.storage_path:
-                raise AssertionError("inspect_source must not slurp the full blob with Path.read_bytes")
-            return original_read_bytes(path)
+        def _bounded_read(content: LockedBlobContent, *, prefix_bytes: int | None) -> tuple[bytes, str, int]:
+            assert prefix_bytes is not None, "inspect_source must keep only a prefix of the blob"
+            prefix, digest, total_bytes = read_verified(content, prefix_bytes=prefix_bytes)
+            kept.append(len(prefix))
+            return prefix, digest, total_bytes
 
-        monkeypatch.setattr(Path, "read_bytes", _forbid_storage_read_bytes)
+        monkeypatch.setattr(LockedBlobContent, "read_verified", _bounded_read)
 
         with _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context):
             result = execute_tool(
@@ -2508,6 +2521,7 @@ class TestInspectSourceTool:
             )
 
         assert result.success is True
+        assert kept == [8 * 1024]
         assert result.data["byte_range_inspected"][1] <= 8 * 1024
         assert result.data["sample_row_count"] <= 100
 
@@ -2867,7 +2881,7 @@ class TestPreviewProofStep:
             assert matching
             assert matching[0]["evidence_locator"]["source_name"] == "url_source"
 
-    def test_unrelated_branch_fetcher_does_not_suppress_text_url_blocker(self) -> None:
+    def test_unrelated_branch_fetcher_does_not_suppress_the_text_url_note(self) -> None:
         """Fetcher membership is necessary but must be downstream of this source."""
         with _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context):
             state = self._state_with_csv_source(
@@ -2936,7 +2950,7 @@ class TestPreviewProofStep:
                 plugin=None,
                 input="order_rows",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="row['price'] > 100",
                 routes={"true": "high_value", "false": "standard"},
@@ -2981,9 +2995,9 @@ class TestPreviewProofStep:
                 ),
             )
             original_locked_read = generation_module._locked_read_ready_blob
-            original_read_bytes = Path.read_bytes
+            read_verified = LockedBlobContent.read_verified
             metadata_reads: list[str] = []
-            content_reads: list[Path] = []
+            content_reads: list[str] = []
 
             def counted_locked_read(
                 engine: Any,
@@ -3004,13 +3018,13 @@ class TestPreviewProofStep:
                     session_operation_context=session_operation_context,
                 )
 
-            def counted_read_bytes(path: Path) -> bytes:
-                content_reads.append(path)
-                return original_read_bytes(path)
+            def counted_read_verified(content: LockedBlobContent, *, prefix_bytes: int | None) -> tuple[bytes, str, int]:
+                content_reads.append(content.record.storage_path)
+                return read_verified(content, prefix_bytes=prefix_bytes)
 
             with (
                 patch.object(generation_module, "_locked_read_ready_blob", side_effect=counted_locked_read),
-                patch.object(Path, "read_bytes", counted_read_bytes),
+                patch.object(LockedBlobContent, "read_verified", counted_read_verified),
             ):
                 result = execute_tool(
                     "preview_pipeline",
@@ -3038,7 +3052,7 @@ class TestPreviewProofStep:
                 for diagnostic in matching
             ] == [("orders", "orders_gate"), ("refunds", "refunds_gate")]
             assert metadata_reads == [self.csv_blob_id]
-            assert content_reads == [self.csv_storage_path]
+            assert content_reads == [str(self.csv_storage_path)]
 
     @pytest.mark.parametrize("status", ["pending", "error"])
     def test_non_ready_blob_metadata_is_unavailable_before_any_path_or_integrity_access(
@@ -3047,9 +3061,6 @@ class TestPreviewProofStep:
     ) -> None:
         """Lifecycle status is checked before touching concurrent blob bytes."""
         from sqlalchemy import update
-
-        from elspeth.web.composer.tools import blobs as blobs_module
-        from elspeth.web.composer.tools import generation as generation_module
 
         with _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context):
             state = self._state_with_csv_source(
@@ -3071,12 +3082,12 @@ class TestPreviewProofStep:
                 side_effect=AssertionError("non-ready proof blob must not read bytes"),
             ) as read_bytes,
             patch.object(
-                blobs_module,
-                "_verify_blob_content_integrity",
+                LockedBlobContent,
+                "read_verified",
                 side_effect=AssertionError("non-ready proof blob must not verify content"),
             ) as verify,
         ):
-            proof = generation_module.compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), blob_operation_context, blob_authority),
             )
@@ -3214,7 +3225,8 @@ class TestPreviewProofStep:
 
     # -- text_source_url_without_web_scrape ---------------------------------
 
-    def test_text_url_without_web_scrape_blocks(self) -> None:
+    def test_text_url_without_web_scrape_is_a_note(self) -> None:
+        """A link in a text file is data like any other; only the request says whether its page is wanted."""
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_text_url_source(
                 session_operation_authority=authority, session_operation_context=context, fetch_plugin=None
@@ -3232,12 +3244,16 @@ class TestPreviewProofStep:
             )
             diagnostics = result.data["proof_diagnostics"]
             codes = [d["code"] for d in diagnostics]
-            assert "text_source_url_without_web_scrape" in codes
-            blocking = [d for d in diagnostics if d["severity"] == "blocking"]
-            assert blocking
-            assert result.data["preview_is_valid"] is False
+            assert codes.count("text_source_url_without_web_scrape") == 1
+            assert [d["code"] for d in diagnostics if d["severity"] == "blocking"] == []
+            (note,) = [d for d in diagnostics if d["code"] == "text_source_url_without_web_scrape"]
+            assert note["severity"] == "warning"
+            # The model has to learn both halves: what to do when the page is wanted, and that nothing is wrong otherwise.
+            assert "HTTP fetch transform" in note["suggested_repair"]
+            assert "change nothing" in note["suggested_repair"]
+            assert "does not stop the run" in note["message"]
 
-    def test_text_url_with_web_scrape_does_not_block(self) -> None:
+    def test_text_url_with_web_scrape_gives_no_note(self) -> None:
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_text_url_source(
                 session_operation_authority=authority, session_operation_context=context, fetch_plugin="web_scrape"
@@ -3256,7 +3272,7 @@ class TestPreviewProofStep:
             codes = [d["code"] for d in result.data["proof_diagnostics"]]
             assert "text_source_url_without_web_scrape" not in codes
 
-    def test_text_url_with_blob_fetch_does_not_block(self) -> None:
+    def test_text_url_with_blob_fetch_gives_no_note(self) -> None:
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_text_url_source(
                 session_operation_authority=authority, session_operation_context=context, fetch_plugin="blob_fetch"
@@ -3483,6 +3499,7 @@ class TestPreviewProofStep:
                 {
                     "id": "price_gate",
                     "node_type": "gate",
+                    "on_error": "discard",
                     "plugin": None,
                     "input": "rows",
                     "condition": "row['price'] >= 100",
@@ -3534,6 +3551,7 @@ class TestPreviewProofStep:
                 {
                     "id": "amp_gate",
                     "node_type": "gate",
+                    "on_error": "discard",
                     "plugin": None,
                     "input": "rows",
                     "condition": "row['price'] * 100000",
@@ -3594,6 +3612,7 @@ class TestPreviewProofStep:
                 {
                     "id": "oom_gate",
                     "node_type": "gate",
+                    "on_error": "discard",
                     "plugin": None,
                     "input": "rows",
                     "condition": "row['price'] >= 100",
@@ -3650,6 +3669,7 @@ class TestPreviewProofStep:
                 {
                     "id": "kind_gate",
                     "node_type": "gate",
+                    "on_error": "discard",
                     "plugin": None,
                     "input": "rows",
                     "condition": condition,
@@ -3676,10 +3696,11 @@ class TestPreviewProofStep:
             self.last_blocking_codes = sorted({d["code"] for d in result.data["proof_diagnostics"] if d["severity"] == "blocking"})
             return [d for d in result.data["proof_diagnostics"] if d["code"] == "gate_expression_type_mismatch_against_source_schema"]
 
-    def test_observed_csv_gate_missing_key_does_not_prescribe_numeric_typing(self) -> None:
+    @pytest.mark.parametrize("condition", ["row['prcie'] >= 100", "row['prcie'] + 1 > 5", "-row['prcie'] < 0"])
+    def test_observed_csv_gate_missing_key_does_not_prescribe_numeric_typing(self, condition: str) -> None:
         """A misspelt field name is a missing_key failure: still blocking under the
         same code, but the repair must point at the field name, not a numeric type."""
-        mismatch = self._preview_gate_against_observed_csv("row['prcie'] >= 100")
+        mismatch = self._preview_gate_against_observed_csv(condition)
         assert mismatch
         diag = mismatch[0]
         assert diag["severity"] == "blocking"
@@ -3698,11 +3719,11 @@ class TestPreviewProofStep:
             raise ExpressionEvaluationError("division by zero", kind="division_by_zero")
 
         mismatch = self._preview_gate_against_observed_csv(
-            "row['price'] >= 100", patch.object(_ExpressionEvaluator, "visit", raising_visit)
+            "1 / (len(row['price']) - 1) > 0", patch.object(_ExpressionEvaluator, "visit", raising_visit)
         )
         assert mismatch
         diag = mismatch[0]
-        assert diag["severity"] == "blocking"
+        assert diag["severity"] == "warning"
         text = f"{diag['message']} {diag['suggested_repair']}".lower()
         assert "divisor" in text
         assert "numeric" not in text
@@ -3711,7 +3732,8 @@ class TestPreviewProofStep:
     def test_observed_csv_gate_wrapped_memory_error_is_not_schema_typing_repair(self) -> None:
         """MemoryError inside the evaluator is wrapped by ExpressionParser.evaluate
         as kind=unexpected_error (it is not in TIER_1_ERRORS), so it reaches the
-        ExpressionEvaluationError arm: it must not be told to declare a numeric type."""
+        ExpressionEvaluationError arm: it must not be told to declare a numeric type,
+        and memory that ran out here says nothing certain about the run."""
         from unittest.mock import patch
 
         from elspeth.core.expression_parser import _ExpressionEvaluator
@@ -3720,11 +3742,11 @@ class TestPreviewProofStep:
             raise MemoryError("simulated allocation failure")
 
         mismatch = self._preview_gate_against_observed_csv(
-            "row['price'] >= 100", patch.object(_ExpressionEvaluator, "visit", exploding_visit)
+            "row['price'] == '9'", patch.object(_ExpressionEvaluator, "visit", exploding_visit)
         )
         assert mismatch
         diag = mismatch[0]
-        assert diag["severity"] == "blocking"
+        assert diag["severity"] == "warning"
         text = f"{diag['message']} {diag['suggested_repair']}".lower()
         assert "numeric" not in text
         assert ": int" not in text
@@ -3769,14 +3791,15 @@ class TestPreviewProofStep:
         assert "inspect_source" in repair
         assert repair.index("inspect_source") < repair.index("explicit numeric type")
 
-    def test_observed_csv_gate_get_on_a_short_row_checks_the_name_before_typing(self) -> None:
-        """The field exists in the header but the failing row is short: row.get() is None
-        there. The model is sent to the observed fields first, not straight to a type."""
+    def test_observed_csv_gate_is_not_judged_by_a_short_row(self) -> None:
+        """The source drops a row with too few cells, so no gate ever sees it."""
         from sqlalchemy import update
 
         from elspeth.web.blobs.service import content_hash as _content_hash
         from elspeth.web.sessions.models import blobs_table
 
+        assert self._preview_gate_against_observed_csv("len(row['price']) > 0") == []
+        codes_without_it = self.last_blocking_codes
         content = b"order_id,customer,price\nO-1,ann,9\nO-2,bob\n"
         self.csv_storage_path.write_bytes(content)
         with self.engine.begin() as conn:
@@ -3786,13 +3809,9 @@ class TestPreviewProofStep:
                 .values(size_bytes=len(content), content_hash=_content_hash(content))
             )
 
-        mismatch = self._preview_gate_against_observed_csv("len(row.get('price')) > 0")
-        assert mismatch
-        diag = mismatch[0]
-        assert diag["evidence_locator"]["sample_row_index"] == 1
-        assert "'price'" in diag["message"] and "does not carry" in diag["message"]
-        repair = diag["suggested_repair"]
-        assert repair.index("inspect_source") < repair.index("explicit numeric type")
+        for condition in ("len(row.get('price')) > 0", "row['price'] != ''"):
+            assert self._preview_gate_against_observed_csv(condition) == []
+            assert self.last_blocking_codes == codes_without_it
 
     def test_observed_csv_gate_typing_repair_does_not_name_a_string_compared_field(self) -> None:
         """With several fields in the condition, ``fields[0]`` need not be the numeric one:
@@ -3800,6 +3819,7 @@ class TestPreviewProofStep:
         mismatch = self._preview_gate_against_observed_csv("row['customer'] == 'Alice' and row['price'] >= 100")
         assert mismatch
         repair = mismatch[0]["suggested_repair"]
+        assert mismatch[0]["severity"] == "warning"
         assert "customer: int" not in repair
         assert "<field>: int" in repair
 
@@ -3939,6 +3959,7 @@ class TestPreviewProofStep:
                 on_success="survey_rows",
                 options={
                     "blob_ref": self.csv_blob_id,
+                    "path": str(self.csv_storage_path),
                     "schema": {"mode": "observed"},
                 },
                 on_validation_failure="discard",
@@ -4330,8 +4351,8 @@ class TestPreviewProofStep:
             assert mismatch[0]["evidence_locator"]["observed_type"] == "str"
             assert result.data["preview_is_valid"] is False
 
-    def test_observed_csv_declared_input_proof_is_request_bounded(self) -> None:
-        """Wide schemas stop at a request-wide work/result bound and fail closed."""
+    def test_a_wide_schema_is_refused_with_a_short_list(self) -> None:
+        """Every declared field counts for the verdict; the answer lists sixteen and says how many more there are."""
         from sqlalchemy import update
 
         from elspeth.web.blobs.service import content_hash as _content_hash
@@ -4374,18 +4395,17 @@ class TestPreviewProofStep:
 
         diagnostics = result.data["proof_diagnostics"]
         mismatches = [item for item in diagnostics if item["code"] == "declared_input_type_mismatch_against_source_schema"]
-        budget_failures = [item for item in diagnostics if item["code"] == "source_inspection_failed"]
-        assert len(mismatches) == 16
-        assert len(budget_failures) == 1
-        assert budget_failures[0]["evidence_locator"]["max_declared_input_type_checks"] == 256
-        assert budget_failures[0]["evidence_locator"]["max_declared_input_type_diagnostics"] == 16
+        assert [item["severity"] for item in mismatches] == ["blocking"] * 16
+        assert ["not listed" in item["message"] for item in mismatches] == [False] * 15 + [True]
+        assert mismatches[-1]["message"].endswith(" Further findings of this kind, not listed: 284.")
+        assert not [item for item in diagnostics if item["code"] == "source_inspection_failed"]
         assert result.data["preview_is_valid"] is False
 
         from elspeth.web.composer.discovery_response import admit_discovery_result
 
         admitted = admit_discovery_result("preview_pipeline", result).to_dict()
-        admitted_budget_failures = [item for item in admitted["data"]["proof_diagnostics"] if item["code"] == "source_inspection_failed"]
-        assert admitted_budget_failures[0]["evidence_locator"] == budget_failures[0]["evidence_locator"]
+        admitted_messages = [item["message"] for item in admitted["data"]["proof_diagnostics"]]
+        assert mismatches[-1]["message"] in admitted_messages
 
     def test_observed_csv_str_input_declaration_does_not_block(self) -> None:
         """str/any declarations match what an observed CSV actually delivers."""
@@ -4466,7 +4486,7 @@ class TestPreviewProofStep:
                         plugin=None,
                         input="rows",
                         on_success=None,
-                        on_error=None,
+                        on_error="discard",
                         options={},
                         condition="True",
                         routes={"true": "fork", "false": "fork"},
@@ -4803,15 +4823,13 @@ class TestPreviewProofStep:
 
         does not crash the tool.
         """
-        from elspeth.web.composer.tools import compute_proof_diagnostics
-
         # schema.mode is not a recognised mode → get_raw_schema_config raises
         # ValueError. blob_ref must survive so the proof step inspects the blob.
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_tampered_source_options(
                 authority, context, {"blob_ref": self.csv_blob_id, "schema": {"mode": "not_a_real_mode"}}
             )
-            proof = compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), context, authority),
             )
@@ -4827,15 +4845,13 @@ class TestPreviewProofStep:
 
     def test_proof_malformed_columns_option_yields_blocking_diagnostic(self) -> None:
         """A malformed ``columns`` option (inspect wrap raises) blocks, no crash."""
-        from elspeth.web.composer.tools import compute_proof_diagnostics
-
         # columns must be a sequence of str; an int member raises ValueError
         # inside _csv_source_columns, surfaced by the inspect-call wrap.
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_tampered_source_options(
                 authority, context, {"blob_ref": self.csv_blob_id, "columns": ["order_id", 123]}
             )
-            proof = compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), context, authority),
             )
@@ -4846,13 +4862,11 @@ class TestPreviewProofStep:
 
     def test_proof_malformed_delimiter_option_yields_blocking_diagnostic(self) -> None:
         """A malformed ``delimiter`` option (inspect wrap raises) blocks, no crash."""
-        from elspeth.web.composer.tools import compute_proof_diagnostics
-
         # delimiter must be a single character; a multi-char string raises
         # ValueError inside _csv_source_delimiter, surfaced by the inspect wrap.
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             state = self._state_with_tampered_source_options(authority, context, {"blob_ref": self.csv_blob_id, "delimiter": "||"})
-            proof = compute_proof_diagnostics(
+            proof = checked_source_proof(
                 state,
                 context=ComposerProofContext(self.engine, self.session_id, str(self.data_dir), context, authority),
             )
@@ -4957,7 +4971,7 @@ class TestFieldPreservationWalk:
     """
 
     @staticmethod
-    def _observed_csv_state():
+    def _observed_csv_state() -> CompositionState:
         return _empty_state().with_source(
             SourceSpec(
                 plugin="csv",
@@ -4987,36 +5001,34 @@ class TestFieldPreservationWalk:
         base.update(overrides)
         return NodeSpec(**base)
 
-    def _walk(self, state, connection: str, field: str) -> bool:
-        from elspeth.web.composer.tools.generation import _source_field_reaches_connection_without_type_change
+    def _walk(self, state, connection: str, field: str, proof: str = "text") -> bool:
+        from elspeth.web.composer.tools.generation import _ProofWalks, _source_field_reaches_connection_without_type_change
 
         return _source_field_reaches_connection_without_type_change(
-            state,
+            _ProofWalks(state),
             connection,
             source_name="source",
             field_name=field,
+            proof=proof,
         )
 
-    def test_type_coerce_declared_fields_abstain(self) -> None:
-        """type_coerce re-declares every input field in its OUTPUT config, so
-        membership abstention covers both the conversion target (the value
-        provably changed type) and the untouched declared field. The second
-        abstention is deliberate conservatism, not a defect: the walk is
-        shared with the gate-sampling arm, which needs VALUE preservation —
-        a declared field may have been rewritten to a different value of the
-        same type, so mere same-type declarations cannot clear it."""
-        state = self._observed_csv_state().with_node(
-            self._node(
-                "coerce",
-                plugin="type_coerce",
-                options={
-                    "schema": {"mode": "flexible", "fields": ["price: str", "customer: str"]},
-                    "conversions": [{"field": "price", "to": "float"}],
-                },
-            )
-        )
-        assert self._walk(state, "done", "price") is False
-        assert self._walk(state, "done", "customer") is False
+    @pytest.mark.parametrize(
+        "schema",
+        [
+            {"mode": "flexible", "fields": ["price: str", "customer: str"]},
+            {"mode": "observed"},
+            {"mode": "observed", "guaranteed_fields": ["id"]},
+        ],
+        ids=["declared", "observed", "another field guaranteed"],
+    )
+    def test_type_coerce_changes_only_the_fields_it_converts(self, schema: dict[str, Any]) -> None:
+        """The proof reads what the plugin says it writes, not what its schema says arrives."""
+        options = {"schema": schema, "conversions": [{"field": "price", "to": "float"}]}
+        state = self._observed_csv_state().with_node(self._node("coerce", plugin="type_coerce", options=options))
+        for proof in ("some_value", "text"):
+            assert self._walk(state, "done", "price", proof) is False
+            assert self._walk(state, "done", "customer", proof) is True
+        assert self._walk(state, "done", "customer", "absent") is False
 
     def test_llm_pass_through_preserves_undeclared_fields(self) -> None:
         """An llm declares only its ADDED fields (response_field and its
@@ -5026,24 +5038,8 @@ class TestFieldPreservationWalk:
         options["response_field"] = "answer_a"
         state = self._observed_csv_state().with_node(self._node("branch_llm", plugin="llm", options=options))
         assert self._walk(state, "done", "price") is True
-        assert self._walk(state, "done", "answer_a") is False
-
-    def test_observed_mode_type_coerce_abstains_entirely(self) -> None:
-        """A pass-through transform that declares NO output fields has opted out
-        of the declaration discipline — silence is not type-preservation
-        (the observed-mode type_coerce trap, elspeth-85e8afa2f5)."""
-        state = self._observed_csv_state().with_node(
-            self._node(
-                "coerce",
-                plugin="type_coerce",
-                options={
-                    "schema": {"mode": "observed"},
-                    "conversions": [{"field": "price", "to": "float"}],
-                },
-            )
-        )
-        assert self._walk(state, "done", "price") is False
-        assert self._walk(state, "done", "customer") is False
+        assert self._walk(state, "done", "answer_a", "some_value") is False
+        assert self._walk(state, "done", "answer_a", "text") is True, "the LLM's answer is text too"
 
     def _fork_coalesce_state(self, *, merge: str, branch_b_plugin: str = "passthrough", branch_b_options: dict[str, Any] | None = None):
         return (
@@ -5054,7 +5050,7 @@ class TestFieldPreservationWalk:
                     node_type="gate",
                     plugin=None,
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="True",
                     routes={"true": "fork", "false": "fork"},
@@ -5109,7 +5105,52 @@ class TestFieldPreservationWalk:
         )
         assert self._walk(state, "merged", "price") is False
 
-    def test_shared_queue_predecessors_are_evaluated_once(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_a_field_that_a_step_names_without_a_type_is_no_proof(self) -> None:
+        from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+
+        [scrape] = [plugin for plugin in get_shared_plugin_manager().get_transforms() if plugin.name == "web_scrape"]
+        state = self._observed_csv_state().with_node(self._node("scrape", plugin="web_scrape", options=scrape.probe_config()))
+        for proof in ("some_value", "text"):
+            assert self._walk(state, "done", "fetch_status", proof) is False
+            assert self._walk(state, "done", "price", proof) is True
+
+    def test_one_queue_input_is_a_reason_to_sample_but_no_proof(self) -> None:
+        """The second input may bring a number or no such field."""
+        state = self._observed_csv_state().with_node(self._node("copy", on_success="inbound"))
+        state = state.with_node(
+            self._node("inbound", node_type="queue", plugin=None, input="inbound", on_success=None, on_error=None, options={})
+        )
+        state = state.with_named_source(
+            "second", SourceSpec(plugin="null", on_success="inbound", options={}, on_validation_failure="discard")
+        )
+        assert self._walk(state, "inbound", "price", "some_value") is True
+        assert self._walk(state, "inbound", "price", "text") is False
+
+    @pytest.mark.parametrize(
+        "plugin, extras",
+        [
+            ("blob_csv_expand", {"include_row_index": False}),
+            ("blob_json_expand", {"include_record_index": False, "format": "json", "fields": ["id"]}),
+        ],
+    )
+    def test_inline_expansion_consumes_its_text_field(self, plugin: str, extras: dict[str, Any]) -> None:
+        from elspeth.web.composer.tools.generation import _probe_written_field_types
+
+        options = {"schema": {"mode": "observed"}, "source": "field", "text_field": "amount", **extras}
+        instance = _probe_written_field_types(plugin, options)
+        assert instance is not None and not instance.passes_through_input
+        state = self._observed_csv_state().with_node(self._node("expand", plugin=plugin, options=options))
+        for proof in ("text", "some_value", "absent"):
+            assert not self._walk(state, "done", "amount", proof)
+            assert not self._walk(state, "done", "other", proof)
+
+    def test_invalid_passthrough_proves_nothing(self) -> None:
+        state = self._observed_csv_state().with_node(self._node("copy", options={"schema": {"mode": "invalid"}}))
+        for proof in ("text", "some_value", "absent"):
+            assert not self._walk(state, "done", "amount", proof)
+
+    @pytest.mark.parametrize("proof", ["text", "some_value"])
+    def test_shared_queue_predecessors_are_evaluated_once(self, monkeypatch: pytest.MonkeyPatch, proof: str) -> None:
         """Layered queue fan-in remains linear in the authored graph size."""
         from elspeth.web.composer._producer_resolver import ProducerResolver
 
@@ -5154,7 +5195,8 @@ class TestFieldPreservationWalk:
 
         monkeypatch.setattr(ProducerResolver, "queue_predecessors", counting_queue_predecessors)
 
-        assert self._walk(state, f"queue_{depth}_a", "price") is False
+        # Only the other source feeds the queues.
+        assert self._walk(state, f"queue_{depth}_a", "price", proof) is False
         assert calls <= (2 * depth) + 1
 
 

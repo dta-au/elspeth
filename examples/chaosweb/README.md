@@ -33,7 +33,7 @@ elspeth run --settings examples/chaosweb/settings.yaml --execute
 
 Results appear in `output/`:
 - `scraped_pages.csv` — Successfully fetched pages with content and fingerprint
-- `review.csv` — Pages with suspiciously short content (< 50 chars)
+- `review.csv` — Pages with suspiciously short content (< 50 chars) or a gate error
 - `scrape_failures.csv` — Failed fetches (429, 403, 404, timeout, etc.)
 
 The realistic preset is stochastic. A non-retryable injected fault produces a
@@ -65,7 +65,7 @@ chaosweb serve --rate-limit-pct=30 --forbidden-pct=10 --port=8200 --workers=1
 After running, explore the audit trail:
 
 ```bash
-elspeth explain --run <run_id> --row 1
+elspeth explain --run latest --database examples/chaosweb/runs/audit.db
 ```
 
 Or start the MCP analysis server:

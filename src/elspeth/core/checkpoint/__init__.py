@@ -14,7 +14,6 @@ from elspeth.contracts import ResumeCheck, ResumePoint
 from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidator
 from elspeth.core.checkpoint.manager import CheckpointCorruptionError, CheckpointManager
 from elspeth.core.checkpoint.recovery import (
-    GroupBindingView,
     GroupSatisfiabilityResumeGate,
     GroupUnsatisfiableResumeError,
     NonResumableRunError,
@@ -30,7 +29,6 @@ __all__ = [
     "CheckpointCompatibilityValidator",
     "CheckpointCorruptionError",
     "CheckpointManager",
-    "GroupBindingView",
     "GroupSatisfiabilityResumeGate",
     "GroupUnsatisfiableResumeError",
     "NonResumableRunError",

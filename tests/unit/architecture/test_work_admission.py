@@ -12,6 +12,7 @@ import ast
 from pathlib import Path
 
 import pytest
+
 from tests.helpers.tree_gate import iter_gate_sources
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -210,10 +211,18 @@ def test_shutdown_read_gate_accepts_the_shared_reader_and_other_events() -> None
 # enclosing function, kind) with an exact count, never line numbers.
 
 _REPORTERS = frozenset(
-    {"record", "record_work_prevented", "_record_work_left_behind", "_record_cut_end_of_input_pass", "_preserve_unstarted_claim"}
+    {
+        "record",
+        "record_work_prevented",
+        "_record_work_left_behind",
+        "_record_cut_end_of_input_pass",
+        "_preserve_unstarted_claim",
+        "_return_claim_undecided",
+    }
 )
-_STOP_READERS = frozenset({"shutdown_requested", "source_shutdown_requested"})
-_SHUTDOWN_SIGNALS = frozenset({"GracefulShutdownError"})
+_STOP_READERS = frozenset({"shutdown_requested", "source_shutdown_requested", "user_stop_requested"})
+_SHUTDOWN_SIGNALS = frozenset({"GracefulShutdownError", "interrupted_run"})
+_REFUSALS = frozenset({"WorkAdmissionRefused", "LockWaitStopped"})
 _SHUTDOWN_FACTORIES = frozenset({"_make_shutdown_error", "make_shutdown_error"})
 
 _INSIDE_INTAKE = "inside the intake pass: its caller ends the pass, and the pass boundary records"
@@ -223,6 +232,9 @@ _CLAIM_DECIDES = "the claimed row is decided or handed back by its own claim, wh
 _FACTORY_RECORDS = "raises the signal its factory built; the factory records"
 _ON_THE_RECORD = "raised on the record its caller read"
 _ENTRY_SKIP = "skips an optional sweep; the loop's later check records owed work"
+_CALLERS_ARE_SITES = "builds the signal for its callers; each call of it is a site of its own"
+_OUTSIDE_THE_ROWS = "a lock wait stopped outside the row loop, whose own handler records: no row is in hand and no processor is in reach"
+_LEAVES_THE_RUN = "a joined worker leaves: its row goes back to the run, which it neither ends nor records"
 _BEFORE_ANY_ROW = "whole-run refusal before any row is admitted (named exception: no processor exists yet)"
 
 _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
@@ -234,7 +246,8 @@ _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
     ("executors/collector.py", "_close_group", "permit refused"): (1, _INSIDE_INTAKE),
     ("executors/aggregation.py", "execute_flush", "permit refused"): (1, _CALLER_CHECKED),
     ("orchestrator/aggregation.py", "check_aggregation_timeouts", "stop check"): (1, _CALLER_CHECKED),
-    ("orchestrator/aggregation.py", "flush_remaining_aggregation_buffers", "stop check"): (1, _CALLER_CHECKED),
+    # Before each node and after adopting continuations from a prior node.
+    ("orchestrator/aggregation.py", "flush_remaining_aggregation_buffers", "stop check"): (2, _CALLER_CHECKED),
     ("processor.py", "handle_timeout_flush", "refusal handler"): (1, _CALLER_CHECKED),
     ("orchestrator/source_iteration.py", "_advance_for_context", "permit refused"): (1, _RAISES_REFUSAL),
     ("orchestrator/source_iteration.py", "admit_source_advance", "permit refused"): (1, _RAISES_REFUSAL),
@@ -242,13 +255,26 @@ _UNREPORTED_STOP_SITES: dict[tuple[str, str, str], tuple[int, str]] = {
     ("orchestrator/source_iteration.py", "_source_iter", "refusal handler"): (1, _RAISES_REFUSAL),
     ("orchestrator/source_snapshot.py", "capture_source_snapshot_rows", "permit refused"): (1, _RAISES_REFUSAL),
     ("executors/transform.py", "execute_transform", "permit refused"): (1, _CLAIM_DECIDES),
+    # Asks whose stop it is before the row's returned error is recorded.
+    ("executors/transform.py", "execute_transform", "stop check"): (1, _CLAIM_DECIDES),
     ("processor.py", "_execute_transform_with_retry", "stop check"): (1, _CLAIM_DECIDES),
     ("token_traversal.py", "process_single_token", "stop check"): (1, _CLAIM_DECIDES),
     ("executors/sink_effects.py", "_check_wait_interruptions", "shutdown raise"): (1, _FACTORY_RECORDS),
+    ("orchestrator/leader_follower_drain.py", "_raise_if_the_leader_must_end", "stop check"): (1, _FACTORY_RECORDS),
+    ("orchestrator/leader_follower_drain.py", "_raise_if_the_leader_must_end", "shutdown raise"): (1, _FACTORY_RECORDS),
     ("orchestrator/leader_follower_drain.py", "drain_pending_sink_work", "shutdown raise"): (1, _FACTORY_RECORDS),
     ("orchestrator/leader_follower_drain.py", "wait_for_peer_leases", "shutdown raise"): (1, _FACTORY_RECORDS),
     ("orchestrator/sink_flush.py", "flush_and_write_sinks", "shutdown raise"): (1, _ON_THE_RECORD),
     ("orchestrator/resume.py", "run_resume_processing_loop", "stop check"): (1, _ENTRY_SKIP),
+    ("orchestrator/run_state.py", "interrupted_run", "shutdown signal built"): (2, _CALLERS_ARE_SITES),
+    # A worker that leaves the run, or the export of a run that has ended: the wait that a Ctrl-C cut is that Ctrl-C.
+    ("orchestrator/shutdown.py", "interrupt_context", "refusal handler"): (1, _LEAVES_THE_RUN),
+    ("orchestrator/run_finalization.py", "cleanup_after_the_end", "refusal handler"): (1, _OUTSIDE_THE_ROWS),
+    ("orchestrator/run_finalization.py", "may_be_left_open", "refusal handler"): (1, _OUTSIDE_THE_ROWS),
+    ("orchestrator/follower.py", "_run_bound", "refusal handler"): (1, _LEAVES_THE_RUN),
+    ("orchestrator/run_lifecycle.py", "run", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
+    ("orchestrator/resume.py", "resume", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
+    ("orchestrator/resume.py", "reconstruct_resume_state", "shutdown signal built"): (1, _OUTSIDE_THE_ROWS),
     ("orchestrator/runtime_preflight.py", "check_admission", "permit refused"): (1, _BEFORE_ANY_ROW),
     ("orchestrator/runtime_preflight.py", "check_admission", "shutdown raise"): (1, _BEFORE_ANY_ROW),
     ("orchestrator/runtime_preflight.py", "run_transform_runtime_preflights", "shutdown raise"): (1, _BEFORE_ANY_ROW),
@@ -333,7 +359,7 @@ def _unreported_stop_sites(tree: ast.Module) -> list[tuple[str, str]]:
 
         def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
             caught = [name.id for name in ast.walk(node.type) if isinstance(name, ast.Name)] if node.type is not None else []
-            if "WorkAdmissionRefused" in caught and not _reports(node.body):
+            if not _REFUSALS.isdisjoint(caught) and not _reports(node.body):
                 found.append((self._where(), "refusal handler"))
             self.generic_visit(node)
 
@@ -351,6 +377,14 @@ def _unreported_stop_sites(tree: ast.Module) -> list[tuple[str, str]]:
             built = node.value
             if isinstance(built, ast.Call) and _called_name(built.func) in _SHUTDOWN_SIGNALS and not self._function_reports():
                 found.append((self._where(), "shutdown signal built"))
+            self.generic_visit(node)
+
+        def visit_Assign(self, node: ast.Assign) -> None:
+            # A signal that is kept in a name is raised later, where the raise names no signal.
+            built = [node.value.body, node.value.orelse] if isinstance(node.value, ast.IfExp) else [node.value]
+            for value in built:
+                if isinstance(value, ast.Call) and _called_name(value.func) in _SHUTDOWN_SIGNALS and not self._function_reports():
+                    found.append((self._where(), "shutdown signal built"))
             self.generic_visit(node)
 
     Visitor().visit(tree)
@@ -394,6 +428,10 @@ def test_every_stop_site_reports_or_is_on_the_closed_list() -> None:
         ("    raise GracefulShutdownError(rows_processed=0, run_id=run_id)\n", "shutdown raise"),
         ("    raise self._make_shutdown_error()\n", "shutdown raise"),
         ("    return GracefulShutdownError(rows_processed=0, run_id=run_id)\n", "shutdown signal built"),
+        ("    return interrupted_run(run_id)\n", "shutdown signal built"),
+        ("    stopped = interrupted_run(run_id)\n    raise stopped\n", "shutdown signal built"),
+        ("    exc = interrupted_run(run_id) if queue else None\n    raise exc\n", "shutdown signal built"),
+        ("    try:\n        work()\n    except LockWaitStopped:\n        raise\n", "refusal handler"),
     ],
 )
 def test_stop_site_gate_finds_a_site_that_does_not_report(body: str, kind: str) -> None:
@@ -438,6 +476,59 @@ def test_stop_site_gate_goes_red_when_a_real_site_stops_reporting(relative: str,
     before = _count_unreported({relative: ast.parse(text)})
     after = _count_unreported({relative: ast.parse(stripped)})
     assert sum(after.values()) > sum(before.values())
+
+
+# A stop in the orchestrator can end the run as interrupted, so it is a user's
+# stop only after the caller's authority was asked. ``user_stop_requested``
+# does both. The reads here follow a call of the same latch in their function.
+_LATCH_ASKED_BY_HAND = {
+    ("orchestrator/leader_follower_drain.py", "_raise_if_the_leader_must_end"): 1,
+    ("orchestrator/source_iteration.py", "source_shutdown_requested"): 1,
+    ("orchestrator/source_iteration.py", "run_main_processing_loop"): 2,
+}
+
+
+def _stop_reads_that_skip_the_caller(sources: dict[str, ast.Module]) -> dict[tuple[str, str], int]:
+    """Orchestrator functions that read the stop signal without passing the caller's latch, with the number of reads."""
+    counts: dict[tuple[str, str], int] = {}
+
+    def visit(node: ast.AST, relative: str, function: str) -> None:
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            function = node.name
+        if isinstance(node, ast.Call):
+            name = _called_name(node.func)
+            asks = any(
+                keyword.arg == "check_coordination_latch"
+                and isinstance(keyword.value, ast.Name)
+                and keyword.value.id == "check_coordination_latch"
+                for keyword in node.keywords
+            )
+            if name == "shutdown_requested" or (name == "user_stop_requested" and not asks):
+                counts[(relative, function)] = counts.get((relative, function), 0) + 1
+        for child in ast.iter_child_nodes(node):
+            visit(child, relative, function)
+
+    for relative, tree in sources.items():
+        if relative.startswith("orchestrator/"):
+            visit(tree, relative, "<module>")
+    return counts
+
+
+def test_every_orchestrator_stop_check_asks_the_callers_authority() -> None:
+    assert _stop_reads_that_skip_the_caller(_engine_sources()) == _LATCH_ASKED_BY_HAND
+
+
+@pytest.mark.parametrize(
+    ("read", "skips"),
+    [
+        ("shutdown_requested(event)", 1),
+        ("user_stop_requested(event, check_coordination_latch=None)", 1),
+        ("user_stop_requested(event, check_coordination_latch=check_coordination_latch)", 0),
+    ],
+)
+def test_the_authority_gate_finds_a_stop_check_that_skips_the_caller(read: str, skips: int) -> None:
+    tree = ast.parse(f"def added(event, check_coordination_latch):\n    return {read}\n")
+    assert sum(_stop_reads_that_skip_the_caller({"orchestrator/added.py": tree}).values()) == skips
 
 
 def test_a_fourth_whole_run_refusal_turns_the_gate_red() -> None:

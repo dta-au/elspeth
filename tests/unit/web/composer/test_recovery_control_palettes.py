@@ -1,33 +1,20 @@
 """Independent recovery protocol checks using scripted, offline providers."""
 
-import json
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, patch
-from uuid import uuid4
 
 import pytest
 from jsonschema import Draft202012Validator
 
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
-from elspeth.contracts.prompt_guard import PROMPT_GUARD_TRUST_KEY, PromptGuardTrust
-from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer import service as service_module
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
-from elspeth.web.composer.graph_recovery import GraphRecoveryContext
 from elspeth.web.composer.protocol import ComposerServiceError
-from elspeth.web.composer.provider_quota import ProviderInvocationOwner
 from elspeth.web.composer.recovery_controls import recovery_tool_definitions
-from elspeth.web.composer.state import CompositionState, OutputSpec, SourceSpec
+from elspeth.web.composer.state import OutputSpec, SourceSpec
 from elspeth.web.execution.schemas import ValidationResult
-from elspeth.web.required_work import (
-    RequiredAuthorityKind,
-    RequiredWorkAuthority,
-    RequiredWorkBinding,
-    RequiredWorkCoordinator,
-    RequiredWorkRole,
-)
 from tests.unit.web.composer.test_compose_loop_interpretation_review_dispatch import (
     _build_composer,
     _seed_session_and_state,
@@ -37,13 +24,10 @@ from tests.unit.web.composer.test_service import (
     _composer_service_with_session,
     _empty_state,
     _execution_ready,
-    _make_llm_response,
     _make_raw_llm_response,
     _make_settings,
     _mock_catalog,
 )
-from tests.unit.web.sessions.test_token_usage_adapters import _call as _ledger_call
-from tests.unit.web.sessions.test_token_usage_adapters import _quota_service
 
 _CONTROL_NAMES = {"handoff_to_user", "restore_parked_graph"}
 _QUESTION = "The output instructions disagree. Which report should we create?"
@@ -128,98 +112,6 @@ async def test_primary_control_exits_before_dispatch_repair_and_advisor(name: st
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("reply_kind", ["control", "prose", "mixed_batch"])
-async def test_malformed_head_entry_never_hydrates_or_enters_authoring(tmp_path: Path, reply_kind: str) -> None:
-    engine, authority, sessions = _quota_service(tmp_path)
-    session = authority.create_session_with_initial_fence(
-        user_id="alice", title="Malformed graph recovery", auth_provider_type="local", owner_instance_id="owner", lease_seconds=60
-    )
-    operation = authority.acquire(
-        session_id=session.id, operation_kind=SessionOperationKind.COMPOSE, owner_instance_id="owner", lease_seconds=60
-    )
-    coordinator = RequiredWorkCoordinator(
-        RequiredWorkAuthority(RequiredAuthorityKind.SYNCHRONOUS_COMPOSE, operation, invocation_id=str(uuid4()))
-    )
-    required_work = RequiredWorkBinding(coordinator, 0, 0, RequiredWorkRole.TURN)
-    owner = ProviderInvocationOwner(service=sessions, required_work=required_work)
-    service = _build_composer(tmp_path, sessions)
-    state_id = str(uuid4())
-    context = GraphRecoveryContext(state_id, 4, state_id, 4, True)
-    calls = [
-        {
-            "id": "recover-unreadable",
-            "name": "handoff_to_user",
-            "arguments": {"action": "reset_to_safe_checkpoint", "message": _QUESTION},
-        }
-    ]
-    if reply_kind == "mixed_batch":
-        calls.append({"id": "disallowed-read", "name": "get_pipeline_state", "arguments": {}})
-    response = _make_llm_response(content="The graph has been restored.") if reply_kind == "prose" else _make_llm_response(tool_calls=calls)
-    audit_call = _ledger_call(prompt=3, completion=2)
-
-    async def recorded_gateway(*args: Any, **kwargs: Any) -> Any:
-        kwargs["recorder"].record_llm_call(audit_call)
-        return response
-
-    try:
-        with (
-            patch.object(service._provider_gateway, "_call_llm_with_audit", side_effect=recorded_gateway) as gateway,
-            patch.object(CompositionState, "from_dict", side_effect=AssertionError("Recovery hydrated graph")) as hydrate,
-            patch.object(service, "compose", side_effect=AssertionError("Recovery entered normal authoring")) as compose,
-        ):
-            if reply_kind == "control":
-                result = await service.compose_recovery(
-                    message="This graph is broken. Go back to an editable checkpoint and ask me what to do.",
-                    recovery_context=context,
-                    session_operation_context=operation,
-                    required_work=required_work,
-                    provider_owner=owner,
-                )
-                assert result.intent.action == "reset_to_safe_checkpoint"
-                assert result.intent.message == _QUESTION
-                assert result.llm_calls == (audit_call,)
-            else:
-                expected_error = ComposerServiceError if reply_kind == "prose" else ValueError
-                expected_message = "no graph was restored" if reply_kind == "prose" else "sole tool call"
-                with pytest.raises(expected_error, match=expected_message) as refused:
-                    await service.compose_recovery(
-                        message="This graph is broken. Go back to an editable checkpoint and ask me what to do.",
-                        recovery_context=context,
-                        session_operation_context=operation,
-                        required_work=required_work,
-                        provider_owner=owner,
-                    )
-                assert refused.value.__dict__["llm_calls"] == (audit_call,)
-        assert gateway.call_count == 1
-        messages, advertised = gateway.call_args.args
-        assert {tool["function"]["name"] for tool in advertised} == _CONTROL_NAMES
-        assert "must not be inferred" in messages[0]["content"]
-        assert len(messages) == 3
-        assert messages[0]["role"] == "system"
-        assert messages[0][PROMPT_GUARD_TRUST_KEY] is PromptGuardTrust.INSTRUCTION
-        assert state_id not in messages[0]["content"]
-        assert messages[1]["role"] == "user"
-        assert PROMPT_GUARD_TRUST_KEY not in messages[1]
-        assert json.loads(messages[1]["content"]) == {
-            "turn_start_state_id": state_id,
-            "turn_start_version": 4,
-            "current_state_id": state_id,
-            "current_version": 4,
-            "malformed_head": True,
-            "parked_graphs": [],
-        }
-        assert messages[2] == {
-            "role": "user",
-            "content": "This graph is broken. Go back to an editable checkpoint and ask me what to do.",
-        }
-        hydrate.assert_not_called()
-        compose.assert_not_called()
-    finally:
-        authority.release(operation)
-        engine.dispose()
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("defect", ["hidden_control", "disabled_terminal"])
 async def test_primary_recovery_probe_detects_protocol_regressions(defect: str) -> None:
     """Control the actual request/termination probe with in-memory mutations."""
@@ -230,7 +122,9 @@ async def test_primary_recovery_probe_detects_protocol_regressions(defect: str) 
             return [tool for tool in original(dialect) if tool["function"]["name"] != "handoff_to_user"]
 
         mutation = patch.object(service_module, "composer_loop_tool_definitions", side_effect=without_handoff)
-        expected_message = "Provider palette omitted recovery controls"
+        # A control the request did not offer is not a control: the call goes
+        # to ordinary dispatch, which the probe reports first.
+        expected_message = "Recovery reached ordinary dispatch"
     else:
         mutation = patch.object(service_module.ComposerServiceImpl, "_terminal_recovery_result", return_value=None)
         expected_message = "Recovery reached ordinary dispatch"
@@ -252,12 +146,12 @@ async def test_mixed_primary_control_batch_executes_neither_call(control_first: 
         calls.reverse()
     state = _empty_state()
     with (
-        patch("litellm.acompletion", side_effect=[_make_raw_llm_response(tool_calls=calls)]) as provider,
+        patch("litellm.acompletion", side_effect=lambda **_kwargs: _make_raw_llm_response(tool_calls=calls)) as provider,
         patch.object(service, "_dispatch_tool_batch", side_effect=AssertionError("Mixed control batch dispatched")) as dispatch,
-        pytest.raises(ValueError, match="sole tool call"),
+        pytest.raises(ComposerServiceError, match="handoff_to_user must be the only tool call"),
     ):
         await service.compose("Please pause and ask me about the report.", [], state, session_id=session_id)
-    assert provider.call_count == 1
+    assert provider.call_count == 3
     dispatch.assert_not_called()
     assert state.metadata.name != "must-not-apply"
 

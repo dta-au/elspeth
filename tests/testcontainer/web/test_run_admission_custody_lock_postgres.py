@@ -36,14 +36,15 @@ import pytest
 import structlog
 from sqlalchemy import Engine, event
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.postgres_target import postgres_test_target
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web.composer.test_tools import _empty_state, _insert_user_message, _trained_tool_context
 
 from elspeth.contracts.blobs import BlobActiveRunError, BlobNotFoundError, BlobRecord
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
-from elspeth.web.composer.tools.blobs import _execute_update_blob
 from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.locking import locked_session_transaction
@@ -142,7 +143,9 @@ async def _seed_session_with_blob(
         ensure_test_identity(conn, identity_id=owner_id)
     session = await service.create_session(owner_id, "Lock domain", "local")
     async with _operation(service, session.id, SessionOperationKind.CREATE) as create:
-        blob = await blob_service.create_blob(session.id, "tickets.csv", _BLOB_CONTENT, "text/csv", session_operation_context=create)
+        blob = await blob_service.create_blob(
+            session.id, "tickets.csv", _BLOB_CONTENT, "text/csv", session_operation_context=create, origin=UserRequest()
+        )
     sources = {
         "tickets": {
             "plugin": "csv",
@@ -172,7 +175,7 @@ def _admit_run(service: SessionServiceImpl, session_id: uuid.UUID, state_id: uui
 async def _delete_blob(service: SessionServiceImpl, blob_service: BlobServiceImpl, session_id: uuid.UUID, blob_id: uuid.UUID) -> None:
     """Delete one blob the way the route does: under a real COMPOSE context."""
     async with _operation(service, session_id, SessionOperationKind.COMPOSE) as compose:
-        await blob_service.delete_blob(blob_id, session_operation_context=compose)
+        await blob_service.delete_blob(blob_id, session_operation_context=compose, origin=UserRequest())
 
 
 async def _get_blob(service: SessionServiceImpl, blob_service: BlobServiceImpl, session_id: uuid.UUID, blob_id: uuid.UUID) -> BlobRecord:
@@ -383,7 +386,8 @@ def test_update_blob_past_its_guard_excludes_run_admission_on_another_replica(
         try:
             with fenced_operation_context(postgres_engine, session.id) as compose:
                 update_outcome.append(
-                    _execute_update_blob(
+                    call_declared_tool(
+                        "update_blob",
                         {"blob_id": str(blob.id), "content": new_content},
                         _empty_state(),
                         _trained_tool_context(
@@ -445,6 +449,27 @@ def test_update_blob_past_its_guard_excludes_run_admission_on_another_replica(
     assert active.status == "pending"
 
 
+def test_keyed_run_admission_is_visible_to_another_replica_while_fence_is_held(
+    postgres_engine: Engine,
+    postgres_service: SessionServiceImpl,
+    second_service: SessionServiceImpl,
+    blob_service: BlobServiceImpl,
+) -> None:
+    async def exercise() -> None:
+        session, state, _ = await _seed_session_with_blob(postgres_service, blob_service, postgres_engine, reference_blob=False)
+        requested_id = uuid.uuid5(session.id, f"elspeth:execute:v1:{uuid.uuid4()}")
+        async with _operation(postgres_service, session.id, SessionOperationKind.EXECUTE) as context:
+            admitted = await postgres_service.create_run(
+                session.id, state.id, session_operation_context=context, requested_run_id=requested_id
+            )
+            observed = await second_service.get_run(requested_id)
+            assert admitted.id == observed.id == requested_id
+            assert observed.session_id == session.id and observed.state_id == state.id
+            assert observed.status == "pending"
+
+    asyncio.run(exercise())
+
+
 def test_run_admitted_first_is_observed_by_blob_delete_and_update(
     postgres_engine: Engine,
     postgres_service: SessionServiceImpl,
@@ -465,7 +490,8 @@ def test_run_admitted_first_is_observed_by_blob_delete_and_update(
     message_content = f"Use this exact content:\n{new_content}"
     user_message_id = _insert_user_message(postgres_engine, str(session.id), message_content)
     with fenced_operation_context(postgres_engine, session.id) as compose:
-        result = _execute_update_blob(
+        result = call_declared_tool(
+            "update_blob",
             {"blob_id": str(blob.id), "content": new_content},
             _empty_state(),
             _trained_tool_context(

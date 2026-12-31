@@ -10,7 +10,7 @@ high-value deals to a SQLite database, and sends standard deals to CSV.
 
 ```
 source ─(validated)─> [value_gate] ─┬─ SQLite database (amount >= 5000)
-                                     └─ standard.csv   (amount < 5000)
+                                     └─ standard_deals.csv   (amount < 5000)
 ```
 
 The `database` sink is a durable, exactly-once publisher. It **appends** to a
@@ -55,6 +55,7 @@ sqlite3 examples/database_sink/output/deals.db \
 sinks:
   high_value_db:
     plugin: database
+    on_write_failure: discard
     options:
       url: sqlite:///examples/database_sink/output/deals.db
       table: high_value_deals          # operator-owned target table
@@ -64,6 +65,8 @@ sinks:
         - 'id: int'
         - 'customer: str'
         - 'amount: int'
+        - 'category: str'
+        - 'region: str'
       if_exists: append                 # exactly-once publication is append-only
       effect_ledger:
         table: _elspeth_sink_effects    # must be a namespaced `_elspeth_` table

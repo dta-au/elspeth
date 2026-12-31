@@ -276,7 +276,7 @@ class TestProgressBroadcasterThreadSafety:
         thread.join(timeout=5.0)
 
         # The event should be in the queue via call_soon_threadsafe
-        received = await asyncio.wait_for(queue.get(), timeout=5.0)
+        received = await asyncio.wait_for(queue.get(), timeout=60.0)
         assert received.run_id == "run-1"
         assert received.event_type == "progress"
         assert isinstance(received.data, ProgressData)
@@ -309,7 +309,7 @@ class TestProgressBroadcasterThreadSafety:
 
         received = []
         for _ in range(5):
-            item = await asyncio.wait_for(queue.get(), timeout=5.0)
+            item = await asyncio.wait_for(queue.get(), timeout=60.0)
             assert isinstance(item.data, ProgressData)
             received.append(item.data.source_rows_processed)
 

@@ -88,8 +88,8 @@ each run, and fails the launcher if any is wrong:
 ## Why `row_union` And Not `coalesce` Or A Queue
 
 **Not `coalesce`.** Coalesce is an N-to-1 *field* merge. It would collapse the
-two assessments into one wide row (`arm_a_score` and `arm_b_score` as separate
-columns), which the batch statistics plugins cannot consume — they need one row
+two assessments into one row. Both arms write `score`, so a flat `union`
+would have a collision. The batch statistics plugins need one row
 per observation with a discriminator column. `row_union` preserves cardinality
 instead of collapsing it.
 
@@ -133,8 +133,8 @@ sqlite3 examples/ab_llm_experiment/runs/audit_arm_loss.db \
   "SELECT closer_name, reason, COUNT(*) FROM group_losses GROUP BY 1, 2"
 ```
 
-This is also why the clean configs zero fault injection: an injected 429 there
-would not degrade the experiment, it would end it. Terminal-fault behaviour is
+The clean configs zero fault injection because a 429 can trigger a retry,
+changing the call count. Exhausting retries loses the pair. Terminal-fault behaviour is
 the subject of `chaosllm_endurance`.
 
 ### Do not route a lost member to a sink from inside a union branch
@@ -164,7 +164,7 @@ exactly on a re-run.
 ## Trigger Constraint
 
 An aggregation downstream of a `row_union` may only use the implicit
-end-of-source trigger (`trigger: {}`). A `count` / `timeout` / `condition`
+end-of-source trigger (`trigger: {}`). A `count` / `timeout_seconds` / `condition`
 trigger could fire between a case's two arms and split the group, so the graph
 builder rejects it at build time.
 
@@ -176,8 +176,8 @@ Point both arms at a real endpoint and drop the mock:
 options:
   provider: openrouter
   api_key: ${OPENROUTER_API_KEY}
-  model: openai/gpt-4.1-mini      # arm A
-  # model: anthropic/claude-3-haiku   # arm B
+  model: openai/gpt-4o-mini      # arm A
+  # model: anthropic/claude-haiku-4.5   # arm B
 ```
 
 Remove `base_url`, and expect a real provider's variance: with a live model the

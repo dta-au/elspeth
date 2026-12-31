@@ -12,7 +12,7 @@ Plugin Types:
 - Sink: Outputs data (one or more per run)
 """
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, ClassVar, Protocol, runtime_checkable
 
 from elspeth.contracts.enums import (
@@ -29,10 +29,10 @@ if TYPE_CHECKING:
     from elspeth.contracts.data import PluginSchema
     from elspeth.contracts.diversion import RowDiversion, SinkWriteResult
     from elspeth.contracts.field_spelling import SourceFieldRenames
-    from elspeth.contracts.plugin_assistance import PluginAssistance
+    from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
     from elspeth.contracts.results import SourceRow, TransformResult
     from elspeth.contracts.schema_contract import OutputFieldDeclaration, PipelineRow, SchemaContract
-    from elspeth.contracts.sink import OutputValidationResult
+    from elspeth.contracts.sink import OutputValidationResult, SinkWriteTarget
     from elspeth.contracts.sink_effects import (
         ResolvedSinkEffectMode,
         RestrictedSinkEffectContext,
@@ -137,7 +137,7 @@ class _PluginAssistanceHooks(Protocol):
         *,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple["ComposerHint", ...]:
         """Return forward-looking hints conditional on the just-set config."""
         ...
 
@@ -420,6 +420,10 @@ class TransformProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protoco
     # output_mode: passthrough carries. runtime_factory and the composer refuse
     # a passthrough aggregation of a plugin that does not declare it.
     flush_emits_one_row_per_buffered_row: bool
+
+    # Positive declaration for the configured batch, independent of the
+    # per-row creates_tokens flag. Absence of fan-out still needs a runtime check.
+    flush_may_emit_multiple_rows: bool
 
     # Token creation flag for deaggregation
     # When True, process() may return TransformResult.success_multi(rows)
@@ -723,6 +727,7 @@ class BatchTransformProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Pr
     # output_mode: passthrough carries. runtime_factory and the composer refuse
     # a passthrough aggregation of a plugin that does not declare it.
     flush_emits_one_row_per_buffered_row: bool
+    flush_may_emit_multiple_rows: bool
 
     # Token creation flag for deaggregation
     # When True, process() may return TransformResult.success_multi(rows)
@@ -946,7 +951,15 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
     # Reference content (Phase 7A) inherited from _PluginReferenceContent.
 
     # Resume capability
-    supports_resume: bool  # Can this sink append to existing output on resume?
+    supports_resume: bool  # May the command line resume a run that writes to this sink?
+
+    def declared_display_headers(self) -> dict[str, str]:
+        """Column names rendered even if the current rows omit them."""
+        ...
+
+    def write_target(self) -> "SinkWriteTarget | None":
+        """The file or object this sink writes, compared by the graph build between all sinks of a run."""
+        ...
 
     # Required-field enforcement (centralized in SinkExecutor).
     # Sinks that declare required fields have them checked BEFORE write().
@@ -972,6 +985,10 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
     # (a stub override that forgets super() flips the flag, breaking the test).
     _on_start_called: bool
     _on_complete_called: bool
+
+    def _log_diversions(self, diversions: Sequence["RowDiversion"]) -> None:
+        """Log rows refused before the sink saw them; an output that must keep every row raises instead."""
+        ...
 
     def _reset_diversion_log(self) -> None:
         """Clear diversion log before each write() call."""
@@ -1040,10 +1057,12 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
         ...
 
     def configure_for_resume(self) -> None:
-        """Configure sink for resume mode (append instead of truncate).
+        """Prepare the sink for a command-line resume.
 
-        Called by engine when resuming a run. Sinks that support resume
-        (supports_resume=True) MUST implement this to switch to append mode.
+        Called before sink-effect admission. Sinks that support resume
+        (supports_resume=True) MUST implement it and MUST NOT change their
+        write mode or collision policy: the run's effect chain already
+        carries the rows it delivered.
 
         Sinks that don't support resume (supports_resume=False) will never
         have this called - the CLI will reject resume before execution.
@@ -1056,10 +1075,11 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
     def validate_output_target(self) -> "OutputValidationResult":
         """Validate existing output target matches configured schema.
 
-        Called by engine/CLI before write operations in append/resume mode.
-        Returns valid=True by default (dynamic schema or no validation needed).
+        Called before a write that keeps the existing target's content
+        (append mode). Returns valid=True by default (dynamic schema or no
+        validation needed).
 
-        Sinks that support resume SHOULD override to validate that existing
+        Sinks that can append SHOULD override to validate that existing
         output target (file/table) schema matches configured schema.
 
         Returns:
@@ -1093,6 +1113,10 @@ class SinkProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protocol):
             needs_resume_field_resolution is True. Only sinks configured with
             headers: original need to override this.
         """
+        ...
+
+    def bind_original_header_contract(self, contract: "SchemaContract") -> None:
+        """Bind the original column spellings of a member about to be published."""
         ...
 
     @classmethod

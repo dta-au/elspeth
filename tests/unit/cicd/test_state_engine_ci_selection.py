@@ -66,7 +66,6 @@ PUSH_WORKFLOWS = (
     REPO_ROOT / ".github/workflows/codeql.yaml",
     REPO_ROOT / ".github/workflows/enforce-allowlist-judge-gates.yaml",
 )
-RELEASE_KEEPS_IN_PROGRESS_RUNS = "${{ !startsWith(github.ref, 'refs/heads/release/') }}"
 BASH_ONLY_TOKENS = ("pipefail", "[[")
 
 
@@ -89,27 +88,11 @@ def test_container_job_steps_with_bash_syntax_declare_bash() -> None:
     assert offenders == []
 
 
-def test_release_refs_never_cancel_an_in_progress_required_run() -> None:
-    """A required gate must be allowed to finish on a release branch.
-
-    With ``cancel-in-progress: true`` every push cancels the running
-    workflow, and a release branch is landed in bursts: on 2026-09-04/05
-    release/0.8.0 took ~12 pushes in 11 h and not one CI run completed, so
-    the required ``CI Success`` check never rendered a verdict on any sha
-    (elspeth-d8749aeaa3). The expression below keeps the cancel for PRs and
-    feature refs and disables it for ``release/**``; the pending run is still
-    replaced by GitHub, so the tip is always tested eventually. All three
-    push-triggered workflows share one group shape and one expression so a
-    policy change is one edit, not three drifting ones.
-    """
-    seen: list[str] = []
+def test_release_event_concurrency_matches_across_ci_workflows() -> None:
+    expected = _workflow()["concurrency"]
     for path in PUSH_WORKFLOWS:
         workflow = yaml.safe_load(path.read_text(encoding="utf-8"))
-        concurrency = workflow["concurrency"]
-        assert concurrency["group"] == "${{ github.workflow }}-${{ github.ref }}", path.name
-        assert concurrency["cancel-in-progress"] == RELEASE_KEEPS_IN_PROGRESS_RUNS, path.name
-        seen.append(path.name)
-    assert seen == ["ci.yaml", "codeql.yaml", "enforce-allowlist-judge-gates.yaml"]
+        assert workflow["concurrency"] == expected, path.name
 
 
 def test_state_engine_validation_job_runs_every_maintained_validator() -> None:
@@ -134,15 +117,28 @@ def test_state_engine_validation_job_pins_actions_and_frozen_install() -> None:
 
 def test_suites_report_independently_and_ci_success_requires_static_analysis() -> None:
     """Python suites report independently, and the aggregate requires every job."""
-    assert "needs" not in _job("test")
-    assert "needs" not in _job("testcontainer")
-    assert _job("integration")["needs"] == ["test"]
-    assert _job("timing-sensitive")["needs"] == ["test"]
-    for dependant in ("state-engine-validation", "azure-container-apps-bicep", "supply-chain-audit"):
-        assert _job(dependant)["needs"] == ["static-analysis"], dependant
-    ci_success = _job("ci-success")
+    jobs = _workflow()["jobs"]
+    for name in (
+        "static-analysis",
+        "supply-chain-audit",
+        "test",
+        "landscape-proof",
+        "testcontainer-shard",
+        "host-runner-unit",
+        "e2e-frontend",
+        "frontend-unit",
+        "lean-install",
+    ):
+        assert jobs[name]["needs"] == ["release-gate"], name
+    assert jobs["testcontainer"]["needs"] == ["release-gate", "testcontainer-shard"]
+    assert jobs["coverage"]["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
+    for name in ("integration-shard", "timing-sensitive"):
+        assert jobs[name]["needs"] == ["release-gate", "test"], name
+    for name in ("state-engine-validation", "azure-container-apps-bicep", "gateway"):
+        assert jobs[name]["needs"] == ["release-gate", "static-analysis"], name
+    ci_success = jobs["ci-success"]
     assert "static-analysis" in ci_success["needs"]
-    assert ci_success["if"] == "always()"
+    assert " ".join(ci_success["if"].split()).startswith("${{ always() && ")
     assert 'if [[ "${{ needs.static-analysis.result }}" != "success" ]]' in _run_lines(ci_success)
 
 
@@ -180,21 +176,8 @@ def test_test_job_steps_carry_no_marker_expression_of_their_own() -> None:
 
 
 def test_integration_job_carries_no_marker_expression_of_its_own() -> None:
-    """The Integration job's marker selection is pyproject addopts' too.
-
-    The same defect as the Test job's above, one job over, and still latent
-    when that one was fixed: this job is ``needs: [test]``, so it has been
-    skipped on every run while the Test job is red, and it is the only job in
-    the workflow carrying a provider credential. Its ``-m integration``
-    narrowed nothing — tests/integration/conftest.py auto-marks every node
-    under that path ``integration``, so the flag selected 3153 of 3153 — while
-    replacing the addopts expression and dropping every guard in it: 55
-    live_provider ids were selected, and tests/conftest.py refuses those with a
-    UsageError, which is exit 4. This job tolerates only exit 5, so the first
-    genuinely green Test job would have failed it and taken the run conclusion
-    (and build-push.yaml) with it (elspeth-7103e36698, elspeth-6128fc7f95).
-    """
-    pytest_steps = [step for step in _job("integration")["steps"] if "pytest" in str(step.get("run", ""))]
+    """Integration uses the marker selection from pyproject.toml's addopts."""
+    pytest_steps = [step for step in _job("integration-shard")["steps"] if "pytest" in str(step.get("run", ""))]
     assert len(pytest_steps) == 1, [step.get("name") for step in pytest_steps]
     tokens = _pytest_arguments(pytest_steps[0]["run"])
     assert "-m" not in tokens, pytest_steps[0].get("name")
@@ -204,7 +187,7 @@ def test_integration_job_carries_no_marker_expression_of_its_own() -> None:
 def test_no_job_restates_the_marker_selection_except_required_partition_overrides() -> None:
     """One assertion over every job, because two job-named pins stop two jobs.
 
-    The two pins above name ``test`` and ``integration``, which is the shape of
+    The two pins above name ``test`` and ``integration-shard``, which is the shape of
     the defect they each fix: a copy of the marker selection drifts away from
     pyproject addopts', the single owner. A third pytest job added later with
     its own ``-m`` would pass both of them, and this defect has now been found
@@ -240,8 +223,8 @@ def test_no_job_restates_the_marker_selection_except_required_partition_override
                 marker_expressions.setdefault(job_name, []).extend(markers)
     assert len(steps_with_pytest) >= 6, steps_with_pytest  # never pass by finding nothing to check
     assert sum(job_name == "landscape-proof/proof" for job_name, _ in steps_with_pytest) == 1
-    assert set(marker_expressions) == {"testcontainer", "timing-sensitive"}, marker_expressions
-    assert marker_expressions["testcontainer"] == ["testcontainer"], marker_expressions
+    assert set(marker_expressions) == {"testcontainer-shard", "timing-sensitive"}, marker_expressions
+    assert marker_expressions["testcontainer-shard"] == ["testcontainer"], marker_expressions
     addopts = tomllib.loads(PYPROJECT.read_text(encoding="utf-8"))["tool"]["pytest"]["ini_options"]["addopts"]
     default_expression = addopts[addopts.index("-m") + 1]
     assert default_expression.count("not timing_sensitive") == 1
@@ -250,7 +233,7 @@ def test_no_job_restates_the_marker_selection_except_required_partition_override
 
 
 def test_testcontainer_job_selects_the_postgresql_matrix() -> None:
-    """The testcontainer job is the ONLY run of the ``testcontainer`` ids.
+    """The testcontainer matrix is the ONLY run of the ``testcontainer`` ids.
 
     pyproject addopts deselect the marker, so the default selection (the
     ``test`` job) never sees them (elspeth-d8749aeaa3: a PostgreSQL-only
@@ -268,8 +251,17 @@ def test_testcontainer_job_selects_the_postgresql_matrix() -> None:
     * the junit report is emitted and uploaded, so a run URL can carry the
       P0 pin test as evidence.
     """
-    job = _job("testcontainer")
+    job = _job("testcontainer-shard")
+    assert job["strategy"] == {"matrix": {"shard": [0, 1, 2, 3]}, "fail-fast": False, "max-parallel": 3}
+    assert "container" not in job and job["timeout-minutes"] == 350
+    assert job["if"] == _job("test")["if"]
+    assert "continue-on-error" not in job
     commands = _run_lines(job)
+    assert "docker info" in commands and "docker compose version" in commands
+    assert "-p scripts.ci_test_shards" in commands
+    assert "--ci-partition=testcontainer" in commands
+    assert "--ci-shard-count=4 --ci-shard-index=${{ matrix.shard }}" in commands
+    assert "--ci-shard-report=shard-manifest.json" in commands
     assert re.search(r"pytest tests/\s", commands), "selection must be the whole tree"
     assert "pytest tests/testcontainer/" not in commands
     assert "-m testcontainer" in commands
@@ -278,7 +270,25 @@ def test_testcontainer_job_selects_the_postgresql_matrix() -> None:
     sequential_fixture = (REPO_ROOT / "tests" / "testcontainer" / "web" / "conftest.py").read_text(encoding="utf-8")
     assert "-n 0" in sequential_fixture, "the job's serial flag mirrors the shared-container fixture's own rule"
     uploads = [step for step in job["steps"] if str(step.get("uses", "")).startswith("actions/upload-artifact@")]
-    assert any(step.get("if") == "always()" and "testcontainer-junit.xml" in str(step.get("with", {}).get("path")) for step in uploads)
+    assert len(uploads) == 2
+    for step, kind, filename in zip(uploads, ("junit", "shard"), ("testcontainer-junit.xml", "shard-manifest.json"), strict=True):
+        assert step["if"] == "always()"
+        assert step["with"]["name"] == "testcontainer-" + kind + "-${{ matrix.shard }}-attempt-${{ github.run_attempt }}"
+        assert step["with"]["path"] == filename
+        assert step["with"]["if-no-files-found"] == "error"
+    closing = _job("testcontainer")
+    assert closing["name"] == "Testcontainer (PostgreSQL contention proofs)"
+    assert closing["if"] == _job("coverage")["if"]
+    assert "continue-on-error" not in closing
+    assert all("continue-on-error" not in step for step in closing["steps"])
+    assert all("if" not in step for step in closing["steps"])
+    download, validate = closing["steps"][-2:]
+    assert download["uses"].startswith("actions/download-artifact@")
+    assert download["with"] == {"pattern": "testcontainer-shard-*", "path": "postgres-evidence"}
+    assert "working-directory" not in validate
+    assert validate["run"] == (
+        "uv run python scripts/ci_test_shards.py --artifact-dir postgres-evidence --shard-count 4 --testcontainer --python-version 3.14"
+    )
     assert "testcontainer" in _job("ci-success")["needs"]
 
 
@@ -302,8 +312,9 @@ def test_test_job_has_full_history_and_the_tools_its_ids_shell_out_to() -> None:
 def test_host_runner_unit_job_proves_the_docker_and_non_root_ids_on_every_push() -> None:
     """The ids that skip in the root container job are REQUIRED on a host runner.
 
-    test_compose_bundle.py needs a docker CLI and test_error_projection.py a
-    non-root uid; in the container `test` job both skip with a reason. This
+    test_compose_bundle.py needs a docker CLI, and test_error_projection.py
+    and test_sink_effect_unreachable_target.py a non-root uid; in the
+    container `test` job those ids skip with a reason. This
     job runs exactly those files on a host runner with the ELSPETH_CI_*_REQUIRED
     variables set, which turns the skips into failures, and ci-success
     requires it, so the ids are proven rather than silently absent
@@ -311,12 +322,9 @@ def test_host_runner_unit_job_proves_the_docker_and_non_root_ids_on_every_push()
     """
     job = _job("host-runner-unit")
     assert "container" not in job
-    assert job["runs-on"] == ["self-hosted", "Linux", "X64", "nyx-ci", "trusted"]
     run = next(step for step in job["steps"] if "pytest" in str(step.get("run", "")))
     assert run["env"] == {"ELSPETH_CI_DOCKER_REQUIRED": "1", "ELSPETH_CI_NON_ROOT_REQUIRED": "1"}
     tokens = run["run"].replace("\\\n", " ").split()
-    assert "tests/unit/deployment/test_compose_bundle.py" in tokens
-    assert "tests/unit/web/aws_ecs_acceptance/test_error_projection.py" in tokens
     assert "-n" in tokens and tokens[tokens.index("-n") + 1] == "0"
     ci_success = _job("ci-success")
     assert "host-runner-unit" in ci_success["needs"]
@@ -324,7 +332,9 @@ def test_host_runner_unit_job_proves_the_docker_and_non_root_ids_on_every_push()
     for path, variable in (
         ("tests/unit/deployment/test_compose_bundle.py", "ELSPETH_CI_DOCKER_REQUIRED"),
         ("tests/unit/web/aws_ecs_acceptance/test_error_projection.py", "ELSPETH_CI_NON_ROOT_REQUIRED"),
+        ("tests/unit/engine/test_sink_effect_unreachable_target.py", "ELSPETH_CI_NON_ROOT_REQUIRED"),
     ):
+        assert path in tokens
         source = (REPO_ROOT / path).read_text(encoding="utf-8")
         assert variable in source and "pytest.fail(" in source and "pytest.skip(" in source, path
 

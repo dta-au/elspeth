@@ -30,6 +30,7 @@ here, unskipped, now that the seam is live.
 from __future__ import annotations
 
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -126,7 +127,11 @@ def _seed_row_and_token(db: LandscapeDB, *, run_id: str, row_id: str, token_id: 
 
 
 def _produce_quarantine_group_loss_spec() -> GroupLossSpec:
-    """Drive the REAL quarantine arm and return the GroupLossSpec it stages.
+    """Drive the REAL quarantine arm and return the GroupLossSpec it writes with the token's outcome.
+
+    The arm stages the loss marked as written already. Its production writer is
+    ``record_token_outcome``, which commits the same loss, unmarked, with the
+    outcome; the spec returned here is the one that writer was given.
 
     The producer path is dialect-independent (it stages the spec in memory);
     what this module adds over the SQLite characterization test is proving
@@ -155,7 +160,15 @@ def _produce_quarantine_group_loss_spec() -> GroupLossSpec:
         child_items=[],
         ctx=PluginContext(run_id=authority.run_id, config={}, coordination_token=authority, work_item=work_item),
     )
-    return processor._pending_group_losses.pop()
+    staged = processor._pending_group_losses.pop()
+    assert staged.committed_with_outcome
+    spec = replace(staged, committed_with_outcome=False)
+    assert processor.member_loss_specs(token, "quarantined") == (spec,)
+    written = factory.scheduler.group_losses.list_group_losses(run_id=authority.run_id)
+    assert [(row.closer_name, row.group_id, row.member_key, row.token_id, row.reason) for row in written] == [
+        (spec.closer_name, spec.group_id, spec.member_key, spec.token_id, spec.reason)
+    ]
+    return spec
 
 
 @pytest.mark.timeout(120)

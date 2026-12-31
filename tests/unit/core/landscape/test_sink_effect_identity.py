@@ -9,8 +9,11 @@ from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
+import yaml
+from azure.storage.blob import BlobServiceClient
 from rfc8785 import CanonicalizationError, IntegerDomainError
 
+from elspeth.contracts.azure_storage import storage_endpoint
 from elspeth.contracts.enums import FrameKind
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json
@@ -27,6 +30,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRole,
     _create_restricted_audit_export_snapshot_reader,
 )
+from elspeth.core.config import node_identity_config, sanitize_node_config_for_audit, sink_effect_target_config
 from elspeth.core.landscape.execution import sink_effect_identity
 from elspeth.core.landscape.execution.sink_effect_identity import (
     MAX_LINEAGE_DEPTH,
@@ -36,8 +40,10 @@ from elspeth.core.landscape.execution.sink_effect_identity import (
     compute_audit_export_effect_identity,
     compute_pipeline_effect_identity,
     compute_pipeline_effect_request_hashes,
+    compute_sink_effect_target_hash,
     resolve_sink_effect_members,
 )
+from elspeth.plugins.infrastructure.manager import PluginManager
 
 
 @dataclass(frozen=True)
@@ -78,39 +84,37 @@ class _LineageSource:
         for parent in parents:
             self.parents.setdefault(parent.token_id, []).append(parent)
 
-    def get_token(self, token_id: str) -> _Token | None:
-        return self.tokens.get(token_id)
-
     def get_tokens_by_ids(self, token_ids: tuple[str, ...]) -> list[_Token]:
         return [self.tokens[token_id] for token_id in token_ids if token_id in self.tokens]
 
-    def get_token_parents(self, token_id: str) -> list[_Parent]:
-        return list(self.parents.get(token_id, ()))
+    def get_token_parents_for_tokens(self, token_ids: tuple[str, ...]) -> list[_Parent]:
+        return [parent for token_id in token_ids for parent in self.parents.get(token_id, ())]
 
-    def get_row(self, row_id: str) -> _Row | None:
-        return self.rows.get(row_id)
+    def get_rows_by_ids(self, row_ids: tuple[str, ...]) -> list[_Row]:
+        return [self.rows[row_id] for row_id in row_ids if row_id in self.rows]
 
 
 class _CountingLineageSource(_LineageSource):
     def __init__(self, *, tokens: tuple[_Token, ...], rows: tuple[_Row, ...], parents: tuple[_Parent, ...]) -> None:
         super().__init__(tokens=tokens, rows=rows, parents=parents)
-        self.reads = {"token": 0, "parents": 0, "tokens_by_ids": 0, "row": 0}
+        self.reads = {"tokens": 0, "parents": 0, "rows": 0}
+        self.named = {"tokens": 0, "parents": 0, "rows": 0}
 
-    def get_token(self, token_id: str) -> _Token | None:
-        self.reads["token"] += 1
-        return super().get_token(token_id)
+    def _count(self, kind: str, ids: tuple[str, ...]) -> None:
+        self.reads[kind] += 1
+        self.named[kind] += len(ids)
 
     def get_tokens_by_ids(self, token_ids: tuple[str, ...]) -> list[_Token]:
-        self.reads["tokens_by_ids"] += 1
+        self._count("tokens", token_ids)
         return super().get_tokens_by_ids(token_ids)
 
-    def get_token_parents(self, token_id: str) -> list[_Parent]:
-        self.reads["parents"] += 1
-        return super().get_token_parents(token_id)
+    def get_token_parents_for_tokens(self, token_ids: tuple[str, ...]) -> list[_Parent]:
+        self._count("parents", token_ids)
+        return super().get_token_parents_for_tokens(token_ids)
 
-    def get_row(self, row_id: str) -> _Row | None:
-        self.reads["row"] += 1
-        return super().get_row(row_id)
+    def get_rows_by_ids(self, row_ids: tuple[str, ...]) -> list[_Row]:
+        self._count("rows", row_ids)
+        return super().get_rows_by_ids(row_ids)
 
 
 def _candidate(token_id: str, value: int = 1) -> SinkEffectMemberCandidate:
@@ -153,7 +157,7 @@ def test_member_order_uses_ingest_then_recursive_parent_ordinals() -> None:
 
 
 @pytest.mark.parametrize("sibling_count", [100, 500])
-def test_shared_ancestor_reads_scale_with_unique_tokens(sibling_count: int) -> None:
+def test_shared_ancestors_are_read_once_and_a_level_at_a_time(sibling_count: int) -> None:
     depth = 16
     tokens = tuple(_Token(f"chain-{i}", "row-0", "run-1") for i in range(depth)) + tuple(
         _Token(f"member-{i}", "row-0", "run-1") for i in range(sibling_count)
@@ -166,9 +170,46 @@ def test_shared_ancestor_reads_scale_with_unique_tokens(sibling_count: int) -> N
 
     assert len(members) == sibling_count
     assert [member.token_id for member in members] == [f"member-{i}" for i in range(sibling_count)]
-    assert source.reads["parents"] <= sibling_count + depth
-    assert source.reads["tokens_by_ids"] <= sibling_count + depth
-    assert source.reads["row"] == 1
+    # One read for each level, and each token and row named once.
+    assert source.reads == {"tokens": depth + 1, "parents": depth + 1, "rows": 1}
+    assert source.named == {"tokens": sibling_count + depth, "parents": sibling_count + depth, "rows": 1}
+
+
+def test_the_reads_of_an_output_write_grow_by_the_page_of_its_members() -> None:
+    def reads(members: int) -> dict[str, int]:
+        source = _CountingLineageSource(
+            tokens=tuple(_Token(f"t{i}", f"row-{i}", "run-1") for i in range(members)),
+            rows=tuple(_Row(f"row-{i}", "run-1", i) for i in range(members)),
+            parents=(),
+        )
+        resolved = resolve_sink_effect_members(source, tuple(_candidate(f"t{i}") for i in reversed(range(members))))
+        assert [member.ingest_sequence for member in resolved] == list(range(members))
+        return source.reads
+
+    page = sink_effect_identity._MEMBER_PAGE
+    assert reads(1) == reads(page) == {"tokens": 1, "parents": 1, "rows": 1}
+    assert reads(page + 1) == {"tokens": 2, "parents": 2, "rows": 2}
+
+
+def test_loading_ahead_stops_and_the_member_is_still_judged(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Loading ahead ends one level past the bound. The resolver names the refusal."""
+    source = _CountingLineageSource(
+        tokens=tuple(_Token(f"t{i}", "row-0", "run-1") for i in range(12)),
+        rows=(_Row("row-0", "run-1", 0),),
+        parents=tuple(_Parent(f"t{i}", f"t{i - 1}", 0) for i in range(1, 12)),
+    )
+    loaded: list[int] = []
+    load = sink_effect_identity._LineageQueryCache.load
+
+    def counting(self: sink_effect_identity._LineageQueryCache, token_ids: tuple[str, ...]) -> None:
+        load(self, token_ids)
+        loaded.append(len(self._tokens))
+
+    monkeypatch.setattr(sink_effect_identity._LineageQueryCache, "load", counting)
+    monkeypatch.setattr(sink_effect_identity, "MAX_LINEAGE_NODES_PER_MEMBER", 3)
+    with pytest.raises(AuditIntegrityError, match="node count exceeds 3"):
+        resolve_sink_effect_members(source, (_candidate("t11"),))
+    assert loaded == [4]
 
 
 def test_shared_read_cache_does_not_waive_per_member_node_limit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,7 +245,7 @@ def test_shared_read_cache_rejects_unrequested_parent_token() -> None:
         rows=(_Row("row-0", "run-1", 0),),
         parents=(_Parent("child", "parent", 0),),
     )
-    with pytest.raises(AuditIntegrityError, match="references missing parents"):
+    with pytest.raises(AuditIntegrityError, match="not asked for"):
         resolve_sink_effect_members(source, (_candidate("child"),))
 
 
@@ -484,7 +525,7 @@ def _export_input() -> SinkEffectAuditExportSnapshotInput:
         signer_key_id="UNSIGNED",
         record_count=1,
         total_bytes=len(chunk_bytes),
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         exported_at="2026-07-16T01:02:03.456789Z",
         source_completed_at="2026-07-16T01:02:03.456789Z",
         source_status="completed",
@@ -502,7 +543,7 @@ def _export_input() -> SinkEffectAuditExportSnapshotInput:
         registry_key_hash="2" * 64,
         manifest_hash="3" * 64,
         snapshot_hash="4" * 64,
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         export_format=AuditExportFormat.JSON,
         signing_mode=AuditExportSigningMode.UNSIGNED,
         signer_key_id="UNSIGNED",
@@ -592,6 +633,222 @@ def _plain_member(ordinal: int, **changes: object) -> SinkEffectMember:
 def _raising_members() -> Iterator[SinkEffectMember]:
     raise RuntimeError("members iterated")
     yield _plain_member(0)
+
+
+def _nested(depth: int, value: object) -> object:
+    for _ in range(depth):
+        value = [value]
+    return value
+
+
+@pytest.mark.parametrize(
+    "large",
+    [
+        pytest.param({f"c{number}": "str" for number in range(600)}, id="wide mapping"),
+        pytest.param([f"c{number}: str" for number in range(600)], id="wide list"),
+        pytest.param([["a: str"] * 100] * 50, id="many values"),
+        pytest.param(_nested(40, "text"), id="deep"),
+        pytest.param("word " * 60_000, id="long text"),
+    ],
+)
+def test_the_size_of_the_settings_is_no_credential_and_hides_none(large: object) -> None:
+    assert compute_sink_effect_target_hash({"fields": large, "path": "out.csv"})
+    with pytest.raises(ValueError, match="target_config must be credential-free"):
+        compute_sink_effect_target_hash({"fields": large, "url": "https://user:pass@example.com/x"})
+    with pytest.raises(ValueError, match="target_config must be credential-free"):
+        compute_sink_effect_target_hash({"fields": [large, {"password": "hunter2hunter2"}]})
+
+
+def _example_options() -> dict[str, dict[str, object]]:
+    """The options each registered output shows as its example, with an address in the place of a deployment's own."""
+    manager = PluginManager()
+    manager.register_builtin_plugins()
+    options = {sink.name: next(iter(yaml.safe_load(sink.example_use or "")["sinks"].values()))["options"] for sink in manager.get_sinks()}
+    options["database"]["url"] = "postgresql+psycopg://writer@records.example.org:5432/results?sslmode=require"
+    return options
+
+
+def test_the_options_of_every_output_without_a_credential_are_read_as_they_are() -> None:
+    options = _example_options()
+    assert {"azure_blob", "csv", "database", "dataverse", "json"} <= options.keys()
+    for plugin, example in options.items():
+        assert sink_effect_target_config(example, plugin_name=plugin) == example, plugin
+        assert node_identity_config(example, plugin_name=plugin) == example, plugin
+
+
+_SECRET = "only-in-the-settings-Zq7"
+
+
+@pytest.mark.parametrize(
+    ("plugin", "changed"),
+    [
+        ("azure_blob", {"connection_string": f"AccountName=a;AccountKey={_SECRET}"}),
+        ("azure_blob", {"sas_token": f"sv=1&sig={_SECRET}"}),
+        ("azure_blob", {"client_secret": _SECRET}),
+        ("dataverse", {"auth": {"method": "service_principal", "client_secret": _SECRET}}),
+        ("database", {"url": f"postgresql+psycopg://writer:{_SECRET}@records.example.org/results"}),
+        ("database", {"url": f"postgresql+psycopg://records.example.org/results?user=writer&password={_SECRET}"}),
+        ("csv", {"headers": {"customer_key": _SECRET}}),
+        ("dataverse", {"lookups": {"customer_key": {"target_entity": "accounts", "target_field": _SECRET}}}),
+        ("csv", {"parts": [{"api_key": _SECRET}]}),
+    ],
+    ids=["connection_string", "sas_token", "client_secret", "nested_client_secret", "url", "url_query", "column_title", "lookup", "list"],
+)
+def test_the_identity_holds_neither_a_credential_nor_its_fingerprint(
+    monkeypatch: pytest.MonkeyPatch, plugin: str, changed: dict[str, object]
+) -> None:
+    options = _example_options()[plugin]
+    hashes = set()
+    # An empty key counts as none.
+    for key in ("one-key", "another-key", ""):
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        target = sink_effect_target_config({**options, **changed}, plugin_name=plugin)
+        assert _SECRET not in canonical_json(target)
+        hashes.add(compute_sink_effect_target_hash(target))
+    assert len(hashes) == 1
+    assert hashes != {compute_sink_effect_target_hash(options)}
+
+
+_ACCOUNT = "DefaultEndpointsProtocol=https;AccountName=results;AccountKey=first;EndpointSuffix=core.windows.net"
+_ENDPOINT = "BlobEndpoint=https://results.example.org/box;SharedAccessSignature=sv=1&sig=first"
+_DATABASE = "postgresql+psycopg://writer:first@records.example.org/results"
+
+
+def _target_hash(plugin: str, option: str, value: str) -> str:
+    return compute_sink_effect_target_hash(sink_effect_target_config({option: value, "table": "people"}, plugin_name=plugin))
+
+
+@pytest.mark.parametrize(
+    ("plugin", "option", "address"),
+    [
+        ("azure_blob", "connection_string", _ACCOUNT),
+        ("azure_blob", "connection_string", _ENDPOINT),
+        ("azure_blob", "connection_string", "BlobEndpoint=https://results.example.org/box?sv=1&sig=first"),
+        ("azure_blob", "connection_string", "BlobEndpoint=https://writer:first@results.example.org/box"),
+        ("database", "url", _DATABASE),
+        ("database", "url", "postgresql+psycopg://records.example.org/results?user=writer&password=first"),
+        ("database", "url", "mysql://writer:first@records.example.org/results"),  # secret-scan: allow-this-line
+    ],
+    ids=["account", "endpoint", "endpoint_query", "endpoint_login", "database", "database_query", "database_refused"],
+)
+def test_the_identity_stays_when_only_the_credential_changes(plugin: str, option: str, address: str) -> None:
+    assert address.count("first") == 1
+    assert _target_hash(plugin, option, address) == _target_hash(plugin, option, address.replace("first", "second"))
+
+
+@pytest.mark.parametrize(
+    "connection_string",
+    [
+        _ACCOUNT,
+        "AccountName=results;AccountKey=first",
+        _ENDPOINT,
+        "UseDevelopmentStorage=true",
+        f"UseDevelopmentStorage=true;{_ACCOUNT}",
+        "AccountName=other;AccountKey=first;BlobEndpoint=http://127.0.0.1:10000/results",
+    ],
+)
+def test_the_identity_names_the_endpoint_that_the_client_uses(connection_string: str) -> None:
+    client = BlobServiceClient.from_connection_string(connection_string)
+    used = client.url.partition("://")[2].partition("?")[0].rstrip("/")
+    assert storage_endpoint(connection_string) == used
+
+
+@pytest.mark.parametrize("empty", [None, "", {}, []], ids=["none", "text", "mapping", "list"])
+def test_an_empty_value_is_no_credential_of_an_output(empty: object) -> None:
+    assert sink_effect_target_config({"client_secret": empty}, plugin_name="azure_blob") == {"client_secret": empty}
+
+
+_NODE_OPTIONS: dict[str, object] = {
+    "api_key": "first",
+    "fields": {"customer_key": 50, "id": 3},
+    "lookups": {"customer_key": {"target_entity": "accounts", "client_secret": "first"}},
+    "queries": [{"token": ["a", "b"], "password": "first"}],
+    "secret": True,
+}
+
+
+def test_the_identity_of_a_node_hides_what_its_record_hides(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "one-key")
+    identity = node_identity_config(_NODE_OPTIONS, plugin_name="llm")
+    assert identity == sanitize_node_config_for_audit(_NODE_OPTIONS, plugin_name="llm")
+    assert "first" not in canonical_json(identity)
+
+
+@pytest.mark.parametrize("key", ["", "one-key"], ids=["no_key", "key"])
+def test_the_identity_of_a_node_reads_every_value_that_is_no_text(monkeypatch: pytest.MonkeyPatch, key: str) -> None:
+    if key:
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+    else:
+        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+        monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    changes: list[dict[str, object]] = [
+        {},
+        {"fields": {"customer_key": 2, "id": 3}},
+        {"lookups": {"customer_key": {"target_entity": "contacts", "client_secret": "first"}}},
+        {"queries": [{"token": ["a", "c"], "password": "first"}]},
+        {"secret": False},
+        {"secret": "true"},
+    ]
+    identities = {canonical_json(node_identity_config({**_NODE_OPTIONS, **change}, plugin_name="llm")) for change in changes}
+    assert len(identities) == len(changes)
+    if key:
+        assert "first" not in "".join(identities)
+    else:
+        assert "first" in "".join(identities)
+
+
+def test_the_identity_of_a_node_changes_with_its_credential_and_the_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    def identity(plugin: str, option: str, value: str) -> str:
+        cleaned = canonical_json(node_identity_config({option: value}, plugin_name=plugin))
+        assert "first" not in cleaned and "second" not in cleaned
+        return cleaned
+
+    for plugin, option, address in (("azure_blob", "connection_string", _ACCOUNT), ("database", "url", _DATABASE)):
+        seen = set()
+        for key in ("one-key", "another-key"):
+            monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+            seen |= {identity(plugin, option, address), identity(plugin, option, address.replace("first", "second"))}
+        assert len(seen) == 4
+
+
+@pytest.mark.parametrize("key", [None, "one-key"], ids=["developer_mode", "fingerprinted"])
+def test_database_node_identity_records_password_presence_without_the_password(
+    monkeypatch: pytest.MonkeyPatch,
+    key: str | None,
+) -> None:
+    if key is None:
+        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+        monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+    else:
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", key)
+        monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+
+    with_password = node_identity_config({"url": _DATABASE}, plugin_name="database")
+    without_password = node_identity_config({"url": _DATABASE.replace(":first@", "@")}, plugin_name="database")
+
+    assert with_password != without_password
+    assert "first" not in canonical_json(with_password)
+    if key is None:
+        assert with_password == sanitize_node_config_for_audit({"url": _DATABASE}, plugin_name="database")
+        assert with_password["url_password_redacted"] is True
+
+
+@pytest.mark.parametrize(
+    ("plugin", "option", "address", "part"),
+    [
+        ("azure_blob", "connection_string", _ACCOUNT, "AccountName=results"),
+        ("azure_blob", "connection_string", _ACCOUNT, "core.windows.net"),
+        ("azure_blob", "connection_string", _ENDPOINT, "results.example.org"),
+        ("azure_blob", "connection_string", _ENDPOINT, "/box"),
+        ("database", "url", _DATABASE, "records.example.org"),
+        ("database", "url", _DATABASE, "/results"),
+        ("database", "url", _DATABASE, "writer"),
+    ],
+)
+def test_the_identity_changes_with_the_address_beside_a_credential(plugin: str, option: str, address: str, part: str) -> None:
+    assert address.count(part) == 1
+    assert _target_hash(plugin, option, address) != _target_hash(plugin, option, address.replace(part, f"{part}2"))
 
 
 _GOOD_PIPELINE_INPUT: dict[str, object] = {

@@ -1,7 +1,8 @@
 # Document Review Panel — THE STACK UNROLLS: token -> page -> document -> run
 #
-#   docs.jsonl ─(rows)─> [explode_pages]  ◄── SCOPE OPENER, one token per page
-#                             │
+#   documents_incomplete.jsonl
+#            └─(rows)─> [explode_pages]  ◄── SCOPE OPENER, one token per page
+#                             ├─> [flatten_page]
 #                             ├─> [panel_fork] ─┬─ arm_a ─> review_a  (reviewer-strict)
 #                             │                  └─ arm_b ─> need_evidence ─> review_b  (reviewer-lenient)
 #                             │                        ↓
@@ -42,10 +43,8 @@
 # document verdict: the per-PAGE judgements are LLM work, and the document and
 # corpus levels are statistics over them. That division is deliberate.
 #
-# EXPECTED OUTCOME: COMPLETED, exit 0. 4 documents, 12 pages, 24 reviewer calls,
-# 4 document verdicts, 1 corpus summary. settings_incomplete.yaml is this
-# same graph over a corpus with ONE page missing ONE field, and shows the whole
-# stack unroll from that single token.
+# EXPECTED OUTCOME: PARTIAL, exit 1. 4 documents, 12 pages, 23 reviewer calls,
+# 3 document verdicts, 1 corpus summary. SUB-02 page 2 lacks evidence.
 #
 # Prerequisite: ChaosLLM on port 8199 with this directory's chaos_config.yaml.
 # Use ./examples/document_review_panel/run.sh.
@@ -57,8 +56,8 @@ sources:
     options:
       path: examples/document_review_panel/documents_incomplete.jsonl
       format: jsonl
-      # `observed`, deliberately: a fixed schema would reject an incomplete page
-      # AT THE SOURCE, and this example is about a member lost INSIDE a group.
+      # The source reads whole documents. The evidence check runs per page
+      # after expansion, inside the group.
       schema:
         mode: observed
       on_validation_failure: discard
@@ -219,6 +218,7 @@ gates:
   fork_to:
   - arm_a
   - arm_b
+  on_error: discard
 
 coalesce:
 # LEVEL 1 — THE PAGE. N-to-1: the two reviewer tokens become ONE page row.
@@ -226,8 +226,7 @@ coalesce:
 #
 # Note this is coalesce and NOT row_union. row_union preserves cardinality — it
 # would release TWO tokens per page — and a collector requires one token per
-# member. (Placing a row_union here currently reaches a Tier-1 audit-integrity
-# error rather than a build-time rejection: elspeth-9db785ace7.)
+# member. The graph builder rejects a row_union here before execution.
 - name: panel_merge
   branches:
     arm_a: a_out
@@ -289,3 +288,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/document_review_panel/runs/incomplete.db
+
+payload_store:
+  base_path: examples/document_review_panel/runs/payloads/incomplete

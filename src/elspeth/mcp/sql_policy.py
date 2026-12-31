@@ -486,13 +486,16 @@ class _Policy:
                 allowed = name in ("~~", "!~~", "~~*", "!~~*")
             elif mode == "AEXPR_OP_ANY" and self.stored_expression:
                 allowed = name in ("=", "<>")
+            elif mode == "AEXPR_OP_ALL" and self.stored_expression:
+                # PostgreSQL renders a multi-value NOT IN check as <> ALL.
+                allowed = name == "<>"
             else:
                 allowed = False
             if not allowed:
                 raise SQLPolicyError("Unsupported PostgreSQL operator expression")
             if "lexpr" in body:
                 self.expression(body["lexpr"], ctes)
-            if mode == "AEXPR_OP_ANY" and self.stored_expression:
+            if mode in ("AEXPR_OP_ANY", "AEXPR_OP_ALL") and self.stored_expression:
                 self.stored_array(body["rexpr"], ctes)
             else:
                 self.expression(body["rexpr"], ctes)
@@ -567,10 +570,10 @@ class _Policy:
             raise SQLPolicyError("Unsupported PostgreSQL expression family")
 
     def stored_array(self, raw: object, ctes: Mapping[str, tuple[str, ...]]) -> None:
-        """Only canonical scalar-ANY literal arrays, never general array SQL."""
+        """Validate the literal scalar array of a catalog membership check."""
         node = _object(raw, {"TypeCast", "A_ArrayExpr"})
         if len(node) != 1:
-            raise SQLPolicyError("Stored PostgreSQL ANY requires one literal array")
+            raise SQLPolicyError("Stored PostgreSQL membership checks require one literal array")
         if "TypeCast" in node:
             cast_body = _object(node["TypeCast"], {"arg", "typeName", "location"}, {"arg", "typeName"})
             typename = _object(cast_body["typeName"], {"names", "typemod", "location", "arrayBounds"}, {"names", "arrayBounds"})
@@ -659,9 +662,9 @@ def _check_bind_structure(sql: str, positional: str, names: tuple[str, ...], loc
 def admit_stored_expression(expression: str, columns: frozenset[str]) -> None:
     """Reject execution-bearing custom CHECK/index expressions before planning.
 
-    PostgreSQL deparses canonical IN checks to scalar ANY arrays. This private
-    catalog-only path admits those and the canonical lower-hex regex checks; the
-    caller-query policy does not acquire array or arbitrary regex expressions.
+    PostgreSQL deparses IN and NOT IN checks to scalar ANY and ALL comparisons.
+    Only catalog checks admit these literal arrays and the canonical lower-hex
+    regex checks. Caller queries retain their own expression policy.
     """
     sql = "SELECT " + expression
     _bounded_sql(sql)

@@ -334,7 +334,7 @@ def chaosllm_openrouter_http_responses(
             usage_override=usage_override,
         )
 
-    with patch("httpx.Client") as mock_client_class:
+    with patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient") as mock_client_class:
         # httpx.Client() returns mock_client in two usage patterns:
         # 1. Direct: self._client = httpx.Client(...)  (AuditedHTTPClient)
         # 2. Context manager: with httpx.Client(...) as client:  (openrouter_batch)

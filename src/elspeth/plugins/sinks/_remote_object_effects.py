@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import logging
 import os
 import stat
 import tempfile
 import time
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Final, cast
 
@@ -26,6 +28,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectReconcileResult,
 )
+from elspeth.plugins.infrastructure.templates import create_sandboxed_environment
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, parse_diversion_attribution
 
 _EVIDENCE_SCHEMA: Final = "remote-object-effect-plan-v2"
@@ -44,6 +47,15 @@ def _unlink_owned_stage(path: Path) -> None:
     flight — rather than being reduced to a log line.
     """
     path.unlink(missing_ok=True)
+
+
+def target_template_identity(template_source: str) -> str:
+    """Identity of a target template inside one run.
+
+    Every sink of a run renders its template from the same run id and
+    timestamp, so equal parsed templates name one object. Nothing is rendered.
+    """
+    return repr(create_sandboxed_environment(value_free=True).parse(template_source))
 
 
 class RemoteObjectEffectError(RuntimeError):
@@ -382,7 +394,14 @@ def cleanup_stale_remote_spool_building_files(
         raise ValueError("stale building cleanup bounds must be non-negative")
     current_time = time.time() if now is None else now
     removed = 0
-    for path in sorted(parent.glob(_BUILDING_GLOB), key=lambda candidate: candidate.name):
+    try:
+        building = sorted(path for path in parent.iterdir() if fnmatchcase(path.name, _BUILDING_GLOB))
+    except FileNotFoundError:
+        return 0
+    except OSError as exc:
+        logging.getLogger(__name__).warning("Could not list %s (%s). Skipping cleanup of temporary upload files.", parent, exc)
+        return 0
+    for path in building:
         if removed >= max_entries:
             break
         try:

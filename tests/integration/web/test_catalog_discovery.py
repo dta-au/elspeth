@@ -66,8 +66,7 @@ def test_list_response_carries_composer_hints_for_hinted_plugins(
     )
     assert isinstance(entry.composer_hints, tuple)
     for hint in entry.composer_hints:
-        assert isinstance(hint, str)
-        assert hint.strip()
+        assert hint.text.strip()
 
 
 @pytest.mark.parametrize(("plugin_type", "plugin_name"), HINTED_PLUGINS)

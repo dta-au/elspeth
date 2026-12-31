@@ -2,9 +2,7 @@
 
 ``score_path(capture) -> PathScore`` is **scenario-free**: buckets, surface,
 deviation events, exclusions, tokens, wall clock — everything that is a fact
-about the run alone. The live driver reads only ``PathScore.excluded`` (for
-its abort rules) and the planner probe reads only ``PathScore``; neither
-needs a scenario, a floor, or the topology comparator.
+about the run alone.
 
 ``judge(scenario, path) -> Score`` binds a run to its pre-registered floor
 and oracle: excess, ``below_floor``, ``wrong_shape``, green/red,
@@ -56,9 +54,9 @@ from evals.lib.battery_capture import (
     assistant_turns,
     llm_calls,
     load_capture,
+    outcomes_for_rows,
     parse_instrument,
     planner_attempts,
-    tool_outcomes,
     tool_rows,
 )
 from evals.lib.battery_scenario import Scenario, topology_from_dict
@@ -308,7 +306,7 @@ def _approval_required(content: Mapping[str, Any]) -> bool:
     return isinstance(data, Mapping) and data.get("status") == "APPROVAL_REQUIRED"
 
 
-def _codes_from(content: Mapping[str, Any] | None) -> tuple[str, ...]:
+def validation_codes(content: Mapping[str, Any] | None) -> tuple[str, ...]:
     """Codes a deviation can cite, read from whatever shape the row actually has.
 
     PERSISTED ROWS ARE THE REDACTED PROJECTION, not the wire envelope. A stored
@@ -371,8 +369,8 @@ class _Event:
 
 
 def _events(capture: Capture, tool_bearing_seqs: list[int]) -> list[_Event]:
-    outcomes = tool_outcomes(capture)
     rows = tool_rows(capture)
+    outcomes = outcomes_for_rows(rows)
     row_counts = Counter(r.tool_call_id for r in rows)
     call_counts = Counter(c.id for t in assistant_turns(capture) for c in t.tool_calls)
     rows_by_id = {r.tool_call_id: r for r in rows if row_counts[r.tool_call_id] == 1}
@@ -387,12 +385,9 @@ def _events(capture: Capture, tool_bearing_seqs: list[int]) -> list[_Event]:
                 row is not None and (row.parent_assistant_id != turn.message_id or row.sequence_no <= turn.sequence_no)
             ):
                 row = None
-            if row is not None and row.envelope is not None:
-                invocation = row.envelope.get("invocation")
-                if isinstance(invocation, Mapping) and (
-                    ("tool_call_id" in invocation and invocation["tool_call_id"] != c.id)
-                    or ("tool_name" in invocation and invocation["tool_name"] != c.name)
-                ):
+            if row is not None:
+                invocation = row.invocation
+                if row.refused or (invocation is not None and (invocation.tool_call_id != c.id or invocation.tool_name != c.name)):
                     row = None
             outcome = outcomes.get(c.id, "unknown") if row is not None else "unknown"
             if row is not None and outcome == "applied" and row.content is not None and _approval_required(row.content):
@@ -517,7 +512,7 @@ def score_path(capture: Capture) -> PathScore:  # one linear pass, sectioned bel
                     (pending_failed.row_seq, ev.row_seq),
                     pending_failed.call.name,
                     _digest(pending_failed.call.arguments),
-                    _codes_from(pending_failed.content),
+                    validation_codes(pending_failed.content),
                     pending_failed.audit_ordinal,
                 )
             )
@@ -547,7 +542,7 @@ def score_path(capture: Capture) -> PathScore:  # one linear pass, sectioned bel
                 (pending_failed.turn_seq, pending_failed.row_seq),
                 pending_failed.call.name,
                 _digest(pending_failed.call.arguments),
-                _codes_from(pending_failed.content),
+                validation_codes(pending_failed.content),
                 pending_failed.audit_ordinal,
             )
         )
@@ -617,6 +612,8 @@ def score_path(capture: Capture) -> PathScore:  # one linear pass, sectioned bel
     if excluded is None and approval_unknown_calls:
         excluded = "approval_unobservable"
         evidence = f"{approval_unknown_calls} mutation calls lack unambiguous approval or applied evidence"
+    if excluded is None and any(e.outcome == "unknown" and not is_mutation_tool(e.call.name) for e in events):
+        excluded, evidence = "capture", "Non-mutation tool outcome lacks unambiguous evidence"
 
     return PathScore(
         repeat=repeat,
@@ -732,13 +729,13 @@ def judge(scenario: Scenario, path: PathScore) -> Score:
         red_reasons.append("final composition state is null or structurally empty")
     if path.is_valid is False:
         red_reasons.append("final composition state has is_valid=false")
-    gc = scenario.green_criteria  # closed vocabulary, validated by load_scenario; every key defaults True
+    gc = scenario.green_criteria
     green_reasons: list[str] = []
-    if gc.get("is_valid", True) and not path.is_valid:
+    if gc.is_valid and not path.is_valid:
         green_reasons.append("not is_valid")
-    if gc.get("topology_matches_expected", True) and (not path.is_valid or wrong_shape):
+    if gc.topology_matches_expected and (not path.is_valid or wrong_shape):
         green_reasons.append(f"topology: {shape_reason or 'no valid state'}")
-    if gc.get("must_discover_schema_before_first_mutation", True) and path.schema_read_before_first_mutation is False:
+    if gc.must_discover_schema_before_first_mutation and path.schema_read_before_first_mutation is False:
         green_reasons.append("no get_plugin_schema before the first applied mutation")
     if path.approval_unknown_calls:
         green_reasons.append("mutation approval/application evidence is unobservable")
@@ -817,5 +814,6 @@ __all__ = [
     "score_path",
     "score_run",
     "surface_of",
+    "validation_codes",
     "write_score",
 ]

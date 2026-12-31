@@ -28,6 +28,9 @@ Windows (DESIGN-QR §5):
 - W4: the effect is finalized, the scheduler item is not yet terminal.
 - W0: the source dies mid-read after the quarantined row was ingested.
 
+A resume can be cut at the same windows. It holds every pending item LEASED
+while it writes, so its crash image differs from the run's in that alone.
+
 Module-level names only: the process-death child is spawned and re-imports
 this module.
 """
@@ -59,7 +62,7 @@ from elspeth.core.landscape.schema import (
     tokens_table,
 )
 from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, SinkEffectInjectedFault
-from tests.fixtures.landscape import expire_leader_seat, expire_sink_effect_lease
+from tests.fixtures.landscape import expire_leader_seat, expire_lease, expire_sink_effect_lease
 
 _GOOD = ({"id": 1, "line": "a"}, {"id": 2, "line": "b"}, {"id": 3, "line": "c"})
 _FIXED = {"mode": "fixed", "fields": ["id: int", "line: str"]}
@@ -206,18 +209,23 @@ class _WindowFault:
             self._db.close()
 
 
-def _die_at_window_child(settings: str, db_url: str, seam: str, stage: str, image: str) -> None:
-    """Spawned child: a real run whose process dies (no ceremony) at the window."""
+def _die_at_window_child(command: list[str], db_url: str, seam: str, stage: str, image: str) -> None:
+    """Spawned child: a real run or resume whose process dies (no ceremony) at the window."""
     fault = _WindowFault(Window(SinkEffectExecutionSeam(seam), stage, image), db_url, die=True)
     pytest.MonkeyPatch().setattr(SinkEffectCoordinator, "_fault", fault.hook())
-    app(["run", "-s", settings, "--execute"], standalone_mode=False)
+    app(command, standalone_mode=False)
     os._exit(0)
 
 
-def crash_run(settings: Path, db_url: str, window: Window, *, process_death: bool, monkeypatch: Any) -> None:
+def crash_run(
+    settings: Path, db_url: str, window: Window, *, process_death: bool, monkeypatch: Any, resume_run_id: str | None = None
+) -> None:
+    """Cut a run, or with ``resume_run_id`` a resume of it, at the window."""
+    verb = ["run"] if resume_run_id is None else ["resume", resume_run_id]
+    command = [*verb, "-s", str(settings), "--execute"]
     if process_death:
         child = multiprocessing.get_context("spawn").Process(
-            target=_die_at_window_child, args=(str(settings), db_url, window.seam.value, window.stage, window.image)
+            target=_die_at_window_child, args=(command, db_url, window.seam.value, window.stage, window.image)
         )
         child.start()
         child.join(timeout=300)
@@ -227,7 +235,7 @@ def crash_run(settings: Path, db_url: str, window: Window, *, process_death: boo
     try:
         with monkeypatch.context() as patched:
             patched.setattr(SinkEffectCoordinator, "_fault", fault.hook())
-            result = CliRunner().invoke(app, ["run", "-s", str(settings), "--execute"])
+            result = CliRunner().invoke(app, command)
     finally:
         fault.close()
     assert result.exit_code != 0, result.output
@@ -287,7 +295,9 @@ def _lines(path: Path) -> list[dict[str, Any]]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
 
 
-def assert_crash_image(tmp_path: Path, db: LandscapeDB, window: Window) -> CrashImage:
+def assert_crash_image(
+    tmp_path: Path, db: LandscapeDB, window: Window, *, held: TokenWorkStatus = TokenWorkStatus.PENDING_SINK
+) -> CrashImage:
     """The crash left the window's image, on the QUARANTINE sink: a harness check before resume."""
     run_id = run_id_of(db)
     items = _quarantine_items(db, run_id)
@@ -296,7 +306,7 @@ def assert_crash_image(tmp_path: Path, db: LandscapeDB, window: Window) -> Crash
     assert item.node_id is None
     assert item.pending_sink_name == "bad"
     assert item.pending_error_hash, "the ingest recorded no authoritative error hash"
-    assert item.status == TokenWorkStatus.PENDING_SINK.value, item.status
+    assert item.status == held.value, item.status
     effects = _effects_with_member(db, run_id, str(item.token_id))
     bad_rows = _lines(tmp_path / "bad" / "bad.jsonl")
     if window.image == "none":
@@ -326,8 +336,9 @@ def lapse_crashed_leases(db: LandscapeDB, run_id: str, *, seat: bool) -> None:
     A crashed run keeps its unfinalized sink effect's lease (5 min default)
     whether it raised or died, and a killed leader also keeps its seat
     (ADR-030 §B.4); resume waits both out. This produces the post-window image
-    deterministically instead of sleeping (ADR-047 database clock); no token,
-    outcome or work item is touched.
+    deterministically instead of sleeping (ADR-047 database clock). A cut
+    resume also keeps the item leases it took for its sink writes. Only
+    deadlines move: no token or outcome is touched.
     """
     if seat:
         expire_leader_seat(db, run_id)
@@ -339,8 +350,17 @@ def lapse_crashed_leases(db: LandscapeDB, run_id: str, *, seat: bool) -> None:
             .where(sink_effects_table.c.lease_owner.is_not(None))
         ).scalars()
         effect_ids = [str(effect_id) for effect_id in leased]
+        item_ids = list(
+            conn.execute(
+                select(token_work_items_table.c.work_item_id)
+                .where(token_work_items_table.c.run_id == run_id)
+                .where(token_work_items_table.c.status == TokenWorkStatus.LEASED.value)
+            ).scalars()
+        )
     for effect_id in effect_ids:
         expire_sink_effect_lease(db.engine, effect_id)
+    for item_id in item_ids:
+        expire_lease(db.engine, item_id)
 
 
 def resume(settings: Path, run_id: str) -> Any:
@@ -405,6 +425,34 @@ def scenario_crash_then_resume(
     db = LandscapeDB.from_url(db_url, create_tables=False)
     try:
         image = assert_crash_image(tmp_path, db, window)
+        lapse_crashed_leases(db, image.run_id, seat=process_death)
+        result = resume(settings, image.run_id)
+        assert_resumed_correctly(tmp_path, db, kind, image, result)
+    finally:
+        db.close()
+
+
+def scenario_cut_resumes_then_resume(
+    tmp_path: Path, monkeypatch: Any, *, kind_name: str, window_names: tuple[str, ...], process_death: bool, db_url: str
+) -> None:
+    """The run dies at the first window and one resume after another at each later one; the last resume finishes it.
+
+    Each cut resume leaves the rejected row LEASED over its FAILED source
+    state, beside three accepted rows over COMPLETED ones.
+    """
+    kind = KINDS[kind_name]
+    settings = write_settings(tmp_path, kind, db_url)
+    crash_run(settings, db_url, WINDOWS[window_names[0]], process_death=process_death, monkeypatch=monkeypatch)
+    db = LandscapeDB.from_url(db_url, create_tables=False)
+    try:
+        image = assert_crash_image(tmp_path, db, WINDOWS[window_names[0]])
+        for window in (WINDOWS[name] for name in window_names[1:]):
+            lapse_crashed_leases(db, image.run_id, seat=process_death)
+            crash_run(settings, db_url, window, process_death=process_death, monkeypatch=monkeypatch, resume_run_id=image.run_id)
+            cut = assert_crash_image(tmp_path, db, window, held=TokenWorkStatus.LEASED)
+            assert (cut.quarantine_token, cut.ingest_error_hash) == (image.quarantine_token, image.ingest_error_hash)
+            assert image.quarantine_effect_id in (None, cut.quarantine_effect_id), "a resume re-reserved the quarantine effect"
+            image = cut
         lapse_crashed_leases(db, image.run_id, seat=process_death)
         result = resume(settings, image.run_id)
         assert_resumed_correctly(tmp_path, db, kind, image, result)
@@ -497,8 +545,7 @@ def scenario_quarantine_storm_resumes_every_parked_handoff(tmp_path: Path, monke
 
     Every quarantined row is a parked PENDING_SINK handoff, so the resume's
     pending-sink recovery drain takes one iteration per row plus the final
-    empty claim: the ``MAX_WORK_QUEUE_ITERATIONS`` cap binds at that many
-    parked handoffs (measured in the QR evidence).
+    empty claim. The number of parked handoffs is not limited.
     """
     data = "".join(json.dumps({"id": f"x{i}", "line": "z"}) + "\n" for i in range(rows))
     kind = QuarantineKind("d.jsonl", data, "json", {"format": "jsonl", "schema": _FIXED}, good_ids=())

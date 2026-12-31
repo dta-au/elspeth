@@ -171,8 +171,15 @@ def test_nullable_transform_keeps_existing_row_failure_routing(multi_query: bool
         config["output_fields"] = [descriptor]
     transform, provider = _make_transform_with_mock_provider(config)
     provider.execute_query.return_value = LLMQueryResult(
-        content=content, usage=TokenUsage.known(10, 5), model="gpt-4o", finish_reason=FinishReason.STOP
+        content=content, call_id="nullable", usage=TokenUsage.known(10, 5), model="gpt-4o", finish_reason=FinishReason.STOP
     )
+    if not multi_query:
+        from elspeth.contracts.generation import MalformedGenerationError
+
+        with pytest.raises(MalformedGenerationError) as caught:
+            transform._process_row(_make_row(), _make_ctx())
+        assert caught.value.reason == reason
+        return
     result = transform._process_row(_make_row(), _make_ctx())
     assert result.status == "error" and result.row is None and result.reason is not None
     assert result.reason["reason"] == reason

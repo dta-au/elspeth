@@ -1,4 +1,7 @@
-"""Programmatic pipeline bootstrap — resolve_preflight for dependency resolution and gates."""
+"""Resolve operator-configured dependencies and commencement gates.
+
+The orchestrator's bootstrap module prepares and freezes framework registries.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +10,9 @@ from pathlib import Path
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.pipeline_runner import PipelineRunner
 from elspeth.contracts.preflight import (
+    CollectionGateFields,
     CommencementGateResult,
+    DependencyGateFields,
     DependencyRunResult,
     PreflightResult,
 )
@@ -72,13 +77,13 @@ def resolve_preflight(
         # Validate dependency name uniqueness BEFORE any execution.
         dep_names = [dep.name for dep in config.depends_on]
         seen: set[str] = set()
-        duplicates: list[str] = []
+        duplicates: set[str] = set()
         for name in dep_names:
             if name in seen:
-                duplicates.append(name)
+                duplicates.add(name)
             seen.add(name)
         if duplicates:
-            raise ValueError(f"Duplicate dependency names: {duplicates}. Each depends_on entry must have a unique name.")
+            raise ValueError(f"Duplicate dependency names: {sorted(duplicates)}. Each depends_on entry must have a unique name.")
 
         detect_cycles(settings_path)
 
@@ -98,7 +103,7 @@ def resolve_preflight(
         from elspeth.engine.commencement import build_preflight_context, evaluate_commencement_gates
 
         # Execute probes (caller provides pre-built probes from L3)
-        probe_results = {}
+        probe_results: dict[str, CollectionGateFields] = {}
         for probe in gate_probes:
             result = probe.probe()
             if result.collection in probe_results:
@@ -113,7 +118,7 @@ def resolve_preflight(
             }
 
         # Convert dependency results to gate-accessible dict
-        dep_run_dict = {
+        dep_run_dict: dict[str, DependencyGateFields] = {
             r.name: {
                 "run_id": r.run_id,
                 "settings_hash": r.settings_hash,

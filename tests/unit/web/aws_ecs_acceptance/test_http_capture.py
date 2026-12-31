@@ -12,10 +12,20 @@ from types import SimpleNamespace
 
 import httpx
 import pytest
+from sqlalchemy import update
 
+from elspeth.contracts import NodeType
+from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.core.dag import ExecutionGraph
+from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.schema import rows_table
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.web import aws_ecs_acceptance as acceptance
 from elspeth.web._aws_ecs_acceptance import capture as capture_module
 from elspeth.web._aws_ecs_acceptance import http_client
+from elspeth.web._aws_ecs_acceptance.contracts import AcceptanceCheckError
+from tests.fixtures.landscape import leader_token_for, make_factory, register_test_node
+from tests.fixtures.run_payload_admission import active_run_payload
 
 
 def test_moved_public_transport_and_capture_are_facade_reexports_by_identity() -> None:
@@ -1043,125 +1053,114 @@ def test_provision_storage_rejects_outside_payload_root_without_creating_it(tmp_
     assert not payload_root.parent.exists()
 
 
-def test_verify_payloads_uses_read_only_landscape_and_retrieves_every_non_null_ref(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    payload_root = tmp_path / "payloads"
-    payload_root.mkdir(mode=0o700)
-    settings = SimpleNamespace(
-        landscape_passphrase="passphrase-secret",
-        get_landscape_url=lambda: "postgresql+psycopg://private/database",
-        get_payload_store_path=lambda: payload_root,
+def _publish_source(db: LandscapeDB, root: Path, run_id: str, value: int) -> str:
+    graph = ExecutionGraph()
+    graph.add_node("source", node_type=NodeType.SOURCE, plugin_name="csv")
+    store = active_run_payload(db, root, run_id, dependencies=PayloadDependencyPlan.from_graph(graph))
+    data_flow = make_factory(db, payload_store=store).data_flow
+    register_test_node(data_flow, run_id, "source", node_type=NodeType.SOURCE, plugin_name="csv")
+    row, _ = data_flow.create_row_with_token(
+        "source", 0, {"id": value}, source_row_index=0, ingest_sequence=0, coordination_token=leader_token_for(db, run_id)
     )
-    first_hash = "a" * 64
-    second_hash = "b" * 64
-    db_closed = False
-    from_url_calls: list[tuple[str, dict[str, object]]] = []
+    assert row.source_data_ref is not None
+    return row.source_data_ref
 
-    class FakeDB:
-        def __enter__(self) -> FakeDB:
-            return self
 
-        def __exit__(self, *_args: object) -> None:
-            nonlocal db_closed
-            db_closed = True
-
-    database = FakeDB()
-
-    def from_url(url: str, **kwargs: object) -> FakeDB:
-        from_url_calls.append((url, kwargs))
-        return database
-
-    queried: list[tuple[object, str]] = []
-
-    class Query:
-        def get_rows(self, run_id: str) -> list[object]:
-            queried.append((database, run_id))
-            return [
-                SimpleNamespace(source_data_ref=first_hash),
-                SimpleNamespace(source_data_ref=None),
-                SimpleNamespace(source_data_ref=second_hash),
-            ]
-
+@pytest.mark.parametrize("mismatch", ["root", "foreign"])
+def test_verify_payloads_requires_the_selected_runs_published_bytes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mismatch: str) -> None:
+    root = tmp_path / "payloads"
+    url = f"sqlite:///{tmp_path / 'audit.db'}"
+    settings = SimpleNamespace(landscape_passphrase=None, get_landscape_url=lambda: url, get_payload_store_path=lambda: root)
     monkeypatch.setattr(capture_module, "settings_from_env", lambda: settings)
-    monkeypatch.setattr(capture_module.LandscapeDB, "from_url", from_url)
-    monkeypatch.setattr(capture_module.RecorderFactory, "read_only", lambda db: SimpleNamespace(query=Query()))
-    retrieved: list[str] = []
-
-    class Store:
-        def __init__(self, root: Path) -> None:
-            assert root == payload_root
-
-        def retrieve(self, content_hash: str) -> bytes:
-            retrieved.append(content_hash)
-            return b"content"
-
-    monkeypatch.setattr(capture_module, "FilesystemPayloadStore", Store)
-
-    receipt = acceptance.verify_payloads(_LANDSCAPE_RUN_ID)
-
-    assert receipt == {
-        "check": "verify-payloads",
-        "ok": True,
-        "payload_refs": 2,
-        "content_hashes": [first_hash, second_hash],
-    }
-    assert from_url_calls == [
-        (
-            "postgresql+psycopg://private/database",
-            {"passphrase": "passphrase-secret", "create_tables": False, "read_only": True},
-        )
-    ]
-    assert queried == [(database, _LANDSCAPE_RUN_ID)]
-    assert retrieved == [first_hash, second_hash]
-    assert db_closed is True
+    with LandscapeDB.from_url(url) as db:
+        key = _publish_source(db, root, _LANDSCAPE_RUN_ID, 1)
+        assert capture_module.verify_payloads(_LANDSCAPE_RUN_ID)["content_hashes"] == [key]
+        if mismatch == "root":
+            other_root = tmp_path / "other"
+            with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'other.db'}") as other:
+                assert _publish_source(other, other_root, _LANDSCAPE_RUN_ID, 1) == key
+            settings.get_payload_store_path = lambda: other_root
+        else:
+            assert mismatch == "foreign"
+            foreign_key = _publish_source(db, root, _RUN_ID, 2)
+            assert foreign_key != key
+            assert capture_module.verify_payloads(_RUN_ID)["content_hashes"] == [foreign_key]
+            with db.write_connection() as conn:
+                assert (
+                    conn.execute(
+                        update(rows_table).where(rows_table.c.run_id == _LANDSCAPE_RUN_ID).values(source_data_ref=foreign_key)
+                    ).rowcount
+                    == 1
+                )
+        with pytest.raises(AcceptanceCheckError, match="payload_store" if mismatch == "root" else "payload_retrieval"):
+            capture_module.verify_payloads(_LANDSCAPE_RUN_ID)
 
 
 @pytest.mark.parametrize(
-    ("failure", "match"), [("missing-root", "payload_root"), ("zero-refs", "payload_refs"), ("retrieve", "payload_retrieval")]
+    ("failure", "match"), [(None, None), ("missing-root", "payload_root"), ("zero-refs", "payload_refs"), ("retrieve", "payload_retrieval")]
 )
-def test_verify_payloads_fails_closed_and_closes_database(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str, match: str
+def test_verify_payloads_reads_non_null_refs_and_always_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str | None, match: str | None
 ) -> None:
-    payload_root = tmp_path / "payloads"
-    if failure != "missing-root":
-        payload_root.mkdir(mode=0o700)
-    settings = SimpleNamespace(
-        landscape_passphrase=None,
-        get_landscape_url=lambda: "sqlite:////private/audit.db",
-        get_payload_store_path=lambda: payload_root,
-    )
-    db_closed = False
+    from unittest.mock import patch
 
-    class FakeDB:
-        def __enter__(self) -> FakeDB:
-            return self
+    from elspeth.core.canonical import stable_hash
+    from elspeth.core.payload_ledger import files
+    from tests.helpers.payload_writes import _row, _source
 
-        def __exit__(self, *_args: object) -> None:
-            nonlocal db_closed
-            db_closed = True
-
+    root = tmp_path / "private" / "payloads"
+    root.parent.mkdir()
+    url = f"sqlite:///{tmp_path / 'private' / 'audit.db'}"
+    phrase = "test-capture" if failure is None else None
+    settings = SimpleNamespace(landscape_passphrase=phrase, get_landscape_url=lambda: url, get_payload_store_path=lambda: root)
     monkeypatch.setattr(capture_module, "settings_from_env", lambda: settings)
-    monkeypatch.setattr(capture_module.LandscapeDB, "from_url", lambda *_args, **_kwargs: FakeDB())
-    rows = [] if failure == "zero-refs" else [SimpleNamespace(source_data_ref="a" * 64)]
-    monkeypatch.setattr(
-        capture_module.RecorderFactory,
-        "read_only",
-        lambda _db: SimpleNamespace(query=SimpleNamespace(get_rows=lambda _run_id: rows)),
-    )
+    graph = ExecutionGraph()
+    graph.add_node("source", node_type=NodeType.SOURCE, plugin_name="csv")
+    with LandscapeDB.from_url(url, passphrase=phrase) as db:
+        store = active_run_payload(db, root, _LANDSCAPE_RUN_ID, dependencies=PayloadDependencyPlan.from_graph(graph))
+        _source(store)
+        for index in range(3):
+            _row(store, f"row-{index}", {"id": index}, index=index)
+        with db.write_connection() as conn:
+            target = rows_table.update()
+            if failure != "zero-refs":
+                target = target.where(rows_table.c.row_index == 1)
+            assert conn.execute(target.values(source_data_ref=None)).rowcount == (3 if failure == "zero-refs" else 1)
+    hashes = [stable_hash({"id": index}) for index in (0, 2)]
+    if failure == "missing-root":
+        root.rename(root.with_name("moved"))
+    elif failure == "retrieve":
+        (root / hashes[1][:2] / hashes[1]).write_bytes(b"damaged")
+    closed = []
+    close = LandscapeDB.close
 
-    class Store:
-        def __init__(self, _root: Path) -> None:
-            pass
+    def observed_close(database: LandscapeDB) -> None:
+        assert database.is_read_only
+        close(database)
+        closed.append(database.connection_string)
 
-        def retrieve(self, _content_hash: str) -> bytes:
-            raise OSError("raw retrieval failure /private/payload")
-
-    monkeypatch.setattr(capture_module, "FilesystemPayloadStore", Store)
-
-    with pytest.raises(acceptance.AcceptanceCheckError, match=match) as raised:
-        acceptance.verify_payloads(_LANDSCAPE_RUN_ID)
-
-    assert "/private" not in str(raised.value)
-    assert db_closed is True
+    monkeypatch.setattr(LandscapeDB, "close", observed_close)
+    with (
+        patch.object(LandscapeDB, "from_url", wraps=LandscapeDB.from_url) as opened,
+        patch.object(files, "read", wraps=files.read) as reads,
+    ):
+        if match is None:
+            assert capture_module.verify_payloads(_LANDSCAPE_RUN_ID) == {
+                "check": "verify-payloads",
+                "ok": True,
+                "payload_refs": 2,
+                "content_hashes": hashes,
+            }
+        else:
+            with pytest.raises(AcceptanceCheckError, match=match) as raised:
+                capture_module.verify_payloads(_LANDSCAPE_RUN_ID)
+            assert "/private" not in str(raised.value)
+        opened.assert_called_once_with(url, passphrase=phrase, create_tables=False, read_only=True)
+        assert closed == [url]
+        assert [call.args[1] for call in reads.call_args_list] == (hashes if failure in (None, "retrieve") else [])
+        for call in reads.call_args_list:
+            assert call.args[0] == store.binding
+            assert call.kwargs["policy"] == RunPayloadPolicy.for_storage(shared=True).reopen_policy
 
 
 def test_verify_payloads_rejects_invalid_landscape_identity_before_settings_load(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -15,10 +15,7 @@ chat-completion semantics.
 
 from __future__ import annotations
 
-import json
-import math
-import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from threading import Lock
 from typing import TYPE_CHECKING, Any, ClassVar, Literal
 
@@ -26,35 +23,39 @@ import httpx
 import structlog
 from pydantic import Field, field_validator
 
-from elspeth.contracts import CallStatus, CallType, RunMode
 from elspeth.contracts.audit_protocols import PluginAuditWriter
-from elspeth.contracts.call_data import LLMCallError, LLMCallRequest, LLMCallResponse
+from elspeth.contracts.call_data import LLMCallRequest
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage, audit_messages, image_response_is_audit_safe, wire_messages
-from elspeth.contracts.composer_llm_audit import ComposerLLMProviderCostSource
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.errors import LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, require_bearer_token
+from elspeth.contracts.malformed_response import MalformedResponseError, MalformedResponseReason, ResponseRefusedError
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.contracts.value_source import ValueSource
-from elspeth.core.llm_pricing import provider_cost_from_response
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.http import (
     AuditedHTTPClient,
     HTTPResponseAuditRejectedError,
-    HTTPResponseBodyTooLargeError,
-    HTTPResponseEncodingLimitError,
+    HTTPResponseBodyRefused,
 )
 from elspeth.plugins.infrastructure.clients.llm import (
     CONTEXT_LENGTH_PATTERNS,
-    UNSUPPORTED_TOOL_CALLS_MESSAGE,
     ContextLengthError,
     LLMClientError,
+    MalformedGenerationError,
     NetworkError,
     RateLimitError,
     ServerError,
-    UnsupportedResponseError,
+    _completion_declares_refusal,
+    apply_output_contract,
     classify_empty_completion,
-    public_llm_error_category,
+    completion_declares_tools,
+    wire_failure,
 )
+from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text
 from elspeth.plugins.infrastructure.telemetry import emit_resource_cleanup_failed
 from elspeth.plugins.llm.config_validation import (
     OPENROUTER_BASE_URL,
@@ -63,16 +64,15 @@ from elspeth.plugins.llm.config_validation import (
     normalize_openrouter_base_url,
     validate_openrouter_base_url,
 )
-from elspeth.plugins.llm.pricing import observe_http_provider_cost
 from elspeth.plugins.transforms.llm.base import LLMConfig
 from elspeth.plugins.transforms.llm.provider import (
+    CompletionParser,
     LLMAuditParent,
     LLMQueryResult,
     ParsedFinishReason,
-    observe_http_token_usage,
+    check_smoke_finish,
     parse_finish_reason,
 )
-from elspeth.plugins.transforms.llm.validation import reject_nonfinite_constant
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -106,39 +106,25 @@ _MAX_RESPONSE_BODY_BYTES = 16 * 1024 * 1024
 _MAX_ENCODED_RESPONSE_BYTES = 16 * 1024 * 1024
 
 
-def _http_error_body_text(error: httpx.HTTPStatusError) -> str:
-    """Return buffered HTTP error text for internal classification only."""
-    try:
-        return error.response.text
-    except (httpx.ResponseNotRead, RuntimeError):
-        return ""
-
-
-def _summarize_http_error_body(error: httpx.HTTPStatusError) -> str:
-    """Return a redacted provider-error-body suffix, or '' when no body exists.
+def _summarize_http_error_body(response: httpx.Response) -> tuple[str, str]:
+    """Return private classification text and a redacted diagnostic suffix.
 
     Provider response bodies are Tier-3 remote text and can contain credentials,
     request echoes, or private provider diagnostics. The full HTTP response body
     remains available through the audited call payload; web-visible exception
     text only records bounded metadata that a body existed.
     """
-    body = _http_error_body_text(error)
-    if not body:
-        return ""
-    return f" | provider error body redacted (body_present=true; chars={len(body)})"
-
-
-def _decode_openrouter_json(response: httpx.Response) -> Any:
-    """Decode an OpenRouter body as JSON, rejecting non-finite constants.
-
-    Transport-level only: ``_validate_chat_completion_response`` owns every
-    shape check on the decoded value. Only the exception type name reaches the
-    failure message; the decoded content is never interpolated.
-    """
     try:
-        return json.loads(response.content, parse_constant=reject_nonfinite_constant)
-    except (ValueError, TypeError) as e:
-        raise LLMClientError(f"Response is not valid JSON: {type(e).__name__}", retryable=False) from e
+        body = decode_response_text(response, media="text")
+    except (httpx.ResponseNotRead, ResponseAdmissionError):
+        return "", ""
+    except (MalformedResponseError, ResponseRefusedError):
+        # Keep the HTTP status authoritative. Invalid text supplies no evidence
+        # of a context-length failure, even if part of it looks like one.
+        return "", f" | provider error body redacted (body_present=true; bytes={len(response.content)})" if response.content else ""
+    if not body:
+        return "", ""
+    return body, f" | provider error body redacted (body_present=true; chars={len(body)})"
 
 
 @trust_boundary(
@@ -154,53 +140,33 @@ def _decode_openrouter_json(response: httpx.Response) -> Any:
     test_ref="tests/unit/plugins/llm/test_provider_openrouter.py::test_validate_chat_completion_response_rejects_malformed_bodies",
     test_fingerprint="848eb27c7567682ffdaa9fd292309b8629b1d76799e5e8507e7ec1cdc1f33fef",
 )
-def _validate_chat_completion_response(response: httpx.Response) -> tuple[dict[str, Any], str, TokenUsage, ParsedFinishReason, str]:
+def _validate_chat_completion_response(
+    response: httpx.Response, *, parser: CompletionParser | None = None
+) -> tuple[Mapping[str, object], str, TokenUsage, ParsedFinishReason, str]:
     """Parse and validate an OpenRouter chat-completion response body.
 
     Structural diagnostics such as type and member names are safe to surface;
     response *content* (keys, values, finish_reason text) is never echoed into
     an exception message.
     """
-    data = _decode_openrouter_json(response)
-    if not isinstance(data, dict):
-        raise LLMClientError(f"Response is not a JSON object: {type(data).__name__}", retryable=False)
-
-    choices = data.get("choices")
-    if not choices:
-        # Fixed text only — the top-level JSON keys are provider-controlled
-        # data and must never be interpolated into an exception message.
-        raise LLMClientError("Empty or missing choices in response", retryable=False)
-
-    # Shape is asserted member by member (never by catching KeyError/
-    # TypeError): only the member NAME reaches the message, never a value.
-    first_choice = choices[0] if isinstance(choices, list) else None
-    if not isinstance(first_choice, dict):
-        raise LLMClientError("Malformed response structure: choices[0]", retryable=False)
-    message = first_choice.get("message")
-    if not isinstance(message, dict) or "content" not in message:
-        raise LLMClientError("Malformed response structure: message.content", retryable=False)
-    content = message["content"]
+    envelope = (CompletionParser() if parser is None else parser).require(response)
+    data, first_choice, message = envelope.data, envelope.choice, envelope.message
     raw_finish_reason = first_choice.get("finish_reason")
+    if _completion_declares_refusal(data):
+        raise classify_empty_completion(raw_finish_reason, refused=True)
+    if raw_finish_reason == "tool_calls" or (raw_finish_reason in (None, "stop") and completion_declares_tools(data)):
+        raise classify_empty_completion("tool_calls", refused=False)
+    if "content" not in message:
+        raise wire_failure(data, "Malformed response structure: message.content")
+    content = message["content"]
 
     if content is not None and not isinstance(content, str):
-        raise LLMClientError(f"Expected string content, got {type(content).__name__}", retryable=False)
+        raise wire_failure(data, f"Expected string content, got {type(content).__name__}")
 
     if content is None or not content.strip():
-        if raw_finish_reason == "tool_calls":
-            raise UnsupportedResponseError(UNSUPPORTED_TOOL_CALLS_MESSAGE)
-        # The shared classification every provider records (#123): missing
-        # content alone does not establish a content-policy refusal.
-        refusal = message.get("refusal")
-        raise classify_empty_completion(raw_finish_reason, refused=isinstance(refusal, str) and bool(refusal.strip()))
+        raise classify_empty_completion(raw_finish_reason, refused=False)
 
-    raw_usage = data.get("usage")
-    if isinstance(raw_usage, dict):
-        for usage_val in raw_usage.values():
-            if isinstance(usage_val, float) and not math.isfinite(usage_val):
-                # The usage key name is provider-controlled data — never
-                # interpolated, even though it's "just a key name".
-                raise LLMClientError("Non-finite value in usage", retryable=False)
-    usage = TokenUsage.from_dict(raw_usage)
+    usage = TokenUsage.from_dict(data.get("usage"))
 
     finish_reason = parse_finish_reason(str(raw_finish_reason)) if raw_finish_reason is not None else None
 
@@ -210,9 +176,9 @@ def _validate_chat_completion_response(response: httpx.Response) -> tuple[dict[s
     raw_model = data["model"] if "model" in data else None
     if not isinstance(raw_model, str) or not raw_model.strip():
         missing_desc = "missing" if raw_model is None else f"{type(raw_model).__name__}/empty"
-        raise LLMClientError(
+        raise wire_failure(
+            data,
             f"LLM response 'model' is {missing_desc}, expected non-empty str. Provider returned malformed data at the Tier 3 boundary.",
-            retryable=False,
         )
     response_model = raw_model
 
@@ -225,8 +191,8 @@ class OpenRouterConfig(LLMConfig):
     Extends LLMConfig with OpenRouter API settings:
     - api_key (str): OpenRouter API key (required)
     - base_url: API base URL (default: https://openrouter.ai/api/v1)
-    - timeout_seconds: Total wall-clock seconds from dispatch per request;
-      rate-limiter waits have a separate bound (default: 60.0 each)
+    - timeout_seconds limits each request to 60 seconds by default. Local
+      rate-limiter waits are excluded and have an optional operator-set cap.
 
     Tier 2 tracing:
     - tracing: Optional Langfuse configuration (azure_ai not supported for OpenRouter)
@@ -247,8 +213,18 @@ class OpenRouterConfig(LLMConfig):
     timeout_seconds: float = Field(
         default=60.0,
         gt=0,
-        description="Total wall-clock seconds from dispatch for each provider HTTP request, including DNS, connect, TLS, send, headers, body, and every redirect hop. Rate-limiter waits are bounded separately by the same number of seconds.",
+        description=(
+            "Total seconds per provider HTTP request, including DNS lookup, connection, TLS, sending the request "
+            "and reading the response. Local rate-limiter waits are excluded. "
+            "These waits have no time limit unless the operator sets a default or per-service cap."
+        ),
     )
+
+    @field_validator("api_key")
+    @classmethod
+    def _validate_api_key(cls, value: str) -> str:
+        require_bearer_token(value, config_field="api_key")
+        return value
 
     @field_validator("base_url")
     @classmethod
@@ -328,6 +304,7 @@ class OpenRouterLLMProvider:
         call_mode_session: CallModeSession | None = None,
     ) -> None:
         # Pre-build auth headers — avoids storing the raw API key as a named attribute
+        require_bearer_token(api_key)
         self._request_headers = {
             "Authorization": f"Bearer {api_key}",
             "HTTP-Referer": OPENROUTER_APP_REFERER,
@@ -368,6 +345,8 @@ class OpenRouterLLMProvider:
         max_tokens: int | None,
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
+        completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMQueryResult:
         """Execute LLM query via OpenRouter HTTP API.
 
@@ -383,13 +362,14 @@ class OpenRouterLLMProvider:
                 (e.g., {"type": "json_object"})
 
         Raises:
+            LimiterWaitExceeded: local wait budget exhausted before dispatch (not retryable)
             RateLimitError: HTTP 429 (retryable)
             ServerError: HTTP 5xx (retryable)
             NetworkError: Connection/timeout failures (retryable)
             ContentPolicyError: Missing content with explicit provider refusal
                 or filtering (not retryable)
-            LLMClientError: Malformed, unexplained missing, budget-exhausted
-                output, or other failures (not retryable)
+            MalformedGenerationError: A bounded re-request can satisfy the contract
+            LLMClientError: Other failures (not retryable)
         """
         cache_key = audit_parent.cache_key
         llm_request_payload = self._build_llm_request_payload(
@@ -399,21 +379,18 @@ class OpenRouterLLMProvider:
             max_tokens=max_tokens,
             response_format=response_format,
         )
-        if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.VERIFY:
-            self._call_mode_session.preflight_verify_request(
-                call_type=CallType.LLM,
-                request_data=llm_request_payload.to_dict(),
-                current_state_id=audit_parent.state_id,
-                current_operation_id=audit_parent.operation_id,
-            )
-        logical_start = time.perf_counter()
-
-        replaying = self._call_mode_session is not None and self._call_mode_session.mode is RunMode.REPLAY
-        attempt_id = self._llm_call_governance.before_call() if self._llm_call_governance is not None and not replaying else None
+        audit = audit_parent.admit_http_completion(
+            self._recorder,
+            request=llm_request_payload,
+            timing=timing,
+            pricing_model=self._pricing_model,
+            approved_prompt_artifact_hash=self._approved_prompt_artifact_hash,
+            call_mode_session=self._call_mode_session,
+            governance=self._llm_call_governance,
+        )
         http_client = self._get_http_client(audit_parent)
         primary_error: BaseException | None = None
-        observed_usage = TokenUsage.unknown()
-        observed_response_body = b""
+        parser = CompletionParser()
         try:
             # Build request body
             wire = wire_messages(messages)
@@ -432,17 +409,21 @@ class OpenRouterLLMProvider:
             try:
                 response = http_client.post(
                     "/chat/completions",
+                    response_classifier=parser.transport.classify,
+                    timing=audit.timing,
                     json=request_body,
                     audit_json={**request_body, "messages": audit_messages(messages)},
                     response_admission=lambda response, body: image_response_is_audit_safe(messages, response, body=body),
                     headers={"Content-Type": "application/json"},
                 )
-                observed_usage = observe_http_token_usage(response.content)
-                observed_response_body = response.content
                 response.raise_for_status()
             except httpx.HTTPStatusError as e:
+                parser.observe_error(e.response)
+                declared = wire_failure(parser.data, "OpenRouter request failed")
+                if not declared.retryable:
+                    raise declared from e
                 status_code = e.response.status_code
-                detail = _summarize_http_error_body(e)
+                body, detail = _summarize_http_error_body(e.response)
                 if status_code == 429:
                     raise RateLimitError(f"Rate limited (HTTP {status_code}){detail}") from e
                 elif status_code >= 500:
@@ -452,7 +433,7 @@ class OpenRouterLLMProvider:
                     # falling through to generic LLMClientError. Imports the shared
                     # pattern tuple so the provider classifier and AuditedLLMClient
                     # cannot drift — adding a wording in one place reaches both.
-                    error_body = _http_error_body_text(e).lower()
+                    error_body = body.lower()
                     if any(p in error_body for p in CONTEXT_LENGTH_PATTERNS):
                         raise ContextLengthError(
                             f"Context length exceeded{detail}",
@@ -463,7 +444,9 @@ class OpenRouterLLMProvider:
                     ) from e
             except HTTPResponseAuditRejectedError as e:
                 raise LLMClientError("Provider response violated image audit policy", retryable=False) from e
-            except (HTTPResponseBodyTooLargeError, HTTPResponseEncodingLimitError) as e:
+            except HTTPResponseBodyRefused as e:
+                if isinstance(e.reason, MalformedResponseReason):
+                    raise MalformedGenerationError("malformed_response", message="Provider returned a malformed HTTP body") from e
                 raise LLMClientError("Provider response exceeded HTTP transport limits", retryable=False) from e
             except httpx.RequestError as e:
                 # Fixed text: httpx/h11 transport errors can quote URLs and
@@ -472,7 +455,7 @@ class OpenRouterLLMProvider:
                 # on __cause__.
                 raise NetworkError("Network error: OpenRouter request failed") from e
 
-            data, content, usage, finish_reason, response_model = _validate_chat_completion_response(response)
+            data, content, usage, finish_reason, response_model = _validate_chat_completion_response(response, parser=parser)
 
             result = LLMQueryResult(
                 content=content,
@@ -480,33 +463,17 @@ class OpenRouterLLMProvider:
                 model=response_model,
                 finish_reason=finish_reason,
             )
-            self._record_logical_llm_success(
-                audit_parent=audit_parent,
-                started_at=logical_start,
-                request_payload=llm_request_payload,
-                content=content,
-                model=response_model,
-                usage=usage,
-                raw_response=data,
-                attempt_id=attempt_id,
-            )
-            return result
-        except LLMClientError as exc:
+            return audit.record_completion(result, data, completion_check)
+        except InvalidHTTPHeaderValue:
+            primary_error = audit.record_header_refusal()
+            raise primary_error from None
+        except (LLMClientError, LimiterWaitExceeded, LimiterWaitInterrupted) as failure:
+            exc = apply_output_contract(failure, completion_check) if isinstance(failure, LLMClientError) else failure
             primary_error = exc
-            observed_cost, observed_cost_source = observe_http_provider_cost(
-                observed_response_body, model_requested=self._pricing_model or model
-            )
-            self._record_logical_llm_error(
-                audit_parent=audit_parent,
-                started_at=logical_start,
-                request_payload=llm_request_payload,
-                exc=exc,
-                usage=observed_usage,
-                provider_cost=observed_cost,
-                provider_cost_source=observed_cost_source,
-                attempt_id=attempt_id,
-            )
-            raise
+            audit.record_failure(exc, parser)
+            if exc is failure:
+                raise
+            raise exc from failure
         except BaseException as exc:
             primary_error = exc
             raise
@@ -551,101 +518,9 @@ class OpenRouterLLMProvider:
             extra_kwargs=extra_kwargs,
         )
 
-    def _record_logical_llm_success(
-        self,
-        *,
-        audit_parent: LLMAuditParent,
-        started_at: float,
-        request_payload: LLMCallRequest,
-        content: str,
-        model: str,
-        usage: TokenUsage,
-        raw_response: dict[str, Any],
-        attempt_id: str | None,
-    ) -> None:
-        """Record the semantic LLM call that the HTTP transport fulfilled."""
-        pricing_model = self._pricing_model or request_payload.model
-        provider_cost, provider_cost_source = provider_cost_from_response(raw_response, pricing_model=pricing_model)
-        call_index = audit_parent.allocate_call_index(self._recorder)
-        call = audit_parent.record_call(
-            self._recorder,
-            call_index=call_index,
-            call_type=CallType.LLM,
-            status=CallStatus.SUCCESS,
-            request_data=request_payload,
-            response_data=LLMCallResponse(
-                content=content,
-                model=model,
-                pricing_model=pricing_model,
-                provider_cost=provider_cost,
-                provider_cost_source=provider_cost_source,
-                usage=usage,
-                raw_response=raw_response,
-            ),
-            token_usage=usage,
-            latency_ms=(time.perf_counter() - started_at) * 1000,
-            approved_prompt_artifact_hash=self._approved_prompt_artifact_hash,
-            call_mode_session=self._call_mode_session,
-            call_id=attempt_id,
-            created_at=self._llm_call_governance.timestamp_for_outcome(attempt_id)
-            if self._llm_call_governance is not None and attempt_id is not None
-            else None,
-        )
-        if self._llm_call_governance is not None and (
-            self._call_mode_session is None or self._call_mode_session.mode is not RunMode.REPLAY
-        ):
-            if attempt_id is None:
-                raise RuntimeError("Governed LLM call has no admission attempt")
-            self._llm_call_governance.after_call(attempt_id, call.call_id)
-
-    def _record_logical_llm_error(
-        self,
-        *,
-        audit_parent: LLMAuditParent,
-        started_at: float,
-        request_payload: LLMCallRequest,
-        exc: LLMClientError,
-        usage: TokenUsage,
-        provider_cost: float | None,
-        provider_cost_source: ComposerLLMProviderCostSource,
-        attempt_id: str | None,
-    ) -> None:
-        call_index = audit_parent.allocate_call_index(self._recorder)
-        message = str(exc) or type(exc).__name__
-        call = audit_parent.record_call(
-            self._recorder,
-            call_index=call_index,
-            call_type=CallType.LLM,
-            status=CallStatus.ERROR,
-            token_usage=usage,
-            request_data=request_payload,
-            error=LLMCallError(
-                type=type(exc).__name__,
-                message=message,
-                retryable=exc.retryable,
-                category=public_llm_error_category(exc),
-                pricing_model=self._pricing_model or request_payload.model,
-                provider_cost=provider_cost,
-                provider_cost_source=provider_cost_source,
-            ),
-            latency_ms=(time.perf_counter() - started_at) * 1000,
-            approved_prompt_artifact_hash=self._approved_prompt_artifact_hash,
-            call_mode_session=self._call_mode_session,
-            call_id=attempt_id,
-            created_at=self._llm_call_governance.timestamp_for_outcome(attempt_id)
-            if self._llm_call_governance is not None and attempt_id is not None
-            else None,
-        )
-        if self._llm_call_governance is not None and (
-            self._call_mode_session is None or self._call_mode_session.mode is not RunMode.REPLAY
-        ):
-            if attempt_id is None:
-                raise RuntimeError("Governed LLM call has no admission attempt")
-            self._llm_call_governance.after_call(attempt_id, call.call_id)
-
     def runtime_preflight(self, *, operation_id: str, model: str, temperature: float | None, coordination_token: CoordinationToken) -> None:
         """Run a minimal audited OpenRouter call under an operation parent."""
-        self.execute_query(
+        reply = self.execute_query(
             [ChatMessage(role="user", content="This is a pre-flight smoke test. Please reply with ok.")],
             model=model,
             temperature=temperature,
@@ -653,6 +528,7 @@ class OpenRouterLLMProvider:
             max_tokens=256,
             audit_parent=LLMAuditParent.for_operation(operation_id=operation_id, coordination_token=coordination_token),
         )
+        check_smoke_finish(reply.finish_reason, call_id=reply.call_id)
 
     def _get_http_client(self, audit_parent: LLMAuditParent) -> AuditedHTTPClient:
         """Get or create AuditedHTTPClient for an audit parent (thread-safe).

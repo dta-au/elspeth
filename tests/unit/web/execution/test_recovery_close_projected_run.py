@@ -14,6 +14,7 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.blobs import BlobFinalizationResult
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.plugins.sinks._local_file_effects import LocalFilePreconditionError
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.contracts import FenceLossReason, RecoveryRequiredReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -100,7 +101,7 @@ async def run_close_case(
     expected_error: str | None,
     events: int,
     log_event: str | None,
-    failure_type: type[Exception] = OSError,
+    failure_type: type[Exception] = LocalFilePreconditionError,
 ) -> None:
     """Seed one terminal run with unfinished closing steps on ``engine`` and close it once."""
     sessions = SessionServiceImpl(engine, telemetry=build_sessions_telemetry(), log=structlog.get_logger("test"))
@@ -240,5 +241,23 @@ async def test_close_projected_run_bounds_database_failure(tmp_path: Path, monke
             "run_recovery_close_abandoned",
             SQLAlchemyError,
         )
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_an_old_run_whose_file_store_gives_no_answer_is_not_closed_with_a_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Past the retry window too: the run waits for the store, and the pass puts it off."""
+    engine = create_session_engine("sqlite:///:memory:", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    initialize_session_schema(engine)
+    try:
+        with pytest.raises(OSError, match="storage reconcile refused"):
+            await run_close_case(
+                engine, f"sqlite:///{tmp_path / 'l.db'}", monkeypatch, "cancelled", None, 16, True, True, "", None, 1, None, OSError
+            )
+        with engine.connect() as conn:
+            assert conn.execute(select(runs_table.c.saga_state, runs_table.c.error)).one() == ("cancel_pending", None)
     finally:
         engine.dispose()

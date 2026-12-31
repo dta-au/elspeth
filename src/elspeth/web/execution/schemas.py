@@ -10,11 +10,14 @@ values or dropping unknown fields.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, Any, ClassVar, Final, Literal, Self, TypeAliasType, get_args
+from typing import Annotated, Any, ClassVar, Final, Literal, Self, get_args
+from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from elspeth.contracts import OPERATION_TYPE_VALUES, NodeStateStatus, Operation, OperationType, TerminalOutcome
+from elspeth.contracts.errors import TransformErrorCategory
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.provider_rejection import SafeRequestRejection
 from elspeth.web.sessions.protocol import (
     OPERATOR_COMPLETION_RUN_STATUS_VALUES,
@@ -289,10 +292,20 @@ class ValidationResult(_StrictResponse):
 
 
 class ExecuteRequest(_StrictResponse):
-    """Optional execution-launch acknowledgement payload."""
+    """Optional retry identity and execution acknowledgements."""
 
+    execution_key: Annotated[UUID, Field(strict=False)] | None = Field(
+        default=None,
+        description="Client-generated UUID scoped to this session. Pin state_id in the query and reuse both on retries.",
+    )
     fanout_ack_token: str | None = Field(default=None, min_length=1)
     secret_ack_token: str | None = Field(default=None, min_length=1)
+
+
+class ExecuteResponse(_StrictResponse):
+    """The admitted run ID used for status, diagnostics and outputs."""
+
+    run_id: str
 
 
 class WebSocketTicketResponse(_StrictResponse):
@@ -469,6 +482,8 @@ class RunAccounting(_StrictResponse):
     tokens: RunAccountingTokens
     routing: RunAccountingRouting
     collector_groups_failed: int = Field(default=0, ge=0)
+    # One sentence for each source that was not read to its end: which, why and where.
+    sources_cut_short: list[str] = Field(default_factory=list)
     integrity: RunAccountingIntegrity
 
     @model_validator(mode="after")
@@ -566,6 +581,8 @@ def _check_status_accounting_invariant(status: str, accounting: RunAccounting | 
             raise ValueError("status='completed' requires tokens.failed == 0")
         if accounting.collector_groups_failed != 0:
             raise ValueError("status='completed' requires collector_groups_failed == 0")
+        if accounting.sources_cut_short:
+            raise ValueError("status='completed' requires every source to have been read to its end")
         return
 
     if status == "completed_with_failures":
@@ -575,12 +592,17 @@ def _check_status_accounting_invariant(status: str, accounting: RunAccounting | 
         # Mirrors terminal_clean_indicator in contracts/run_result.py:
         # quarantine is a clean terminal outcome, so an all-quarantined run
         # (succeeded == 0) is legal COMPLETED_WITH_FAILURES, not FAILED.
+        if accounting.sources_cut_short and accounting.tokens.succeeded <= 0:
+            raise ValueError("status='completed_with_failures' requires tokens.succeeded > 0 if a source was not read to its end")
         if accounting.tokens.succeeded <= 0 and accounting.routing.quarantined <= 0:
             raise ValueError(
                 "status='completed_with_failures' requires a clean terminal indicator (tokens.succeeded > 0 or routing.quarantined > 0)"
             )
-        if accounting.tokens.failed <= 0 and accounting.collector_groups_failed <= 0:
-            raise ValueError("status='completed_with_failures' requires tokens.failed > 0 or collector_groups_failed > 0")
+        if accounting.tokens.failed <= 0 and accounting.collector_groups_failed <= 0 and not accounting.sources_cut_short:
+            raise ValueError(
+                "status='completed_with_failures' requires tokens.failed > 0, collector_groups_failed > 0 "
+                "or a source that was not read to its end"
+            )
         return
 
     if status == "failed":
@@ -596,6 +618,8 @@ def _check_status_accounting_invariant(status: str, accounting: RunAccounting | 
             raise ValueError(f"status='empty' requires accounting.tokens.emitted == 0, got {accounting.tokens.emitted}")
         if accounting.collector_groups_failed != 0:
             raise ValueError("status='empty' requires collector_groups_failed == 0")
+        if accounting.sources_cut_short:
+            raise ValueError("status='empty' requires every source to have been read to its end")
         return
 
     raise ValueError(f"Unknown status {status!r}")
@@ -650,6 +674,18 @@ class FailedData(_StrictResponse):
     status: Literal["failed"] = "failed"
     detail: str = Field(min_length=1)
     node_id: str | None
+
+
+class RunWaitingFrame(_StrictResponse):
+    """Says on a run's stream since when the run waits for the audit database, or with None that it does not.
+
+    No event of the run: it is not stored and has no sequence number. A new
+    listener gets the present value, so nothing is lost with a connection.
+    """
+
+    run_id: str
+    event_type: Literal["waiting"] = "waiting"
+    since: datetime | None
 
 
 class RunEvent(_StrictResponse):
@@ -750,9 +786,34 @@ del _event_type_literal, _mapping_keys, _literal_values
 class DiscardStageSummary(_StrictResponse):
     """Per-stage contribution to a virtual discard sink summary."""
 
-    stage: Literal["source_validation", "transform_validation", "gate_evaluation", "sink_discard"]
+    stage: Literal["source_validation", "gate_evaluation", "sink_discard"]
     node_id: str | None
     count: int = Field(ge=1)
+
+
+class DiscardedTransformRow(_StrictResponse):
+    row_id: str
+    source_row_index: int = Field(ge=0)
+    token_id: str
+
+
+class TransformDiscardStageSummary(_StrictResponse):
+    """One deciding node and category, with the run's sampled rows for that pair."""
+
+    stage: Literal["transform_validation"]
+    node_id: str
+    count: int = Field(ge=1)
+    reason: TransformErrorCategory
+    reason_text: str
+    rows: tuple[DiscardedTransformRow, ...]
+
+
+DiscardStage = Annotated[DiscardStageSummary | TransformDiscardStageSummary, Field(discriminator="stage")]
+
+
+class TransformDetailsError(_StrictResponse):
+    error_type: Literal["AuditIntegrityError"]
+    message: str = Field(min_length=1)
 
 
 class DiscardSummary(_StrictResponse):
@@ -778,7 +839,8 @@ class DiscardSummary(_StrictResponse):
     transform_errors: int = Field(ge=0)
     sink_discards: int = Field(ge=0)
     gate_errors: int = Field(default=0, ge=0)
-    stages: tuple[DiscardStageSummary, ...] = Field(default_factory=tuple)
+    stages: tuple[DiscardStage, ...] = Field(default_factory=tuple)
+    transform_details_error: TransformDetailsError | None = None
 
     @model_validator(mode="after")
     def _check_total(self) -> Self:
@@ -791,7 +853,7 @@ class DiscardSummary(_StrictResponse):
                 f"+ gate_errors({self.gate_errors}) "
                 f"+ sink_discards({self.sink_discards}) = {expected}"
             )
-        if self.stages:
+        if self.stages or self.transform_details_error is not None:
             stage_totals = {
                 "source_validation": 0,
                 "transform_validation": 0,
@@ -805,7 +867,10 @@ class DiscardSummary(_StrictResponse):
                     "Discard source_validation stage count mismatch: "
                     f"{stage_totals['source_validation']} != validation_errors({self.validation_errors})"
                 )
-            if stage_totals["transform_validation"] != self.transform_errors:
+            if self.transform_details_error is not None:
+                if stage_totals["transform_validation"]:
+                    raise ValueError("Unreadable transform details cannot include transform stages")
+            elif stage_totals["transform_validation"] != self.transform_errors:
                 raise ValueError(
                     "Discard transform_validation stage count mismatch: "
                     f"{stage_totals['transform_validation']} != transform_errors({self.transform_errors})"
@@ -860,14 +925,10 @@ type RunDiagnosticDurationMs = Annotated[float, Field(ge=0, allow_inf_nan=False)
 type RunDiagnosticCount = Annotated[int, Field(ge=0)]
 
 
-def _type_alias_literal_values(alias: TypeAliasType) -> frozenset[str]:
-    return frozenset(get_args(alias.__value__))
-
-
-RUN_DIAGNOSTIC_NODE_STATE_STATUS_VALUES: frozenset[str] = _type_alias_literal_values(RunDiagnosticNodeStateStatus)
-RUN_DIAGNOSTIC_TERMINAL_OUTCOME_VALUES: frozenset[str] = _type_alias_literal_values(RunDiagnosticTerminalOutcome)
+RUN_DIAGNOSTIC_NODE_STATE_STATUS_VALUES: frozenset[str] = frozenset(literal_values(RunDiagnosticNodeStateStatus))
+RUN_DIAGNOSTIC_TERMINAL_OUTCOME_VALUES: frozenset[str] = frozenset(literal_values(RunDiagnosticTerminalOutcome))
 RUN_DIAGNOSTIC_OPERATION_TYPE_VALUES: frozenset[str] = frozenset(OPERATION_TYPE_VALUES)
-RUN_DIAGNOSTIC_OPERATION_STATUS_VALUES: frozenset[str] = _type_alias_literal_values(RunDiagnosticOperationStatus)
+RUN_DIAGNOSTIC_OPERATION_STATUS_VALUES: frozenset[str] = frozenset(literal_values(RunDiagnosticOperationStatus))
 
 if frozenset(status.value for status in NodeStateStatus) != RUN_DIAGNOSTIC_NODE_STATE_STATUS_VALUES:
     raise AssertionError(
@@ -976,9 +1037,9 @@ class RunOutputArtifact(_StrictResponse):
     ``downloadable`` is a server-computed convenience: true iff the
     ``/outputs/{artifact_id}/content`` endpoint would actually serve
     bytes for this row. False when the artifact is not file-backed,
-    when the file is gone, or when the path resolves outside the
-    sink-allowlist. Lets the UI suppress download buttons that would
-    otherwise 4xx on click.
+    when the file is gone, when the run has written the file again
+    since, or when the path resolves outside the sink-allowlist. Lets
+    the UI suppress download buttons that would otherwise 4xx on click.
 
     ``storage_kind`` is a structured discriminator classifying
     ``path_or_uri`` against elspeth's real filesystem storage layouts

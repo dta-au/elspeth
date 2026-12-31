@@ -56,7 +56,7 @@ Investigate and resolve production pipeline issues.
 
 4. **Check database connectivity:**
    ```bash
-   sqlite3 runs/audit.db "SELECT 1;"
+   sqlite3 -readonly runs/audit.db "SELECT run_id FROM runs LIMIT 1;"
    # or
    psql -d elspeth -c "SELECT 1;"
    ```
@@ -65,23 +65,24 @@ Investigate and resolve production pipeline issues.
 
 1. **If process crashed:**
    ```bash
-   # Resume from last checkpoint
+   # Process the rows that are not finished
    elspeth resume <RUN_ID> --execute
    ```
 
    Run `elspeth resume <RUN_ID>` without `--execute` only when you want to
    inspect whether the run can resume without continuing processing.
 
+   If a web server started the run and it is still `running`, restart the web
+   server: it continues the run. `elspeth resume` refuses such a run until you
+   end it with `elspeth abandon <RUN_ID> --execute`.
+
 2. **If disk full:**
-   ```bash
-   # Emergency cleanup
-   find /tmp -type f -mtime +1 -delete
-   # Then see database-maintenance.md for proper cleanup
-   ```
+   Stop writers and follow [Disk Full](database-maintenance.md#disk-full).
+   Extend storage or move backups. Keep the payload files intact.
 
 3. **If database locked:**
    ```bash
-   # Find locking process
+   # List processes using the file, then verify the lock holder
    fuser runs/audit.db
    # Restart or wait
    ```
@@ -106,12 +107,12 @@ Investigate and resolve production pipeline issues.
 1. **Identify affected rows:**
    ```bash
    sqlite3 runs/audit.db "
-     SELECT r.row_id, r.row_index, to.sink_name
-     FROM token_outcomes to
-     JOIN tokens t ON to.token_id = t.token_id
+     SELECT r.row_id, r.row_index, o.sink_name
+     FROM token_outcomes o
+     JOIN tokens t ON o.token_id = t.token_id
      JOIN rows r ON t.row_id = r.row_id
-     WHERE to.run_id = '<RUN_ID>'
-       AND to.sink_name = '<WRONG_SINK>'
+     WHERE o.run_id = '<RUN_ID>'
+       AND o.sink_name = '<WRONG_SINK>'
      LIMIT 20;
    "
    ```
@@ -159,11 +160,11 @@ Investigate and resolve production pipeline issues.
 
 ### Investigation Steps
 
-1. **Check processing rate:**
+1. **Check source row creation rate:**
    ```bash
    sqlite3 runs/audit.db "
      SELECT
-       strftime('%H:%M', created_at) as minute,
+       strftime('%Y-%m-%d %H:%M', created_at) as minute,
        COUNT(*) as rows_per_minute
      FROM rows
      WHERE run_id = '<RUN_ID>'
@@ -176,21 +177,27 @@ Investigate and resolve production pipeline issues.
 2. **Check for bottlenecks:**
    ```bash
    # External call timing from the audit database
-   sqlite3 runs/audit.db "
-     SELECT call_type, status, COUNT(*) AS calls, AVG(latency_ms) AS avg_latency_ms
-     FROM calls
-     GROUP BY call_type, status
+   sqlite3 -readonly runs/audit.db "
+     SELECT c.call_type, c.status, COUNT(*) AS calls,
+            AVG(c.latency_ms) AS avg_latency_ms,
+            AVG(c.limiter_wait_ms) AS avg_limiter_wait_ms
+     FROM calls c
+     LEFT JOIN node_states s ON s.state_id = c.state_id
+     LEFT JOIN operations o ON o.operation_id = c.operation_id
+     WHERE COALESCE(s.run_id, o.run_id) = '<RUN_ID>'
+     GROUP BY c.call_type, c.status
      ORDER BY avg_latency_ms DESC;
    "
 
-   # Database query times
+   # Database query plan
    sqlite3 runs/audit.db "EXPLAIN QUERY PLAN SELECT * FROM node_states ns JOIN tokens t ON ns.token_id = t.token_id WHERE t.row_id = 'xxx';"
    ```
 
-3. **Check rate limiting:**
+3. **Check rate limiting.** Compare the measured waits with the run's
+   effective limits. Each average excludes unmeasured values. A refusal
+   before dispatch contributes a wait and no provider latency.
    ```bash
-   # See if rate limit is throttling
-   grep "rate_limit" pipeline.log
+   sqlite3 -readonly runs/audit.db "SELECT rate_limit_policy_json FROM runs WHERE run_id = '<RUN_ID>';"
    ```
 
 ### Common Causes
@@ -204,7 +211,7 @@ Investigate and resolve production pipeline issues.
 
 ### Quick Fixes
 
-1. **Increase workers** (if CPU-bound):
+1. **Raise the transform concurrency cap** (for live runs limited by the cap):
    ```yaml
    concurrency:
      max_workers: 16
@@ -214,8 +221,8 @@ Investigate and resolve production pipeline issues.
    ```yaml
    rate_limit:
      services:
-       external_api:
-         requests_per_second: 5
+       openrouter:
+         requests_per_minute: 30
    ```
 
 3. **Vacuum database**:
@@ -230,11 +237,10 @@ Investigate and resolve production pipeline issues.
 ### Common Issues
 
 **Logs too verbose:**
-- Adjust logging level in config
+- Remove the global `--verbose` flag to return from DEBUG to INFO
 
 **Disk usage growing:**
-- Review payload retention
-- See [Database Maintenance](database-maintenance.md)
+- Check [payload storage and capacity](database-maintenance.md#payload-retention).
 
 **Cosmetic TUI issues:**
 - Check terminal compatibility

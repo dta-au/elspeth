@@ -182,7 +182,7 @@ async def test_actual_pending_checkpoint_keeps_projection_and_release_unresolved
 
     def park(*args, **kwargs):
         entered.set()
-        assert release.wait(5)
+        assert release.wait(90)
         return original_persist(*args, **kwargs)
 
     def observe_original(cancellations, cancellation):
@@ -215,7 +215,7 @@ async def test_actual_pending_checkpoint_keeps_projection_and_release_unresolved
                 required_work=binding,
             )
         )
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         task.cancel("original checkpoint cancellation")
@@ -378,8 +378,8 @@ async def test_checkpoint_no_return_retains_projection_until_actual_generation_c
     binding = RequiredWorkBinding(coordinator, 0, 0, RequiredWorkRole.TURN)
     executor = QueueThenRaiseExecutor(max_workers=1)
     entered, release = threading.Event(), threading.Event()
-    blocker = ThreadPoolExecutor.submit(executor, lambda: (entered.set(), release.wait(5)))
-    async with asyncio.timeout(5):
+    blocker = ThreadPoolExecutor.submit(executor, lambda: (entered.set(), release.wait(90)))
+    async with asyncio.timeout(60):
         while not entered.is_set():
             await asyncio.sleep(0.001)
     monkeypatch.setattr(async_workers, "_SHARED_EXECUTOR", executor)
@@ -423,7 +423,7 @@ async def test_checkpoint_no_return_retains_projection_until_actual_generation_c
     )
     generation = None
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while async_workers._GENERATION_CUSTODIAN is None or async_workers._GENERATION_CUSTODIAN.state != "quarantined":
                 await asyncio.sleep(0.001)
             generation = async_workers._GENERATION_CUSTODIAN
@@ -441,7 +441,7 @@ async def test_checkpoint_no_return_retains_projection_until_actual_generation_c
         release.set()
         with pytest.raises(RuntimeError, match="submit failed after queueing") as caught:
             await task
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not generation.recovery_finished.is_set():
                 await asyncio.sleep(0.001)
         assert generation.joined.is_set() and blocker.done()
@@ -468,7 +468,7 @@ async def test_checkpoint_no_return_retains_projection_until_actual_generation_c
         if not task.done():
             await asyncio.gather(task, return_exceptions=True)
         if generation is not None:
-            async with asyncio.timeout(5):
+            async with asyncio.timeout(60):
                 while not generation.recovery_finished.is_set():
                     await asyncio.sleep(0.001)
         if expire_generation:

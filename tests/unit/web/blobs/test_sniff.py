@@ -2,7 +2,7 @@
 
 Verifies the byte-prefix heuristics for data-oriented formats:
 - JSON (object and array)
-- JSONL (multiple { lines)
+- JSONL (one object per line)
 - CSV (comma and tab delimited)
 - Plain text (valid UTF-8, no markers)
 - Binary (null bytes or invalid UTF-8)
@@ -11,7 +11,9 @@ Verifies the byte-prefix heuristics for data-oriented formats:
 
 from __future__ import annotations
 
-from elspeth.web.blobs.sniff import detect_mime_type
+import pytest
+
+from elspeth.web.blobs.sniff import _SAMPLE_BYTES, detect_mime_type
 
 
 class TestJsonDetection:
@@ -31,7 +33,7 @@ class TestJsonDetection:
 
 
 class TestJsonlDetection:
-    """JSONL: multiple lines starting with {."""
+    """JSONL: one object per line."""
 
     def test_jsonl_two_lines(self) -> None:
         content = b'{"a": 1}\n{"b": 2}\n'
@@ -44,6 +46,40 @@ class TestJsonlDetection:
     def test_single_json_object_not_jsonl(self) -> None:
         """One { line is JSON, not JSONL."""
         assert detect_mime_type(b'{"only": "one"}') == "application/json"
+
+    @pytest.mark.parametrize("codec", ["utf-8", "utf-8-sig", "utf-16"])
+    @pytest.mark.parametrize(
+        ("text", "mime_type"),
+        [
+            pytest.param('{"rows":[\n{"id":1},\n{"id":2}\n]}', "application/json", id="wrapped-one-record-per-line"),
+            pytest.param('{"rows":[\n{"id":1}\n]}', "application/json", id="wrapped-one-record"),
+            pytest.param('{"id":1}\r{"id":2}\r', "application/x-jsonlines", id="lines-ended-by-carriage-return"),
+            pytest.param('{"id":0},\n{"id":1}\n{"id":2}', "application/x-jsonlines", id="lines-first-with-a-comma"),
+            pytest.param('{"id":0\n{"id":1}\n\n{"id":2}', "application/x-jsonlines", id="lines-first-damaged"),
+            pytest.param('{"id":' + "9" * 4_400 + '}\n{"id":1}', "application/x-jsonlines", id="lines-first-number-refused"),
+            pytest.param('{"id":' + "[" * 100_000 + '\n{"id":1}', "application/json", id="first-line-nested-without-end"),
+        ],
+    )
+    def test_json_lines_are_told_from_a_wrapped_document(self, text: str, mime_type: str, codec: str) -> None:
+        assert detect_mime_type(text.encode(codec)) == mime_type
+
+    @pytest.mark.parametrize("mark", [b"", b"\xef\xbb\xbf"])
+    @pytest.mark.parametrize("size", [100, 5_000, 9_000])
+    def test_a_damaged_first_record_costs_no_other_at_any_size(self, size: int, mark: bytes) -> None:
+        records = "\n".join(f'{{"id":{number},"text":"{"x" * size}"}}' for number in (1, 2))
+        assert detect_mime_type(mark + f'{{"id":\n{records}'.encode()) == "application/x-jsonlines"
+
+    @pytest.mark.parametrize("codec", ["utf-8", "utf-8-sig", "utf-16"])
+    @pytest.mark.parametrize(
+        ("template", "mime_type"),
+        [
+            ('{"text":"%s"}\n{"id":2}', "application/x-jsonlines"),
+            ('{"rows":[{"text":"%s"},\n{"id":2}]}', "application/json"),
+            ('{"text":"%s"}', "application/json"),
+        ],
+    )
+    def test_a_first_line_longer_than_the_sample_is_read_to_its_end(self, template: str, mime_type: str, codec: str) -> None:
+        assert detect_mime_type((template % ("x" * 9_000)).encode(codec)) == mime_type
 
 
 class TestCsvDetection:
@@ -203,3 +239,66 @@ class TestBomEncodings:
         """
         png_magic = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
         assert detect_mime_type(png_magic) == "application/octet-stream"
+
+
+def _text_with_character_at_the_cut(character: str, *, codec: str, mark: bytes, before_cut: int) -> bytes:
+    """A sound text whose sample ends ``before_cut`` bytes into ``character``."""
+    filling = "x".encode(codec)
+    count, rest = divmod(_SAMPLE_BYTES - len(mark) - before_cut, len(filling))
+    assert rest == 0
+    content = mark + filling * count + (character + " goes on").encode(codec)
+    assert content[len(mark) :].decode(codec)[count] == character
+    return content
+
+
+class TestCharacterAcrossTheEndOfTheSample:
+    """The sample ends at a byte, which can lie inside a character of a sound file."""
+
+    @pytest.mark.parametrize("mark", [b"", b"\xef\xbb\xbf"], ids=["plain", "byte-order-mark"])
+    @pytest.mark.parametrize(
+        ("character", "before_cut"),
+        [(character, offset) for character in ("\u00e9", "\u20ac", "\U0001f600") for offset in range(len(character.encode()) + 1)],
+    )
+    def test_utf8_character_is_no_fault_of_the_file(self, character: str, before_cut: int, mark: bytes) -> None:
+        content = _text_with_character_at_the_cut(character, codec="utf-8", mark=mark, before_cut=before_cut)
+        assert detect_mime_type(content) == "text/plain"
+
+    @pytest.mark.parametrize(
+        ("codec", "mark", "before_cut"),
+        [
+            *(("utf-16-le", b"\xff\xfe", offset) for offset in (0, 2, 4)),
+            *(("utf-16-be", b"\xfe\xff", offset) for offset in (0, 2, 4)),
+            # Four bytes for the mark and for each character: the sample ends between two of them.
+            *(("utf-32-le", b"\xff\xfe\x00\x00", offset) for offset in (0, 4)),
+            *(("utf-32-be", b"\x00\x00\xfe\xff", offset) for offset in (0, 4)),
+        ],
+    )
+    def test_character_behind_a_byte_order_mark_is_no_fault_of_the_file(self, codec: str, mark: bytes, before_cut: int) -> None:
+        content = _text_with_character_at_the_cut("\U0001f600", codec=codec, mark=mark, before_cut=before_cut)
+        assert detect_mime_type(content) == "text/plain"
+
+    @pytest.mark.parametrize("place", [100, _SAMPLE_BYTES - 2])
+    @pytest.mark.parametrize(
+        ("codec", "mark", "wrong"),
+        [
+            ("utf-8", b"", b"\xff"),
+            ("utf-8", b"\xef\xbb\xbf", b"\xff"),
+            ("utf-16-le", b"\xff\xfe", b"\x00\xdc"),
+            ("utf-16-be", b"\xfe\xff", b"\xdc\x00"),
+        ],
+    )
+    def test_wrong_byte_inside_the_sample_of_a_longer_file_is_binary(self, codec: str, mark: bytes, wrong: bytes, place: int) -> None:
+        content = mark + ("x" * 2 * _SAMPLE_BYTES).encode(codec)
+        assert detect_mime_type(content) == "text/plain"
+        assert detect_mime_type(content[:place] + wrong + content[place + len(wrong) :]) == "application/octet-stream"
+
+    @pytest.mark.parametrize("size", [100, _SAMPLE_BYTES])
+    @pytest.mark.parametrize(
+        ("codec", "mark"),
+        [("utf-8", b""), ("utf-8", b"\xef\xbb\xbf"), ("utf-16-le", b"\xff\xfe"), ("utf-16-be", b"\xfe\xff")],
+    )
+    def test_incomplete_character_at_the_end_of_the_whole_file_is_binary(self, codec: str, mark: bytes, size: int) -> None:
+        half = "\U0001f600".encode(codec)[:2]
+        content = mark + ("x" * _SAMPLE_BYTES).encode(codec)[: size - len(mark) - len(half)] + half
+        assert len(content) == size
+        assert detect_mime_type(content) == "application/octet-stream"

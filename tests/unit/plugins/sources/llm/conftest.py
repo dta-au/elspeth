@@ -11,6 +11,7 @@ from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.token_usage import TokenUsage
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.sources.llm import LLMSource
 from elspeth.plugins.transforms.llm.provider import FinishReason, LLMAuditParent, LLMQueryResult
 from tests.fixtures.factories import make_operation_context
@@ -24,6 +25,8 @@ class FakeProvider:
         result: LLMQueryResult | BaseException | None = None,
         *,
         close_error: BaseException | None = None,
+        latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
     ) -> None:
         self.result = result or LLMQueryResult(
             content="A careful answer",
@@ -38,6 +41,8 @@ class FakeProvider:
         self.runtime_preflight_calls = 0
         self.close_calls = 0
         self.close_error = close_error
+        self.latency_ms = latency_ms
+        self.limiter_wait_ms = limiter_wait_ms
 
     def execute_query(
         self,
@@ -48,12 +53,16 @@ class FakeProvider:
         max_tokens: int | None,
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMQueryResult:
         del model, temperature, max_tokens
         self.calls += 1
         self.messages.append(messages)
         self.response_formats.append(response_format)
         self.audit_parents.append(audit_parent)
+        if timing is not None:
+            timing.latency_ms = self.latency_ms
+            timing.limiter_wait_ms = self.limiter_wait_ms
         if isinstance(self.result, BaseException):
             raise self.result
         return self.result
@@ -86,6 +95,7 @@ class RecordingTracer:
         model: str | None,
         usage: TokenUsage | None,
         latency_ms: float | None,
+        limiter_wait_ms: float | None = None,
         extra_metadata: dict[str, Any] | None,
         system_prompt: str | None,
     ) -> None:
@@ -98,6 +108,7 @@ class RecordingTracer:
                 "model": model,
                 "usage": usage,
                 "latency_ms": latency_ms,
+                "limiter_wait_ms": limiter_wait_ms,
                 "extra_metadata": extra_metadata,
                 "system_prompt": system_prompt,
             }
@@ -112,6 +123,7 @@ class RecordingTracer:
         error_message: str,
         model: str,
         latency_ms: float | None,
+        limiter_wait_ms: float | None = None,
         extra_metadata: dict[str, Any] | None,
         system_prompt: str | None,
     ) -> None:
@@ -123,6 +135,7 @@ class RecordingTracer:
                 "error_message": error_message,
                 "model": model,
                 "latency_ms": latency_ms,
+                "limiter_wait_ms": limiter_wait_ms,
                 "extra_metadata": extra_metadata,
                 "system_prompt": system_prompt,
             }

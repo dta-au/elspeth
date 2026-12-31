@@ -12,14 +12,14 @@
         "reason": "policy_blocked",
         "schema_version": 3,
         "units_reused": 0,
-        "units_scanned": 2,
+        "units_scanned": 3,
         "window_characters": 0,
         "window_units": 0
       }
     ],
     "requests": [
       {
-        "body_sha256": "6336c5df7e8269a82118d2416118f52ebe2d346c03a32a17cceea854bdde8246",
+        "body_sha256": "c991f4f0c07d68c6e95215179e363cc1b508d53504bf94193ab5a3755dfeb18a",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -28,7 +28,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6083",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -36,7 +36,7 @@
         "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
       },
       {
-        "body_sha256": "0632e2c68ae18dc36aa5a7e08115aa78da6d0d5219ce46f3cba62d98616526c2",
+        "body_sha256": "58c36328cd996e99a8bc6c56bc81075891ca3f4df2609e5305a172b0c93542a5",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -45,7 +45,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6062",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -122,14 +122,14 @@
         "reason": "service_error",
         "schema_version": 3,
         "units_reused": 0,
-        "units_scanned": 1,
+        "units_scanned": 2,
         "window_characters": 0,
         "window_units": 0
       }
     ],
     "requests": [
       {
-        "body_sha256": "fc08412c31a01e928140f475ac90d466c943661e12dc5c9e53e1e956ab7955f5",
+        "body_sha256": "0d57e7eeb5f5a097efd519ada5cd83e56d60ddfdcee84b7a4bc091683e11526f",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -138,7 +138,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "97",
+          "content-length": "110",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -171,23 +171,23 @@
     "outcomes": [
       {
         "adapter": "azure_prompt_shields",
-        "calls_planned": 1,
+        "calls_planned": 2,
         "calls_retried": 0,
         "calls_reused": 0,
-        "calls_sent": 1,
+        "calls_sent": 2,
         "disposition": "allow",
         "policy_fingerprint": "ccdcf97c6371014df4d62e88e38ffb4c9a1cb4dcae7a84aab1b005eacdadc32d",
         "reason": "clean",
         "schema_version": 3,
         "units_reused": 0,
-        "units_scanned": 1,
+        "units_scanned": 2,
         "window_characters": 0,
         "window_units": 0
       }
     ],
     "requests": [
       {
-        "body_sha256": "f16fbbf69bc3c5ec5e2183c19ea843dabf6b4765579e3d9874b129a637c0c107",
+        "body_sha256": "04db3f72811071197fc85440512fe6787264d551e4f0ef67d9559b0263db4859",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -196,7 +196,24 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "10042",
+          "content-length": "53",
+          "content-type": "application/json"
+        },
+        "method": "POST",
+        "subscription_key_present": true,
+        "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
+      },
+      {
+        "body_sha256": "73b90feb6ec08db424d2bc76b6c5beab3068808d208a9ac70f2b7d5c15412549",
+        "header_order": [
+          "ocp-apim-subscription-key",
+          "accept-encoding",
+          "content-length",
+          "content-type"
+        ],
+        "headers": {
+          "accept-encoding": "identity",
+          "content-length": "10034",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -238,14 +255,14 @@
         "reason": "clean",
         "schema_version": 3,
         "units_reused": 0,
-        "units_scanned": 1,
+        "units_scanned": 2,
         "window_characters": 0,
         "window_units": 0
       }
     ],
     "requests": [
       {
-        "body_sha256": "463f622b987c8875c964bf96b31c9241a24a2d16aa7dd69242638d2e71d12b7d",
+        "body_sha256": "d52cece4dc7b5a36d03ec328b4a8458c7ba7455efd4a9efc1cf02630187d74b5",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -254,7 +271,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "84",
+          "content-length": "97",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -276,14 +293,14 @@
         "reason": "clean",
         "schema_version": 3,
         "units_reused": 0,
-        "units_scanned": 5,
+        "units_scanned": 6,
         "window_characters": 0,
         "window_units": 0
       }
     ],
     "requests": [
       {
-        "body_sha256": "6336c5df7e8269a82118d2416118f52ebe2d346c03a32a17cceea854bdde8246",
+        "body_sha256": "c991f4f0c07d68c6e95215179e363cc1b508d53504bf94193ab5a3755dfeb18a",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -292,7 +309,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6083",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -300,7 +317,7 @@
         "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
       },
       {
-        "body_sha256": "0632e2c68ae18dc36aa5a7e08115aa78da6d0d5219ce46f3cba62d98616526c2",
+        "body_sha256": "58c36328cd996e99a8bc6c56bc81075891ca3f4df2609e5305a172b0c93542a5",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -309,7 +326,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6062",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -317,7 +334,7 @@
         "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
       },
       {
-        "body_sha256": "96b7cdbab5f34586b16733921be3297c155fbc1dcb515b03da842ebd5a821f21",
+        "body_sha256": "2ec29fafe3ea05c5eff8cfc78892b0d64b022454ac450699fa8dad3f5d981e43",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -326,7 +343,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6062",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -334,7 +351,7 @@
         "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
       },
       {
-        "body_sha256": "9fa1526c8dc6f3b7471128c3f1f5e1ac6db815f3c69099d149ab3540e42dbc98",
+        "body_sha256": "9cc90e9855dfc2388b92dd41be6a35cb291b4ad661091fa8909e197ee86e4be3",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -343,7 +360,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6062",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -351,7 +368,7 @@
         "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
       },
       {
-        "body_sha256": "a827182bc39c012ae5bbf718687b1192db1552c867712e33bf893425e976713a",
+        "body_sha256": "5a1f45e4a9074cde4a217cf9f47c4e9086f2c62a0067ff24b41441dd5a1eabf7",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -360,7 +377,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6062",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -475,14 +492,14 @@
         "reason": "clean",
         "schema_version": 3,
         "units_reused": 0,
-        "units_scanned": 1,
+        "units_scanned": 2,
         "window_characters": 0,
         "window_units": 0
       }
     ],
     "requests": [
       {
-        "body_sha256": "6544d8e968a939c505de4487d40ab9131d96cadc70f93d92a683722a31989cff",
+        "body_sha256": "c2899f1153b274f01b17034dddd6cea808025d5ac84fdb39287bd27ca6a8c8a5",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -491,7 +508,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "88",
+          "content-length": "101",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -591,14 +608,14 @@
         "reason": "clean",
         "schema_version": 3,
         "units_reused": 0,
-        "units_scanned": 1,
+        "units_scanned": 2,
         "window_characters": 0,
         "window_units": 0
       }
     ],
     "requests": [
       {
-        "body_sha256": "fc08412c31a01e928140f475ac90d466c943661e12dc5c9e53e1e956ab7955f5",
+        "body_sha256": "0d57e7eeb5f5a097efd519ada5cd83e56d60ddfdcee84b7a4bc091683e11526f",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -607,7 +624,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "97",
+          "content-length": "110",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -629,7 +646,7 @@
         "reason": "clean",
         "schema_version": 3,
         "units_reused": 0,
-        "units_scanned": 1,
+        "units_scanned": 2,
         "window_characters": 0,
         "window_units": 0
       },
@@ -643,15 +660,15 @@
         "policy_fingerprint": "ccdcf97c6371014df4d62e88e38ffb4c9a1cb4dcae7a84aab1b005eacdadc32d",
         "reason": "clean",
         "schema_version": 3,
-        "units_reused": 1,
+        "units_reused": 2,
         "units_scanned": 0,
-        "window_characters": 42,
-        "window_units": 1
+        "window_characters": 57,
+        "window_units": 2
       }
     ],
     "requests": [
       {
-        "body_sha256": "fc08412c31a01e928140f475ac90d466c943661e12dc5c9e53e1e956ab7955f5",
+        "body_sha256": "0d57e7eeb5f5a097efd519ada5cd83e56d60ddfdcee84b7a4bc091683e11526f",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -660,7 +677,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "97",
+          "content-length": "110",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -668,7 +685,7 @@
         "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
       },
       {
-        "body_sha256": "fc08412c31a01e928140f475ac90d466c943661e12dc5c9e53e1e956ab7955f5",
+        "body_sha256": "0d57e7eeb5f5a097efd519ada5cd83e56d60ddfdcee84b7a4bc091683e11526f",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -677,7 +694,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "97",
+          "content-length": "110",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -699,14 +716,14 @@
         "reason": "clean",
         "schema_version": 3,
         "units_reused": 0,
-        "units_scanned": 6,
+        "units_scanned": 7,
         "window_characters": 0,
         "window_units": 0
       }
     ],
     "requests": [
       {
-        "body_sha256": "6336c5df7e8269a82118d2416118f52ebe2d346c03a32a17cceea854bdde8246",
+        "body_sha256": "c991f4f0c07d68c6e95215179e363cc1b508d53504bf94193ab5a3755dfeb18a",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -715,7 +732,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6083",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -723,7 +740,7 @@
         "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
       },
       {
-        "body_sha256": "0632e2c68ae18dc36aa5a7e08115aa78da6d0d5219ce46f3cba62d98616526c2",
+        "body_sha256": "58c36328cd996e99a8bc6c56bc81075891ca3f4df2609e5305a172b0c93542a5",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -732,7 +749,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6062",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -740,7 +757,7 @@
         "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
       },
       {
-        "body_sha256": "96b7cdbab5f34586b16733921be3297c155fbc1dcb515b03da842ebd5a821f21",
+        "body_sha256": "2ec29fafe3ea05c5eff8cfc78892b0d64b022454ac450699fa8dad3f5d981e43",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -749,7 +766,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6062",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -757,7 +774,7 @@
         "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
       },
       {
-        "body_sha256": "9fa1526c8dc6f3b7471128c3f1f5e1ac6db815f3c69099d149ab3540e42dbc98",
+        "body_sha256": "9cc90e9855dfc2388b92dd41be6a35cb291b4ad661091fa8909e197ee86e4be3",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -766,7 +783,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6062",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -774,7 +791,7 @@
         "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
       },
       {
-        "body_sha256": "a827182bc39c012ae5bbf718687b1192db1552c867712e33bf893425e976713a",
+        "body_sha256": "5a1f45e4a9074cde4a217cf9f47c4e9086f2c62a0067ff24b41441dd5a1eabf7",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -783,7 +800,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6062",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -791,7 +808,7 @@
         "url": "https://guard.example.test/contentsafety/text:shieldPrompt?api-version=2024-09-01"
       },
       {
-        "body_sha256": "e645b03fddcada7a0870ddaaf18d1f2339b554b16f7e4aa16e962d7716e909b9",
+        "body_sha256": "b6df500e34644b1590f462a5eacf4501c3b48c00ac711c8b8f2c3a5fdedf9097",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -800,7 +817,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "6070",
+          "content-length": "6062",
           "content-type": "application/json"
         },
         "method": "POST",
@@ -860,14 +877,14 @@
         "reason": "clean",
         "schema_version": 3,
         "units_reused": 0,
-        "units_scanned": 1,
+        "units_scanned": 2,
         "window_characters": 0,
         "window_units": 0
       }
     ],
     "requests": [
       {
-        "body_sha256": "7e80aa0a1ed4480155470822279b3c92c708c736ff703e7411bdc04705854b53",
+        "body_sha256": "0f424fa4a33a91fd220070287cf1f62b2d14460f9e028422a091ca8a78c4307a",
         "header_order": [
           "ocp-apim-subscription-key",
           "accept-encoding",
@@ -876,7 +893,7 @@
         ],
         "headers": {
           "accept-encoding": "identity",
-          "content-length": "78",
+          "content-length": "91",
           "content-type": "application/json"
         },
         "method": "POST",

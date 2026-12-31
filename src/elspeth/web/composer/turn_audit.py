@@ -6,7 +6,14 @@ import json
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, PrivateToolAuthoring
+from elspeth.contracts.composer_audit import (
+    ComposerToolInvocation,
+    ComposerToolStatus,
+    PrivateToolAuthoring,
+    ToolArgumentErrorCategory,
+    display_variant_for,
+)
+from elspeth.contracts.composer_result_origin import ToolResultVariant
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -18,17 +25,19 @@ from elspeth.web.composer._compose_loop_carriers import (
 )
 from elspeth.web.composer.bounded_json import bounded_json_loads
 from elspeth.web.composer.discovery_cache import serialize_tool_result
+from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.redaction_telemetry import RedactionTelemetry
 from elspeth.web.composer.tool_error_payloads import (
     INVALID_TOOL_ARGUMENTS_REDACTION_STATUS,
     unknown_tool_arguments_redaction,
 )
+from elspeth.web.composer.tool_offer import refused_call_arguments
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.turn_effects import TurnEvidence
 from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.interpretation_state import pending_execution_interpretation_sites
 from elspeth.web.required_work import RequiredWorkBinding, RequiredWorkSource
-from elspeth.web.sessions._persist_payload import AuditOutcome, RedactedToolRow, RejectionRecord
+from elspeth.web.sessions._persist_payload import AuditOutcome, RedactedToolRow, RejectionRecord, StatePayload
 from elspeth.web.sessions.protocol import SessionServiceProtocol
 
 
@@ -69,12 +78,7 @@ def _serialize_response_via_walker(
             response_payload = result.to_dict()
         if outcome.call.function.name not in MANIFEST:
             return canonical_json(unknown_tool_response_redaction())
-        redacted = redact_tool_call_response(
-            tool_name=outcome.call.function.name,
-            response=response_payload,
-            telemetry=telemetry,
-        )
-        return canonical_json(redacted)
+        return canonical_json(redact_tool_call_response(outcome.call.function.name, response_payload, telemetry=telemetry))
     status = ComposerToolStatus.ARG_ERROR if failure_status is None else failure_status
     if status is not ComposerToolStatus.ARG_ERROR:
         return canonical_json(
@@ -96,11 +100,11 @@ def _serialize_response_via_walker(
 
 
 def _state_payload_for_compose_turn(
-    response: Any,
+    result: ToolResult,
     *,
     ingress: CompositionIngressRecord | None = None,
     chat_ingress_inputs: list[ChatIngressInput] | None = None,
-) -> Any:
+) -> StatePayload:
     """Build a StatePayload for the current interim Step 2 redacted row.
 
     The persisted ``is_valid`` here is the AUTHORING-ONLY lane: Stage-1
@@ -117,10 +121,8 @@ def _state_payload_for_compose_turn(
     persisted here.
     """
 
-    from elspeth.web.sessions._persist_payload import StatePayload
     from elspeth.web.sessions.protocol import CompositionStateData, CompositionValidationError
 
-    result = cast(ToolResult, response)
     state_d = result.updated_state.to_dict()
     pending_sites = pending_execution_interpretation_sites(result.updated_state)
     validation_errors = tuple(
@@ -192,7 +194,17 @@ def build_rejection_records(tool_outcomes: tuple[_ToolOutcome, ...]) -> tuple[Re
             )
         elif isinstance(outcome.response, ToolResult) and not outcome.response.success:
             errors = outcome.response.validation.errors
-            primary = next((entry for entry in errors if entry.error_code), errors[0] if errors else None)
+            # The refusal that failed the call leads ``errors`` as a
+            # ``rejected_mutation`` entry; the entries after it describe the
+            # unchanged draft. Record that refusal exactly as its producer
+            # stamped it, coded or not: a later coded entry is a standing-graph
+            # error, not why this call was refused. Only a failure with no
+            # leading refusal falls back to its first coded entry.
+            primary = (
+                errors[0]
+                if errors and errors[0].component == "rejected_mutation"
+                else next((entry for entry in errors if entry.error_code), errors[0] if errors else None)
+            )
             records.append(
                 RejectionRecord(
                     tool_call_id=outcome.call.id,
@@ -313,7 +325,9 @@ async def persist_turn_audit(
         else:
             decoded_args = {"_raw_arguments": tc.function.arguments}
         is_arg_error = tool_outcome.error_class is not None and not (crash_pending and index == len(tool_outcomes) - 1)
-        if is_arg_error:
+        if tool_outcome.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED:
+            persisted_arguments = refused_call_arguments()
+        elif is_arg_error:
             arg_error_projection = redact_arg_error_response(
                 error_class=tool_outcome.error_class,
                 error_category=tool_outcome.error_category,
@@ -371,15 +385,27 @@ async def persist_turn_audit(
             },
         )
 
+    invocations = {invocation.tool_call_id: invocation for invocation in private_invocations}
+
     def visible_event_for(outcome: _ToolOutcome, display_result: str) -> VisibleToolEvent | None:
         if session_operation_context is None:
             return None
+        invocation = invocations.get(outcome.call.id)
+        if invocation is None or invocation.tool_name != outcome.call.function.name:
+            raise AuditIntegrityError("Visible tool storage lacks its exact recorded dispatch")
+        display_variant = display_variant_for(invocation.status, invocation.result_canonical is not None)
         authoring = next((item for item in private_authorings if item.tool_call_id == outcome.call.id), None)
-        received, effective, selected = (
+        received, effective, selected, variant = (
             turn_evidence.transcript.current_tool_strings(outcome.call.id, outcome.call.function.name)
             if turn_evidence is not None
-            else (None, None, None)
+            else (None, None, None, None)
         )
+        if selected is None:
+            producing_variant = display_variant
+        elif type(variant) is ToolResultVariant:
+            producing_variant = variant
+        else:
+            raise AuditIntegrityError("Visible tool storage selected result lacks its producing variant")
         display_call = next(item for item in redacted_assistant_tool_calls if item["id"] == outcome.call.id)
         return VisibleToolEvent.capture(
             context=session_operation_context,
@@ -389,32 +415,42 @@ async def persist_turn_audit(
             received_arguments=received if received is not None else authoring.raw_arguments if authoring is not None else None,
             effective_arguments=effective if effective is not None else outcome.call.function.arguments,
             selected_result=selected,
+            result_variant=producing_variant,
+            display_result_variant=display_variant,
             display_arguments=display_call["function"]["arguments"],
             display_result=display_result,
         )
 
     redacted_rows: list[RedactedToolRow] = []
+    expected_state = None
     for index, tool_outcome in enumerate(tool_outcomes):
+        crashed = crash_pending and index == len(tool_outcomes) - 1 and tool_outcome.error_class is not None
+        if tool_outcome.error_class is None:
+            display_status = None
+        elif crashed:
+            display_status = ComposerToolStatus.PLUGIN_CRASH
+        else:
+            display_status = ComposerToolStatus.ARG_ERROR
         display_result = _serialize_response_via_walker(
             tool_outcome,
             telemetry=redaction_telemetry,
-            failure_status=(
-                None
-                if tool_outcome.error_class is None
-                else (
-                    ComposerToolStatus.PLUGIN_CRASH if crash_pending and index == len(tool_outcomes) - 1 else ComposerToolStatus.ARG_ERROR
-                )
-            ),
+            failure_status=display_status,
         )
+        # Retain every tool event. An intermediate mutation can be completed
+        # by a later call, but only editable snapshots may become the head.
+        payload = None
+        if tool_outcome.post_version > tool_outcome.pre_version:
+            response = tool_outcome.response
+            if not isinstance(response, ToolResult):
+                raise AuditIntegrityError("Version-advancing tool invocation has no state result")
+            if qualify_editable_checkpoint(response.updated_state).eligible:
+                payload = _state_payload_for_compose_turn(response, ingress=ingress, chat_ingress_inputs=chat_ingress_inputs)
+                expected_state = response.updated_state
         redacted_rows.append(
             RedactedToolRow(
                 tool_call_id=tool_outcome.call.id,
                 content=display_result,
-                composition_state_payload=(
-                    _state_payload_for_compose_turn(tool_outcome.response, ingress=ingress, chat_ingress_inputs=chat_ingress_inputs)
-                    if tool_outcome.post_version > tool_outcome.pre_version
-                    else None
-                ),
+                composition_state_payload=payload,
                 visible_event=visible_event_for(tool_outcome, display_result),
             )
         )
@@ -429,11 +465,15 @@ async def persist_turn_audit(
             raise AuditIntegrityError("Compose turn audit persistence requires exact session operation authority")
         if sessions_service is None:
             raise RuntimeError("sessions_service not wired")
-        from elspeth.web.composer.audit_storage import _validated_canonical_mapping_pair, private_failure_evidence
+        from elspeth.web.composer.audit_storage import (
+            _validate_refusal_result,
+            _validate_successful_result,
+            _validated_canonical_mapping_pair,
+            private_failure_evidence,
+        )
         from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence, diagnostic_evidence_identity
 
         authorings = {authoring.tool_call_id: authoring for authoring in private_authorings}
-        invocations = {invocation.tool_call_id: invocation for invocation in private_invocations}
         expected_ids = {outcome.call.id for outcome in tool_outcomes}
         if (
             set(authorings) != expected_ids
@@ -448,12 +488,21 @@ async def persist_turn_audit(
             invocation = invocations[outcome.call.id]
             if invocation.tool_name != outcome.call.function.name:
                 raise AuditIntegrityError("private tool checkpoint invocation names another tool")
+            if invocation.admission is not None and invocation.version_before != outcome.pre_version:
+                raise AuditIntegrityError("private tool checkpoint admission names another input revision")
             if invocation.private_authoring is not None and invocation.private_authoring != authoring:
                 raise AuditIntegrityError("private tool checkpoint receipt differs from its invocation")
-            if invocation.result_canonical is not None:
+            if invocation.status is ComposerToolStatus.FAILED:
+                _validate_refusal_result(invocation)
+                if outcome.error_category is not None or outcome.post_version != outcome.pre_version:
+                    raise AuditIntegrityError("Completed tool refusal has inconsistent turn outcome metadata")
+            elif invocation.result_canonical is not None:
                 if invocation.result_hash is None:
                     raise AuditIntegrityError("private tool checkpoint result has no binding")
-                _validated_canonical_mapping_pair(invocation.result_canonical, invocation.result_hash, label="private checkpoint result")
+                checkpoint_result = _validated_canonical_mapping_pair(
+                    invocation.result_canonical, invocation.result_hash, label="private checkpoint result"
+                )
+                _validate_successful_result(invocation.status, checkpoint_result)
             elif invocation.result_hash is not None:
                 raise AuditIntegrityError("private tool checkpoint absent result has a hash")
             private_tool_evidence.append(
@@ -464,6 +513,7 @@ async def persist_turn_audit(
                     tool_call_id=outcome.call.id,
                     tool_name=outcome.call.function.name,
                     status=invocation.status.value,
+                    admission=invocation.admission,
                     arguments_canonical=authoring.arguments_canonical,
                     authority_arguments_canonical=authoring.authority_arguments_canonical,
                     raw_arguments=authoring.raw_arguments,
@@ -585,16 +635,6 @@ async def persist_turn_audit(
                 witness = audit_outcome.checkpoint
                 if witness is None or audit_outcome.assistant_id is None:
                     raise AuditIntegrityError("New compose checkpoint is missing its committed row witness")
-                expected_state = next(
-                    (
-                        outcome.response.updated_state
-                        for outcome in reversed(tool_outcomes)
-                        if outcome.post_version > outcome.pre_version
-                        and isinstance(outcome.response, ToolResult)
-                        and outcome.response.updated_state is not None
-                    ),
-                    None,
-                )
                 if expected_state is None:
                     raise AuditIntegrityError("Committed compose checkpoint has no corresponding dispatched state")
                 turn_evidence.accept_checkpoint(

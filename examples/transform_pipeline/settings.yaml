@@ -75,3 +75,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/transform_pipeline/runs/audit.db
+
+payload_store:
+  base_path: examples/transform_pipeline/runs/payloads

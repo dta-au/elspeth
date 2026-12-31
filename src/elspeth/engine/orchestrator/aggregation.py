@@ -17,22 +17,24 @@ from typing import TYPE_CHECKING
 from elspeth.contracts.enums import TriggerType
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.types import NodeID
-from elspeth.engine.admission import shutdown_requested
+from elspeth.engine.admission import user_stop_requested
 from elspeth.engine.orchestrator.outcomes import accumulate_row_outcomes
 from elspeth.engine.orchestrator.ports import AggregationProcessorPort
 from elspeth.engine.orchestrator.run_state import AggNodeEntry, PendingTokenMap
 from elspeth.engine.orchestrator.types import (
+    EMPTY_AGGREGATION_FLUSH_RESULT,
     AggregationFlushResult,
     ExecutionCounters,
     PipelineConfig,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from elspeth.contracts import TransformProtocol
     from elspeth.contracts.plugin_context import PluginContext
     from elspeth.contracts.results import RowResult
+    from elspeth.engine.orchestrator.ports import EndOfInputBarrierProcessorPort
     from elspeth.engine.work_items import WorkItem
 
 
@@ -106,7 +108,9 @@ def check_aggregation_timeouts(
     processor: AggregationProcessorPort,
     ctx: PluginContext,
     pending_tokens: PendingTokenMap,
-    agg_transform_lookup: dict[str, AggNodeEntry] | None = None,
+    agg_transform_lookup: Mapping[str, AggNodeEntry] | None = None,
+    *,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> AggregationFlushResult:
     """Check and flush any aggregations whose timeout has expired.
 
@@ -130,15 +134,17 @@ def check_aggregation_timeouts(
         agg_transform_lookup: Pre-computed dict mapping node_id_str ->
             AggNodeEntry(transform, node_id).
             If None, lookup is computed on each call (less efficient).
+        check_coordination_latch: The caller's authority check, asked before a
+            stop is acted on (``engine.admission.user_stop_requested``).
 
     Returns:
         AggregationFlushResult with counts for succeeded, failed, routed,
         quarantined, coalesced, forked, expanded, buffered rows and routed_destinations
     """
-    counters = ExecutionCounters()
+    counters: ExecutionCounters | None = None
 
     for agg_node_id_str, agg_settings in config.aggregation_settings.items():
-        if shutdown_requested(ctx.shutdown_event):
+        if user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch):
             break
         agg_node_id = NodeID(agg_node_id_str)
 
@@ -178,6 +184,8 @@ def check_aggregation_timeouts(
             trigger_type=trigger_type,
         )
 
+        if counters is None:
+            counters = ExecutionCounters()
         _process_flush_results(
             completed_results,
             work_items,
@@ -187,14 +195,16 @@ def check_aggregation_timeouts(
             pending_tokens,
         )
 
-    return counters.to_flush_result()
+    return EMPTY_AGGREGATION_FLUSH_RESULT if counters is None else counters.to_flush_result()
 
 
 def flush_remaining_aggregation_buffers(
     config: PipelineConfig,
-    processor: AggregationProcessorPort,
+    processor: EndOfInputBarrierProcessorPort,
     ctx: PluginContext,
     pending_tokens: PendingTokenMap,
+    *,
+    check_coordination_latch: Callable[[], None] | None,
 ) -> AggregationFlushResult:
     """Flush remaining aggregation buffers at end-of-source.
 
@@ -217,6 +227,8 @@ def flush_remaining_aggregation_buffers(
         processor: RowProcessor-compatible handle with public aggregation facades
         ctx: Plugin context for transform execution
         pending_tokens: Dict of sink_name -> tokens to append results to
+        check_coordination_latch: The caller's authority check, asked before a
+            stop is acted on (``engine.admission.user_stop_requested``).
 
     Returns:
         AggregationFlushResult with counts for succeeded, failed, routed,
@@ -229,9 +241,25 @@ def flush_remaining_aggregation_buffers(
     """
     counters = ExecutionCounters()
 
+    released = False
     for agg_node_id_str, agg_settings in config.aggregation_settings.items():
-        if shutdown_requested(ctx.shutdown_event):
+        if user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch):
             break
+        if released:
+            # A peer can claim the previous node's output and feed this
+            # buffer. If it is still producing, return to the EOF wait.
+            # Otherwise adopt its durable arrivals before forcing the
+            # next batch. Independent nodes can still flush in one pass.
+            if processor.count_unquiesced_scheduler_work():
+                break
+            generation = processor.scheduler_drain_generation
+            accumulate_row_outcomes(processor.run_barrier_intake(ctx), counters, pending_tokens)
+            if (
+                user_stop_requested(ctx.shutdown_event, check_coordination_latch=check_coordination_latch)
+                or generation != processor.scheduler_drain_generation
+            ):
+                break
+            released = False
         agg_node_id = NodeID(agg_node_id_str)
 
         # Use public facade (not private member)
@@ -259,5 +287,6 @@ def flush_remaining_aggregation_buffers(
             counters,
             pending_tokens,
         )
+        released = bool(work_items)
 
     return counters.to_flush_result()

@@ -1,13 +1,10 @@
 """GateExecutor - wraps config-driven gates with audit recording and routing."""
 
-import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import TYPE_CHECKING
-
-import structlog
 
 from elspeth.contracts import (
     ConfigGateErrorReason,
@@ -23,21 +20,22 @@ from elspeth.contracts import (
     TokenInfo,
     error_edge_label,
 )
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.enums import (
     NodeStateStatus,
     RoutingMode,
 )
 from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.node_state_context import GateEvaluationContext
-from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
+from elspeth.contracts.plugin_context import PluginContext, plugin_context_scope
+from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.types import NodeID, StepResolver
 from elspeth.core.config import GateSettings
 from elspeth.core.expression_parser import (
     ExpressionEvaluationError,
     ExpressionEvaluationKind,
     ExpressionParser,
-    ExpressionSecurityError,
-    ExpressionSyntaxError,
 )
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine.executors.state_guard import NodeStateGuard
@@ -46,10 +44,6 @@ from elspeth.engine.spans import SpanFactory
 
 if TYPE_CHECKING:
     from elspeth.engine.tokens import TokenManager
-
-logger = logging.getLogger(__name__)
-slog = structlog.get_logger(__name__)
-
 
 _HANDLED_GATE_EVALUATION_ERRORS: Mapping[ExpressionEvaluationKind, str] = MappingProxyType(
     {
@@ -60,9 +54,12 @@ _HANDLED_GATE_EVALUATION_ERRORS: Mapping[ExpressionEvaluationKind, str] = Mappin
         "arithmetic_overflow": "gate expression evaluation failed: arithmetic overflow",
         "invalid_value": "gate expression evaluation failed: invalid runtime value",
         "non_finite_result": "gate expression evaluation failed",
+        "result_too_large": "gate expression evaluation failed: a value it makes would be too long",
         "unexpected_error": "gate expression evaluation failed",
     }
 )
+_UNKNOWN_ROUTE = "gate expression evaluation failed: the result is not one of the gate's routes"
+_INVALID_ROUTE_TYPE = "gate expression evaluation failed: the result is neither a boolean nor a text"
 
 
 def _classify_handled_gate_evaluation_error(exc: ExpressionEvaluationError) -> str:
@@ -72,6 +69,25 @@ def _classify_handled_gate_evaluation_error(exc: ExpressionEvaluationError) -> s
     evaluation message: the reason is a closed set a reviewer can group by.
     """
     return _HANDLED_GATE_EVALUATION_ERRORS[exc.kind]
+
+
+def _route_label(result: bool | str) -> str:
+    if isinstance(result, bool):
+        return "true" if result else "false"
+    return result
+
+
+def _evaluate_condition(parser: ExpressionParser, row: PipelineRow, routes: Mapping[str, str]) -> bool | str | ExpressionEvaluationError:
+    """Return a result that names a route, or why this row has none, without any row value."""
+    try:
+        result = parser.evaluate(row)
+    except ExpressionEvaluationError as exc:
+        return ExpressionEvaluationError(_classify_handled_gate_evaluation_error(exc), kind=exc.kind)
+    if not isinstance(result, (bool, str)):
+        return ExpressionEvaluationError(_INVALID_ROUTE_TYPE, kind="invalid_value")
+    if _route_label(result) not in routes:
+        return ExpressionEvaluationError(_UNKNOWN_ROUTE, kind="invalid_value")
+    return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -274,9 +290,11 @@ class GateExecutor:
             GateOutcome with result, updated token, and routing info
 
         Raises:
-            MissingEdgeError: If routing refers to an unregistered edge
-            ValueError: If condition result doesn't match any route label
-            RuntimeError: If fork destination without token_manager
+            MissingEdgeError: A route or its edge is unregistered.
+            OrchestrationInvariantError: A DIVERT edge is missing or a fork
+                lacks branches or a token manager.
+            Exception: Audit write failures and parser exceptions other than
+                ExpressionEvaluationError propagate, including TypeError and Tier-1 faults.
         """
         # Resolve step position from node_id (injected StepResolver)
         step = self._step_resolver(NodeID(node_id))
@@ -285,13 +303,11 @@ class GateExecutor:
         # Landscape stores raw dicts, not PipelineRow objects
         input_dict = token.row_data.to_dict()
 
-        # Set ctx.contract for plugins that use fallback access (dual-name resolution)
-        ctx.contract = token.row_data.contract
-
         # NodeStateGuard guarantees the node state reaches terminal status.
         # If any unhandled exception occurs before guard.complete() is called,
         # the guard auto-completes the state as FAILED in __exit__.
         with (
+            plugin_context_scope(ctx, contract=token.row_data.contract),
             self._spans.gate_span(
                 gate_config.name,
                 node_id=node_id,
@@ -305,42 +321,36 @@ class GateExecutor:
                 member_token=ctx.require_member_token(),
                 step_index=step,
                 input_data=input_dict,
-                attempt=token.resume_attempt_offset + attempt_offset,
+                attempt=NodeAttempt.begins_claim(token.resume_attempt_offset + attempt_offset),
                 resume_checkpoint_id=token.resume_checkpoint_id,
                 auto_fail_phase="gate_evaluation_routing",
             ) as guard,
         ):
             start = time.perf_counter()
-            try:
-                parser = self._get_condition_parser(gate_config=gate_config, node_id=node_id)
-                # Pass PipelineRow directly - it implements __getitem__ and .get()
-                # This preserves dual-name access (normalized and original field names)
-                eval_result = parser.evaluate(token.row_data)
-                duration_ms = (time.perf_counter() - start) * 1000
-            except ExpressionEvaluationError as exc:
-                self._spans.mark_error(gate_span, exc)
-                duration_ms = (time.perf_counter() - start) * 1000
+            parser = self._get_condition_parser(gate_config=gate_config, node_id=node_id)
+            # Pass PipelineRow directly: it preserves dual-name access (normalized and original field names).
+            eval_result = _evaluate_condition(parser, token.row_data, gate_config.routes)
+            duration_ms = (time.perf_counter() - start) * 1000
+            if isinstance(eval_result, ExpressionEvaluationError):
+                self._spans.mark_error(gate_span, eval_result)
+                error_message = str(eval_result)
                 on_error = gate_config.on_error
-                if on_error is None:
-                    raise
-
-                error_message = _classify_handled_gate_evaluation_error(exc)
                 failure = FailureInfo(
-                    exception_type=type(exc).__name__,
+                    exception_type=ExpressionEvaluationError.__name__,
                     message=error_message,
                 )
                 error_reason: ConfigGateErrorReason = {
                     "condition": gate_config.condition,
-                    "error_type": type(exc).__name__,
+                    "error_type": failure.exception_type,
                     "error": error_message,
                 }
-                route_label = error_edge_label(gate_config.name)
                 action = RoutingAction.route(
-                    route_label,
+                    error_edge_label(gate_config.name),
                     mode=RoutingMode.DIVERT,
                     reason=error_reason,
                 )
 
+                pending_decision = None
                 if on_error != "discard":
                     try:
                         edge_id = self._error_edge_ids[NodeID(node_id)]
@@ -349,20 +359,21 @@ class GateExecutor:
                             f"Gate '{node_id}' has on_error={on_error!r} but no DIVERT edge registered. "
                             "DAG construction should have created an __error_{name}__ edge."
                         ) from missing_edge
-                    self._execution.record_routing_event(
+                    event = self._execution.record_routing_event(
                         member_token=ctx.require_member_token(),
                         state_id=guard.state_id,
                         edge_id=edge_id,
                         mode=RoutingMode.DIVERT,
                         reason=error_reason,
                     )
+                    pending_decision = PendingDecisionRef(PendingDecisionKind.GATE_DIVERT, event.event_id)
 
                 guard.complete(
                     NodeStateStatus.FAILED,
                     duration_ms=duration_ms,
                     error=ExecutionError(
                         exception=error_message,
-                        exception_type=type(exc).__name__,
+                        exception_type=failure.exception_type,
                     ),
                 )
 
@@ -382,37 +393,11 @@ class GateExecutor:
                     sink_name=on_error if on_error != "discard" else None,
                     discarded=on_error == "discard",
                     error=failure,
-                )
-            except (ExpressionSecurityError, ExpressionSyntaxError):
-                duration_ms = (time.perf_counter() - start) * 1000
-                raise
-
-            # Convert evaluation result to route label
-            if isinstance(eval_result, bool):
-                route_label = "true" if eval_result else "false"
-            elif isinstance(eval_result, str):
-                route_label = eval_result
-            else:
-                # The result is row data (``row['category']`` returns the row's
-                # value): only its type and a label's length are audit text,
-                # never its content, a preview, or a digest (a hash of a
-                # low-entropy value is reversible). The row stays attributable
-                # through the token.
-                raise TypeError(
-                    f"Gate '{gate_config.name}' expression returned unsupported route value "
-                    f"(type={type(eval_result).__name__}), expected bool or str. "
-                    f"Expression: {gate_config.condition}"
-                )
-
-            # Look up destination in routes config
-            if route_label not in gate_config.routes:
-                raise ValueError(
-                    f"Gate '{gate_config.name}' condition returned unconfigured route label "
-                    f"(type=str, length={len(route_label)}); configured routes: {list(gate_config.routes.keys())}. "
-                    f"Expression: {gate_config.condition}"
+                    pending_decision=pending_decision,
                 )
 
             # Build routing action and process based on destination
+            route_label = _route_label(eval_result)
             reason: ConfigGateReason = {"condition": gate_config.condition, "result": route_label}
             destination = self._resolve_route_destination(node_id=node_id, route_label=route_label)
             dispatch = self._dispatch_resolved_destination(

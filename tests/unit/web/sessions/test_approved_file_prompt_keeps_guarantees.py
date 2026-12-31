@@ -123,20 +123,22 @@ async def _save_and_approve_prompt_card(service: SessionServiceImpl, env: dict[s
     saved = await _save_state(service, env, state)
     draft = prompt_review_draft_from_options(state.nodes[0].options)
     assert draft is not None, "the state carries a pending llm_prompt_template requirement"
-    event = await service.create_pending_interpretation_event(
-        session_id=session_id,
-        composition_state_id=saved.id,
-        affected_node_id="classify",
-        tool_call_id="approved-file-prompt-test",
-        user_term="llm_prompt_template:classify",
-        kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
-        llm_draft=draft,
-        model_identifier="test-model",
-        model_version="1",
-        provider="test-provider",
-        composer_skill_hash="a" * 64,
-        session_operation_context=env["operation"],
-    )
+    event = (
+        await service.create_pending_interpretation_event(
+            session_id=session_id,
+            composition_state_id=saved.id,
+            affected_node_id="classify",
+            tool_call_id="approved-file-prompt-test",
+            user_term="llm_prompt_template:classify",
+            kind=InterpretationKind.LLM_PROMPT_TEMPLATE,
+            llm_draft=draft,
+            model_identifier="test-model",
+            model_version="1",
+            provider="test-provider",
+            composer_skill_hash="a" * 64,
+            session_operation_context=env["operation"],
+        )
+    ).event
     resolved, returned = await service.resolve_interpretation_event(
         session_id=session_id,
         event_id=event.id,
@@ -568,7 +570,7 @@ def test_a_hand_written_marker_over_an_approved_file_prompt_reopens_review_and_i
                 composer_skill_hash="a" * 64,
                 session_operation_context=operation,
             )
-        )
+        ).event
     prompt_editor._approve_card(service, blob_service, session_id, reopened.id)
 
     assert [snapshot.node_id for snapshot in prompt_editor._admit(service, blob_service, session_id)] == ["first"]

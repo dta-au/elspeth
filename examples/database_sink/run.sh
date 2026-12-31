@@ -21,6 +21,7 @@ cd "$PROJECT_ROOT"
 rm -f examples/database_sink/output/deals.db examples/database_sink/output/deals.db-wal examples/database_sink/output/deals.db-shm
 rm -f examples/database_sink/output/standard_deals.csv
 rm -f examples/database_sink/runs/audit.db examples/database_sink/runs/audit.db-wal examples/database_sink/runs/audit.db-shm
+rm -rf examples/database_sink/runs/payloads  # belongs to the database
 
 echo "=== Database Sink Example ==="
 echo ""

@@ -12,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from elspeth_lints.core.allowlist_governance import RULE_EXPIRED_ENTRY, RULE_STALE_ENTRY
+from elspeth_lints.core.allowlist_governance import RULE_EXPIRED_ENTRY, RULE_STALE_ENTRY, repo_relative_governance_paths
 from elspeth_lints.core.ast_walker import iter_python_files
 from elspeth_lints.core.protocols import Finding, Severity
 
@@ -67,7 +67,9 @@ def class_allowlist_governance_findings_for_root(
     """Return governance findings when the class allowlist belongs to this scan."""
     if not _class_governance_applies_to_root(root, allowlist_dir, allowlist_dir_override=allowlist_dir_override):
         return []
-    return class_allowlist_governance_findings(allowlist, allowlist_dir)
+    return repo_relative_governance_paths(
+        class_allowlist_governance_findings(allowlist, allowlist_dir), root=root, allowlist_dir=allowlist_dir
+    )
 
 
 def class_allowlist_governance_findings(allowlist: ClassAllowlist, allowlist_dir: Path) -> list[Finding]:

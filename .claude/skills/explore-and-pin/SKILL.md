@@ -15,11 +15,8 @@ description: >
 
 # Explore-and-pin
 
-Closing a producer / admitted / taught seam so it cannot silently reopen. Executed
-three times on the composer before this sheet existed (planner rejection feedback,
-the tool-result envelope, argument wire parity) and once as a sprint over the web
-subsystem's fail-open guards. The long-form record with per-run costs and traps is
-`docs/agents/explore-and-pin-methodology.md`; this sheet is the technique.
+Use this workflow to keep what a producer emits, what its consumer accepts,
+and what the documentation teaches in agreement.
 
 The output is never a cleaner file. The output is a seam that cannot drift again
 without a whole-tree test going red, and where possible a type that makes the
@@ -48,7 +45,7 @@ because the model cannot learn from them:
 | SHIPPED not READ | a knob that does nothing; the model believes it authored something it did not |
 | READ not SHIPPED | a hidden knob the model is never told about |
 | SHIPPED not ADMITTED | the audit trail destroys a legitimate key NAME |
-| TAUGHT not SHIPPED | burns a repair turn against a budget of exactly 2 |
+| TAUGHT not SHIPPED | burns a repair turn against a planner budget of 2 by default |
 | SHIPPED not FRONTEND | an approval card that shows nothing, or the wrong thing, to the one operator who asked to review |
 
 This is not a typing problem. The founding instance (`description` on
@@ -179,7 +176,7 @@ Every walker refusal is a syntactic close: it stops one way of writing an
 unreadable fact. Wherever the language can hold the invariant, move it there and
 let the walker become a backstop:
 
-- Give the value a closed type (`GuidedFactValue = str | int | bool | None | list[str]`).
+- Give the value a closed type (historically, `GuidedFactValue = str | int | bool | None | list[str]`).
 - Admit it nominally at runtime in the owned constructor per ADR-032: exact-type
   checks, no `isinstance` on subclasses, copy any list, raise the audit-integrity
   error naming the key and the offending type.
@@ -300,7 +297,7 @@ docstring alone.
   `ToolResult.to_dict` ships).
 - Argument knobs, SHIPPED against ADMITTED: `test_tool_argument_wire_parity.py`
   (live `get_tool_definitions()` in `tools/_dispatch.py` against
-  `MANIFEST[tool].policy.known_argument_keys` in `redaction.py`).
+  the policy or argument model in `redaction.MANIFEST[tool]`).
 - Argument knobs, SHIPPED against MODEL: `tools/schema_contract.py` (two tools only).
 - Planner repair-feedback facts: `test_planner_teaching_gate.py` + `planner_teaching_fence.json`.
 - Frontend decoding of redacted arguments: `frontend/src/utils/redactedArguments.ts`,

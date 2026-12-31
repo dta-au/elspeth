@@ -46,6 +46,7 @@ trap cleanup EXIT
 
 # Clean previous run artifacts
 rm -f examples/chaosllm_endurance/runs/audit.db examples/chaosllm_endurance/runs/audit.db-wal examples/chaosllm_endurance/runs/audit.db-shm
+rm -rf examples/chaosllm_endurance/runs/payloads  # belongs to the database
 rm -f examples/chaosllm_endurance/output/results.csv
 rm -f examples/chaosllm_endurance/output/quarantined.json
 

@@ -18,6 +18,7 @@ from typing import Any
 
 import jwt as pyjwt
 import pytest
+import structlog
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.async_workers import run_sync_in_worker
@@ -151,8 +152,6 @@ def _insert_crashed_intent(
     user_id: str,
     issuance_path: str,
     created_at: int,
-    token_hash: str | None = None,
-    claimed_at: int | None = None,
 ) -> None:
     """Model a process crash that left a committed, undelivered audit intent."""
     with provider._connect(immediate=True) as conn:
@@ -160,9 +159,9 @@ def _insert_crashed_intent(
             """
             INSERT INTO token_audit_intents
                 (intent_id, user_id, issuance_path, token_hash, claimed_at, created_at)
-            VALUES (?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, NULL, NULL, ?)
             """,
-            (f"crashed-{user_id}", user_id, issuance_path, token_hash, claimed_at, created_at),
+            (f"crashed-{user_id}-{issuance_path}", user_id, issuance_path, created_at),
         )
 
 
@@ -348,19 +347,12 @@ print(oct(stat.S_IMODE(path.stat().st_mode)))
         with pytest.raises(AuthenticationError, match="Email verification required"):
             await provider.login("alice", "password123")
 
-        verified_token = provider.verify_email_and_issue_token(
-            token,
-            record_token_issued=lambda _identity, _access_token: None,
-        )
-        assert len(verified_token.split(".")) == 3
+        provider.verify_email(token)
         login_token = await provider.login("alice", "password123")
         assert len(login_token.split(".")) == 3
 
         with pytest.raises(AuthenticationError, match="already used"):
-            provider.verify_email_and_issue_token(
-                token,
-                record_token_issued=lambda _identity, _access_token: None,
-            )
+            provider.verify_email(token)
 
     @pytest.mark.asyncio
     async def test_delete_user_removes_account_and_invalidates_tokens(self, provider) -> None:
@@ -691,12 +683,12 @@ print(oct(stat.S_IMODE(path.stat().st_mode)))
         with pytest.raises(AuthenticationError, match="Invalid credentials"):
             provider._login_sync("alice", "password123")
 
-    def test_verification_commit_failure_after_audit_emits_no_phantom_token_issued(
+    def test_verification_commit_failure_leaves_the_link_usable(
         self,
         provider,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        """A failed verification commit must not leave a token_issued record."""
+        """The link is spent and the address verified together, or neither is."""
         provider.create_user(
             "alice",
             "password123",
@@ -705,23 +697,15 @@ print(oct(stat.S_IMODE(path.stat().st_mode)))
             email_verified=False,
         )
         token = provider.create_email_verification_token("alice")
-        issued_tokens: list[str] = []
         _fail_commits(provider, monkeypatch)
 
         with pytest.raises(sqlite3.OperationalError, match="simulated disk I/O error"):
-            provider.verify_email_and_issue_token(
-                token,
-                record_token_issued=lambda _identity, access_token: issued_tokens.append(access_token),
-            )
+            provider.verify_email(token)
         monkeypatch.undo()
 
-        assert issued_tokens == []
-        # The rollback restored the claimable token: verification still works.
-        access_token = provider.verify_email_and_issue_token(
-            token,
-            record_token_issued=lambda _identity, _access_token: None,
-        )
-        assert len(access_token.split(".")) == 3
+        assert provider.read_user("alice").email_verified is False
+        provider.verify_email(token)
+        assert provider.read_user("alice").email_verified is True
 
     def test_registration_audit_failure_with_failed_cleanup_surfaces_audit_integrity_error(
         self,
@@ -901,51 +885,6 @@ print(oct(stat.S_IMODE(path.stat().st_mode)))
         assert owned is False
         assert len(provider._login_sync("alice", "replacement456").split(".")) == 3
 
-    @pytest.mark.timeout(30, method="thread")
-    def test_reclaimed_active_verification_cannot_return_token(
-        self,
-        provider,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """A reclaimed verification cannot publish a usable access token."""
-        now = [1_000_000]
-        monkeypatch.setattr(auth_local.time, "time", lambda: now[0])
-        provider.create_user(
-            "alice",
-            "password123",
-            display_name="Alice",
-            email="alice@example.com",
-            email_verified=False,
-        )
-        verification_token = provider.create_email_verification_token("alice")
-        audit_entered = threading.Event()
-        release_audit = threading.Event()
-
-        def record_required_audit(_identity: UserIdentity, _access_token: str) -> None:
-            audit_entered.set()
-            release_audit.wait()
-
-        with ThreadPoolExecutor(max_workers=1) as executor, _release_audit_on_exit(release_audit):
-            future = executor.submit(
-                provider.verify_email_and_issue_token,
-                verification_token,
-                record_token_issued=record_required_audit,
-            )
-            _wait_for_audit_entry(audit_entered, future)
-            now[0] += auth_local._TOKEN_AUDIT_INTENT_GRACE_SECONDS + 1
-            restarted = build_local_auth_provider(provider._db_path)
-            retry_token = restarted.verify_email_and_issue_token(
-                verification_token,
-                record_token_issued=lambda _identity, _access_token: None,
-            )
-            release_audit.set()
-
-            with pytest.raises(AuditIntegrityError):
-                future.result()
-
-        assert len(retry_token.split(".")) == 3
-        assert len(restarted._login_sync("alice", "password123").split(".")) == 3
-
     def test_startup_reclaims_crashed_registration_audit_intent(self, provider) -> None:
         """Crash between commit and delivery: startup quarantines the account."""
         provider.create_user("alice", "password123", display_name="Alice")
@@ -957,50 +896,57 @@ print(oct(stat.S_IMODE(path.stat().st_mode)))
         with pytest.raises(AuthenticationError, match="Invalid credentials"):
             restarted._login_sync("alice", "password123")
 
-    def test_startup_reclaims_crashed_verification_audit_intent(
-        self,
-        provider,
-        monkeypatch: pytest.MonkeyPatch,
-    ) -> None:
-        """Crash between claim commit and delivery: startup restores retryability."""
-        now = [1_000_000]
-        monkeypatch.setattr(auth_local.time, "time", lambda: now[0])
-        provider.create_user(
-            "alice",
-            "password123",
-            display_name="Alice",
-            email="alice@example.com",
-            email_verified=False,
-        )
+    def test_a_link_claimed_by_another_connection_first_is_already_used(self, provider) -> None:
+        """The claim reads and writes under one write reservation, so the second caller sees the first."""
+        provider.create_user("alice", "password123", display_name="Alice", email="alice@example.com", email_verified=False)
         token = provider.create_email_verification_token("alice")
-        token_hash = auth_local._verification_token_hash(token)
-        # Model the crash: the claim committed durably, delivery never happened.
-        with provider._connect(immediate=True) as conn:
-            conn.execute(
-                "UPDATE email_verification_tokens SET used_at = ? WHERE token_hash = ?",
-                (now[0], token_hash),
-            )
-            conn.execute("UPDATE users SET email_verified = 1 WHERE user_id = 'alice'")
-        _insert_crashed_intent(
-            provider,
-            user_id="alice",
-            issuance_path="email_verification",
-            created_at=now[0],
-            token_hash=token_hash,
-            claimed_at=now[0],
-        )
 
-        now[0] += auth_local._TOKEN_AUDIT_INTENT_GRACE_SECONDS + 1
+        with ThreadPoolExecutor(max_workers=1) as pool, closing(sqlite3.connect(provider._db_path)) as other:
+            other.execute("BEGIN IMMEDIATE")
+            other.execute("UPDATE email_verification_tokens SET used_at = 1")
+            second = pool.submit(provider.verify_email, token)
+            # Long enough for a caller that does not wait for the reservation to read too early.
+            time.sleep(0.3)
+            other.commit()
+            with pytest.raises(AuthenticationError, match="already used"):
+                second.result()
+
+    def test_a_damaged_audit_intent_stops_its_own_account_only(self, provider) -> None:
+        for name in ("alice", "bob", "carol"):
+            provider.create_user(name, f"{name}-password", display_name=name.title())
+        _insert_crashed_intent(provider, user_id="alice", issuance_path="register", created_at=1_000)
+        _insert_crashed_intent(provider, user_id="bob", issuance_path="unknown", created_at=2_000)
+
+        with structlog.testing.capture_logs() as logs:
+            restarted = build_local_auth_provider(provider._db_path)
+
+        with closing(sqlite3.connect(provider._db_path)) as conn:
+            ((intent_id, user_id),) = conn.execute("SELECT intent_id, user_id FROM token_audit_intents").fetchall()
+        assert user_id == "bob"
+        assert [entry for entry in logs if entry["log_level"] == "error"] == [
+            {"event": "token_audit_intent_damaged", "log_level": "error", "intent_id": intent_id, "user_id": "bob"}
+        ]
+        # The stale registration is swept as ever, and other people come and go.
+        assert restarted.read_user("alice") is None
+        assert restarted._login_sync("carol", "carol-password")
+        assert restarted.register_open_user_with_audit("dave", "dave-password", "Dave", None, record_token_issued=lambda _token: None)
+        assert restarted._login_sync("dave", "dave-password")
+        # The account behind the damage is kept, and refused to its own holder only as damage.
+        with pytest.raises(AuditIntegrityError, match="unknown issuance path"):
+            restarted._login_sync("bob", "bob-password")
+        with pytest.raises(AuthenticationError, match="Invalid credentials"):
+            restarted._login_sync("bob", "wrong-password")
+        assert restarted.read_user("bob") is not None
+
+    def test_a_damaged_audit_intent_keeps_its_account_beside_a_stale_registration(self, provider) -> None:
+        provider.create_user("bob", "bob-password", display_name="Bob")
+        _insert_crashed_intent(provider, user_id="bob", issuance_path="register", created_at=1_000)
+        _insert_crashed_intent(provider, user_id="bob", issuance_path="unknown", created_at=2_000)
+
         restarted = build_local_auth_provider(provider._db_path)
 
-        assert _audit_intents(restarted) == []
-        issued_tokens: list[str] = []
-        access_token = restarted.verify_email_and_issue_token(
-            token,
-            record_token_issued=lambda _identity, issued: issued_tokens.append(issued),
-        )
-        assert len(access_token.split(".")) == 3
-        assert issued_tokens == [access_token]
+        assert restarted.read_user("bob") is not None
+        assert sorted(_audit_intents(restarted)) == [("bob", "register"), ("bob", "unknown")]
 
     def test_fresh_audit_intents_survive_restart_within_grace(self, provider) -> None:
         """In-flight deliveries are protected from concurrent startup sweeps."""
@@ -1073,15 +1019,9 @@ print(oct(stat.S_IMODE(path.stat().st_mode)))
         )
         token = provider.create_email_verification_token("alice")
 
-        def consume() -> str:
-            return provider.verify_email_and_issue_token(
-                token,
-                record_token_issued=lambda _identity, _access_token: None,
-            )
-
         with ThreadPoolExecutor(max_workers=2) as executor:
-            futures = [executor.submit(consume) for _ in range(2)]
-        outcomes: list[str] = []
+            futures = [executor.submit(provider.verify_email, token) for _ in range(2)]
+        outcomes: list[None] = []
         failures: list[BaseException] = []
         for future in futures:
             try:
@@ -1103,15 +1043,10 @@ print(oct(stat.S_IMODE(path.stat().st_mode)))
             email_verified=False,
         )
         token = provider.create_email_verification_token("alice", ttl_seconds=0)
-        issued_tokens: list[str] = []
 
         with pytest.raises(AuthenticationError, match="expired"):
-            provider.verify_email_and_issue_token(
-                token,
-                record_token_issued=lambda _identity, access_token: issued_tokens.append(access_token),
-            )
+            provider.verify_email(token)
 
-        assert issued_tokens == []
         with provider._connect() as conn:
             state = conn.execute(
                 """
@@ -1123,32 +1058,6 @@ print(oct(stat.S_IMODE(path.stat().st_mode)))
                 ("alice",),
             ).fetchone()
         assert state == (None, 0)
-
-    def test_verification_audit_failure_restores_bounded_retry_lifetime(self, provider, monkeypatch: pytest.MonkeyPatch) -> None:
-        now = [1_000]
-        monkeypatch.setattr(auth_local.time, "time", lambda: now[0])
-        provider.create_user(
-            "alice",
-            "password123",
-            display_name="Alice",
-            email="alice@example.com",
-            email_verified=False,
-        )
-        token = provider.create_email_verification_token("alice", ttl_seconds=1)
-
-        def fail_required_audit(_identity: UserIdentity, _access_token: str) -> None:
-            now[0] = 1_001
-            raise OSError("Landscape unavailable")
-
-        with pytest.raises(OSError, match="Landscape unavailable"):
-            provider.verify_email_and_issue_token(token, record_token_issued=fail_required_audit)
-
-        now[0] = 1_002
-        access_token = provider.verify_email_and_issue_token(
-            token,
-            record_token_issued=lambda _identity, _access_token: None,
-        )
-        assert len(access_token.split(".")) == 3
 
     def test_email_registration_outbox_recovers_after_publish_failure_and_restart(
         self,
@@ -1828,8 +1737,8 @@ class TestSetPassword:
 class TestD12AdmissionWallOnEveryIssuancePath:
     """The pending wall belongs to ISSUANCE, not to logging in.
 
-    Three paths hand out a session token: login, open registration, and email
-    verification. A wall that only ``login`` honours is not a wall — and the
+    Two paths hand out a session token: login and open registration. A wall
+    that only ``login`` honours is not a wall — and the
     failure is quiet rather than loud, because the token an unadmitted path
     issues is inert. The person receives a credential that never works and an
     error they cannot tell apart from an expired session, while a
@@ -1861,34 +1770,15 @@ class TestD12AdmissionWallOnEveryIssuancePath:
             await closed.login("alice", "pw")
         assert "Invalid credentials" not in excinfo.value.detail
 
-    def test_email_verification_refuses_a_pending_identity(self, closed) -> None:
-        """The path that actually fires in a registration_mode=email_verified deployment.
-
-        Without the wall this returns 200 with a token that every
-        authenticated route then rejects.
-        """
+    @pytest.mark.asyncio
+    async def test_a_verified_address_does_not_admit(self, closed) -> None:
+        """Verifying is not signing in, so the wall still stands at the sign-in."""
         closed.create_user("alice", "pw", display_name="Alice", email="a@example.com", email_verified=False)
-        verification = closed.create_email_verification_token("alice")
+
+        assert closed.verify_email(closed.create_email_verification_token("alice")) is None
 
         with pytest.raises(AccessPending):
-            closed.verify_email_and_issue_token(
-                verification,
-                record_token_issued=lambda _identity, _token: None,
-            )
-
-    def test_no_token_issued_audit_is_written_for_a_refused_admission(self, closed) -> None:
-        """The audit trail must not claim a token that was never issued."""
-        closed.create_user("alice", "pw", display_name="Alice", email="a@example.com", email_verified=False)
-        verification = closed.create_email_verification_token("alice")
-        recorded: list[str] = []
-
-        with pytest.raises(AuthenticationError):
-            closed.verify_email_and_issue_token(
-                verification,
-                record_token_issued=lambda _identity, token: recorded.append(token),
-            )
-
-        assert recorded == []
+            await closed.login("alice", "pw")
 
     def test_open_registration_refuses_a_disabled_identity(self, tmp_path) -> None:
         """Re-registering a freed username must not resurrect a disabled admission.

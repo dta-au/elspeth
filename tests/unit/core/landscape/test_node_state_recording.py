@@ -15,6 +15,7 @@ from elspeth.contracts import (
     RoutingMode,
     RoutingSpec,
 )
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.errors import ConfigGateReason, SchedulerLeaseLostError, TransformSuccessReason
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape import LandscapeDB
@@ -286,7 +287,7 @@ class TestBeginNodeState:
             node_id="source-0",
             step_index=0,
             input_data={"x": 1},
-            attempt=2,
+            attempt=NodeAttempt(number=2, claim_first=0),
             member_token=leader_coordination_token(factory, "run-1").membership,
         )
 
@@ -1167,7 +1168,7 @@ class TestGetNodeState:
             node_id="source-0",
             step_index=0,
             input_data={"x": 1},
-            attempt=3,
+            attempt=NodeAttempt(number=3, claim_first=0),
             member_token=leader_coordination_token(factory, "run-1").membership,
         )
 

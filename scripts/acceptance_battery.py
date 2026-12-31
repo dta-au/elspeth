@@ -27,12 +27,27 @@ State (bearer token, per-graph response archive) is written under
 ``--state-dir``, which defaults to a path OUTSIDE the repository so a
 captured token is never committed.
 
+The account needs the deployment "user" role, granted by an administrator of
+the instance; this driver never grants roles. ``/api/auth/me`` does not report
+roles, so ensure-account cannot check the role without creating state: a
+missing role shows as an HTTP 403 at the first session call. Every HTTP 403 is
+refused with one ``REFUSED:`` line on stderr and exit 1. The line names the
+missing "user" role only when the body says so (``detail.error_type`` is
+``user_role_required``); any other 403 names its ``error_type``, or
+``forbidden`` when the body carries none.
+
+Exit codes: 0 success (run-graph: the run reached ``--expect-status``,
+default ``completed``); 1 failure (validation or execution refused, any other
+terminal run status, an HTTP error on the run status poll, or an HTTP 403);
+3 run-graph timeout (the run was still running when ``--budget`` ran out);
+64 no ``--base``.
+
 Usage::
 
     python scripts/acceptance_battery.py ensure-account
     python scripts/acceptance_battery.py api POST /api/sessions body.json g01/session.json
     python scripts/acceptance_battery.py resolve-reviews <session-id> g01
-    python scripts/acceptance_battery.py run-graph <session-id> g01
+    python scripts/acceptance_battery.py run-graph <session-id> g01 [--expect-status completed_with_failures]
 """
 
 from __future__ import annotations
@@ -52,6 +67,41 @@ DEFAULT_STATE_DIR = Path(os.environ.get("ELSPETH_BATTERY_STATE_DIR", "/tmp/elspe
 # Terminal run statuses. ``completed_with_failures`` is healthy: rows were
 # quarantined by an on_error route, which is frequently the property under test.
 RUNNING_STATUSES = frozenset({"running", "pending", "created", "in_progress", "queued"})
+
+
+# The error_type the instance sends with a 403 when the account lacks the deployment "user" role.
+USER_ROLE_REQUIRED = "user_role_required"
+
+
+class Refused(Exception):
+    """An HTTP 403 from the instance: the account may not do this; the driver stops with exit 1."""
+
+
+def forbidden_error_type(body: Any) -> str | None:
+    """``detail.error_type`` of a 403 body, or None when the body is not that shape."""
+    detail = body.get("detail") if isinstance(body, dict) else None
+    error_type = detail.get("error_type") if isinstance(detail, dict) else None
+    return error_type if isinstance(error_type, str) else None
+
+
+def refuse_if_forbidden(status: int, body: Any, method: str, path: str) -> None:
+    if status != 403:
+        return
+    error_type = forbidden_error_type(body)
+    if error_type == USER_ROLE_REQUIRED:
+        raise Refused(
+            f'REFUSED: HTTP 403 at {method} {path}: this account lacks the deployment "user" role; '
+            "an administrator must grant it before the battery can create sessions"
+        )
+    raise Refused(f"REFUSED: HTTP 403 at {method} {path}: {error_type or 'forbidden'}")
+
+
+def response_body(response: requests.Response) -> Any:
+    """The parsed JSON body, or ``{"_raw": <text>}`` when the body is not JSON."""
+    try:
+        return response.json()
+    except ValueError:
+        return {"_raw": response.text[:2000]}
 
 
 class Battery:
@@ -84,14 +134,12 @@ class Battery:
     ) -> tuple[int, Any]:
         """Call the instance, archive the response, return (status, body)."""
         response = self._session().request(method, f"{self.base}{path}", timeout=timeout, **kwargs)
-        try:
-            body = response.json()
-        except ValueError:
-            body = {"_raw": response.text[:2000]}
+        body = response_body(response)
         if save:
             out = self.state_dir / save
             out.parent.mkdir(parents=True, exist_ok=True)
             out.write_text(json.dumps({"status": response.status_code, "body": body}, indent=2, default=str))
+        refuse_if_forbidden(response.status_code, body, method, path)
         return response.status_code, body
 
     # ── commands ────────────────────────────────────────────────────────
@@ -111,13 +159,16 @@ class Battery:
             json={"username": username, "password": password, "display_name": "Acceptance battery"},
             timeout=30,
         )
+        refuse_if_forbidden(registered.status_code, response_body(registered), "POST", "/api/auth/register")
         payload = registered.json()
         if "access_token" not in payload:
-            payload = session.post(
+            login = session.post(
                 f"{self.base}/api/auth/login",
                 json={"username": username, "password": password},
                 timeout=30,
-            ).json()
+            )
+            refuse_if_forbidden(login.status_code, response_body(login), "POST", "/api/auth/login")
+            payload = login.json()
         self.creds_path.write_text(json.dumps({"username": username, "password": password, **payload}))
         self.creds_path.chmod(0o600)
         print("account ready:", username)
@@ -155,8 +206,8 @@ class Battery:
             print("resolved", event_id, "->", status)
         return 0
 
-    def run_graph(self, session_id: str, graph: str, budget: int) -> int:
-        """Validate, execute (acking LLM fanout if demanded), poll, diagnose."""
+    def run_graph(self, session_id: str, graph: str, budget: int, expect_status: str = "completed") -> int:
+        """Validate, execute (acking LLM fanout if demanded), poll, diagnose; 0 only on the expected terminal status."""
         status, validation = self.api("POST", f"/api/sessions/{session_id}/validate", save=f"{graph}/validate.json")
         valid = bool(validation.get("is_valid") or validation.get("valid"))
         print("validate:", status, "is_valid=", valid)
@@ -188,14 +239,31 @@ class Battery:
         run_id = launched["run_id"]
         deadline = time.time() + budget
         run: dict[str, Any] = {}
+        status_seen: str | None = None
+        poll_failed: int | None = None
         while time.time() < deadline:
-            _, run = self.api("GET", f"/api/runs/{run_id}", save=f"{graph}/run.json")
-            if (run.get("status") or run.get("state")) not in RUNNING_STATUSES:
+            poll_status, run = self.api("GET", f"/api/runs/{run_id}", save=f"{graph}/run.json")
+            if poll_status != 200:
+                # An HTTP error (expired token, unknown run, server error) is not a run status.
+                poll_failed = poll_status
+                break
+            status_seen = run.get("status") or run.get("state")
+            if status_seen not in RUNNING_STATUSES:
                 break
             time.sleep(12)
-        print("RUN", run_id, "->", run.get("status") or run.get("state"))
+        # The evidence is archived whatever the verdict.
         self.api("GET", f"/api/runs/{run_id}/diagnostics", save=f"{graph}/diagnostics.json")
         self.api("GET", f"/api/runs/{run_id}/outputs", save=f"{graph}/outputs.json")
+        if poll_failed is not None:
+            print(f"RUN POLL FAILED: HTTP {poll_failed} for run {run_id}")
+            return 1
+        if status_seen is None or status_seen in RUNNING_STATUSES:
+            print(f"TIMEOUT: run {run_id} still {status_seen} after {budget} s")
+            return 3
+        if status_seen != expect_status:
+            print(f"RUN {run_id} -> {status_seen} (expected {expect_status})")
+            return 1
+        print("RUN", run_id, "->", status_seen)
         return 0
 
 
@@ -225,7 +293,8 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser("run-graph")
     run.add_argument("session_id")
     run.add_argument("graph")
-    run.add_argument("--budget", type=int, default=900, help="seconds to poll before giving up")
+    run.add_argument("--budget", type=int, default=900, help="seconds to poll before giving up (exit 3)")
+    run.add_argument("--expect-status", default="completed", help="the terminal run status that exits 0 (default completed)")
 
     return parser
 
@@ -236,6 +305,14 @@ def main(argv: list[str] | None = None) -> int:
         print("--base or $ELSPETH_EVAL_BASE_URL is required (there is no default instance)", file=sys.stderr)
         return 64
     battery = Battery(args.base, args.state_dir)
+    try:
+        return run_command(battery, args)
+    except Refused as exc:
+        print(exc, file=sys.stderr)
+        return 1
+
+
+def run_command(battery: Battery, args: argparse.Namespace) -> int:
     if args.command == "ensure-account":
         return battery.ensure_account()
     if args.command == "api":
@@ -249,7 +326,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "resolve-reviews":
         return battery.resolve_reviews(args.session_id, args.graph)
     if args.command == "run-graph":
-        return battery.run_graph(args.session_id, args.graph, args.budget)
+        return battery.run_graph(args.session_id, args.graph, args.budget, args.expect_status)
     raise AssertionError(f"unhandled command {args.command!r}")
 
 

@@ -12,13 +12,13 @@ description: >
 
 # CI/CD Allowlist Audit
 
-ELSPETH ships ~14 CI/CD enforcement gates plus mypy/ruff. Most have allowlists for
+ELSPETH ships 26 built-in lint rules plus mypy/ruff. Several have allowlists for
 deliberate exceptions. Without periodic audit those allowlists grow monotonically:
 new code lands new exemptions, but nobody re-questions whether each exemption is
 still load-bearing. This skill runs the audit.
 
-> **CRITICAL:** Author justifications in the allowlist are self-attestations that
-> have never been independently reviewed. They tend to crystallize as load-bearing
+> **CRITICAL:** Pre-judge justifications in the allowlist are self-attestations.
+> They tend to crystallize as load-bearing
 > because nobody re-questions them. The audit's value comes from **independent SME
 > agent review of the code** against the claimed justification, not from reading
 > the justification.
@@ -37,7 +37,7 @@ still load-bearing. This skill runs the audit.
 
 As of the cicd-judge merge (RC5.2, 2026-05-30 — merge `fd4830b42`), new
 `enforce_tier_model` allowlist entries are no longer hand-written. A proposed
-suppression passes through an Opus **judge** that decides whether the
+suppression passes through a **judge** that decides whether the
 defensive-pattern finding is an *honest* trust boundary (legitimately exempt)
 or *debt* (defensive code that should be fixed). The judge's verdict, rationale,
 the source binding (AST path + a fingerprint), and an HMAC signature are
@@ -64,17 +64,17 @@ orientation to the current seam.
 
 | Subcommand | Role | Writes to allowlist? |
 | ---------- | ---- | -------------------- |
-| `stage_scan` (MCP) | Key-free survey into `drift_repair`, `rotation`, `stale_delete`, and `new_judgment` actions. | No — staged bundle only |
+| `stage_scan` (MCP) | Key-free survey into `drift_repair`, `rotation`, `stale_delete`, and `justify` actions. | No — staged bundle only |
 | `verify_signatures` (MCP) | Read-only shape diagnosis without the HMAC key. | No |
 | `stage_preview` / `stage_status` (MCP) | Optional non-authoritative preview and paste-ready operator handoff. | No |
-| `sign-bundle` (CLI) | Operator-only transactional firing after re-verifying the live tree. | Yes — only after complete success |
-| `audit-verdict` | Human post-review of a judge-**ACCEPTED** entry — confirm or reverse the judge. | Yes — review block |
+| `sign-bundle` (CLI) | Operator-only transactional firing after re-verifying the live tree. | Yes — `--continue-on-block` can publish the successful actions |
+| `audit-verdict` | Human post-review of a judge-**ACCEPTED** entry — record `JUDGE_ACCEPTED_WRONG`. | Yes — review block |
 | `reaudit` | Re-run the judge across existing entries to detect decay. **Read-only on YAML**; use the normal `codex-cli` + `readonly` policy. | No |
 | `stage_rekey` (MCP) / `rekey` (CLI) | Key-free rekey worklist followed by an operator-only signature-key rotation. | MCP: no; CLI: signatures only |
-| `check-judge-coverage` (C1) | CI gate: every new entry must carry signed judge metadata (pre-judge entries grandfathered, rotation-stable). | No |
-| `check-override-rate` (C3) | CI gate: rolling-30d operator-override rate must stay under `--max-rate` (workflow-pinned 0.10). | No |
+| `check-judge-coverage` (C1) | CLI check: every new entry must carry signed judge metadata (pre-judge entries grandfathered, rotation-stable). | No |
+| `check-override-rate` (C3) | CI gate: with at least 10 samples, the rolling-30d operator-override rate must not exceed `--max-rate` (workflow-pinned 0.10). | No |
 | `check-judge-quality` (VAL) | Operator opt-in CLI validation: judge accuracy on a labelled corpus ≥ 0.90 (regression tripwire, not a guarantee). Makes paid calls; never an automatic CI gate. | No |
-| `check-rotation-audit` | CI gate: fingerprint rotations match the `.elspeth/rotations.log` manifest. | No |
+| `check-rotation-audit` | CLI check: fingerprint rotations match the `.elspeth/rotations.log` manifest. | No |
 
 ### HMAC key custody — the load-bearing rule
 
@@ -89,7 +89,8 @@ key, and never hand-edit signed YAML.
 
 Before any allowlist churn, call `mcp__elspeth-judge__verify_signatures`, then
 call `mcp__elspeth-judge__stage_scan`. The staged bundle classifies changes into
-`drift_repair`, `rotation`, `stale_delete`, and `new_judgment` lanes. Optionally
+the `resign` lane (`drift_repair`, `rotation`, `stale_delete`) and the
+`new_judgment` lane (`justify`). Optionally
 call `mcp__elspeth-judge__stage_preview`, then call
 `mcp__elspeth-judge__stage_status` for the paste-ready operator handoff.
 
@@ -145,10 +146,10 @@ invoke a direct signing command or add a row to `allow_hits`.
 
 Re-judges existing entries and reports which verdicts no longer hold. **This is
 the read-only sweep to run as part of an audit** (it never edits YAML). Key
-flags: `--limit N` / `--max-calls N` (the ~700-entry corpus must NOT be
+flags: `--limit N` / `--max-calls N` (the full corpus must NOT be
 re-judged in one pass — `--max-calls` is a spend guard that leaves the sweep
 resumable), `--since` (skip entries judged recently), `--include-pre-judge` (off
-by default; the pre-judge set is large), `--format markdown --output <path>`
+by default), `--format markdown --output <path>`
 (most triage-readable), and
 `--judge-transport codex-cli --judge-tools readonly`. Crash recovery: a fresh
 run prints a `run_id`; resume a
@@ -171,31 +172,34 @@ silently deleting the entry.
 and its `judge-gates-success` summary. The workflow is advisory, outside branch
 protection, and receives no provider credential. C1 remains intentionally
 unwired until all covered allowlist shapes can acquire judge metadata. Fork
-pull requests cannot execute on the trusted runners or receive a green summary.
+pull requests skip the checkout job and do not receive a green summary.
 A C3 failure is an audit trigger (see "When to run"). Live VAL validation is
 operator opt-in through the CLI; consult `config/cicd/judge-quality-corpus/README.md`
 and obtain authorization from the provider credential owner before making calls.
 
 ## Method (5 stages)
 
-### Stage 1 — Verify all gates green
+### Stage 1 — Verify local gates
 
-All 14 gates must currently pass locally; otherwise the audit is meaningless
-(you can't separate load-bearing from fixable if some are actively failing).
+Every gate except the keyless trust-tier lint must pass locally. The keyless
+lint can exit 1 with known findings. Record its baseline finding corpus and
+compare it with the corpus after changes.
 
 ```bash
 REPO_ROOT=$(git rev-parse --show-toplevel)
 cd "$REPO_ROOT"
-PYTHONPATH="$REPO_ROOT/elspeth-lints/src" \
-  .venv/bin/python -m elspeth_lints.core.cli check
-.venv/bin/python -m scripts.check_contracts
+export PYTHONPATH="$REPO_ROOT/src:$REPO_ROOT/elspeth-lints/src"
+ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
+  .venv/bin/python -m elspeth_lints.core.cli check --rules all --root src/elspeth
+# Use the same base CI uses for branch pushes.
+.venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"
 .venv/bin/pytest tests/
 .venv/bin/python -m mypy src/elspeth
 .venv/bin/python -m ruff check src/ tests/ scripts/ examples/
 .venv/bin/python -m ruff format --check src/ tests/ scripts/ examples/
 ```
 
-If any gate fails, **stop** and resolve that first before continuing the audit.
+If any other gate fails, **stop** and resolve it before continuing the audit.
 
 ### Stage 2 — Aggregate allowlist corpus
 
@@ -255,6 +259,7 @@ GATES = [
     "enforce_gve_attribution", "enforce_composer_catch_order",
     "enforce_composer_exception_channel", "enforce_contract_manifest",
     "enforce_options_metadata", "enforce_frozen_annotations",
+    "enforce_trust_boundary_honesty",
 ]
 for g in GATES:
     r = scan_dir(f"config/cicd/{g}")
@@ -263,8 +268,8 @@ for g in GATES:
           f"rules={dict(r['by_rule'])} owners={dict(r['owners'])}")
 ```
 
-Record the totals for each gate and compare to the prior audit baseline (see
-`docs/audit/`). Calculate the growth rate. If `enforce_tier_model` allow_hits
+Record the totals for each gate. If a prior audit baseline is available,
+calculate the growth rate. If `enforce_tier_model` allow_hits
 have grown > 25%, that's a structural finding on its own.
 
 ### Stage 3 — Identify suspect categories
@@ -378,7 +383,7 @@ The audit produces exactly these artifacts:
   subtickets, not edits.
 - Doesn't trust author reasons. Every suspect-category entry requires
   independent code review.
-- Doesn't try to enumerate every entry. ~600+ entries is too many for a single
+- Doesn't try to enumerate every entry. The full corpus is too large for a single
   audit pass — sample within each category, validate the *pattern*, and
   ticket the pattern.
 
@@ -407,7 +412,4 @@ The audit produces exactly these artifacts:
   semantics.
 - The cicd-judge gate (write path) — see "The cicd-judge gate" section above;
   CLI in `elspeth-lints/src/elspeth_lints/core/cli.py`; CI in
-  `.github/workflows/enforce-allowlist-judge-gates.yaml`; design notes in
-  `notes/cicd-judge-cli-prototype-plan.md`.
-- Prior audit: `docs/audit/2026-05-19-cicd-allowlist-audit.md` (the first
-  application of this skill).
+  `.github/workflows/enforce-allowlist-judge-gates.yaml`.

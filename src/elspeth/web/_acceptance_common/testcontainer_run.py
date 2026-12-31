@@ -2,7 +2,7 @@
 
 The ``testcontainer``-marked suites are the only proofs of PostgreSQL contention
 behaviour in the tree (``pytest tests/`` deselects them), and CI's required
-``Testcontainer (PostgreSQL contention proofs)`` job is their only standing run.
+``Testcontainer (PostgreSQL contention proofs)`` shards are their only standing run.
 An acceptance run against a provisioned PostgreSQL re-runs the SAME selection
 there and stores the outcome as a receipt of kind ``testcontainer-run``: the
 selection (pinned token-for-token to the CI job, so a driver cannot quietly
@@ -47,9 +47,8 @@ from types import MappingProxyType
 from typing import Final, Literal, TypedDict
 from xml.etree import ElementTree
 
-from sqlalchemy.engine import make_url
-from sqlalchemy.exc import ArgumentError
-
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.trust_boundary import trust_boundary
 
 from .errors import AcceptanceCheckError, AcceptanceInputError
@@ -59,7 +58,7 @@ TESTCONTAINER_RUN_RECEIPT_KIND: Final = "testcontainer-run"
 """The receipt kind both provider bindings store the run under."""
 
 TESTCONTAINER_SELECTION: Final[tuple[str, ...]] = ("tests/", "-m", "testcontainer", "-n", "0", "--junitxml=testcontainer-junit.xml")
-"""The pytest arguments of the run a receipt may record — exactly CI's testcontainer job.
+"""The pytest arguments of the run a receipt may record — exactly what CI's shards run together.
 
 ``tests/`` (never ``tests/testcontainer/``: marked ids live outside that directory
 too), ``-m testcontainer``, ``-n 0`` (``tests/testcontainer/web/conftest.py``
@@ -139,7 +138,7 @@ class TestcontainerRunReceipt(TypedDict):
     recorded_at: str
 
 
-_RECEIPT_FIELDS: Final[frozenset[str]] = frozenset(TestcontainerRunReceipt.__required_keys__)
+_RECEIPT_FIELDS: Final[frozenset[str]] = resolve_payload_schema_key_sets(TestcontainerRunReceipt)[0]
 """The closed field set, derived from the owned type so the validator cannot drift from it."""
 
 
@@ -225,9 +224,9 @@ def resolve_testcontainer_run_target(environ: Mapping[str, str]) -> Testcontaine
     if raw is None or raw.strip() == "":
         return TestcontainerRunTarget(database="testcontainers-docker", database_identity_sha256=TESTCONTAINERS_DOCKER_IDENTITY_SHA256)
     try:
-        url = make_url(raw)
-    except ArgumentError:
-        raise AcceptanceInputError(f"{PROVISIONED_POSTGRES_URL_ENV} is not a SQLAlchemy URL") from None
+        url = parse_database_url(raw)
+    except InvalidDatabaseURL as error:
+        raise AcceptanceInputError(f"{PROVISIONED_POSTGRES_URL_ENV} is not a SQLAlchemy URL ({error.reason.value})") from None
     if url.get_backend_name() != "postgresql" or not url.host or not url.username or url.password is None or not url.database:
         raise AcceptanceInputError(f"{PROVISIONED_POSTGRES_URL_ENV} must be a postgresql URL naming host, role, password and database")
     port = 5432 if url.port is None else url.port

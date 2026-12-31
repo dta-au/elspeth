@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import replace
 
 import pytest
@@ -33,6 +34,8 @@ from elspeth.web.composer.yaml_generator import (
     generate_yaml,
     public_export_redaction,
     public_export_redaction_header,
+    public_projection_digest,
+    uploaded_file_options,
 )
 from elspeth.web.composer.yaml_importer import composition_state_from_runtime_yaml
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PROMPT_TEMPLATE_PARTS_KEY, SOURCE_AUTHORING_KEY
@@ -97,7 +100,7 @@ def _make_gate_pipeline() -> CompositionState:
                 plugin=None,
                 input="source_out",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="row['confidence'] >= 0.85",
                 routes={"high": "good_output", "low": "review_output"},
@@ -167,7 +170,7 @@ def _make_fork_coalesce_pipeline() -> CompositionState:
                 plugin=None,
                 input="source_out",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"all": "fork"},
@@ -215,7 +218,7 @@ def _make_row_union_pipeline() -> CompositionState:
                 plugin=None,
                 input="fork_in",
                 on_success=None,
-                on_error=None,
+                on_error="discard",
                 options={},
                 condition="True",
                 routes={"true": "fork", "false": "discard"},
@@ -296,6 +299,116 @@ def _make_named_sources_pipeline() -> CompositionState:
         metadata=PipelineMetadata(),
         version=1,
     )
+
+
+def _make_blob_bound_named_sources_pipeline() -> CompositionState:
+    state = _make_named_sources_pipeline()
+    customers = state.sources["customers"]
+    bound_customers = replace(
+        customers,
+        options={**customers.options, "mode": "bind_source", "blob_ref": "98b1357d-5aab-4fb3-85b4-5ad643912e84"},
+    )
+    return replace(state, sources={**state.sources, "customers": bound_customers})
+
+
+@pytest.mark.parametrize(
+    ("state", "expected"),
+    [
+        pytest.param(
+            _make_linear_pipeline(),
+            b"""sources:
+  source:
+    plugin: csv
+    on_success: transform_1
+    options:
+      schema:
+        fields:
+        - name
+        - age
+      on_validation_failure: quarantine
+transforms:
+- name: transform_1
+  plugin: passthrough
+  input: source_out
+  on_success: main_output
+  on_error: discard
+  options:
+    field: name
+sinks:
+  main_output:
+    plugin: csv
+    on_write_failure: quarantine
+""",
+            id="single-source",
+        ),
+        pytest.param(
+            _make_blob_bound_named_sources_pipeline(),
+            b"""sources:
+  customers:
+    plugin: csv
+    on_success: customer_rows
+    options:
+      schema:
+        mode: observed
+      on_validation_failure: discard
+  orders:
+    plugin: json
+    on_success: order_rows
+    options:
+      schema:
+        mode: observed
+      on_validation_failure: bad_orders
+sinks:
+  customer_rows:
+    plugin: json
+    on_write_failure: discard
+  order_rows:
+    plugin: json
+    on_write_failure: discard
+  bad_orders:
+    plugin: json
+    on_write_failure: discard
+""",
+            id="named-blob-bound-sources",
+        ),
+        pytest.param(
+            _make_fork_coalesce_pipeline(),
+            b"""sources:
+  source:
+    plugin: csv
+    on_success: fork_gate
+    options:
+      on_validation_failure: quarantine
+gates:
+- name: fork_gate
+  input: source_out
+  condition: 'True'
+  routes:
+    all: fork
+  on_error: discard
+  fork_to:
+  - path_a
+  - path_b
+coalesce:
+- name: merge_point
+  branches:
+  - path_a
+  - path_b
+  policy: require_all
+  merge: nested
+  on_success: main_output
+sinks:
+  main_output:
+    plugin: csv
+    on_write_failure: discard
+""",
+            id="gate-fork-coalesce",
+        ),
+    ],
+)
+def test_public_yaml_bytes_and_digest(state: CompositionState, expected: bytes) -> None:
+    assert generate_public_yaml(state).encode("utf-8") == expected
+    assert public_projection_digest(state) == hashlib.sha256(expected).hexdigest()
 
 
 class TestGenerateYaml:
@@ -394,30 +507,16 @@ class TestGenerateYaml:
         assert pipeline_dict["sources"]["orders"]["options"]["on_validation_failure"] == "bad_orders"
         assert yaml.safe_load(generate_yaml(state)) == pipeline_dict
 
-    def test_generate_pipeline_dict_rejects_unknown_node_type(self) -> None:
-        """YAML export must not silently drop nodes outside the closed set."""
-        state = _make_linear_pipeline().with_node(
-            NodeSpec.from_dict(
-                {
-                    "id": "mystery",
-                    "node_type": "bogus",
-                    "plugin": "passthrough",
-                    "input": "source_out",
-                    "on_success": "main_output",
-                    "on_error": "discard",
-                    "options": {},
-                    "condition": None,
-                    "routes": None,
-                    "fork_to": None,
-                    "branches": None,
-                    "policy": None,
-                    "merge": None,
-                }
-            )
-        )
+    def test_pipeline_lowering_backstop_rejects_unknown_node_type_in_a_projection(self) -> None:
+        """Even an internally malformed public projection is refused, never dropped."""
+        from elspeth.web.composer.yaml_generator import _generate_pipeline_dict, generate_public_composition_dict
 
-        with pytest.raises(ValueError, match="Unknown node_type 'bogus' for node 'mystery'"):
-            generate_pipeline_dict(state)
+        state = _make_linear_pipeline()
+        projected = generate_public_composition_dict(state)
+        node = projected["nodes"][0]
+        node["node_type"] = "bogus"
+        with pytest.raises(ValueError, match=f"Unknown node_type 'bogus' for node '{node['id']}'"):
+            _generate_pipeline_dict(state, omit_source_paths=True, state_dict=projected)
 
     def test_linear_pipeline(self) -> None:
         state = _make_linear_pipeline()
@@ -454,6 +553,7 @@ class TestGenerateYaml:
         assert len(parsed["gates"]) == 1
         g = parsed["gates"][0]
         assert g["name"] == "quality_check"
+        assert g["on_error"] == "discard"
         assert g["condition"] == "row['confidence'] >= 0.85"
         assert g["routes"]["high"] == "good_output"
         assert g["routes"]["low"] == "review_output"
@@ -477,10 +577,10 @@ class TestGenerateYaml:
         assert parsed["gates"][0]["on_error"] == "gate_errors"
         assert imported.nodes[0].on_error == "gate_errors"
 
-    def test_gate_on_error_is_omitted_when_not_configured(self) -> None:
-        yaml_str = generate_yaml(_make_gate_pipeline())
-
-        assert "on_error" not in yaml.safe_load(yaml_str)["gates"][0]
+    def test_gate_without_on_error_refuses_lowering(self) -> None:
+        state = _make_gate_pipeline()
+        with pytest.raises(PipelineLoweringError, match=r"Gate 'quality_check' has no on_error.*sink name.*'discard'"):
+            generate_yaml(replace(state, nodes=(replace(state.nodes[0], on_error=None),)))
 
     def test_gate_route_to_discard_is_exported_as_virtual_destination(self) -> None:
         from elspeth.config_loading import load_settings_from_yaml_string
@@ -1755,7 +1855,7 @@ class TestPublicProjectionRemovesNodeBlobMarkers:
 
         public = generate_public_composition_dict(state)
 
-        assert public["nodes"][0]["options"] == {"parts": ["intro", "outro"]}
+        assert public["nodes"][0]["options"] == {"parts": ["intro", None, "outro"]}
 
     def test_no_fragment_or_file_digest_reaches_public_yaml(self) -> None:
         state = self._state({"tables": {"t": {"reference_content": _NODE_INLINE_MARKER, "reference_format": "csv"}}})
@@ -1789,9 +1889,47 @@ class TestPublicProjectionRemovesNodeBlobMarkers:
 
         header = public_export_redaction_header(state)
 
-        assert f"{PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX}lookup stripped=blob-linkage" in header
+        assert f'{PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX}lookup stripped=blob-linkage options=["tables.t.reference_content"]\n' in header
         assert _NODE_MARKER_BLOB_ID not in header
         assert _NODE_MARKER_SHA256 not in header
+
+    def test_only_root_authoring_records_are_skipped(self) -> None:
+        state = self._state({SOURCE_AUTHORING_KEY: {"draft": _NODE_INLINE_MARKER}, "lookup": {SOURCE_AUTHORING_KEY: _NODE_INLINE_MARKER}})
+        assert uploaded_file_options(state) == {("step", "lookup"): ["lookup.source_authoring"]}
+        assert public_export_redaction(state)["nodes"] == {"lookup": ["lookup.source_authoring"]}
+
+    def test_a_source_prompt_and_a_sink_path_need_no_source_data(self) -> None:
+        state = self._state({})
+        source = replace(state.sources["source"], plugin="llm", options={"system_prompt": _NODE_INLINE_MARKER})
+        output = replace(state.outputs[0], options={"path": "out.json"})
+        header = public_export_redaction_header(replace(state, sources={"source": source}, outputs=(output,)))
+        assert "inline_blob_bindings" in header and "sink_path_bindings" in header
+        assert "source_blob_ids" not in header
+
+    def test_a_field_named_blob_ref_is_not_a_file(self) -> None:
+        state = self._state({"mapping": {"blob_ref": "document"}})
+        assert uploaded_file_options(state) == {}
+        assert public_export_redaction(state)["nodes"] == {}
+        header = public_export_redaction_header(state)
+        assert '["step:lookup.options.mapping"]' in header and "Enter these options again" in header
+        assert "upload" not in header and "inline_blob_bindings" not in header
+
+    def test_notice_names_only_the_options_missing_from_the_projection(self) -> None:
+        state = self._state({})
+        mapper = replace(state.nodes[0], plugin="field_mapper", options={"mapping": {"blob_id": "document", "x": "y"}, "select_only": True})
+        source = replace(
+            state.sources["source"],
+            options={"path": "in.csv", "blob_ref": _NODE_MARKER_BLOB_ID, "mode": "bind_source", "field_mapping": {"blob_id": "id"}},
+        )
+        output = replace(state.outputs[0], options={"path": "out.json", "items": [{"custody": {"sample_blob_id": "removed"}}]})
+        state = replace(state, sources={"source": source}, nodes=(mapper,), outputs=(output,))
+        assert generate_public_composition_dict(state)["nodes"][0]["options"] == {"mapping": {"x": "y"}, "select_only": True}
+        header = public_export_redaction_header(state)
+        assert '"step:lookup.options.mapping.blob_id"' in header
+        assert '"source:source.options.field_mapping.blob_id"' in header
+        assert '"output:out.options.items[0].custody.sample_blob_id"' in header
+        assert ".options.mode" not in header and ".mapping.x" not in header
+        assert "inline_blob_bindings" not in header and "removed" not in header and ".options.path" not in header
 
 
 _BLOB_ROWS_BLOB_ID = "33333333-3333-4333-8333-333333333333"

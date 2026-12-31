@@ -7,7 +7,7 @@ and public sink capability policy shared by runtime and composer layers.
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Final
+from typing import Final, Literal
 
 from elspeth.contracts.freeze import freeze_fields
 
@@ -23,7 +23,23 @@ class SinkCapabilities:
     requires_path_option: bool = False
     eligible_as_failsink: bool = False
     local_recovery_file: bool = False
-    default_file_extension: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class SinkWriteTarget:
+    """The one file or object a sink writes, as far as the settings decide it.
+
+    ``location`` is equal for two sinks exactly when they write the same
+    target; ``display`` is the spelling the settings use. ``on_existing`` says
+    what the sink does with content that stands there: ``exclusive`` replaces or
+    refuses it, ``append`` adds to it, ``separate`` writes a numbered file beside
+    it. ``file_format`` is None for an object, which cannot be shared.
+    """
+
+    location: str
+    display: str
+    on_existing: Literal["exclusive", "append", "separate"]
+    file_format: str | None = None
 
 
 SINK_CAPABILITIES_BY_PLUGIN: Final[Mapping[str, SinkCapabilities]] = MappingProxyType(
@@ -32,7 +48,6 @@ SINK_CAPABILITIES_BY_PLUGIN: Final[Mapping[str, SinkCapabilities]] = MappingProx
             requires_path_option=True,
             eligible_as_failsink=True,
             local_recovery_file=True,
-            default_file_extension="csv",
         ),
         "document": SinkCapabilities(
             requires_path_option=True,
@@ -40,19 +55,16 @@ SINK_CAPABILITIES_BY_PLUGIN: Final[Mapping[str, SinkCapabilities]] = MappingProx
             # rejected rows nor stand in as a recovery copy of the run.
             eligible_as_failsink=False,
             local_recovery_file=False,
-            default_file_extension="txt",
         ),
         "json": SinkCapabilities(
             requires_path_option=True,
             eligible_as_failsink=True,
             local_recovery_file=True,
-            default_file_extension="json",
         ),
         "text": SinkCapabilities(
             requires_path_option=True,
             eligible_as_failsink=False,
             local_recovery_file=False,
-            default_file_extension="txt",
         ),
     }
 )
@@ -70,19 +82,9 @@ def _local_recovery_plugins() -> frozenset[str]:
     return frozenset(plugin_name for plugin_name, capabilities in SINK_CAPABILITIES_BY_PLUGIN.items() if capabilities.local_recovery_file)
 
 
-def _file_sink_repair_extensions() -> dict[str, str]:
-    extensions: dict[str, str] = {}
-    for plugin_name, capabilities in SINK_CAPABILITIES_BY_PLUGIN.items():
-        extension = capabilities.default_file_extension
-        if extension is not None:
-            extensions[plugin_name] = extension
-    return extensions
-
-
 FILE_SINK_PLUGINS: Final[frozenset[str]] = _plugins_requiring_path()
 FAILSINK_ELIGIBLE_SINK_PLUGINS: Final[frozenset[str]] = _failsink_eligible_plugins()
 LOCAL_RECOVERY_SINK_PLUGINS: Final[frozenset[str]] = _local_recovery_plugins()
-FILE_SINK_REPAIR_EXTENSIONS: Final[Mapping[str, str]] = MappingProxyType(_file_sink_repair_extensions())
 
 
 def format_sink_plugin_names(plugin_names: Collection[str]) -> str:

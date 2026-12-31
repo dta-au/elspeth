@@ -24,10 +24,10 @@ from elspeth.web.catalog.service import CatalogServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
-from elspeth.web.composer.tools.sources import _execute_patch_source_options, _execute_set_source
 from elspeth.web.config import WebSettings
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, WebPluginPolicy
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 _LLM_SOURCE = PluginId("source", "llm")
 _JSON_SINK = PluginId("sink", "json")
@@ -158,7 +158,8 @@ def _assert_audit_safe_source_options(options: Mapping[str, object]) -> None:
 def test_set_source_lowers_profile_transiently_for_arbitrary_source_name(
     profiled_source_harness: _ProfiledSourceHarness,
 ) -> None:
-    result = _execute_set_source(
+    result = call_declared_tool(
+        "set_source",
         _source_args(source_name="daily_briefing"),
         profiled_source_harness.empty_state,
         profiled_source_harness.context,
@@ -192,7 +193,8 @@ def test_set_source_prevalidation_does_not_require_an_unrelated_sink_plugin(
         plugin_snapshot=snapshot,
     )
 
-    result = _execute_set_source(
+    result = call_declared_tool(
+        "set_source",
         _source_args(),
         profiled_source_harness.empty_state,
         context,
@@ -205,7 +207,8 @@ def test_set_source_prevalidation_does_not_require_an_unrelated_sink_plugin(
 def test_set_source_validates_non_discard_route_without_duplicating_it_in_options(
     profiled_source_harness: _ProfiledSourceHarness,
 ) -> None:
-    result = _execute_set_source(
+    result = call_declared_tool(
+        "set_source",
         _source_args(on_validation_failure="quarantine"),
         profiled_source_harness.empty_state,
         profiled_source_harness.context,
@@ -221,7 +224,8 @@ def test_set_source_validates_non_discard_route_without_duplicating_it_in_option
 def test_set_source_rejects_conflicting_duplicate_validation_failure_route(
     profiled_source_harness: _ProfiledSourceHarness,
 ) -> None:
-    result = _execute_set_source(
+    result = call_declared_tool(
+        "set_source",
         _source_args(
             on_validation_failure="quarantine",
             options=_authored_options(on_validation_failure="discard"),
@@ -249,7 +253,8 @@ def test_set_source_rejects_conflicting_duplicate_validation_failure_route(
 def test_authoritative_source_policy_codes_a_conflicting_route_as_invalid_options(
     profiled_source_harness: _ProfiledSourceHarness,
 ) -> None:
-    created = _execute_set_source(
+    created = call_declared_tool(
+        "set_source",
         _source_args(on_validation_failure="quarantine"),
         profiled_source_harness.empty_state,
         profiled_source_harness.context,
@@ -267,14 +272,16 @@ def test_authoritative_source_policy_codes_a_conflicting_route_as_invalid_option
 def test_patch_source_options_revalidates_profile_without_persisting_private_binding(
     profiled_source_harness: _ProfiledSourceHarness,
 ) -> None:
-    created = _execute_set_source(
+    created = call_declared_tool(
+        "set_source",
         _source_args(),
         profiled_source_harness.empty_state,
         profiled_source_harness.context,
     )
     assert created.success is True, created.data
 
-    patched = _execute_patch_source_options(
+    patched = call_declared_tool(
+        "patch_source_options",
         {"source_name": "briefing", "patch": {"prompt_template": "Write a detailed audit briefing."}},
         created.updated_state,
         profiled_source_harness.context,
@@ -293,9 +300,10 @@ def test_patch_source_options_rejects_operator_temperature_override_atomically(
     profiled_source_harness: _ProfiledSourceHarness,
     temperature: float,
 ) -> None:
-    created = _execute_set_source(_source_args(), profiled_source_harness.empty_state, profiled_source_harness.context)
+    created = call_declared_tool("set_source", _source_args(), profiled_source_harness.empty_state, profiled_source_harness.context)
     assert created.success is True
-    patched = _execute_patch_source_options(
+    patched = call_declared_tool(
+        "patch_source_options",
         {"source_name": "briefing", "patch": {"temperature": temperature}},
         created.updated_state,
         profiled_source_harness.context,
@@ -309,9 +317,10 @@ def test_patch_source_options_rejects_operator_temperature_override_atomically(
 
 
 def test_null_temperature_merge_patch_preserves_operator_binding(profiled_source_harness: _ProfiledSourceHarness) -> None:
-    created = _execute_set_source(_source_args(), profiled_source_harness.empty_state, profiled_source_harness.context)
+    created = call_declared_tool("set_source", _source_args(), profiled_source_harness.empty_state, profiled_source_harness.context)
     assert created.success is True
-    patched = _execute_patch_source_options(
+    patched = call_declared_tool(
+        "patch_source_options",
         {"source_name": "briefing", "patch": {"temperature": None}},
         created.updated_state,
         profiled_source_harness.context,
@@ -362,7 +371,8 @@ def test_set_pipeline_profiled_source_is_audit_safe_for_singular_and_plural_sess
 def test_set_source_rejects_unknown_profile_alias_atomically(
     profiled_source_harness: _ProfiledSourceHarness,
 ) -> None:
-    result = _execute_set_source(
+    result = call_declared_tool(
+        "set_source",
         _source_args(options=_authored_options(profile="missing-role")),
         profiled_source_harness.empty_state,
         profiled_source_harness.context,
@@ -383,9 +393,10 @@ def test_set_source_rejects_unknown_profile_alias_atomically(
 
 
 def test_patch_source_codes_a_wrong_alias_as_invalid_options(profiled_source_harness: _ProfiledSourceHarness) -> None:
-    created = _execute_set_source(_source_args(), profiled_source_harness.empty_state, profiled_source_harness.context)
+    created = call_declared_tool("set_source", _source_args(), profiled_source_harness.empty_state, profiled_source_harness.context)
     assert created.success is True
-    result = _execute_patch_source_options(
+    result = call_declared_tool(
+        "patch_source_options",
         {"source_name": "briefing", "patch": {"profile": "missing-role"}},
         created.updated_state,
         profiled_source_harness.context,
@@ -420,7 +431,7 @@ def test_source_prevalidation_preserves_unavailable_binding_code(
 
     state = profiled_source_harness.empty_state
     if tool == "patch_source_options":
-        created = _execute_set_source(_source_args(), state, profiled_source_harness.context)
+        created = call_declared_tool("set_source", _source_args(), state, profiled_source_harness.context)
         assert created.success is True
         state = created.updated_state
 
@@ -429,9 +440,10 @@ def test_source_prevalidation_preserves_unavailable_binding_code(
 
     monkeypatch.setattr(validation, "_lower_profile_options", refuse)
     if tool == "set_source":
-        result = _execute_set_source(_source_args(), state, profiled_source_harness.context)
+        result = call_declared_tool("set_source", _source_args(), state, profiled_source_harness.context)
     elif tool == "patch_source_options":
-        result = _execute_patch_source_options(
+        result = call_declared_tool(
+            "patch_source_options",
             {"source_name": "briefing", "patch": {"prompt_template": "Write a longer briefing."}},
             state,
             profiled_source_harness.context,

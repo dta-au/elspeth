@@ -1,15 +1,11 @@
 """The one on-disk envelope rule for ``composition_states`` JSON columns.
 
-Every JSON column of ``composition_states`` (``source``, ``sources``,
-``nodes``, ``edges``, ``outputs``, ``metadata_``, ``composer_meta``) is stored
+The payload columns of ``composition_states`` (``sources``, ``nodes``,
+``edges``, ``outputs``, ``metadata_``, ``composer_meta``) are stored
 as ``{"_version": 1, "data": <raw>}``; the ``_version`` field is reserved for
 schema evolution. Writers wrap through :func:`envelope_state_column` and every
-reader — the session service, the coordination repository, and the blob
-layer's active-run guard — unwraps through :func:`unwrap_state_column`. A
-reader that consumed the column raw would misread every production row (the
-blob active-run guard did exactly that before this module existed), so the
-rule lives in one place and a non-envelope value is a Tier-1 integrity
-failure, never a tolerated legacy shape.
+reader unwraps through :func:`unwrap_state_column`. The reserved singular
+``source`` column must decode to NULL without unwrapping.
 """
 
 from __future__ import annotations
@@ -29,6 +25,12 @@ class StateColumnEnvelope(TypedDict):
     data: Any
 
 
+def require_empty_source_column(value: object) -> None:
+    """Refuse any payload where current writers put the singular column's null."""
+    if value is not None:
+        raise AuditIntegrityError("Saved composition state has a populated singular source column")
+
+
 def envelope_state_column(value: Any) -> StateColumnEnvelope | None:
     """Wrap one raw column value in the versioned envelope (``None`` stays ``None``).
 
@@ -41,12 +43,16 @@ def envelope_state_column(value: Any) -> StateColumnEnvelope | None:
     return {"_version": STATE_COLUMN_ENVELOPE_VERSION, "data": raw}
 
 
-def unwrap_state_column(value: Any) -> Any:
-    """Return the raw value inside one stored envelope (``None`` stays ``None``)."""
+def unwrap_state_column(value: object) -> Any:
+    """Read only the current envelope or a bare null from the SQL driver."""
     if value is None:
         return None
-    if type(value) is not dict or "_version" not in value:
-        raise AuditIntegrityError("composition state column has no version envelope; write-path defect or database corruption")
-    if value["_version"] != STATE_COLUMN_ENVELOPE_VERSION or "data" not in value:
-        raise AuditIntegrityError(f"composition state column envelope version {value['_version']!r} is not supported")
-    return value["data"]
+    if type(value) is not dict or set(value) != {"_version", "data"}:
+        raise AuditIntegrityError("Saved composition state column has invalid envelope fields")
+    version: object = value["_version"]
+    if type(version) is not int or version != STATE_COLUMN_ENVELOPE_VERSION:
+        raise AuditIntegrityError("Saved composition state column has an unsupported envelope version")
+    data = value["data"]
+    if data is None:
+        raise AuditIntegrityError("Saved composition state column has a null envelope payload")
+    return data

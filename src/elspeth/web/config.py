@@ -29,9 +29,10 @@ from pydantic import (
 )
 
 from elspeth.contracts.auth import AuthProviderType
+from elspeth.contracts.http_header_values import require_bearer_token
 from elspeth.contracts.plugin_capabilities import ControlMode, PluginCapability
 from elspeth.contracts.prompt_guard import PromptGuardMode
-from elspeth.core.config import PayloadStoreSettings, RateLimitSettings
+from elspeth.core.config import RateLimitSettings
 from elspeth.core.llm_profiles import LLMProfileSettings, validate_profile_alias
 from elspeth.core.url_validation import validate_credential_safe_https_url
 from elspeth.plugins.infrastructure.power_automate import normalize_allowed_origin
@@ -47,6 +48,7 @@ from elspeth.web.auth.urls import (
     validate_discovered_endpoints,
 )
 from elspeth.web.compartments import COMPARTMENT_ID_PATTERN, is_compartment_id
+from elspeth.web.composer.provider_config import require_provider_environment
 from elspeth.web.composer.reasoning import ReasoningEffort
 from elspeth.web.composer.strict_transport import StrictToolsSetting
 from elspeth.web.plugin_policy.profiles import (
@@ -99,12 +101,6 @@ _COMPOSER_PLANNING_SECONDS_PER_TURN = 15.0
 COMPOSER_REQUEST_BYTES_PER_PROMPT_TOKEN = 8
 
 _slog = structlog.get_logger(__name__)
-# Mechanical link to core retention default: if
-# core/config.py:PayloadStoreSettings.retention_days changes, this value
-# tracks it automatically. Prevents the silent divergence called out in
-# docs/composer/ux-redesign-2026-05/14a-phase-2a-backend.md
-# §"Retention default divergence guard".
-_DEFAULT_PAYLOAD_STORE_RETENTION_DAYS: int = PayloadStoreSettings.model_fields["retention_days"].default
 
 DeploymentTarget = Literal[
     "default",
@@ -224,7 +220,8 @@ def _validate_composer_endpoint_base_url(value: str, *, field_name: str) -> str:
 class WebSettings(BaseModel):
     """Configuration for the ELSPETH web application.
 
-    All fields have sensible defaults for local development.
+    Most fields have defaults for local development. The signing key and the
+    Composer turn, prompt, time and rate limits have none and must be set.
     auth_provider uses a Literal type so Pydantic rejects invalid
     values automatically -- no manual @field_validator needed.
 
@@ -331,10 +328,8 @@ class WebSettings(BaseModel):
     # behaviour. Configuration surface only — see
     # docs/reference/environment-variables.md ("Custom LLM Endpoints"); the
     # 2026-07-31 gateway phase-3 plan that introduced it is in git history.
-    # Setting this does NOT rewrite ``composer_model``: LiteLLM shapes the
-    # request off the model prefix, not off ``api_base``, so a custom
-    # endpoint generally wants an ``openai/``-prefixed (or bare OpenAI-name)
-    # model — that remains the operator's lever, deliberately not automated.
+    # LiteLLM can select a provider from the endpoint. Validate the pair
+    # without rewriting the operator's model name.
     composer_endpoint_base_url: str | None = Field(default=None)
     # Operator-held bearer credential for composer_endpoint_base_url. Same
     # shape as operator_metrics_bearer_token: a directly env-set secret, not
@@ -350,12 +345,12 @@ class WebSettings(BaseModel):
     # Operator-set LLM sampling. Default None means omitted from the
     # provider request, which is the coherent default for reasoning-model
     # defaults like gpt-5.5 that reject non-default temperature values.
-    # Sent verbatim when set; provider rejection is the operator's config
-    # error and is validated at boot. See
+    # The boot probe builds requests locally. Provider acceptance of these
+    # settings is checked only when a request is sent. See
     # docs/specs/2026-06-03-composer-operator-set-sampling-config-design.md.
     composer_temperature: float | None = Field(default=None, ge=0, le=2)
     composer_seed: int | None = None
-    # Tests/offline development can disable the real provider boot probe.
+    # Enable local request construction at boot. The probe sends no request.
     composer_boot_probe_enabled: bool = True
     # Within one compose call, hand back a validation verdict already computed
     # for the same state object instead of recomputing it: the runtime
@@ -371,8 +366,9 @@ class WebSettings(BaseModel):
         default="preferred",
         description=(
             "Which composer routes send OpenAI strict tool contracts. 'preferred' sends them only on OpenRouter "
-            "hosts; 'forward_to_endpoint' also sends them to custom endpoints, hosted OpenAI and Azure; 'off' "
-            "restores the pre-strict tool bytes on every route."
+            "hosts. 'forward_to_endpoint' also covers custom OpenAI and OpenRouter endpoints, hosted OpenAI "
+            "and supported Azure API versions. Routes using Anthropic prompt cache markers and all routes "
+            "with 'off' omit strict tool contracts."
         ),
     )
     # JSON log rendering (elspeth-cd98ea9d82 Tier 3): CloudWatch Logs
@@ -490,15 +486,8 @@ class WebSettings(BaseModel):
         default=4,
         ge=0,
         description=(
-            "Maximum advisor calls per compose request (NOT per session-across-time). "
-            "Each new user prompt starts with a fresh budget. The default of 4 is "
-            "sized to accommodate one proactive intro call (security/red-list trigger) "
-            "plus three reactive recovery calls — the proactive call should not crowd "
-            "out reactive recovery. A user prompting 10 times in one session may make "
-            "up to 40 advisor calls total over the session lifetime; session-lifetime "
-            "cost is bounded by composer_rate_limit_per_minute, not this setting. "
-            "Raise this for heavyweight workloads (e.g. business-analysis pipelines "
-            "with many plugins where the LLM benefits from multiple intro consultations)."
+            "Maximum advisor hint calls per compose request. Each request starts with a fresh budget. "
+            "Checkpoint reviews have a separate budget. The per-minute rate limit does not cap lifetime session cost."
         ),
     )
     composer_advisor_checkpoint_max_passes: int = Field(
@@ -510,9 +499,7 @@ class WebSettings(BaseModel):
             "_MAX_REPAIR_TURNS. The EARLY advisory pass is separate and does NOT "
             "consume this counter (spec §13). On the last budgeted pass a "
             "still-flagged end gate fails closed (no repair — it cannot "
-            "re-review). Checkpoint calls are bounded SOLELY by this knob and are "
-            "NOT counted against composer_advisor_max_calls_per_compose (which "
-            "bounds LLM-initiated hints + proactive-security). "
+            "re-review). END passes do not count against composer_advisor_max_calls_per_compose. "
             "(Spec §7 envisioned composer_advisor_max_calls_per_compose as a "
             "unified backstop across all advisor calls including checkpoints; "
             "that unification is not implemented — checkpoints are bounded "
@@ -638,22 +625,9 @@ class WebSettings(BaseModel):
     execution_rate_limit: RateLimitSettings = Field(default_factory=RateLimitSettings)
 
     # Execution infrastructure — defaults derive from data_dir when not explicitly set
-    landscape_url: str | None = None
-    landscape_passphrase: str | None = None
+    landscape_url: str | None = Field(default=None, repr=False)
+    landscape_passphrase: str | None = Field(default=None, repr=False)
     payload_store_path: Path | None = None
-    payload_store_retention_days: int = Field(
-        default=_DEFAULT_PAYLOAD_STORE_RETENTION_DAYS,
-        ge=1,
-        description=(
-            "Payload retention in days surfaced by the audit-readiness "
-            "panel. Mirrors the core default sourced from "
-            "src/elspeth/core/config.py:PayloadStoreSettings.retention_days "
-            "via _DEFAULT_PAYLOAD_STORE_RETENTION_DAYS (mechanical link, "
-            "not a hand-copied literal). The panel row is informational "
-            "only in Phase 2A — there is no user-stated requirement to "
-            "compare against yet."
-        ),
-    )
 
     # Entra-specific: the profile derives its issuer from the tenant.
     entra_tenant_id: str | None = None
@@ -751,7 +725,7 @@ class WebSettings(BaseModel):
 
     # Session database (sessions, messages, composition states, runs)
     # Separate from landscape_url (audit DB)
-    session_db_url: str | None = None
+    session_db_url: str | None = Field(default=None, repr=False)
 
     # Phase 6A — shareable-review token signing.
     #
@@ -796,7 +770,7 @@ class WebSettings(BaseModel):
             "HMAC-SHA256 key for shareable-review tokens. Required — the "
             "service refuses to start without it. Rotating invalidates "
             "ALL outstanding shareable links. Generate with "
-            "``openssl rand -base64 32`` and store as utf-8 bytes. "
+            "``openssl rand -base64 32`` and supply the base64 text in the environment. "
             "Wrapped in ``SecretBytes``: ``repr()`` shows a mask; call "
             "``.get_secret_value()`` to obtain the raw bytes."
         ),
@@ -910,6 +884,15 @@ class WebSettings(BaseModel):
     def _validate_pricing_model(cls, value: str | None) -> str | None:
         if value is not None and not value.strip():
             raise ValueError("pricing model must be nonblank")
+        return value
+
+    @field_validator("composer_endpoint_api_key", "composer_advisor_endpoint_api_key")
+    @classmethod
+    def _validate_endpoint_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is not None:
+            if not value.get_secret_value().strip():
+                raise ValueError("endpoint key must be nonblank")
+            require_bearer_token(value.get_secret_value())
         return value
 
     @field_validator("composer_endpoint_base_url")
@@ -1330,6 +1313,13 @@ class WebSettings(BaseModel):
 
     @model_validator(mode="before")
     @classmethod
+    def _refuse_payload_retention(cls, data: object) -> object:
+        if isinstance(data, Mapping) and "payload_store_retention_days" in data:
+            raise ValueError("Remove payload_store_retention_days because this build cannot clean up payloads.")
+        return data
+
+    @model_validator(mode="before")
+    @classmethod
     def _derive_composer_planner_max_request_bytes(cls, data: object) -> object:
         """Default the request byte maximum to the largest request the token cap could take.
 
@@ -1480,15 +1470,25 @@ class WebSettings(BaseModel):
                 "ambient provider credential (e.g. OPENAI_API_KEY) and send it to the configured endpoint; "
                 "a key with no endpoint is inert and never used"
             )
+        require_provider_environment(
+            self.composer_model,
+            api_base=self.composer_endpoint_base_url,
+            explicit_key_role="composer" if self.composer_endpoint_api_key is not None else None,
+        )
+        require_provider_environment(
+            self.composer_advisor_model,
+            api_base=self.composer_advisor_endpoint_base_url,
+            explicit_key_role="advisor" if self.composer_advisor_endpoint_api_key is not None else None,
+        )
         return self
 
     @model_validator(mode="after")
     def _validate_passphrase_requires_sqlite(self) -> WebSettings:
         """Reject landscape_passphrase with non-SQLite URLs at config time."""
         if self.landscape_passphrase is not None and self.landscape_url is not None:
-            from sqlalchemy.engine.url import make_url
+            from elspeth.contracts.database_url import parse_database_url
 
-            driver = make_url(self.landscape_url).drivername.split("+")[0]
+            driver = parse_database_url(self.landscape_url).drivername.split("+")[0]
             if driver != "sqlite":
                 raise ValueError(
                     f"landscape_passphrase requires a SQLite landscape_url, "
@@ -1704,6 +1704,8 @@ def settings_from_env() -> WebSettings:
         if not key.startswith(prefix):
             continue
         field_name = key[len(prefix) :].lower()
+        if field_name == "payload_store_retention_days":
+            raise RuntimeError(f"Remove {key} because this build cannot clean up payloads.")
         if field_name == "deployment_aws_region":
             raise RuntimeError("ELSPETH_WEB__DEPLOYMENT_AWS_REGION is reserved; deployment region comes from ambient AWS_REGION")
         if field_name not in WebSettings.model_fields:

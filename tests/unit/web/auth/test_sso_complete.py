@@ -35,6 +35,7 @@ from elspeth.web.auth.sso import (
     SsoIdentityDisabled,
     complete_login,
     handoff_code_hash,
+    new_browser_binding,
     new_handoff_code,
 )
 from elspeth.web.coordination.database_clock import database_now
@@ -45,6 +46,7 @@ from elspeth.web.sessions.sso_handoff_repository import SsoHandoffRepository
 
 IDENTITY = "identity-1"
 LOGIN_REQUEST = "req-callback-0001"
+BINDING = new_browser_binding()
 
 
 @pytest.fixture
@@ -120,13 +122,16 @@ def _issuer(key: bytes = b"k" * 32) -> SessionTokenIssuer:
 def _handoff(journal: _Journal, *, request_id: str = LOGIN_REQUEST) -> str:
     """Issue a handoff as the callback would, and return the code the browser holds."""
     code = new_handoff_code()
-    journal.issue(code_hash=handoff_code_hash(code), identity_id=IDENTITY, request_id=request_id)
+    journal.issue(code_hash=handoff_code_hash(code, browser_binding=BINDING), identity_id=IDENTITY, request_id=request_id)
     return code
 
 
-def _complete(journal: _Journal, code: str, *, issuer: SessionTokenIssuer | None = None) -> IssuedSession:
+def _complete(
+    journal: _Journal, code: str, *, issuer: SessionTokenIssuer | None = None, browser_binding: str | None = BINDING
+) -> IssuedSession:
     return complete_login(
         code,
+        browser_binding=browser_binding,
         handoffs=journal,
         read_identity=journal.read_identity,
         issuer=issuer or _issuer(),
@@ -139,7 +144,7 @@ def _age_out(engine: Engine, code: str) -> None:
         now = database_now(conn)
         conn.execute(
             update(sso_handoffs_table)
-            .where(sso_handoffs_table.c.code_hash == handoff_code_hash(code))
+            .where(sso_handoffs_table.c.code_hash == handoff_code_hash(code, browser_binding=BINDING))
             .values(expires_at=now - timedelta(seconds=HANDOFF_TTL_SECONDS + 1))
         )
 
@@ -226,7 +231,11 @@ def test_an_expired_handoff_is_refused(engine: Engine) -> None:
     assert journal.token_issued == []
 
 
-@pytest.mark.parametrize("code", ["", "x" * 129, "code\nwith-newline", "code\x00nul"], ids=["empty", "too-long", "newline", "nul"])
+@pytest.mark.parametrize(
+    "code",
+    ["", "x" * 129, "code\nwith-newline", "code\x00nul", "cod\u00e9"],
+    ids=["empty", "too-long", "newline", "nul", "non-ascii"],
+)
 def test_a_code_outside_the_bounds_never_reaches_the_store(engine: Engine, code: str) -> None:
     journal = _Journal(engine)
     with pytest.raises(SsoHandoffInvalid):
@@ -240,6 +249,44 @@ def test_a_code_at_the_length_bound_reaches_the_store(engine: Engine) -> None:
     with pytest.raises(SsoHandoffInvalid):
         _complete(journal, "x" * 128)
     assert journal.events == [("consume", None)]
+
+
+# --------------------------------------------------------------------------
+# The binding. A sign-in completes in the browser that started it.
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "browser_binding", [None, "", "short", "z" * 44, "z" * 42 + "\n"], ids=["none", "empty", "short", "long", "newline"]
+)
+def test_a_completion_without_a_binding_never_reaches_the_store(engine: Engine, browser_binding: str | None) -> None:
+    journal = _Journal(engine)
+    code = _handoff(journal)
+    with pytest.raises(SsoHandoffInvalid):
+        _complete(journal, code, browser_binding=browser_binding)
+    assert journal.events == []
+
+
+def test_another_binding_claims_nothing_and_leaves_the_handoff_live(engine: Engine) -> None:
+    journal = _Journal(engine)
+    code = _handoff(journal)
+    with pytest.raises(SsoHandoffInvalid) as elsewhere:
+        _complete(journal, code, browser_binding=new_browser_binding())
+    with pytest.raises(SsoHandoffInvalid) as unknown:
+        _complete(journal, new_handoff_code())
+    assert elsewhere.value.detail == unknown.value.detail
+    assert journal.events == [("consume", None), ("consume", None)]
+
+    assert _complete(journal, code).token_type == "Bearer"
+
+
+def test_the_stored_hash_depends_on_both_halves() -> None:
+    code, binding = new_handoff_code(), new_browser_binding()
+    stored = handoff_code_hash(code, browser_binding=binding)
+    assert stored == handoff_code_hash(code, browser_binding=binding), "every replica derives the same value"
+    assert stored != handoff_code_hash(code, browser_binding=new_browser_binding())
+    assert stored != handoff_code_hash(new_handoff_code(), browser_binding=binding)
+    assert len(stored) == 64 and set(stored) <= set("0123456789abcdef"), "the column's CHECK"
 
 
 # --------------------------------------------------------------------------

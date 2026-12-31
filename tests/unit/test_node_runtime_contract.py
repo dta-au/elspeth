@@ -77,15 +77,15 @@ def test_ci_and_release_image_build_with_node_24() -> None:
     assert sorted(job_name for job_name, _step in setup_jobs) == [
         "e2e-frontend",
         "frontend-unit",
-        "integration",
+        "integration-shard",
         "supply-chain-audit",
         "test",
         "timing-sensitive",
     ]
     assert {step["uses"] for step in setup_steps} == {f"actions/setup-node@{SETUP_NODE_REVISION}"}
     for job_name, step in setup_jobs:
-        if job_name in {"test", "integration", "timing-sensitive"}:
-            assert step["with"]["node-version-file"] == "${{ env.CI_CHECKOUT_PATH }}/.node-version"
+        if job_name in {"test", "integration-shard", "timing-sensitive"}:
+            assert step["with"]["node-version-file"] == ".node-version"
             assert "node-version" not in step["with"]
         else:
             assert step["with"]["node-version"] == "24"
@@ -167,8 +167,9 @@ def test_source_checkout_install_docs_use_locked_toolchains() -> None:
     assert "npm --prefix src/elspeth/web/frontend ci" in web_local
     assert "Node.js 24, and npm 11" in contributing
     assert "npm --prefix src/elspeth/web/frontend ci" in contributing
-    assert "Python 3.14+" in first_pipeline
-    assert "Node.js 24, npm 11" in first_pipeline
+    first_pipeline_lines = first_pipeline.splitlines()
+    assert "| **Web UI** | Python 3.14, uv, Node.js 24, npm 11, `webui` extra, local auth user |" in first_pipeline_lines
+    assert "| **Local Python** | Python 3.14, uv package manager |" in first_pipeline_lines
     assert "npm --prefix src/elspeth/web/frontend ci" in first_pipeline
     assert "uv sync --frozen --all-extras" in user_manual
     assert "uv sync --frozen --extra mcp" in landscape_mcp

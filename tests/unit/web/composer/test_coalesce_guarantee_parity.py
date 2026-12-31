@@ -69,6 +69,9 @@ class _Sink:
         # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
         return frozenset(self.declared_required_fields)
 
+    def write_target(self) -> None:
+        return None
+
     input_schema = None
     config: ClassVar[dict[str, Any]] = {}
     _on_write_failure = "discard"
@@ -145,7 +148,9 @@ def _engine_graph(*, merge: str, with_consumer: bool) -> ExecutionGraph:
         transforms=transforms,
         sinks={"out": _Sink()},  # type: ignore[dict-item]
         aggregations={},
-        gates=[GateSettings(name="fork_gate", input="rows", condition="'all'", routes={"all": "fork"}, fork_to=["a", "b"])],
+        gates=[
+            GateSettings(name="fork_gate", input="rows", condition="'all'", on_error="discard", routes={"all": "fork"}, fork_to=["a", "b"])
+        ],
         coalesce_settings=[
             CoalesceSettings(
                 name="merge",
@@ -188,7 +193,7 @@ def _composer_summary(*, merge: str, required_input_field: str = "colour") -> Va
             plugin=None,
             input="rows",
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="'all'",
             routes={"all": "fork"},
@@ -355,7 +360,7 @@ def _nested_coalesce_summary(*, inner_merge: str) -> ValidationSummary:
             plugin=None,
             input=source,
             on_success=None,
-            on_error=None,
+            on_error="discard",
             options={},
             condition="'all'",
             routes={"all": "fork"},

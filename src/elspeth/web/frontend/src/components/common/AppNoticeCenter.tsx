@@ -15,6 +15,7 @@ export type AppNoticeKind =
   | "backend-unavailable"
   | "preferences"
   | "redirect"
+  | "email-verification"
   | "stale-build"
   | "composer-unavailable"
   | "shared-import";
@@ -31,9 +32,10 @@ const NOTICE_PRIORITY: Record<AppNoticeKind, number> = {
   "backend-unavailable": 1,
   preferences: 2,
   redirect: 3,
-  "stale-build": 4,
-  "composer-unavailable": 5,
-  "shared-import": 6,
+  "email-verification": 4,
+  "stale-build": 5,
+  "composer-unavailable": 6,
+  "shared-import": 7,
 };
 
 function bannerClassName(tone: AppNotice["tone"]): string {

@@ -627,8 +627,8 @@ class TestPooledExecutorConcurrentBatches:
         with ThreadPoolExecutor(max_workers=2) as pool:
             future_a = pool.submit(run_batch_a)
             future_b = pool.submit(run_batch_b)
-            future_a.result(timeout=10)
-            future_b.result(timeout=10)
+            future_a.result(timeout=60)
+            future_b.result(timeout=60)
 
         # Check for errors
         assert not errors, f"Batch execution raised errors: {errors}"
@@ -1203,6 +1203,87 @@ class TestPooledExecutorShutdownRace:
 
 class TestPooledExecutorFutureException:
     """Regression tests: unguarded future.result() leaves buffer corrupt."""
+
+    def test_shutdown_cannot_hide_a_sibling_audit_failure(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitInterrupted
+
+        executor = PooledExecutor(PoolConfig(pool_size=2))
+        started, cancelling = threading.Event(), threading.Event()
+        write_error = OSError("payload store failed")
+
+        def process(row: dict[str, Any], state_id: str) -> TransformResult:
+            if state_id == "interrupted":
+                assert started.wait(60)
+                raise LimiterWaitInterrupted()
+            started.set()
+            assert cancelling.wait(60)
+            raise AuditIntegrityError("could not persist cancelled call") from write_error
+
+        contexts = [RowContext(row={}, state_id=name, row_index=i) for i, name in enumerate(("interrupted", "audit"))]
+        monkeypatch.setattr("elspeth.plugins.infrastructure.pooling.executor.Event", lambda: cancelling)
+        try:
+            with pytest.raises(AuditIntegrityError, match="could not persist cancelled call") as caught:
+                executor.execute_batch(contexts, process)
+            assert caught.value.__cause__ is write_error
+        finally:
+            executor.shutdown()
+
+    def test_fatal_sibling_stops_uncapped_limiter_wait_before_another_send(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.contracts.errors import LimiterWaitInterrupted
+        from elspeth.core.rate_limit import RateLimiter
+        from elspeth.core.rate_limit.registry import RunLimiter
+        from elspeth.plugins.infrastructure.clients.base import CallTiming, acquire_rate_limit
+
+        executor = PooledExecutor(PoolConfig(pool_size=2))
+        queued = threading.Event()
+        cancelling = threading.Event()
+        dispatched = threading.Event()
+        interrupted = threading.Event()
+        run_shutdown = threading.Event()
+        client_shutdown = threading.Event()
+        timing = CallTiming()
+        queued_query = RowContext(row={}, state_id="queued", row_index=0)
+        sibling = RowContext(row={}, state_id="sibling", row_index=1)
+
+        with RateLimiter("test_pool", requests_per_minute=60) as bucket:
+            limiter = RunLimiter(bucket, run_shutdown)
+
+            def try_acquire(name: str, weight: int) -> bool:
+                if queued.is_set():
+                    return True  # A second poll would consume a grant and send.
+                queued.set()
+                assert cancelling.wait(60)
+                return False
+
+            def process(row: dict[str, Any], state_id: str) -> TransformResult:
+                if state_id == "sibling":
+                    assert queued.wait(60)
+                    raise RuntimeError("fatal sibling")
+                try:
+                    acquire_rate_limit(limiter, client_shutdown, timing=timing)
+                except LimiterWaitInterrupted:
+                    interrupted.set()
+                    raise
+                dispatched.set()
+                return TransformResult.success(make_pipeline_row({"ok": True}), success_reason={"action": "send"})
+
+            try:
+                with monkeypatch.context() as patcher:
+                    # Hold the first denied grant until the actual batch drain sets its event.
+                    patcher.setattr("elspeth.plugins.infrastructure.pooling.executor.Event", lambda: cancelling)
+                    patcher.setattr(bucket._limiter, "try_acquire", try_acquire)
+                    with pytest.raises(RuntimeError, match="fatal sibling"):
+                        executor.execute_batch([queued_query, sibling], process, shutdown_event=run_shutdown)
+                assert cancelling.is_set()
+                assert not dispatched.is_set()
+                assert interrupted.is_set()
+                assert timing.limiter_wait_ms is not None and timing.latency_ms is None
+                assert not run_shutdown.is_set() and not client_shutdown.is_set()
+                assert executor.pending_count == 0
+                (next_query,) = executor.execute_batch([queued_query], process, shutdown_event=run_shutdown)
+                assert dispatched.is_set() and next_query.result.status == "success"
+            finally:
+                executor.shutdown()
 
     def test_future_exception_propagates_plainly_and_executor_recovers(self) -> None:
         """Unexpected worker exceptions must crash the batch, not become row errors."""

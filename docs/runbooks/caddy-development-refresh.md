@@ -13,7 +13,7 @@ For a new production host, use
 
 - The checkout path, service user, environment file, Unix socket, and Caddy
   routes in the installed unit already match this host.
-- Python 3.14 or newer and `uv` are installed.
+- Python 3.14 and `uv` are installed.
 - Node.js 24 and npm 11 are installed.
 - `elspeth-web.service` and Caddy are already installed and enabled.
 - The untracked environment file referenced by the service contains the
@@ -123,8 +123,8 @@ curl --fail --silent --show-error \
 Success requires:
 
 - `elspeth-web.service` and Caddy are active;
-- both direct-socket probes return HTTP 200;
-- both public probes return HTTP 200;
+- the direct-socket health and readiness probes return HTTP 200;
+- the public health and readiness probes return HTTP 200;
 - the SPA root is readable through both paths; and
 - a browser reload shows no new console or failed-asset errors.
 

@@ -7,13 +7,13 @@ from typing import Any
 
 import pytest
 
-from elspeth.core.landscape.row_data import CallDataResult, CallDataState, RowDataResult, RowDataState
+from elspeth.contracts.row_data import CallDataResult, CallDataState, RowDataResult, RowDataState
 
 
 def test_row_data_state_values() -> None:
     assert RowDataState.AVAILABLE.value == "available"
     assert RowDataState.REPR_FALLBACK.value == "repr_fallback"
-    assert RowDataState.PURGED.value == "purged"
+    assert RowDataState.MISSING.value == "missing"
     assert RowDataState.NEVER_STORED.value == "never_stored"
     assert RowDataState.STORE_NOT_CONFIGURED.value == "store_not_configured"
     assert RowDataState.ROW_NOT_FOUND.value == "row_not_found"
@@ -26,7 +26,7 @@ def test_row_data_result_available_requires_data() -> None:
 
 def test_row_data_result_non_available_requires_none_data() -> None:
     with pytest.raises(ValueError, match="state requires None data"):
-        RowDataResult(state=RowDataState.PURGED, data={"unexpected": "payload"})
+        RowDataResult(state=RowDataState.MISSING, data={"unexpected": "payload"})
 
 
 def test_row_data_result_allows_available_with_data() -> None:
@@ -50,10 +50,7 @@ def test_row_data_result_allows_non_available_with_none() -> None:
 def test_row_data_result_is_frozen() -> None:
     result = RowDataResult(state=RowDataState.AVAILABLE, data={"id": 1})
     with pytest.raises(FrozenInstanceError):
-        result.state = RowDataState.PURGED  # type: ignore[misc]
-
-
-# --- REPR_FALLBACK state tests ---
+        result.__setattr__("state", RowDataState.MISSING)
 
 
 def test_row_data_result_repr_fallback_with_data() -> None:
@@ -77,21 +74,11 @@ def test_row_data_result_repr_fallback_rejects_non_dict(non_dict_data: Any) -> N
         RowDataResult(state=RowDataState.REPR_FALLBACK, data=non_dict_data)
 
 
-# --- CallDataState HASH_ONLY tests ---
-
-
-def test_call_data_state_hash_only_value() -> None:
+@pytest.mark.parametrize("state", [CallDataState.HASH_ONLY, CallDataState.MISSING])
+def test_call_absence(state: CallDataState) -> None:
     assert CallDataState.HASH_ONLY.value == "hash_only"
-
-
-def test_call_data_result_hash_only_with_none_data() -> None:
-    """HASH_ONLY state requires None data (hash exists but no payload)."""
-    result = CallDataResult(state=CallDataState.HASH_ONLY, data=None)
-    assert result.state == CallDataState.HASH_ONLY
-    assert result.data is None
-
-
-def test_call_data_result_hash_only_rejects_data() -> None:
-    """HASH_ONLY state must not have data (no payload available)."""
+    assert CallDataState.MISSING.value == "missing"
+    result = CallDataResult(state=state, data=None)
+    assert result.state is state and result.data is None
     with pytest.raises(ValueError, match="state requires None data"):
-        CallDataResult(state=CallDataState.HASH_ONLY, data={"unexpected": "payload"})
+        CallDataResult(state=state, data={"unexpected": "payload"})

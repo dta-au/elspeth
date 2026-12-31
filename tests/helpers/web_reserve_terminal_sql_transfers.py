@@ -8,6 +8,7 @@ import json
 import types
 
 from tests.helpers.web_reserve_proposal_child_transfers import copy_ast_fields
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
 
 SERVICE = "src/elspeth/web/sessions/service.py"
 REQUIRED = "src/elspeth/web/required_work.py"
@@ -18,15 +19,19 @@ TERMINAL = "_run_composer_terminal_sql"
 COMPLETE = "complete_composer_async_operation"
 FAIL = "fail_composer_async_operation"
 GRAMMARS = {
-    TERMINAL: "a10083507d0d46ac9dae642785ff99692edad99350d2917862c2f9ff045c4300",
-    COMPLETE: "4947b18fec56b611b18c552727355de19b281da98f24f27f207e109f27cddd0a",
-    FAIL: "722ac4ab6f9aee7a02e7750b20ca7fe9ef5e2113799beb1891fbeac045dc2644",
+    TERMINAL: "4d6310fd50f9e4cd7604f330198ae271af46fa9ee003787ce5fd4b0261c9b57a",
+    COMPLETE: "deb4e5322cb0c8ca9370073946ea2fb9e19286676a745696773099fe32d42637",
+    FAIL: "2e35cdd2fb84d6663d9a376cdb46849f9e4838c5692c7c13b0ebc7a90237e1fc",
 }
-# SessionServiceImpl adds owned prompt-review/approval methods, and
-# resolve_interpretation_event gains the keyword-only ``reviewed_anchor``
-# (16e9add9d); the three terminal SQL bodies and their supplier grammars
-# remain unchanged above.
-NAMESPACE_GRAMMAR = "752b0d380f1c0dc30501066c15d804e3ecd74c8eadae534cc2daaee0532a381a"
+# Binds every SessionServiceImpl declaration header, with function bodies inert.
+# _effective_gates_meta_of_head: two reads on the caller's connection, under the
+# caller's lock; it writes nothing and an unreadable review ends the batch.
+# _with_owed_decisions_of_head: one read of the head's metadata on the caller's
+# connection, under the caller's lock; it writes nothing, and a head without
+# readable metadata leaves the picked draft as it is.
+# _listed_session: the condition of list_sessions as a function; it executes nothing.
+# list_user_blob_content_hashes: one read on its own connection; it writes nothing.
+NAMESPACE_GRAMMAR = "b537cec1aef9ec1c58f50ecade68d27baba5e3e83e8e3ae49ded981233430b81"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),
@@ -394,6 +399,8 @@ def terminal_sql_local_contracts(units):
             digest = None
         if digest != GRAMMARS[name]:
             failures.append("terminal SQL transfer: unsupported complete finite whole-body grammar " + name)
+    if not failures:
+        failures.extend(reviewed_outline_failures("terminal SQL transfer", selected))
     # The actual terminal_source default reads this imported enum member in
     # the executed class declaration. Its complete method/header grammar and
     # actual import origin are checked above; no other evaluated escape is
@@ -506,8 +513,8 @@ def terminal_sql_local_contracts(units):
             "fresh_writer_read_member": _id(loop.body[9].handlers[0].body[2].value.args[0].body.args[1]),
             "terminal_returns": [_id(n) for n in body_nodes(terminal) if isinstance(n, ast.Return)],
             "first_failure_store": _id(loop.body[9].handlers[0].body[0].body[0].targets[0]),
-            "closed_retry_guard": _id(loop.body[9].handlers[0].body[6]),
-            "unknown_writer_read_raise": _id(loop.body[9].handlers[0].body[4].handlers[0].body[0]),
+            "closed_retry_guard": _id(loop.body[9].handlers[0].body[11]),
+            "unknown_writer_read_raise": _id(loop.body[9].handlers[0].body[8].handlers[0].body[2]),
         }
     )
     for name, statement in ((COMPLETE, selected[COMPLETE].body[-1]), (FAIL, selected[FAIL].body[-1].body[0])):

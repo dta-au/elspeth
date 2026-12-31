@@ -1,5 +1,6 @@
+import { MESSAGE_MAX_CHARACTERS } from "@/lib/messageLength";
 import { beforeEach, describe, expect, it } from "vitest";
-import { acquireComposerOperationCustody, attachComposerObserver, authenticateComposerCustody, COMPOSER_BODY_LIMIT, COMPOSER_CUSTODY_KEY, findComposerOperationCustody, purgeComposerCustody, settleComposerCustody } from "./composerOperationCustody";
+import { acquireComposerOperationCustody, attachComposerObserver, authenticateComposerCustody, COMPOSER_AGGREGATE_LIMIT, COMPOSER_BODY_LIMIT, COMPOSER_CUSTODY_KEY, findComposerOperationCustody, purgeComposerCustody, settleComposerCustody } from "./composerOperationCustody";
 import type { SubmittedCustody } from "@/types/composerOperations";
 const scope = { principalId: "principal-1", authProvider: "local" };
 const sid = "11111111-1111-4111-8111-111111111111";
@@ -34,10 +35,10 @@ describe("immutable principal-scoped durable custody", () => {
   });
   it("measures the worst supported escaped body below the proposed cap", () => {
     const input = descriptor();
-    const content = "\u0001".repeat(65536);
+    const content = "\u0001".repeat(MESSAGE_MAX_CHARACTERS);
     const body = { ...input.body, content };
     const measured = new TextEncoder().encode(JSON.stringify(body)).byteLength;
-    expect(measured).toBe(393300); expect(measured).toBeLessThan(COMPOSER_BODY_LIMIT);
+    expect(measured).toBe(60084); expect(measured).toBeLessThan(COMPOSER_BODY_LIMIT);
     expect(acquireComposerOperationCustody({ ...input, kind: "compose_message", body }).body).toEqual(body);
     console.info(`custody escaped-body bytes=${measured}, cap=${COMPOSER_BODY_LIMIT}`);
   });
@@ -52,13 +53,16 @@ describe("immutable principal-scoped durable custody", () => {
     authenticateComposerCustody(scope); expect(findComposerOperationCustody(scope, sid).foreground).toBe(restored);
   });
   it("refuses new admission rather than evicting unresolved bodies at the aggregate cap", () => {
-    const body = { operation_id: id, content: "\u0001".repeat(65536), state_id: null };
+    const body = { operation_id: id, content: "\u0001".repeat(MESSAGE_MAX_CHARACTERS), state_id: null };
     const first = acquireComposerOperationCustody({ ...descriptor(), kind: "compose_message", body });
     attachComposerObserver(first, other, "compose_message", true);
-    const secondId = "44444444-4444-4444-8444-444444444444";
-    acquireComposerOperationCustody({ ...descriptor(), sessionId: other, operationId: secondId, kind: "compose_message", body: { ...body, operation_id: secondId } });
-    const thirdId = "55555555-5555-4555-8555-555555555555";
-    expect(() => acquireComposerOperationCustody({ ...descriptor(), sessionId: thirdId, operationId: thirdId, kind: "compose_message", body: { ...body, operation_id: thirdId } })).toThrow();
+    const admit = (number: number) => {
+      const next = `44444444-4444-4444-8444-${String(number).padStart(12, "0")}`;
+      acquireComposerOperationCustody({ ...descriptor(), sessionId: next, operationId: next, kind: "compose_message", body: { ...body, operation_id: next } });
+    };
+    const held = Math.floor(COMPOSER_AGGREGATE_LIMIT / 61_000);
+    for (let number = 1; number < held; number += 1) admit(number);
+    expect(() => { admit(held); admit(held + 1); }).toThrow();
     expect(findComposerOperationCustody(scope, sid).unresolvedSubmissions.get(id)?.body).toEqual(body);
   });
   it("purges persisted old-principal bodies on a freshly authenticated reload", () => {

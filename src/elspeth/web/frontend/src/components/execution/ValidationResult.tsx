@@ -20,12 +20,12 @@ import { useMemo, useState } from "react";
 import { Button, Icon } from "@/components/ui";
 import { titleCaseLabel } from "@/components/catalog/pluginDisplayName";
 import { UNKNOWN_COMPONENT_PHRASE } from "@/components/chat/pipelineGloss";
-import { stepLabelForNodeId } from "@/components/chat/interpretationStepLabel";
 import { humaniseExecutionError, humaniseValidationWarning, makePhraseFor } from "@/lib/validationHumaniser";
 import { useShowAdvanced } from "@/stores/preferencesStore";
 import { useSessionStore } from "@/stores/sessionStore";
 import {
   VALIDATION_ADVISORY_CHECK_NAMES,
+  type ValidationCheck,
   type ValidationResult as ValidationResultType,
   type ValidationWarning,
   type NodeSpec,
@@ -34,6 +34,11 @@ import {
 const ADVISORY_CHECK_NAME_SET: ReadonlySet<string> = new Set(
   VALIDATION_ADVISORY_CHECK_NAMES,
 );
+
+function isSkippedCheck(check: ValidationCheck): boolean {
+  return check.outcome_code === "secret_refs.skipped_no_service" ||
+    check.outcome_code === "validation.skipped_after_failure";
+}
 
 function validationCheckDisplayName(name: string): string {
   // ``advisor_signoff`` is the stable persistence/wire key. Its UI label must
@@ -147,8 +152,6 @@ export function ValidationResultBanner({
   const showAdvanced = useShowAdvanced();
   const compositionState = useSessionStore((s) => s.compositionState);
   const phraseFor = useMemo(() => makePhraseFor(compositionState), [compositionState]);
-  const stepLabelFor = (componentId: string): string | null =>
-    stepLabelForNodeId(compositionState, componentId);
 
   if (result.is_valid) {
     const warnings = result.warnings ?? [];
@@ -170,7 +173,17 @@ export function ValidationResultBanner({
     // fabricated on a result carrying a genuinely failed check). The slot
     // stays present either way (global constraint: every gated item needs a
     // plain summary in its place), just truthful about the count.
-    const passedChecksCount = result.checks.filter((check) => check.passed).length;
+    const skippedChecksCount = result.checks.filter(isSkippedCheck).length;
+    const passedChecksCount = result.checks.filter(
+      (check) => check.passed && !isSkippedCheck(check),
+    ).length;
+    const failedChecksCount = result.checks.length - passedChecksCount - skippedChecksCount;
+    const skippedSummary = `${passedChecksCount} passed, ${skippedChecksCount} skipped${failedChecksCount > 0 ? `, ${failedChecksCount} failed` : ""}`;
+    const checksSummary = skippedChecksCount > 0
+      ? `${skippedSummary}.`
+      : passedChecksCount === result.checks.length
+        ? `All ${result.checks.length} checks passed.`
+        : `${passedChecksCount} of ${result.checks.length} checks passed.`;
 
     if (!showExpanded) {
       return (
@@ -191,7 +204,9 @@ export function ValidationResultBanner({
             </span>
             {result.checks.length > 0 && (
               <span className="validation-banner-summary-meta">
-                {result.checks.length} checks
+                {skippedChecksCount > 0
+                  ? skippedSummary
+                  : `${result.checks.length} checks`}
               </span>
             )}
           </Button>
@@ -223,16 +238,18 @@ export function ValidationResultBanner({
         </div>
         {result.checks.length > 0 && !showAdvanced && (
           <p className="validation-banner-checks-summary">
-            {passedChecksCount === result.checks.length
-              ? `All ${result.checks.length} checks passed.`
-              : `${passedChecksCount} of ${result.checks.length} checks passed.`}
+            {checksSummary}
           </p>
         )}
         {result.checks.length > 0 && showAdvanced && (
           <ul className="validation-banner-checks">
             {result.checks.map((check, i) => (
-              <li key={i} className="validation-banner-check-item" title={check.name}>
-                <Icon name={check.passed ? "check" : "cross"} />{" "}
+              <li
+                key={i}
+                className={`validation-banner-check-item${isSkippedCheck(check) ? " validation-banner-check-item--skipped" : ""}`}
+                title={check.name}
+              >
+                <Icon name={isSkippedCheck(check) ? "status-unknown" : check.passed ? "check" : "cross"} />{" "}
                 {check.name === "advisor_signoff"
                   ? `${validationCheckDisplayName(check.name)}: ${check.detail}`
                   : check.detail}
@@ -338,7 +355,7 @@ export function ValidationResultBanner({
           const isClickable =
             Boolean(onComponentClick) &&
             isNavigableComponent(err.component_id, nodes, componentNames);
-          const finding = humaniseExecutionError(err, phraseFor, stepLabelFor);
+          const finding = humaniseExecutionError(err, phraseFor, compositionState);
           // elspeth-7bcc3d5233. The suggestion is a SIBLING of the button,
           // never its child: a block-level <div> inside a <button> is invalid
           // (flow content in a button), and it dragged the button's underline

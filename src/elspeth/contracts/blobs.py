@@ -19,10 +19,12 @@ from datetime import datetime
 from typing import ClassVar, Literal, Protocol, get_args
 from uuid import UUID, uuid5
 
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, EffectOrigin, SnapshotImport, UserRequest
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.hashing import canonical_json
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 
 AllowedMimeType = Literal[
@@ -523,6 +525,7 @@ class BlobServiceProtocol(Protocol):
         source_description: str | None = None,
         *,
         session_operation_context: SessionOperationContext,
+        origin: UserRequest | SnapshotImport,
     ) -> BlobRecord:
         """Create a blob from content bytes.
 
@@ -537,6 +540,10 @@ class BlobServiceProtocol(Protocol):
     async def reserve_inline_custody(
         self,
         request: InlineCustodyRequest,
+        *,
+        session_operation_context: SessionOperationContext,
+        origin: EffectOrigin,
+        effect_arguments: EffectArgumentsDigest,
     ) -> BlobRecord:
         """Idempotently materialize one deterministic inline-source blob."""
         ...
@@ -588,6 +595,7 @@ class BlobServiceProtocol(Protocol):
         blob_id: UUID,
         *,
         session_operation_context: SessionOperationContext,
+        origin: EffectOrigin,
     ) -> None:
         """Delete blob metadata and backing file under an ARCHIVE/COMPOSE fence.
 
@@ -711,9 +719,17 @@ class BlobServiceProtocol(Protocol):
         ...
 
     def run_output_write_admission(
-        self, run_id: UUID, *, session_operation_context: SessionOperationContext
+        self,
+        run_id: UUID,
+        *,
+        session_operation_context: SessionOperationContext,
+        until_answered: Callable[[Callable[[], None]], None],
     ) -> AbstractContextManager[None]:
-        """Bind every local output write to durable, pre-write capacity."""
+        """Bind every local output write to durable, pre-write capacity.
+
+        ``until_answered`` runs each of its store statements and decides how
+        long one that gets no answer is tried again.
+        """
         ...
 
     async def finalize_run_output_blobs(
@@ -736,6 +752,8 @@ BlobDeletionPhase = Literal["intent", "staged", "purge_pending"]
 
 
 BlobReplacementPhase = Literal["intent", "swap_pending", "purge_pending"]
+_BLOB_DELETION_PHASES = frozenset(literal_values(BlobDeletionPhase))
+_BLOB_REPLACEMENT_PHASES = frozenset(literal_values(BlobReplacementPhase))
 
 
 @dataclass(frozen=True, slots=True)
@@ -812,7 +830,7 @@ class BlobDeletionPlan:
             SessionOperationKind.SESSION_FORK,
         }:
             raise ValueError("BlobDeletionPlan.operation_kind is invalid")
-        if self.phase not in {"intent", "staged", "purge_pending"}:
+        if self.phase not in _BLOB_DELETION_PHASES:
             raise ValueError("BlobDeletionPlan.phase is invalid")
         if (
             type(self.blob_snapshot_hash) is not str
@@ -892,7 +910,7 @@ class BlobReplacementPlan:
             SessionOperationKind.PROPOSAL,
         }:
             raise ValueError("BlobReplacementPlan.operation_kind must be COMPOSE or PROPOSAL")
-        if self.phase not in {"intent", "swap_pending", "purge_pending"}:
+        if self.phase not in _BLOB_REPLACEMENT_PHASES:
             raise ValueError("BlobReplacementPlan.phase is invalid")
         for field_name, digest in (
             ("old_blob_snapshot_hash", self.old_blob_snapshot_hash),

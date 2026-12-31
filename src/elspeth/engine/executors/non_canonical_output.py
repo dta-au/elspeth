@@ -52,7 +52,7 @@ def _field_phrase(row: PipelineRow, declared_fields: Collection[str]) -> str | N
     """
     for field_name, value in row.to_dict().items():
         try:
-            stable_hash(value)
+            stable_hash({field_name: value})
         except (TypeError, ValueError):
             if field_name in declared_fields:
                 return f" field {field_name!r}"

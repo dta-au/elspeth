@@ -23,6 +23,7 @@ from typing import Any
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationKind, InterpretationSurfaceOrigin
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.blobs_inline import _discover_blob_content_refs
@@ -40,7 +41,6 @@ from tests.helpers.prompt_review import accept_body
 from tests.helpers.session_fences import fenced_operation_context
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 from tests.unit.web.sessions.test_routes import _make_app, _ready_blob_record
 
 NODE = "rate_step"
@@ -91,7 +91,9 @@ class _Env:
 
     async def upload(self, session_id: uuid.UUID, name: str, content: bytes, mime_type: str) -> Any:
         with fenced_operation_context(self.service._engine, str(session_id), operation_kind=SessionOperationKind.CREATE) as context:
-            return await self.blobs.create_blob(session_id, name, content, mime_type, session_operation_context=context)
+            return await self.blobs.create_blob(
+                session_id, name, content, mime_type, session_operation_context=context, origin=UserRequest()
+            )
 
     def import_yaml(self, session_id: uuid.UUID, body: dict[str, Any]) -> Any:
         try:
@@ -404,14 +406,19 @@ async def test_runtime_yaml_drops_the_source_binding_either_way(tmp_path: Path) 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("node_extra", "sink_extra", "malformed_path"),
+    ("node_extra", "sink_extra", "refusal"),
     [
-        pytest.param("    system_prompt:\n      blob_ref: BLOB\n      path: /data/prompt.txt\n", "", SYSTEM_SLOT, id="prompt-slot"),
+        pytest.param(
+            "    system_prompt:\n      blob_ref: BLOB\n      path: /data/prompt.txt\n",
+            "",
+            "Step 'rate_step' needs text or a prompt file for system_prompt.",
+            id="prompt-slot",
+        ),
         pytest.param(INLINE_SYSTEM, "      blob_ref: BLOB\n      path: outputs/x.json\n", "output:main.options", id="sink-options"),
     ],
 )
 async def test_import_refuses_an_unmoded_blob_ref_outside_source_options(
-    tmp_path: Path, node_extra: str, sink_extra: str, malformed_path: str
+    tmp_path: Path, node_extra: str, sink_extra: str, refusal: str
 ) -> None:
     """``blob_ref`` + ``path`` with no ``mode`` is a source binding ONLY on a source's own options.
 
@@ -437,11 +444,13 @@ async def test_import_refuses_an_unmoded_blob_ref_outside_source_options(
     assert _SINK_PLUGIN_MODE in _yaml()
     assert response.status_code == 400, response.text
     detail = response.json()["detail"]
-    assert detail["error_code"] == "malformed_inline_blob_content"
-    assert malformed_path in detail["message"]
-    assert "source:source.options" not in detail["message"]
-    assert PROMPT_FILE_CHANGED_MESSAGE not in detail["message"]
-    assert str(stray.id) not in detail["message"]
+    if sink_extra:
+        assert detail["error_code"] == "malformed_inline_blob_content"
+        detail = detail["message"]
+    assert refusal in detail
+    assert "source:source.options" not in detail
+    assert PROMPT_FILE_CHANGED_MESSAGE not in detail
+    assert str(stray.id) not in detail
     assert await env.service.get_current_state(session_id) is None
     assert await env.pending(session_id) == []
 

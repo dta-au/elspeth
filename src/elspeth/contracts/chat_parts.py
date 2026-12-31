@@ -300,7 +300,13 @@ def image_response_is_audit_safe(messages: Sequence[ChatMessage], response: Call
     if not images:
         return True
     protected = tuple(_image_encoding_probe(image.data) for image in images)
-    audit_text = canonical_json(response.to_dict())
+    candidate = response.to_dict()
+    try:
+        audit_text = canonical_json(candidate)
+    except (TypeError, ValueError, RecursionError):
+        # SDK extensions may survive the general recorder's normalization
+        # without having an inspectable JSON representation here.
+        return False
     if _contains_image_encoding(audit_text, protected, images):
         return False
     bodies = [body] if body is not None else []
@@ -313,12 +319,14 @@ def image_response_is_audit_safe(messages: Sequence[ChatMessage], response: Call
             return False
         try:
             normalized = json.loads(raw_body)
+            normalized_text = json.dumps(normalized, ensure_ascii=True)
         except (json.JSONDecodeError, UnicodeDecodeError):
             pass
-        except RecursionError:
+        except (ValueError, RecursionError):
+            # The independent scan can hit numeric or nesting limits even
+            # when the transport already substituted a parse diagnostic.
             return False
         else:
-            normalized_text = json.dumps(normalized, ensure_ascii=True)
             if _contains_image_encoding(normalized_text, protected, images):
                 return False
         # Use the JSON byte decoder's encoding detection for the independent

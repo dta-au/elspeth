@@ -12,6 +12,7 @@ import pytest
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.malformed_response import ResponseRefusedError, ResponseRefusedReason
 from elspeth.contracts.security import SecretFingerprintError
 from elspeth.contracts.sink_effect_http import SinkEffectHTTPPost, SinkEffectHTTPPostRequest, SinkEffectHTTPPostResponse
 from elspeth.contracts.sink_effects import (
@@ -25,6 +26,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPrepareRequest,
     SinkEffectReconcileKind,
 )
+from elspeth.plugins.infrastructure.clients.power_automate import require_flow_media
 from elspeth.plugins.infrastructure.power_automate import PROTOCOL, PowerAutomateProtocolError, selected_data_hash
 from elspeth.plugins.infrastructure.power_automate_nonlive import ArchivedPowerAutomateOptions, ArchivedPowerAutomateSinkConfig
 from elspeth.plugins.sinks.power_automate import PowerAutomateSink
@@ -84,10 +86,13 @@ class _Flow(SinkEffectHTTPPost):
         if self.state == "rejected":
             result["reason_code"] = "validation_failed"
         result.update(self.extra)
+        require_flow_media(self.status_code, self.content_type)
+        data = json.dumps(result).encode()
         return SinkEffectHTTPPostResponse(
             status_code=self.status_code,
             content_type=self.content_type,
-            body=json.dumps(result).encode(),
+            body=data,
+            parsed=request.parse_response(data),
             call_id=f"call-{len(self.requests)}",
             request_ref="a" * 64,
             response_ref="b" * 64,
@@ -105,6 +110,36 @@ def _prepared(count: int = 2) -> tuple[PowerAutomateSink, SinkEffectPipelineMemb
     return sink, effect_input, plan, ctx
 
 
+@pytest.mark.parametrize("limit", [1, 512])
+def test_oversized_write_diverts_only_after_a_valid_status_answer(limit: int) -> None:
+    sink = PowerAutomateSink({**_config(), "max_request_body_bytes": limit})
+    sink._on_write_failure = "discard"
+    row = {"record_id": "one", "result": "x" * 1024}
+    member = replace(_member(0), row=row, payload_hash=stable_hash(row))
+    effect_input = SinkEffectPipelineMembersInput((member,), (member,), 1)
+    flow = _Flow()
+    ctx = RestrictedSinkEffectContext("run", datetime(2026, 10, 1, tzinfo=UTC), "operation", "sink", http_post=flow)
+    inspection = sink.inspect_effect(SinkEffectInspectionRequest("a" * 64, "safe-target", None), ctx)
+    plan = sink.prepare_effect(SinkEffectPrepareRequest("a" * 64, effect_input, inspection), ctx)
+    if limit == 1:
+        with pytest.raises(ValueError, match=r"^power_automate_request_too_large$"):
+            sink.reconcile_member_effect(plan, member, effect_input, ctx)
+        assert flow.requests == []
+        assert not sink._get_diversions()
+        return
+    status = sink.reconcile_member_effect(plan, member, effect_input, ctx)
+    assert status.kind is SinkEffectReconcileKind.NOT_APPLIED
+    assert status.evidence["state"] == "not_applied"
+    result = sink.commit_member_effect(plan, member, effect_input, ctx)
+    assert result.diverted_ordinals == (0,)
+    [refusal] = sink._get_diversions()
+    assert refusal.kind.value == "output_rejected"
+    assert refusal.reason == "Request for this row is larger than max_request_body_bytes."
+    [request] = flow.requests
+    assert request["operation"] == "status"
+    assert "data" not in request
+
+
 def test_status_precedes_initial_write_and_uses_only_selected_data() -> None:
     sink, effect_input, plan, ctx = _prepared()
     flow = _Flow()
@@ -116,7 +151,7 @@ def test_status_precedes_initial_write_and_uses_only_selected_data() -> None:
     assert flow.requests[1]["data"] == {"record_id": "same", "result": "approved"}
     assert flow.requests[1]["payload_sha256"] == selected_data_hash(flow.requests[1]["data"])
     assert result.descriptor == plan.expected_descriptor
-    assert result.accepted_ordinals == (0, 1)
+    assert result.accepted_ordinals == (0,)
     assert result.diverted_ordinals == ()
     assert result.evidence["receipt_id"] == "receipt-original"
     assert result.evidence["call_id"] == "call-2"
@@ -161,7 +196,7 @@ def test_http_errors_never_divert(status: int) -> None:
     sink, effect_input, plan, ctx = _prepared()
     flow = _Flow("rejected")
     flow.status_code = status
-    with pytest.raises(RuntimeError, match="http_status_refused"):
+    with pytest.raises(RuntimeError, match="http_status"):
         sink.commit_member_effect(plan, effect_input.members[0], effect_input, replace(ctx, http_post=flow))
     assert sink._get_diversions() == ()
 
@@ -171,7 +206,7 @@ def test_non_json_media_refuses_without_diversion(content_type: str | None) -> N
     sink, effect_input, plan, ctx = _prepared()
     flow = _Flow("rejected")
     flow.content_type = content_type
-    with pytest.raises(RuntimeError, match="media_type_refused"):
+    with pytest.raises(RuntimeError, match="media_type"):
         sink.commit_member_effect(plan, effect_input.members[0], effect_input, replace(ctx, http_post=flow))
     assert sink._get_diversions() == ()
 
@@ -200,10 +235,11 @@ def test_sticky_rejection_after_response_loss_diverts_exact_member() -> None:
     assert status.kind is SinkEffectReconcileKind.NOT_APPLIED
     result = sink.commit_member_effect(plan, member, effect_input, ctx)
     assert result.descriptor == plan.expected_descriptor
-    assert result.accepted_ordinals == (0,)
+    assert result.accepted_ordinals == ()
     assert result.diverted_ordinals == (1,)
     assert result.evidence["diversion_attribution"][0]["ordinal"] == 1
     assert sink._get_diversions()[0].row_index == 1
+    assert sink._get_diversions()[0].kind.value == "output_schema_mismatch"
 
 
 def test_missing_attempt_authority_refuses() -> None:
@@ -334,6 +370,65 @@ def test_response_limit_refuses_before_remote_body_parsing() -> None:
     ctx = RestrictedSinkEffectContext("run", datetime(2026, 10, 1, tzinfo=UTC), "operation", "sink")
     inspection = sink.inspect_effect(SinkEffectInspectionRequest("a" * 64, "safe", None), ctx)
     plan = sink.prepare_effect(SinkEffectPrepareRequest("a" * 64, effect_input, inspection), ctx)
-    with pytest.raises(RuntimeError, match="response_too_large"):
+    with pytest.raises(RuntimeError, match="response_too_large") as caught:
         sink.commit_member_effect(plan, members[0], effect_input, replace(ctx, http_post=_Flow("rejected")))
+    # The configured limit is a policy refusal, never a malformed or crashed classification.
+    assert isinstance(caught.value, ResponseRefusedError)
+    assert caught.value.reason is ResponseRefusedReason.SIZE_LIMIT
     assert sink._get_diversions() == ()
+
+
+@pytest.mark.parametrize("usable", [False, True], ids=["missing-receipt", "applied"])
+def test_write_call_requires_receipt_and_preserves_reconciliation(usable: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    from contextlib import closing
+
+    import httpx
+    import respx
+
+    from elspeth.contracts import CallStatus, CallType
+    from elspeth.contracts.sink_effect_http import SinkEffectHTTPBindContext
+    from tests.fixtures.landscape import make_recorder_with_run
+    from tests.unit.plugins.infrastructure.clients.test_power_automate_client import IP, offline_identity
+
+    offline_identity(monkeypatch)
+    sink, effect_input, plan, ctx = _prepared(count=1)
+    member = effect_input.members[0]
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        receipt = {"protocol": PROTOCOL, "delivery_id": body["delivery_id"], "payload_sha256": body["payload_sha256"]}
+        if body["operation"] == "status":
+            return httpx.Response(200, json={**receipt, "state": "unknown"})
+        assert body["operation"] == "write"
+        receipt.update(state="applied", flow_run_id="flow-original")
+        if usable:
+            receipt["receipt_id"] = "receipt-original"
+        return httpx.Response(200, json=receipt)
+
+    setup = make_recorder_with_run()
+    with closing(setup.db), respx.mock:
+        op = setup.execution.begin_operation(setup.source_node_id, "sink_write", coordination_token=setup.coordination_token)
+        post = sink.make_http_post_factory().bind(
+            SinkEffectHTTPBindContext(
+                setup.execution, setup.run_id, op.operation_id, setup.coordination_token, lambda _event: None, lambda: None
+            )
+        )
+        ctx = replace(ctx, http_post=post)
+        respx.post(f"https://{IP}:443/workflows/abc/triggers/manual/paths/invoke?api-version=1").mock(side_effect=respond)
+        if usable:
+            result = sink.commit_member_effect(plan, member, effect_input, ctx)
+            assert result.accepted_ordinals == (0,) and result.evidence["receipt_id"] == "receipt-original"
+        else:
+            with pytest.raises(PowerAutomateProtocolError):
+                sink.commit_member_effect(plan, member, effect_input, ctx)
+            assert sink.reconcile_member_effect(plan, member, effect_input, ctx).kind is SinkEffectReconcileKind.UNKNOWN
+            assert sink._get_diversions() == ()
+        call, *later = setup.execution.get_operation_calls(op.operation_id)
+        assert call.call_type is CallType.HTTP
+        if usable:
+            assert call.status is CallStatus.SUCCESS and later == []
+        else:
+            assert call.status is CallStatus.ERROR and call.error_json is not None
+            error = json.loads(call.error_json)
+            assert (error["type"], error["reason"], error["status_code"]) == ("MalformedResponseError", "flow.invalid_effect", 200)
+            assert [c.status for c in later] == [CallStatus.SUCCESS]

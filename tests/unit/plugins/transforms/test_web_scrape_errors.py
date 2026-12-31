@@ -59,7 +59,7 @@ def test_ssrf_blocked_error_is_not_retryable():
 
 
 def test_every_url_policy_refusal_kind_has_value_free_text() -> None:
-    """Every SSRF/DNS refusal kind maps to one fixed sentence; none is missing or extra (C3)."""
+    """Every SSRF/DNS refusal kind has a fixed diagnostic with no row data."""
     from typing import get_args
 
     from elspeth.core.security.web import DNSFailureKind, SSRFRefusalKind

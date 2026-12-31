@@ -37,6 +37,8 @@ from elspeth.contracts.coordination import (
     CoordinationToken,
     WorkerMembershipToken,
 )
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.core.landscape.database import LandscapeDB, Tier1Engine
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
 from elspeth.core.landscape.run_coordination_repository import RunCoordinationRepository
@@ -77,6 +79,8 @@ def _seed_run(engine: Tier1Engine, *, run_id: str = RUN_ID) -> None:
                 started_at=NOW,
                 config_hash=fake_sha256("config"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status="running",
                 openrouter_catalog_sha256="0" * 64,
@@ -119,6 +123,7 @@ def _seed_leader(engine: Tier1Engine, *, leader_id: str, now: datetime = NOW) ->
                 worker_id=leader_id,
                 run_id=RUN_ID,
                 role="leader",
+                entry_point="run",
                 status="active",
                 registered_at=now,
                 heartbeat_expires_at=now + timedelta(seconds=WINDOW),

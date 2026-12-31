@@ -34,11 +34,12 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tools import transforms
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, normalize_tool_result_validation
-from elspeth.web.composer.tools._dispatch import execute_tool as dispatch_tool
 from elspeth.web.composer.tools.generation import explain_validation_code, validation_guidance_items
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import pending_execution_interpretation_sites
 from elspeth.web.plugin_policy.models import PluginId, PluginUnavailableReason
+from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool as dispatch_tool
 from tests.unit.web.composer import test_transform_rejection_contracts as rejection_fixtures
 from tests.unit.web.composer import test_transform_tools_review_and_guard_parity as review_fixtures
 from tests.unit.web.composer.test_tools import (
@@ -302,6 +303,20 @@ class TestEdgeLowerabilityAdmission:
             ("set_output", _output_args("out_sink")),
         )
 
+    @pytest.mark.parametrize("remove", [True, False], ids=["removed", "replaced"])
+    def test_removing_a_stored_gate_error_edge_keeps_the_node_choice(self, remove: bool) -> None:
+        state = self._gate_state()
+        gate = replace(_node(state, "g1"), on_error="out_sink")
+        edge = EdgeSpec(id="e1", from_node="g1", to_node="out_sink", edge_type="on_error", label=None)
+        state = state.with_node(gate).with_edge(edge)
+        if remove:
+            result = execute_tool("remove_edge", {"id": edge.id}, state, self._catalog())
+        else:
+            result = execute_tool("upsert_edge", _edge_args(edge.id, "g1", "t2", "on_success"), state, self._catalog())
+        assert result.success, result.validation.errors
+        assert edge not in result.updated_state.edges
+        assert _node(result.updated_state, "g1").on_error == "out_sink"
+
     def test_queue_on_success_edge_to_sink_rejected(self) -> None:
         state = self._queue_state()
         result = execute_tool("upsert_edge", _edge_args("e1", "inbound", "out_sink", "on_success"), state, self._catalog())
@@ -372,6 +387,7 @@ class TestEdgeLowerabilityAdmission:
                 {
                     "id": "g1",
                     "node_type": "gate",
+                    "on_error": "discard",
                     "plugin": None,
                     "input": "in",
                     "on_success": None,
@@ -478,6 +494,7 @@ class TestStageOneGateStructuralParity:
                     "g1",
                     "gate",
                     input_="in",
+                    on_error="discard",
                     condition=condition,
                     routes=routes,
                     fork_to=fork_to,
@@ -725,11 +742,7 @@ GraphSurface = Literal["handler", "dispatch"]
 
 def _invoke_graph(surface: GraphSurface, tool: str, args: dict[str, Any], state: CompositionState, context: ToolContext) -> ToolResult:
     if surface == "handler":
-        return {
-            "upsert_edge": transforms._handle_upsert_edge,
-            "remove_node": transforms._handle_remove_node,
-            "remove_edge": transforms._handle_remove_edge,
-        }[tool](args, state, context)
+        return call_declared_tool(tool, args, state, context)
     return dispatch_tool(tool, args, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
 
 
@@ -774,7 +787,7 @@ def test_graph_refusal_retains_saved_findings_identity_and_static_guidance(surfa
     if case == "slot":
         # errors already has live producers; leave main genuinely unreferenced
         # so the independent saved warning survives the successful slot setup.
-        applied = transforms._execute_upsert_edge(_edge_args("route", "after", "errors", "on_error"), state, context)
+        applied = call_declared_tool("upsert_edge", _edge_args("route", "after", "errors", "on_error"), state, context)
         assert applied.success and _node(applied.updated_state, "after").on_error == "errors"
         assert _edge(applied.updated_state, "route").to_node == "errors"
         state = applied.updated_state
@@ -857,20 +870,20 @@ def test_graph_late_real_invariant_refuses_private_edge_and_scalar_together(monk
 
 @pytest.mark.parametrize("surface", ["handler", "dispatch"])
 @pytest.mark.parametrize(
-    ("tool", "build_state", "handler", "args", "reviewed_node"),
+    ("tool", "build_state", "args", "reviewed_node"),
     review_fixtures._GRAPH_MUTATION_CASES,
     ids=[case[0] for case in review_fixtures._GRAPH_MUTATION_CASES],
 )
 def test_graph_late_review_refusal_preserves_private_changes_and_saved_review_anchors(
-    monkeypatch: pytest.MonkeyPatch, surface: GraphSurface, tool, build_state, handler, args, reviewed_node
+    monkeypatch: pytest.MonkeyPatch, surface: GraphSurface, tool, build_state, args, reviewed_node
 ) -> None:
-    del handler
     state, context = build_state(), review_fixtures._context()
     assert pending_execution_interpretation_sites(state) == ()
     anchors, before = _node(state, reviewed_node).options, state.to_dict()
     observed = []
 
-    def reconcile(previous: CompositionState, proposed: CompositionState) -> CompositionState:
+    def reconcile(previous: CompositionState, proposed: CompositionState, *, turn_start: CompositionState | None) -> CompositionState:
+        assert turn_start is None
         assert previous is state and proposed is not previous and proposed.version > previous.version
         assert proposed.nodes != previous.nodes or proposed.edges != previous.edges
         if tool == "upsert_edge":
@@ -900,9 +913,9 @@ def test_graph_remove_source_sink_edge_clears_only_its_named_mirror(source_name:
     state, context = rejection_fixtures._saved_state(), rejection_fixtures._context()
     source = state.sources["source"]
     state = replace(state, sources={source_name: source, "unrelated": replace(source, on_success="unrelated_rows")})
-    routed = transforms._execute_upsert_edge(_edge_args("source-route", source_name, "main", "on_success"), state, context)
+    routed = call_declared_tool("upsert_edge", _edge_args("source-route", source_name, "main", "on_success"), state, context)
     assert routed.success and routed.updated_state.sources[source_name].on_success == "main"
-    result = transforms._execute_remove_edge({"id": "source-route"}, routed.updated_state, context)
+    result = call_declared_tool("remove_edge", {"id": "source-route"}, routed.updated_state, context)
     assert result.success and result.updated_state.version > routed.updated_state.version
     assert result.updated_state.sources[source_name].on_success == "discard"
     assert result.updated_state.sources["unrelated"] == state.sources["unrelated"]

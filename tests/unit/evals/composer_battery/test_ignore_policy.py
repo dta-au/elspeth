@@ -47,6 +47,7 @@ def test_credential_and_capture_paths_stay_ignored(path: str) -> None:
         "corpus.md",
         "README.md",
         "drive_battery.py",
+        "planner_probe.py",
         "scenarios/canary/scenario.json",
         "calibration/README.md",
         ".env.example",  # the documented sample stays trackable: parity re-includes example/template/sample

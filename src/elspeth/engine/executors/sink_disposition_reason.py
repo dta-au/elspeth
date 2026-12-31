@@ -2,19 +2,21 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 
 from elspeth.contracts.audit import NodeStateCompleted
 from elspeth.contracts.enums import NodeType, RoutingMode, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import SinkEffectCapabilityError
-from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
 from elspeth.contracts.scheduler import TokenWorkStatus
 from elspeth.contracts.secret_scrub import REDACTED_SECRET_TEXT, scrub_text_for_audit
 from elspeth.contracts.sink_effects import SinkEffectErrorReason, SinkEffectGateRouteReason
+from elspeth.core.canonical import stable_hash as pipeline_stable_hash
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.execution.node_payloads import hold_routing_reason
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.scheduler.payload_codec import deserialize_row_payload, scrubbed_row_payload_json
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.engine.executors.sink_error_reason import resolve_sink_error_reason
 
 
@@ -35,7 +37,12 @@ def resolve_sink_disposition_reason(
 
     The scheduler's node cursor predates the final route and is not evidence
     of the selecting gate. Completed state, immutable run graph, routing event
-    and reason payload must agree. Ambiguous retries refuse rather than guess.
+    and reason payload must agree. A claim whose worker died before the
+    hand-over leaves its decisions behind, and the next claim may take the row
+    another way. So only each gate's last decision stands, and of those that
+    select this sink the one with the highest attempt: a later claim numbers
+    its attempts above every earlier one, and one claim hands a row over once.
+    No such decision, or two of the same attempt, refuse.
     """
     if outcome is TerminalOutcome.FAILURE:
         return resolve_sink_error_reason(
@@ -68,6 +75,8 @@ def resolve_sink_disposition_reason(
         or item.status not in (TokenWorkStatus.PENDING_SINK, TokenWorkStatus.LEASED, TokenWorkStatus.TERMINAL)
     ):
         raise LandscapeRecordError("Readable CSV gate retention handoff disagrees with its routing identity")
+    # The sink row is already canonical JSON data. The scheduler restores
+    # typed values, so apply the sink's pipeline normalization to that side.
     row_hash = stable_hash(row)
     if item.status is TokenWorkStatus.TERMINAL:
         # Ordinary terminal transitions use the work-item anchor; pending-sink
@@ -75,7 +84,7 @@ def resolve_sink_disposition_reason(
         # representations, not substitutes for the gate's full row binding.
         if item.row_payload_json not in (scrubbed_row_payload_json(item.work_item_id), scrubbed_row_payload_json(item.token_id)):
             raise LandscapeRecordError("Readable CSV gate retention terminal handoff has divergent payload custody")
-    elif stable_hash(deserialize_row_payload(item.row_payload_json).to_dict()) != row_hash:
+    elif pipeline_stable_hash(deserialize_row_payload(item.row_payload_json).to_dict()) != row_hash:
         raise LandscapeRecordError("Readable CSV gate retention handoff carries a different row")
     source_row = factory.query.get_row(row_id)
     tokens = factory.query.get_tokens(row_id)
@@ -97,11 +106,18 @@ def resolve_sink_disposition_reason(
             edge = factory.data_flow.get_edge(event.edge_id)
             if edge.run_id != run_id or edge.from_node_id != node.node_id or event.state_id != state.state_id:
                 raise LandscapeRecordError("Readable CSV gate retention event disagrees with its registered edge")
-            if edge.to_node_id == sink_node_id:
-                candidates.append((state, node, event, edge))
-    if len(candidates) != 1:
+            candidates.append((state, node, event, edge))
+    candidates.sort(key=lambda candidate: candidate[0].attempt)
+    last_attempts = {node.node_id: state.attempt for state, node, _event, _edge in candidates}
+    selecting = [
+        (state, node, event, edge)
+        for state, node, event, edge in candidates
+        if edge.to_node_id == sink_node_id and state.attempt == last_attempts[node.node_id]
+    ]
+    decisive = [candidate for candidate in selecting if candidate[0].attempt == selecting[-1][0].attempt]
+    if len(decisive) != 1:
         raise LandscapeRecordError("Readable CSV gate retention requires one unique selecting gate decision")
-    state, node, event, edge = candidates[0]
+    state, node, event, edge = decisive[0]
     if (
         type(state) is not NodeStateCompleted
         or event.mode is not RoutingMode.MOVE
@@ -112,8 +128,11 @@ def resolve_sink_disposition_reason(
         or state.context_after_json is None
     ):
         raise LandscapeRecordError("Readable CSV gate retention requires an unchanged row and completed Boolean move")
-    context = json.loads(state.context_after_json)
-    config = json.loads(node.config_json)
+    try:
+        context = canonical_json_loads(state.context_after_json)
+        config = canonical_json_loads(node.config_json)
+    except (TypeError, ValueError) as exc:
+        raise LandscapeRecordError("Readable CSV gate retention carries invalid durable JSON") from exc
     if (
         type(context) is not dict
         or set(context) != {"condition", "result", "route_label"}
@@ -134,6 +153,10 @@ def resolve_sink_disposition_reason(
     reason_bytes = canonical_json(reason).encode("utf-8")
     if event.reason_hash != stable_hash(reason) or event.reason_ref != event.reason_hash or factory.payload_store is None:
         raise LandscapeRecordError("Readable CSV gate retention lacks its exact durable routing reason")
+    if isinstance(factory.payload_store, RunPayloadStore):
+        # The gate's claimed item, a follower or an earlier process acquired
+        # this reason. The sink's leader needs its own hold before the read.
+        hold_routing_reason(factory.payload_store, event)
     if factory.payload_store.retrieve(event.reason_ref) != reason_bytes:
         raise LandscapeRecordError("Readable CSV gate retention routing reason payload is divergent")
     gate_name = node.plugin_name.removeprefix("config_gate:")

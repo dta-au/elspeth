@@ -240,6 +240,8 @@ class TestOutcomeAnalysisCompleted:
                     _QueryResult(scalar_value=0),
                     # expand_operations (ADR-042 D3 / WS6 Task 7)
                     _QueryResult(scalar_value=0),
+                    # tokens of the run
+                    _QueryResult(scalar_value=13),
                 ]
             )
         )
@@ -248,6 +250,8 @@ class TestOutcomeAnalysisCompleted:
         result = get_outcome_analysis(db, factory, "run-123")
 
         assert "error" not in result
+        assert result["summary"]["terminal_tokens"] == 10
+        assert result["summary"]["non_terminal_tokens"] == 3
         outcomes = result["outcome_distribution"]
         assert len(outcomes) == 2
 
@@ -284,6 +288,8 @@ class TestOutcomeAnalysisCompleted:
                     _QueryResult(scalar_value=0),
                     _QueryResult(scalar_value=0),
                     # expand_operations (ADR-042 D3 / WS6 Task 7)
+                    _QueryResult(scalar_value=0),
+                    # tokens of the run
                     _QueryResult(scalar_value=0),
                 ]
             )
@@ -510,14 +516,22 @@ class TestErrorAnalysisSampleData:
 
     def test_parses_sample_transform_details(self) -> None:
         db, factory = _make_db_and_factory()
-        details_json = json.dumps({"error": "division by zero", "node": "calc"})
+        details_json = json.dumps({"reason": "field_type_mismatch", "field": "score"})
         sample_row = _IndexedRow(details_json)
         _wire_conn(db, val_rows=[], trans_rows=[], sample_val=[], sample_trans=[sample_row])
 
         result = get_error_analysis(db, factory, "run-sample-trans")
 
         report = cast(ErrorAnalysisReport, result)
-        assert report["transform_errors"]["sample_details"] == [{"error": "division by zero", "node": "calc"}]
+        assert report["transform_errors"]["sample_details"] == [{"reason": "field_type_mismatch", "field": "score"}]
+
+    def test_refuses_sample_transform_details_without_a_reason(self) -> None:
+        db, factory = _make_db_and_factory()
+        sample_row = _IndexedRow(json.dumps({"error": "division by zero", "node": "calc"}))
+        _wire_conn(db, val_rows=[], trans_rows=[], sample_val=[], sample_trans=[sample_row])
+
+        with pytest.raises(AuditIntegrityError, match="Invalid recorded transform verdict"):
+            get_error_analysis(db, factory, "run-sample-trans")
 
     def test_none_sample_data_preserved_as_none(self) -> None:
         """When row_data_json is NULL/None, the sample entry should be None, not crash."""
@@ -541,27 +555,26 @@ def _make_llm_row(
     call_type: str,
     status: CallStatus,
     count: int,
-    avg_latency: float,
-    min_latency: float,
-    max_latency: float,
     total_latency: float,
 ) -> SimpleNamespace:
-    """Create an aggregated LLM row (result of GROUP BY query)."""
+    """Create a group of measured provider calls without rate limiting."""
     return _row(
         plugin_name=plugin_name,
         call_type=call_type,
         status=status,
-        count=count,
-        avg_latency=avg_latency,
-        min_latency=min_latency,
-        max_latency=max_latency,
+        call_count=count,
+        latency_count=count,
         total_latency=total_latency,
+        wait_count=0,
+        min_wait=None,
+        max_wait=None,
+        total_wait=None,
     )
 
 
 def _make_call_type_row(call_type: str, count: int) -> SimpleNamespace:
     """Create a call type summary row."""
-    return _row(call_type=call_type, count=count)
+    return _row(call_type=call_type, call_count=count)
 
 
 def _make_llm_db_and_factory(
@@ -644,9 +657,6 @@ class TestLLMUsageReportSinglePlugin:
                     call_type="llm",
                     status=CallStatus.SUCCESS,
                     count=10,
-                    avg_latency=150.0,
-                    min_latency=50.0,
-                    max_latency=300.0,
                     total_latency=1500.0,
                 ),
             ],
@@ -667,10 +677,14 @@ class TestLLMUsageReportSinglePlugin:
         assert plugin_stats["failed"] == 0
         assert plugin_stats["avg_latency_ms"] == 150.0
         assert plugin_stats["total_latency_ms"] == 1500.0
+        assert plugin_stats["avg_limiter_wait_ms"] is None
+        assert plugin_stats["total_limiter_wait_ms"] is None
 
         assert report["llm_summary"]["total_calls"] == 10
         assert report["llm_summary"]["total_latency_ms"] == 1500.0
         assert report["llm_summary"]["avg_latency_ms"] == 150.0
+        assert report["llm_summary"]["avg_limiter_wait_ms"] is None
+        assert report["llm_summary"]["total_limiter_wait_ms"] is None
 
 
 class TestLLMUsageReportSuccessFailureSplit:
@@ -686,9 +700,6 @@ class TestLLMUsageReportSuccessFailureSplit:
                     call_type="llm",
                     status=CallStatus.SUCCESS,
                     count=8,
-                    avg_latency=100.0,
-                    min_latency=50.0,
-                    max_latency=200.0,
                     total_latency=800.0,
                 ),
                 _make_llm_row(
@@ -696,9 +707,6 @@ class TestLLMUsageReportSuccessFailureSplit:
                     call_type="llm",
                     status=CallStatus.ERROR,
                     count=2,
-                    avg_latency=500.0,
-                    min_latency=400.0,
-                    max_latency=600.0,
                     total_latency=1000.0,
                 ),
             ],
@@ -718,7 +726,19 @@ class TestLLMUsageReportSuccessFailureSplit:
 
 
 class TestLLMUsageReportAverageLatency:
-    """get_llm_usage_report calculates average latency as total_latency_ms / total_calls, rounded to 2dp."""
+    """Provider latency averages use measured durations, rounded to two places."""
+
+    def test_positive_sum_cannot_mask_a_negative_wait(self) -> None:
+        db, factory = _make_llm_db_and_factory()
+        row = _make_llm_row("llm_classifier", "llm", CallStatus.SUCCESS, 2, 20.0)
+        row.wait_count = 2
+        row.min_wait = -1.0
+        row.max_wait = 6.0
+        row.total_wait = 5.0
+        _wire_llm_conn(db, [row], [_make_call_type_row("llm", 2)])
+
+        with pytest.raises(AuditIntegrityError, match="limiter_wait_ms"):
+            get_llm_usage_report(db, factory, "test-run")
 
     def test_average_latency_calculation(self) -> None:
         db, factory = _make_llm_db_and_factory()
@@ -730,9 +750,6 @@ class TestLLMUsageReportAverageLatency:
                     call_type="llm",
                     status=CallStatus.SUCCESS,
                     count=3,
-                    avg_latency=100.0,
-                    min_latency=80.0,
-                    max_latency=120.0,
                     total_latency=333.33,
                 ),
             ],
@@ -758,9 +775,6 @@ class TestLLMUsageReportAverageLatency:
                     call_type="llm",
                     status=CallStatus.SUCCESS,
                     count=7,
-                    avg_latency=100.0,
-                    min_latency=50.0,
-                    max_latency=200.0,
                     total_latency=1000.0,
                 ),
             ],
@@ -788,9 +802,6 @@ class TestLLMUsageReportMultiplePlugins:
                     call_type="llm",
                     status=CallStatus.SUCCESS,
                     count=5,
-                    avg_latency=100.0,
-                    min_latency=50.0,
-                    max_latency=150.0,
                     total_latency=500.0,
                 ),
                 _make_llm_row(
@@ -798,9 +809,6 @@ class TestLLMUsageReportMultiplePlugins:
                     call_type="llm",
                     status=CallStatus.ERROR,
                     count=1,
-                    avg_latency=800.0,
-                    min_latency=800.0,
-                    max_latency=800.0,
                     total_latency=800.0,
                 ),
                 _make_llm_row(
@@ -808,9 +816,6 @@ class TestLLMUsageReportMultiplePlugins:
                     call_type="llm",
                     status=CallStatus.SUCCESS,
                     count=10,
-                    avg_latency=200.0,
-                    min_latency=100.0,
-                    max_latency=300.0,
                     total_latency=2000.0,
                 ),
             ],

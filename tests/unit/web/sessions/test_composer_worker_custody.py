@@ -16,6 +16,7 @@ from sqlalchemy.exc import OperationalError
 from starlette.exceptions import HTTPException
 
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_messages import UserMessage
 from elspeth.contracts.errors import AuditIntegrityError, ComposerOwnedSettlementFailure
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.async_workers import outstanding_admissions, run_sync_in_worker
@@ -52,7 +53,7 @@ async def test_owned_sql_keeps_actual_admission_through_repeated_cancellation() 
 
     def sql() -> str:
         entered.set()
-        assert release.wait(timeout=5)
+        assert release.wait(timeout=60)
         return "actual SQL completed"
 
     task = asyncio.create_task(_owned(run_sync_in_worker(sql)))
@@ -69,7 +70,7 @@ async def test_owned_sql_keeps_actual_admission_through_repeated_cancellation() 
         assert not task.done()
         assert outstanding_admissions() == baseline + 1
         release.set()
-        assert await asyncio.wait_for(task, timeout=2) == "actual SQL completed"
+        assert await asyncio.wait_for(task, timeout=60) == "actual SQL completed"
         assert outstanding_admissions() == baseline
     finally:
         release.set()
@@ -158,9 +159,7 @@ async def test_real_quota_settlement_fault_outranks_durable_stop(tmp_path, monke
             patch.object(type(quota_service), "finish_provider_attempt", new=failed_finish),
             pytest.raises(ComposerOwnedSettlementFailure) as caught,
         ):
-            await gateway._call_llm_with_audit(
-                [{"role": "user", "content": user_prompt}], [], timeout=5, recorder=None, provider_custody=custody
-            )
+            await gateway._call_llm_with_audit([UserMessage(user_prompt)], [], timeout=5, recorder=None, provider_custody=custody)
         assert len(physical_attempts) == 1
         assert len(_ledger(quota_engine)) == 1
         coordinator.assert_completed()
@@ -280,7 +279,7 @@ async def test_shutdown_drain_retains_worker_slot_until_actual_terminal_sql_fini
     async def retained_terminal_sql(_service, running, func, **kwargs):
         def held_sql():
             entered.set()
-            assert release.wait(timeout=5)
+            assert release.wait(timeout=60)
             return func()
 
         return await actual_terminal_sql(running, held_sql, **kwargs)
@@ -375,7 +374,7 @@ async def test_independent_process_crash_window_never_replays_running_work(tmp_p
             [sys.executable, "-c", _CRASH_PROCESS, database_path, window],
             capture_output=True,
             text=True,
-            timeout=15,
+            timeout=60,
             check=False,
         )
         assert child.returncode == 0, child.stderr

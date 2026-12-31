@@ -2,7 +2,7 @@
 
 Pin the invariants:
 - record() / invocations snapshot semantics (mutation after snapshot doesn't affect snapshot)
-- audit_envelope produces the correct {_kind: "audit", invocation: {...}} shape
+- the redacted writer produces the public chat invocation envelope
 - thread-safe append under concurrent record() calls
 - resolve_session is a no-op (Protocol conformance)
 """
@@ -12,8 +12,10 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from enum import StrEnum
 
 import pytest
 
@@ -28,17 +30,27 @@ from elspeth.contracts.composer_planner_audit import (
 )
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.composer.audit import (
+    _PRIVATE_CANDIDATE_TERMINAL_STATUSES,
     BufferingRecorder,
-    audit_envelope,
-    begin_dispatch,
+    PrivateCandidateDisposition,
+    PrivateCandidateStatus,
+    PrivateCandidateStatusWithoutResult,
+    PrivateCandidateStatusWithResult,
+    PrivateCandidateWithoutResult,
+    PrivateCandidateWithResult,
+    PrivatePlannerCandidate,
     dispatch_with_audit,
     interleave_planner_audit_records,
     llm_call_audit_envelope,
     planner_attempt_audit_envelope,
     planner_attempt_audit_summary,
 )
+from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.pipeline_commit import _bind_executor_content_hash
+from tests.helpers.proposal_admission import admitted
+from tests.helpers.tool_calls import begin_dispatch
 
 
 def _make_invocation(seq: int) -> ComposerToolInvocation:
@@ -172,6 +184,176 @@ def test_planner_attempts_are_buffered_as_immutable_ordered_snapshots() -> None:
     assert [attempt.planner_call_ordinal for attempt in recorder.planner_attempts] == [2, 4]
 
 
+@pytest.mark.parametrize("status", list(PrivateCandidateStatus))
+def test_private_candidate_constructor_without_result_matches_status(status: PrivateCandidateStatus) -> None:
+    if status in {
+        PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED,
+        PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,
+        PrivateCandidateStatus.ACCEPTED,
+    }:
+        assert PrivateCandidateWithoutResult(status).status is status
+    else:
+        with pytest.raises(AuditIntegrityError):
+            PrivateCandidateWithoutResult(status)
+
+
+@pytest.mark.parametrize("status", list(PrivateCandidateStatus))
+def test_private_candidate_constructor_with_result_matches_status(status: PrivateCandidateStatus) -> None:
+    if status in {PrivateCandidateStatus.REJECTED, PrivateCandidateStatus.ARG_ERROR}:
+        disposition = PrivateCandidateWithResult(status, '{"success":false}')
+        assert disposition.status is status
+        assert disposition.result_canonical == '{"success":false}'
+    else:
+        with pytest.raises(AuditIntegrityError):
+            PrivateCandidateWithResult(status, '{"success":false}')
+
+
+class _ForeignCandidateStatus(StrEnum):
+    ACCEPTED = PrivateCandidateStatus.ACCEPTED.value
+    REJECTED = PrivateCandidateStatus.REJECTED.value
+
+
+@pytest.mark.parametrize("status", [PrivateCandidateStatus.ACCEPTED.value, _ForeignCandidateStatus.ACCEPTED])
+def test_private_candidate_without_result_rejects_equal_non_nominal_status(status: str) -> None:
+    with pytest.raises(AuditIntegrityError):
+        PrivateCandidateWithoutResult(status)
+
+
+@pytest.mark.parametrize("status", [PrivateCandidateStatus.REJECTED.value, _ForeignCandidateStatus.REJECTED])
+def test_private_candidate_with_result_rejects_equal_non_nominal_status(status: str) -> None:
+    with pytest.raises(AuditIntegrityError):
+        PrivateCandidateWithResult(status, "{}")
+
+
+class _StringSubclass(str):
+    pass
+
+
+@pytest.mark.parametrize("result", [None, 0, _StringSubclass("{}")])
+def test_private_candidate_with_result_requires_exact_string(result: object) -> None:
+    with pytest.raises(AuditIntegrityError):
+        PrivateCandidateWithResult(PrivateCandidateStatus.REJECTED, result)
+
+
+def test_private_candidate_lifecycle_classifies_every_status() -> None:
+    assert {status: status in _PRIVATE_CANDIDATE_TERMINAL_STATUSES for status in PrivateCandidateStatus} == {
+        PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED: False,
+        PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED: False,
+        PrivateCandidateStatus.ACCEPTED: True,
+        PrivateCandidateStatus.REJECTED: True,
+        PrivateCandidateStatus.ARG_ERROR: True,
+    }
+
+
+def test_private_candidate_result_statuses_are_disjoint_and_exhaustive() -> None:
+    without_result = set(literal_values(PrivateCandidateStatusWithoutResult))
+    with_result = set(literal_values(PrivateCandidateStatusWithResult))
+    assert without_result.isdisjoint(with_result)
+    assert without_result | with_result == {status.value for status in PrivateCandidateStatus}
+
+
+def test_private_candidate_settlement_replaces_by_identity_under_the_recorder_lock() -> None:
+    recorder = BufferingRecorder()
+    replaced_indices: list[int] = []
+
+    class LockCheckedCandidates(list[PrivatePlannerCandidate]):
+        def __setitem__(self, index: int, candidate: PrivatePlannerCandidate, /) -> None:
+            # Lock.locked() is not an ownership check. Only the settling
+            # thread can hold this recorder's lock when a replacement runs.
+            assert recorder._lock.locked(), "private candidate replacement must hold the recorder lock"
+            super().__setitem__(index, candidate)
+            replaced_indices.append(index)
+
+    recorder._private_candidates = LockCheckedCandidates()
+    arguments = '{"pipeline":{}}'
+    first = PrivatePlannerCandidate("evidence-1", "shared-call", "emit_pipeline_proposal", arguments, arguments, arguments)
+    second = PrivatePlannerCandidate("evidence-2", "shared-call", "emit_pipeline_proposal", arguments, arguments, arguments)
+    recorder.record_private_candidate(first)
+    recorder.record_private_candidate(second)
+    snapshot = recorder.private_candidates
+    assert snapshot == (first, second)
+    assert all(type(item.status) is str and item.status == "received_not_dispatched" and item.result_canonical is None for item in snapshot)
+
+    with pytest.raises(AuditIntegrityError, match="planner private candidate identity repeats"):
+        recorder.record_private_candidate(replace(first, tool_call_id="another-call"))
+    accepted = PrivateCandidateWithoutResult(PrivateCandidateStatus.ACCEPTED)
+    with pytest.raises(AuditIntegrityError, match="planner private candidate identity is absent"):
+        recorder.settle_private_candidate("shared-call", disposition=accepted)
+    assert recorder.private_candidates == snapshot
+
+    result = '{"success":false}'
+    rejected = PrivateCandidateWithResult(PrivateCandidateStatus.REJECTED, result)
+    started = PrivateCandidateWithoutResult(PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED)
+    recorder.settle_private_candidate(first.evidence_id, disposition=started)
+    recorder.settle_private_candidate(second.evidence_id, disposition=started)
+    # Still exercise worker-thread settlement, but keep the caller out of
+    # the recorder and use one worker so no peer can mask an unlocked write.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        second_update = pool.submit(recorder.settle_private_candidate, second.evidence_id, disposition=accepted)
+        first_update = pool.submit(recorder.settle_private_candidate, first.evidence_id, disposition=rejected)
+        first_update.result()
+        second_update.result()
+
+    assert replaced_indices == [0, 1, 1, 0]
+    assert snapshot == (first, second)
+    settled = recorder.private_candidates
+    assert settled == (replace(first, disposition=rejected), replace(second, disposition=accepted))
+    assert all(type(item.status) is str for item in settled)
+    assert [(item.status, item.result_canonical) for item in settled] == [("rejected", result), ("accepted", None)]
+
+    assert settled[0].result_canonical == result
+
+
+@pytest.mark.parametrize(
+    ("path", "refused"),
+    [
+        pytest.param((), PrivateCandidateStatus.ACCEPTED, id="received-to-terminal"),
+        pytest.param((), PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED, id="received-to-received"),
+        pytest.param(
+            (PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,), PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED, id="started-twice"
+        ),
+        pytest.param(
+            (PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,), PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED, id="started-to-received"
+        ),
+        pytest.param(
+            (PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED, PrivateCandidateStatus.REJECTED),
+            PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED,
+            id="rejected-to-started",
+        ),
+        pytest.param(
+            (PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED, PrivateCandidateStatus.ACCEPTED),
+            PrivateCandidateStatus.REJECTED,
+            id="accepted-to-rejected",
+        ),
+        pytest.param(
+            (PrivateCandidateStatus.CANDIDATE_EVALUATION_STARTED, PrivateCandidateStatus.ARG_ERROR),
+            PrivateCandidateStatus.ARG_ERROR,
+            id="arg-error-twice",
+        ),
+    ],
+)
+def test_private_candidate_settlement_only_moves_forward(path: tuple[PrivateCandidateStatus, ...], refused: PrivateCandidateStatus) -> None:
+    """A candidate is received, then started, then settled once; a terminal record is never rewritten."""
+
+    def disposition(status: PrivateCandidateStatus) -> PrivateCandidateDisposition:
+        if status in (PrivateCandidateStatus.REJECTED, PrivateCandidateStatus.ARG_ERROR):
+            return PrivateCandidateWithResult(status, '{"success":false}')
+        return PrivateCandidateWithoutResult(status)
+
+    recorder = BufferingRecorder()
+    arguments = '{"pipeline":{}}'
+    recorder.record_private_candidate(
+        PrivatePlannerCandidate("evidence-1", "call", "emit_pipeline_proposal", arguments, arguments, arguments)
+    )
+    for status in path:
+        recorder.settle_private_candidate("evidence-1", disposition=disposition(status))
+    before = recorder.private_candidates
+
+    with pytest.raises(AuditIntegrityError, match=r"must move received -> started -> terminal"):
+        recorder.settle_private_candidate("evidence-1", disposition=disposition(refused))
+    assert recorder.private_candidates == before
+
+
 def test_planner_attempt_envelope_and_summary_are_value_free() -> None:
     attempt = _make_planner_attempt(1, 2)
 
@@ -259,8 +441,8 @@ def test_resolve_session_is_no_op() -> None:
 
 def test_audit_envelope_kind_discriminator() -> None:
     """Every audit envelope must carry the _kind: 'audit' discriminator."""
-    inv = _make_invocation(1)
-    env = audit_envelope(inv)
+    inv = admitted(replace(_make_invocation(1), tool_name="unregistered_test_tool"))
+    _, env = redacted_tool_invocation_content_and_envelope(inv)
     assert env["_kind"] == "audit"
     assert "invocation" in env
     inv_payload = env["invocation"]
@@ -273,8 +455,8 @@ def test_audit_envelope_kind_discriminator() -> None:
 
 def test_audit_envelope_invocation_is_json_serializable() -> None:
     """The envelope must round-trip through json.dumps without raising."""
-    inv = _make_invocation(1)
-    env = audit_envelope(inv)
+    inv = admitted(replace(_make_invocation(1), tool_name="unregistered_test_tool"))
+    _, env = redacted_tool_invocation_content_and_envelope(inv)
     serialized = json.dumps(env)
     round_tripped = json.loads(serialized)
     assert round_tripped["_kind"] == "audit"
@@ -428,10 +610,10 @@ def test_dispatch_envelopes_carry_the_same_canonical_text_and_hashes_as_before()
     assert exc is not None
     assert failed.arguments_hash == hashlib.sha256(failed.arguments_canonical.encode("utf-8")).hexdigest()
 
-    success = finish_success(audit, result_payload={"ok": True, "n": [1, 2]}, version_after=2)
+    success = finish_success(audit, result_payload={"success": True, "n": [1, 2]}, version_after=2)
     assert (success.result_canonical, success.result_hash) == (
-        canonical_json({"ok": True, "n": [1, 2]}),
-        stable_hash({"ok": True, "n": [1, 2]}),
+        canonical_json({"success": True, "n": [1, 2]}),
+        stable_hash({"success": True, "n": [1, 2]}),
     )
     category = next(iter(ToolArgumentErrorCategory))
     with_payload = finish_arg_error(audit, error_class="E", error_category=category, error_message="m", error_payload={"e": 1})

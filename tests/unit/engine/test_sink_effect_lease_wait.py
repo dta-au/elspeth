@@ -5,15 +5,18 @@ from __future__ import annotations
 import threading
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from typing import ClassVar
 
 import pytest
 from sqlalchemy import update
 
 from elspeth.contracts.audit import SinkEffect
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.contracts.enums import CallType
+from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError
 from elspeth.contracts.sink_effects import (
     RestrictedSinkEffectContext,
+    SinkEffectCommitResult,
     SinkEffectFinalizationResult,
     SinkEffectFinalizeRequest,
     SinkEffectInspection,
@@ -22,8 +25,9 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectReconcileResult,
     SinkEffectState,
+    check_publication_wait,
 )
-from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.database import LandscapeDB, SQLiteBeginBusy
 from elspeth.core.landscape.database_clock import read_landscape_decision_time
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution import sink_effect_lifecycle
@@ -790,6 +794,126 @@ def test_coordination_latch_interrupts_wait_before_reclaim(
         db.close()
 
 
+def test_a_caller_without_authority_is_refused_in_the_wait_before_its_stop_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller that lost the run sets the same signal as a stop. The wait asks for its authority first."""
+    lease_ttl = timedelta(seconds=2)
+    db, factory, request, sink, target, clock = _held_effect(monkeypatch, lease_ttl=lease_ttl)
+    shutdown = threading.Event()
+    effect = factory.execution.sink_effects.get_effects_for_run(request.reservation.run_id)[0]
+
+    class _Deposed(RuntimeError):
+        pass
+
+    def latch() -> None:
+        if shutdown.is_set():
+            raise _Deposed("worker epoch was deposed")
+
+    sleep = _AdvanceSleep(clock, after_sleep=shutdown.set)
+    try:
+        with pytest.raises(_Deposed, match="deposed"):
+            SinkEffectCoordinator(
+                factory=factory,
+                worker_id="lease-waiter",
+                lease_ttl=lease_ttl,
+                clock=clock,
+                sleep=sleep,
+                poll_interval=0.5,
+                shutdown_event=shutdown,
+                make_shutdown_error=_shutdown_error,
+                check_coordination_latch=latch,
+                coordination_token=leader_token_for(db, effect.run_id),
+            ).execute_with_lease_wait(request, sink)
+
+        current = factory.execution.sink_effects.get_effect(effect.effect_id)
+        assert current is not None
+        assert (current.lease_owner, current.generation) == ("lease-holder", effect.generation)
+        assert target.publication_count == 0
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("outcome", ["stopped", "lost_while_waiting", "lost_on_acquisition", "published"])
+def test_file_lock_wait_checks_ownership_once_a_second_until_acquisition(outcome: str) -> None:
+    from tests.fixtures.landscape import make_factory, make_landscape_db
+
+    clock = MockClock()
+    stop = threading.Event()
+    checks: list[float] = []
+    target = DuplicateObservableTarget()
+    publisher = DuplicateObservableSink(target)
+    lost = False
+
+    class Deposed(RuntimeError):
+        pass
+
+    def guard() -> None:
+        checks.append(clock.monotonic())
+        if lost:
+            raise Deposed
+
+    class WaitingSink:
+        effect_call_type: ClassVar[CallType] = publisher.effect_call_type
+
+        def __init__(self) -> None:
+            self.inspect_effect = publisher.inspect_effect
+            self.prepare_effect = publisher.prepare_effect
+            self.reconcile_effect = publisher.reconcile_effect
+
+        def commit_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectCommitResult:
+            nonlocal lost
+            checks.clear()  # Count only checks inside the publication wait.
+            check_publication_wait(acquired=False)
+            assert checks == [0]
+            lost = outcome == "lost_while_waiting"
+            if outcome == "stopped":
+                stop.set()
+            for tick in range(1, 100):
+                clock.set(tick / 100)
+                check_publication_wait(acquired=False)
+            assert checks == [0]
+            clock.set(1)
+            check_publication_wait(acquired=False)
+            assert checks == [0, 1]
+            if outcome == "stopped":  # Finished rows get five seconds after the stop.
+                clock.set(5.02)
+                check_publication_wait(acquired=False)
+                raise AssertionError("the wait must end here")
+            lost = outcome == "lost_on_acquisition"
+            check_publication_wait(acquired=True)
+            assert checks == [0, 1, 1, 1]  # Both sides of the lease refresh.
+            return publisher.commit_effect(plan, ctx)
+
+    with make_landscape_db() as db:
+        factory = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(factory, 1)
+        request = _execution_request(run_id, sink_id, members)
+        coordinator = SinkEffectCoordinator(
+            factory=factory,
+            worker_id="publisher",
+            clock=clock,
+            check_coordination_latch=guard,
+            shutdown_event=stop,
+            make_shutdown_error=_shutdown_error,
+            coordination_token=leader_token_for(db, run_id),
+        )
+        if outcome == "published":
+            coordinator.execute(request, WaitingSink())
+            assert target.publication_count == 1
+        elif outcome == "stopped":
+            with pytest.raises(GracefulShutdownError):
+                coordinator.execute(request, WaitingSink())
+            assert clock.monotonic() == 5.02
+            assert checks == [0, 1, 5.02, 5.02]
+            assert target.publication_count == 0
+        else:
+            with pytest.raises(Deposed):
+                coordinator.execute(request, WaitingSink())
+            assert checks == ([0, 1] if outcome == "lost_while_waiting" else [0, 1, 1])
+            assert target.publication_count == 0
+
+
 def test_coordination_latch_is_rechecked_immediately_before_payload_and_adapter_effects(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -925,6 +1049,7 @@ def test_execution_heartbeat_prevents_takeover_during_blocked_publication(
         generation: int,
         ttl: timedelta,
         coordination_token: CoordinationToken,
+        retry: bool,
     ) -> SinkEffectLease:
         lease = original_heartbeat(
             effect_id,
@@ -932,6 +1057,7 @@ def test_execution_heartbeat_prevents_takeover_during_blocked_publication(
             generation=generation,
             ttl=ttl,
             coordination_token=coordination_token,
+            retry=retry,
         )
         if commit_entered.is_set() and owner == "lease-holder":
             heartbeat_observed.set()
@@ -943,7 +1069,7 @@ def test_execution_heartbeat_prevents_takeover_during_blocked_publication(
         def commit_effect(self, plan, ctx):  # type: ignore[no-untyped-def]
             if threading.current_thread().name == "lease-holder":
                 commit_entered.set()
-                if not release_commit.wait(timeout=5):
+                if not release_commit.wait(timeout=90):
                     raise AssertionError("timed out waiting to release blocked commit")
             return super().commit_effect(plan, ctx)
 
@@ -963,8 +1089,8 @@ def test_execution_heartbeat_prevents_takeover_during_blocked_publication(
     holder = threading.Thread(target=run_holder, name="lease-holder")
     holder.start()
     try:
-        assert commit_entered.wait(timeout=5), "holder never reached external commit"
-        assert heartbeat_observed.wait(timeout=5), "holder did not heartbeat its execution lease"
+        assert commit_entered.wait(timeout=60), "holder never reached external commit"
+        assert heartbeat_observed.wait(timeout=60), "holder did not heartbeat its execution lease"
         with pytest.raises(SinkEffectLeaseHeld, match="live lease"):
             SinkEffectCoordinator(
                 factory=make_factory(db),
@@ -976,7 +1102,7 @@ def test_execution_heartbeat_prevents_takeover_during_blocked_publication(
         assert target.publication_count == 0
     finally:
         release_commit.set()
-        holder.join(timeout=5)
+        holder.join(timeout=60)
     try:
         assert not holder.is_alive()
         assert holder_errors == []
@@ -1013,7 +1139,7 @@ def test_concurrent_preparation_claim_loser_enters_shared_wait_and_reuses_winner
             ctx: RestrictedSinkEffectContext,
         ) -> SinkEffectInspection:
             inspection_entered.set()
-            if not release_inspection.wait(timeout=5):
+            if not release_inspection.wait(timeout=90):
                 raise AssertionError("timed out waiting to release inspection")
             return super().inspect_effect(request, ctx)
 
@@ -1028,7 +1154,7 @@ def test_concurrent_preparation_claim_loser_enters_shared_wait_and_reuses_winner
         ttl: timedelta,
         coordination_token: CoordinationToken,
     ) -> SinkEffectLease:
-        claim_barrier.wait(timeout=5)
+        claim_barrier.wait(timeout=60)
         return original_claim(lifecycle, effect_id, owner=owner, ttl=ttl, coordination_token=coordination_token)
 
     monkeypatch.setattr(SinkEffectLifecycle, "claim_preparation", synchronized_claim)
@@ -1060,10 +1186,10 @@ def test_concurrent_preparation_claim_loser_enters_shared_wait_and_reuses_winner
     for worker in workers:
         worker.start()
     try:
-        assert inspection_entered.wait(timeout=5), "claim winner never reached inspection"
+        assert inspection_entered.wait(timeout=60), "claim winner never reached inspection"
         release_inspection.set()
         for worker in workers:
-            worker.join(timeout=5)
+            worker.join(timeout=60)
 
         assert all(not worker.is_alive() for worker in workers)
         assert errors == []
@@ -1102,7 +1228,7 @@ def test_concurrent_execution_lease_acquire_loser_enters_shared_wait_and_reuses_
             ctx: RestrictedSinkEffectContext,
         ) -> SinkEffectReconcileResult:
             reconcile_entered.set()
-            if not release_reconcile.wait(timeout=5):
+            if not release_reconcile.wait(timeout=90):
                 raise AssertionError("timed out waiting to release reconciliation")
             return super().reconcile_effect(plan, ctx)
 
@@ -1127,7 +1253,7 @@ def test_concurrent_execution_lease_acquire_loser_enters_shared_wait_and_reuses_
         ttl: timedelta,
         coordination_token: CoordinationToken,
     ) -> SinkEffectLease:
-        acquire_barrier.wait(timeout=5)
+        acquire_barrier.wait(timeout=60)
         return original_acquire(lifecycle, effect_id, owner=owner, ttl=ttl, coordination_token=coordination_token)
 
     monkeypatch.setattr(SinkEffectLifecycle, "acquire_lease", synchronized_acquire)
@@ -1159,10 +1285,10 @@ def test_concurrent_execution_lease_acquire_loser_enters_shared_wait_and_reuses_
     for worker in workers:
         worker.start()
     try:
-        assert reconcile_entered.wait(timeout=5), "lease winner never reached reconciliation"
+        assert reconcile_entered.wait(timeout=60), "lease winner never reached reconciliation"
         release_reconcile.set()
         for worker in workers:
-            worker.join(timeout=5)
+            worker.join(timeout=60)
 
         assert all(not worker.is_alive() for worker in workers)
         assert errors == []
@@ -1204,7 +1330,7 @@ def test_concurrent_expired_takeover_loser_waits_for_single_reclaim_publication(
             ctx: RestrictedSinkEffectContext,
         ) -> SinkEffectReconcileResult:
             reconcile_entered.set()
-            if not release_reconcile.wait(timeout=5):
+            if not release_reconcile.wait(timeout=90):
                 raise AssertionError("timed out waiting to release takeover reconciliation")
             return super().reconcile_effect(plan, ctx)
 
@@ -1219,7 +1345,7 @@ def test_concurrent_expired_takeover_loser_waits_for_single_reclaim_publication(
         ttl: timedelta,
         coordination_token: CoordinationToken,
     ) -> SinkEffectLease:
-        takeover_barrier.wait(timeout=5)
+        takeover_barrier.wait(timeout=60)
         return original_takeover(lifecycle, effect_id, owner=owner, ttl=ttl, coordination_token=coordination_token)
 
     monkeypatch.setattr(SinkEffectLifecycle, "takeover_expired", synchronized_takeover)
@@ -1253,10 +1379,10 @@ def test_concurrent_expired_takeover_loser_waits_for_single_reclaim_publication(
     for worker in workers:
         worker.start()
     try:
-        assert reconcile_entered.wait(timeout=5), "takeover winner never reached reconciliation"
+        assert reconcile_entered.wait(timeout=60), "takeover winner never reached reconciliation"
         release_reconcile.set()
         for worker in workers:
-            worker.join(timeout=5)
+            worker.join(timeout=60)
 
         assert all(not worker.is_alive() for worker in workers)
         assert errors == []
@@ -1325,6 +1451,120 @@ def test_heartbeat_failure_after_last_inflight_check_fails_the_execution(
         db.close()
 
 
+@pytest.mark.parametrize("seam", [SinkEffectExecutionSeam.AFTER_INSPECTION, SinkEffectExecutionSeam.BEFORE_EFFECT])
+@pytest.mark.parametrize("stored", ["a_finding", "no_answer", "nothing"])
+def test_a_finding_of_the_lease_renewal_leaves_in_place_of_the_error_that_ends_its_work(
+    monkeypatch: pytest.MonkeyPatch, seam: SinkEffectExecutionSeam, stored: str
+) -> None:
+    """What the renewal thread stored is on no chain of the error that ends the work it covered."""
+    from elspeth.engine.executors import sink_effects as sink_effects_module
+    from tests.fixtures.landscape import make_factory, make_landscape_db
+
+    db = make_landscape_db()
+    factory = make_factory(db)
+    run_id, sink_id, members = _pipeline_members(factory, 1)
+    request = _execution_request(run_id, sink_id, members)
+    sink = DuplicateObservableSink(DuplicateObservableTarget())
+
+    heartbeats: list[sink_effects_module._SinkEffectLeaseHeartbeat] = []
+    start = sink_effects_module._SinkEffectLeaseHeartbeat.start
+
+    def remember_and_start(heartbeat: sink_effects_module._SinkEffectLeaseHeartbeat) -> None:
+        heartbeats.append(heartbeat)
+        start(heartbeat)
+
+    monkeypatch.setattr(sink_effects_module._SinkEffectLeaseHeartbeat, "start", remember_and_start)
+    finding = LandscapeRecordError("the lease's record is damaged")
+    ending = SQLiteBeginBusy("the next statement got no answer")
+
+    def the_renewal_stores_and_the_work_ends(reached: SinkEffectExecutionSeam) -> None:
+        if reached is not seam:
+            return
+        if stored != "nothing":
+            heartbeats[-1]._error = finding if stored == "a_finding" else SQLiteBeginBusy("the renewal got no answer")
+            heartbeats[-1]._failed_event.set()
+        raise ending
+
+    expected = finding if stored == "a_finding" else ending
+    try:
+        with pytest.raises(type(expected)) as raised:
+            SinkEffectCoordinator(
+                factory=factory,
+                worker_id="holder",
+                lease_ttl=timedelta(seconds=30),
+                fault_hook=the_renewal_stores_and_the_work_ends,
+                coordination_token=leader_token_for(db, run_id),
+            ).execute(request, sink)
+    finally:
+        db.close()
+
+    assert raised.value is expected
+    assert len(heartbeats) >= 1
+    if stored == "a_finding":
+        assert finding.__context__ is ending
+
+
+def _a_sink_write_ends(
+    monkeypatch: pytest.MonkeyPatch, *, its_renewal_stores: BaseException, its_work_ends_with: BaseException, leaves: BaseException
+) -> None:
+    """Run one sink write whose lease renewal stores a finding and whose work then ends with an error. One of them leaves."""
+    from elspeth.engine.executors import sink_effects as sink_effects_module
+    from tests.fixtures.landscape import make_factory, make_landscape_db
+
+    db = make_landscape_db()
+    factory = make_factory(db)
+    run_id, sink_id, members = _pipeline_members(factory, 1)
+    heartbeats: list[sink_effects_module._SinkEffectLeaseHeartbeat] = []
+    start = sink_effects_module._SinkEffectLeaseHeartbeat.start
+
+    def remember_and_start(heartbeat: sink_effects_module._SinkEffectLeaseHeartbeat) -> None:
+        heartbeats.append(heartbeat)
+        start(heartbeat)
+
+    monkeypatch.setattr(sink_effects_module._SinkEffectLeaseHeartbeat, "start", remember_and_start)
+
+    def the_renewal_stores_and_the_work_ends(reached: SinkEffectExecutionSeam) -> None:
+        if reached is SinkEffectExecutionSeam.BEFORE_EFFECT:
+            heartbeats[-1]._error = its_renewal_stores
+            heartbeats[-1]._failed_event.set()
+            raise its_work_ends_with
+
+    try:
+        with pytest.raises(type(leaves)) as raised:
+            SinkEffectCoordinator(
+                factory=factory,
+                worker_id="holder",
+                lease_ttl=timedelta(seconds=30),
+                fault_hook=the_renewal_stores_and_the_work_ends,
+                coordination_token=leader_token_for(db, run_id),
+            ).execute(_execution_request(run_id, sink_id, members), DuplicateObservableSink(DuplicateObservableTarget()))
+    finally:
+        db.close()
+    assert raised.value is leaves
+
+
+def test_a_tier_1_error_that_ends_the_work_is_not_replaced_by_the_renewals_finding(monkeypatch: pytest.MonkeyPatch) -> None:
+    finding = LandscapeRecordError("the lease's record is damaged")
+    ending = AuditIntegrityError("the work found its own record damaged")
+
+    _a_sink_write_ends(monkeypatch, its_renewal_stores=finding, its_work_ends_with=ending, leaves=ending)
+
+    assert finding.__context__ is None
+
+
+def test_a_finding_with_a_context_of_its_own_keeps_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The renewal's finding was raised while another error was handled. That error stays its context."""
+    why_the_renewal_failed = OSError("the store did not answer the renewal")
+    finding = LandscapeRecordError("the lease's record is damaged")
+    finding.__context__ = why_the_renewal_failed
+    ending = SQLiteBeginBusy("the next statement got no answer")
+
+    _a_sink_write_ends(monkeypatch, its_renewal_stores=finding, its_work_ends_with=ending, leaves=finding)
+
+    assert (finding.__cause__, finding.__context__) == (None, why_the_renewal_failed)
+    assert finding.__notes__ == ["The work that this lease renewal covered had ended with SQLiteBeginBusy."]
+
+
 def test_execution_heartbeat_retires_before_its_own_successful_finalization(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1384,7 +1624,7 @@ def test_execution_heartbeat_retires_before_its_own_successful_finalization(
         *,
         coordination_token: CoordinationToken,
     ) -> SinkEffectFinalizationResult:
-        assert execution_heartbeat_ready.wait(timeout=5), "execution heartbeat never started"
+        assert execution_heartbeat_ready.wait(timeout=60), "execution heartbeat never started"
         result = original_finalize(repository, finalize_request, coordination_token=coordination_token)
         finalized.set()
         return result

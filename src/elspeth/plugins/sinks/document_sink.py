@@ -25,12 +25,14 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import CallType, Determinism, PluginSchema
 from elspeth.contracts.contexts import SinkContext
-from elspeth.contracts.diversion import SinkWriteResult
+from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.plugin_semantics import InputSemanticRequirements
+from elspeth.contracts.sink import SinkWriteTarget
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
+    ReplanningSinkEffectCapability,
     ResolvedSinkEffectMode,
     RestrictedSinkEffectContext,
     SinkEffectCommitResult,
@@ -45,12 +47,17 @@ from elspeth.contracts.sink_effects import (
 )
 from elspeth.plugins.infrastructure.base import BaseSink
 from elspeth.plugins.infrastructure.config_base import LocalFileSinkConfig, OutputCollisionPolicy
-from elspeth.plugins.infrastructure.output_paths import resolve_output_collision_path, validate_output_collision_policy_mode
+from elspeth.plugins.infrastructure.output_paths import (
+    local_write_target,
+    resolve_output_collision_path,
+    validate_output_collision_policy_mode,
+)
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._local_file_effects import (
     commit_local_effect,
     inspect_local_effect,
+    local_effect_needs_new_plan,
     predecessor_local_path,
     prepare_local_effect,
     reconcile_local_effect,
@@ -94,13 +101,13 @@ class DocumentSinkConfig(LocalFileSinkConfig):
         return self
 
 
-class DocumentSink(BaseSink):
+class DocumentSink(BaseSink, ReplanningSinkEffectCapability):
     """Write one configured field's whole value to a file, byte-for-byte."""
 
     name = "document"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:3863d7830213da2a"
+    source_file_hash: str | None = "sha256:eb8ad80618892efe"
     config_model = DocumentSinkConfig
     supports_resume = False
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
@@ -161,9 +168,7 @@ class DocumentSink(BaseSink):
         *,
         purpose: SinkEffectExecutionPurpose,
     ) -> ResolvedSinkEffectMode | None:
-        # Unlike text and json, no purpose switches this sink to append:
-        # supports_resume is False, so configure_for_resume() never runs and
-        # the executed mode is "write" for every purpose.
+        # The executed mode is the configured one ("write") for every purpose.
         cfg = DocumentSinkConfig.from_dict(dict(config), plugin_name=cls.name)
         del purpose
         return ResolvedSinkEffectMode(cfg.mode)
@@ -185,6 +190,9 @@ class DocumentSink(BaseSink):
         )
         self.input_schema = self._schema_class
         self.declared_required_fields = self._schema_config.get_effective_required_fields() | {self._field}
+
+    def write_target(self) -> SinkWriteTarget:
+        return local_write_target(self._requested_path, mode=self._mode, collision_policy=self._collision_policy, file_format="document")
 
     def inspect_effect(
         self,
@@ -248,7 +256,7 @@ class DocumentSink(BaseSink):
         # applied in one place below so every diversion side effect — the
         # failsink write, the ordinal partition, and the audit attribution —
         # happens together and cannot drift apart.
-        pending_diversions: list[tuple[dict[str, Any], int, str]] = []
+        pending_diversions: list[tuple[dict[str, Any], int, str, OutputRefusalKind]] = []
 
         if publishable:
             snapshot_member = emitted_members[0]
@@ -261,8 +269,10 @@ class DocumentSink(BaseSink):
             value = row[self._field] if self._field in row else missing
             reason: str | None = None
             if type(value) is not str:
+                kind = OutputRefusalKind.MISSING_FIELD if value is missing else OutputRefusalKind.WRONG_TYPE
                 reason = f"Document field {self._field!r} must be a string"
             elif not value:
+                kind = OutputRefusalKind.SCHEMA
                 # An accepted row that stages zero bytes is reported accepted
                 # but does not reliably produce a file: with no predecessor the
                 # shared helper classes the plan NO_PUBLICATION/"virtual" and
@@ -281,11 +291,12 @@ class DocumentSink(BaseSink):
                     # separator is appended — the file is the value.
                     payload = value.encode(self._encoding)
                 except UnicodeEncodeError:
+                    kind = OutputRefusalKind.ENCODING
                     reason = f"Document value is not representable in configured codec {self._encoding}"
             if reason is not None:
                 if current_member is None:
                     raise ValueError(f"Predecessor document snapshot is incompatible: {reason}")
-                pending_diversions.append((row, current_member.ordinal, reason))
+                pending_diversions.append((row, current_member.ordinal, reason, kind))
                 payload = None
             elif current_member is not None:
                 accepted.append(current_member.ordinal)
@@ -307,12 +318,18 @@ class DocumentSink(BaseSink):
             # publishes for a delivery it can already see is larger than one.
             reason = f"Document sinks publish exactly one value per file; this output received {row_count_seen} rows. {_ONE_VALUE_REMEDY}"
             for member in sorted(members, key=lambda candidate: candidate.ordinal):
-                pending_diversions.append((deep_thaw(member.row), member.ordinal, reason))
+                pending_diversions.append((deep_thaw(member.row), member.ordinal, reason, OutputRefusalKind.REJECTED))
 
         diverted: list[int] = []
         diversion_attribution: list[DiversionAttribution] = []
-        for diverted_row, ordinal, diverted_reason in pending_diversions:
-            self._divert_row(diverted_row, row_index=ordinal, reason=diverted_reason)
+        for diverted_row, ordinal, diverted_reason, refusal_kind in pending_diversions:
+            self._divert_row(
+                diverted_row,
+                row_index=ordinal,
+                reason=diverted_reason,
+                kind=refusal_kind,
+                type_fields=(self._field,) if refusal_kind is OutputRefusalKind.WRONG_TYPE else (),
+            )
             diverted.append(ordinal)
             diversion_attribution.append(build_diversion_attribution(ordinal=ordinal, reason=diverted_reason))
 
@@ -340,7 +357,13 @@ class DocumentSink(BaseSink):
 
     def reconcile_effect(self, plan: SinkEffectPlan, ctx: RestrictedSinkEffectContext) -> SinkEffectReconcileResult:
         del ctx
-        return reconcile_local_effect(plan)
+        return reconcile_local_effect(plan, plugin_name=self.name, replaces_target=self._replaces_target())
+
+    def _replaces_target(self) -> bool:
+        return self._collision_policy != "fail_if_exists"
+
+    def effect_needs_new_plan(self, plan: SinkEffectPlan, *, commit_started: bool) -> bool:
+        return self._replaces_target() and local_effect_needs_new_plan(plan, commit_started=commit_started)
 
     def write(self, rows: list[dict[str, Any]], ctx: SinkContext) -> SinkWriteResult:
         del rows, ctx
@@ -442,21 +465,41 @@ class DocumentSink(BaseSink):
                 issue_code=None,
                 summary="Write one row's whole string value to a file byte-for-byte, line breaks and all.",
                 composer_hints=(
-                    "This is the sink for generated or multiline text — an LLM announcement, a report, an assembled "
-                    "markdown document. The value is written exactly as produced, with no quoting, no \\n escaping, and "
-                    "no trailing newline added.",
-                    "Set field to the field holding the whole document; its value must be a string.",
-                    "It publishes exactly one value per file, counted over the whole run, not per batch. If the run delivers "
-                    "more than one row here, every row the sink can still act on is diverted and no file is written — put "
-                    "report_assemble upstream to combine rows into one value first.",
-                    "The value must be a non-empty string: an empty one is diverted, because a zero-byte document cannot be "
-                    "published honestly — it would leave no file at all, or silently truncate an existing one.",
-                    "Use the text sink instead when each row is its own record and should become its own line; text "
-                    "rejects any value containing CR or LF, which is why it cannot carry a generated document.",
-                    "Choose only utf-8, ascii, latin-1, or cp1252; a value not representable in the configured encoding is "
-                    "diverted without leaking its content.",
-                    "There is no append mode and no resume: concatenating unframed documents would invent a record "
-                    "separator this sink exists to avoid.",
+                    ComposerHint(
+                        "This is the sink for generated or multiline text — an LLM announcement, a report, an assembled "
+                        "markdown document. The value is written exactly as produced, with no quoting, no \\n escaping, and "
+                        "no trailing newline added.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set field to the field holding the whole document; its value must be a string.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "It publishes exactly one value per file, counted over the whole run, not per batch. If the run delivers "
+                        "more than one row here, every row the sink can still act on is diverted and no file is written — put "
+                        "report_assemble upstream to combine rows into one value first.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "The value must be a non-empty string: an empty one is diverted, because a zero-byte document cannot be "
+                        "published honestly — it would leave no file at all, or silently truncate an existing one.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use the text sink instead when each row is its own record and should become its own line; text "
+                        "rejects any value containing CR or LF, which is why it cannot carry a generated document.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Choose only utf-8, ascii, latin-1, or cp1252; a value not representable in the configured encoding is "
+                        "diverted without leaking its content.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "There is no append mode and no resume: concatenating unframed documents would invent a record "
+                        "separator this sink exists to avoid.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None

@@ -81,7 +81,8 @@ def test_audit_story_reads_real_landscape_rows() -> None:
     assert story.llm_call_count == 0
     assert story.source_data_hash == "1" * 64
     assert "output_file_hash" not in story.model_dump()
-    assert story.started_at.replace(tzinfo=UTC) == _STARTED_AT
+    assert story.started_at == _STARTED_AT
+    assert story.model_dump(mode="json")["started_at"] == "2026-05-15T00:00:00Z"
     assert story.plugin_versions == {"inline_blob": "1.0", "tutorial_summary": "1.0"}
     assert story.seeded_from_cache is True
     assert story.cache_key == "b" * 64

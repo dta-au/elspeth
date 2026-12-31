@@ -29,6 +29,7 @@ class ProgressEvent:
         rows_succeeded: Rows that completed successfully (success-sink path).
         rows_failed: Rows that failed processing.
         rows_quarantined: Rows that were quarantined for investigation.
+        rows_sent_to_fallback: Rows an output refused that its fallback took.
         rows_routed_success: Rows redirected by gate ``route_to_sink`` MOVE.
         rows_routed_failure: Rows redirected by transform/config-gate/aggregation ``on_error`` DIVERT.
         elapsed_seconds: Time elapsed since run started.
@@ -38,6 +39,7 @@ class ProgressEvent:
     rows_succeeded: int
     rows_failed: int
     rows_quarantined: int
+    rows_sent_to_fallback: int
     elapsed_seconds: float
     rows_routed_success: int
     rows_routed_failure: int
@@ -52,6 +54,7 @@ class ExecutionResult(TypedDict):
         run_id: Unique identifier for this pipeline run.
         status: Execution status (e.g., "completed", "failed").
         rows_processed: Total number of rows processed.
+        sources_cut_short: Name and reason of each source that was not read to its end.
 
     Optional fields (may be added for detailed reporting):
         rows_succeeded: Number of rows that completed successfully.
@@ -62,6 +65,7 @@ class ExecutionResult(TypedDict):
     run_id: str
     status: RunStatus  # Strict: enum (str subclass) instead of naked string
     rows_processed: int
+    sources_cut_short: list[dict[str, str]]
     rows_succeeded: NotRequired[int]
     rows_failed: NotRequired[int]
     duration_seconds: NotRequired[float]

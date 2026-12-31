@@ -7,9 +7,11 @@ operator placeholders into output data.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass
+from io import StringIO
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, get_args, get_origin
 
@@ -22,6 +24,8 @@ from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.config import (
     _DYNACONF_INTERNAL_KEYS,
     ElspethSettings,
+    LandscapeSettings,
+    PayloadStoreSettings,
     TemplateOptionMaterializer,
     _expand_config_templates,
     _expand_env_vars,
@@ -30,10 +34,13 @@ from elspeth.core.config import (
     _reject_file_backed_template_options_for_in_memory_loader,
     load_bounded_pipeline_yaml,
 )
+from elspeth.core.dynaconf_normalization import USER_DATA_KEYS, refuse_names_dynaconf_joins
 
 _EXACT_ENV_SECRET = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}\Z")
 
 if TYPE_CHECKING:
+    from dynaconf.base import Settings
+
     from elspeth.plugins.infrastructure.power_automate_nonlive import PowerAutomateArchive, PowerAutomateNonliveConstruction
 
 
@@ -75,6 +82,40 @@ def _admit_power_automate_effective_settings(settings: ElspethSettings, archive:
         raise ValueError("power_automate_execution_settings_differ")
 
 
+def _section_value(key: object, value: object) -> object:
+    """Compare all section names but only descend into settings.
+
+    In particular, secrets.mapping holds case-sensitive environment names.
+    """
+    return value if str(key).lower() in ElspethSettings.model_fields else None
+
+
+def _refuse_two_variables_for_one_setting(dynaconf_settings: Settings) -> None:
+    """Refuse names in the ELSPETH_ variables that Dynaconf would join before the settings are compared.
+
+    They stand in the names of two variables, or both in the value of one.
+    Names below options, routes and branches may differ only in capitals.
+    """
+    from dynaconf.utils.parse_conf import Merge, boolean_fix, parse_conf_data
+
+    variables: dict[tuple[str, ...], str] = {}
+    for variable in sorted(os.environ):
+        parts = variable.removeprefix("ELSPETH_").replace("__", ".").split(".")
+        if not variable.startswith("ELSPETH_") or parts[0].lower() not in ElspethSettings.model_fields:
+            continue
+        kept = next((index for index, part in enumerate(parts, 1) if part.lower() in USER_DATA_KEYS), len(parts))
+        setting = (*(part.lower() for part in parts[:kept]), *parts[kept:])
+        if setting in variables:
+            raise ValueError(f"The environment variables {variables[setting]!r} and {variable!r} name the same setting; remove one of them")
+        variables[setting] = variable
+        value = parse_conf_data(boolean_fix(os.environ[variable]), tomlfy=True, box_settings=dynaconf_settings)
+        if isinstance(value, Merge):
+            value = value.value
+        for part in reversed(parts):
+            value = {part: value}
+        refuse_names_dynaconf_joins(value)
+
+
 def load_nonlive_settings_from_config_dict(
     config_dict: Mapping[str, object],
     *,
@@ -95,7 +136,10 @@ def load_nonlive_settings(config_path: Path, *, archive: PowerAutomateArchive) -
     raw = load_bounded_pipeline_yaml(config_path.read_text())
     if not isinstance(raw, Mapping):
         raise ValueError("Configuration must be a mapping")
-    _, context = project_power_automate_nonlive(_lowercase_schema_keys(dict(raw)), archive)
+    sections = _lowercase_schema_keys({key: _section_value(key, value) for key, value in raw.items()})
+    _, context = project_power_automate_nonlive(
+        {key: value for key, value in sections.items() if key in ElspethSettings.model_fields}, archive
+    )
     settings = load_settings(config_path, source_settings=archive.settings, power_automate_archive=archive)
     _admit_power_automate_effective_settings(settings, archive)
     return LoadedNonliveSettings(settings, context)
@@ -123,7 +167,7 @@ def load_nonlive_settings_from_yaml_string(
         "unrecognized container shapes are left for settings validation"
     ),
     test_ref="tests/unit/core/test_config.py::test_web_scrape_auth_requires_exact_env_reference_for_file_settings",
-    test_fingerprint="d0f87cf48029d688444c32adda8315a742df4df4939cead1d6c6596756f8cfb1",
+    test_fingerprint="0c015601d736f5b62258cca91814a3b739970abddd07ffae2b4d7648a50f8ffc",
 )
 def _reject_web_scrape_auth_literal(raw_config: Mapping[str, object]) -> None:
     """CLI credentials must come from named environment secrets, never YAML text."""
@@ -208,6 +252,7 @@ def _declared_emitted_options(plugin_name: str) -> dict[str, list[tuple[str, str
     later by the plugin factory with better context than this guard could give.
     """
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+    from elspeth.plugins.infrastructure.output_naming import output_naming_option_fields
 
     manager = get_shared_plugin_manager()
     registries: tuple[tuple[str, list[Any]], ...] = (
@@ -225,16 +270,8 @@ def _declared_emitted_options(plugin_name: str) -> dict[str, list[tuple[str, str
             for option_name, reason in explicitly_emitted.items():
                 declared.setdefault(option_name, []).append((kind, reason))
             if kind == "transform":
-                for option_name in plugin_class.output_naming_config_keys:
-                    if option_name in explicitly_emitted:
-                        continue
-                    declared.setdefault(option_name, []).append(
-                        (
-                            kind,
-                            "this option names a field the transform writes, so its value becomes "
-                            "a key in row data and a column in downstream artifacts",
-                        )
-                    )
+                for option_name, reason in output_naming_option_fields(plugin_class).items():
+                    declared.setdefault(option_name, []).append((kind, reason))
     return declared
 
 
@@ -365,7 +402,7 @@ def _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config: Mappi
 @trust_boundary(
     tier=3,
     source=(
-        "operator pipeline YAML on disk at config_path — loaded through Dynaconf and re-read with "
+        "operator pipeline YAML on disk at config_path — parsed for Dynaconf and checked with "
         "yaml.safe_load so that only keys originating from the file are validated"
     ),
     source_param="config_path",
@@ -375,8 +412,87 @@ def _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config: Mappi
         "empty mapping) or carries unknown top-level keys; never coerces a non-mapping document"
     ),
     test_ref="tests/unit/core/test_config.py::TestLoadSettingsYamlDocumentShape::test_falsy_non_mapping_yaml_file_rejected",
-    test_fingerprint="6630775a55fe8121574e8df12084ed45b8e357b21888df810f9e50599584bac4",
+    test_fingerprint="c30d16246c0b43218ae510eacd3a69f39a2d3417fd3f8ddbe41d4deb07c8dcf6",
 )
+def _merge_file_and_variables(config_path: Path) -> Settings:
+    """Read the settings file and lay the ``ELSPETH_*`` variables over it. Nothing is expanded yet."""
+    from dynaconf.base import Settings
+    from dynaconf.loaders import env_loader
+    from dynaconf.vendor.ruamel import yaml as dynaconf_yaml
+    from dynaconf.vendor.ruamel.yaml.constructor import DuplicateKeyError
+
+    requested_path = config_path
+    config_path = config_path.absolute()
+    if not config_path.exists():
+        raise FileNotFoundError(f"Config file not found: {requested_path}")
+
+    # Reject unknown YAML keys before filtering. Only check keys that originate
+    # from the YAML file, NOT from environment variables. Dynaconf captures ALL
+    # ELSPETH_* env vars (e.g., ELSPETH_LOG_LEVEL → "log_level") and injects
+    # them into raw_config. These are legitimate runtime env vars, not typos.
+    known_fields = set(ElspethSettings.model_fields.keys())
+    try:
+        with open(config_path, encoding="utf-8") as stream:
+            contents = StringIO(stream.read())
+    except OSError as exc:
+        exc.filename = str(requested_path)
+        raise
+    contents.name = str(requested_path)  # Both YAML parsers use this in diagnostics.
+    _yaml_loaded = yaml.safe_load(contents)
+    # ONLY an empty document (None) means "no keys". Every other falsy document
+    # (false, 0, "", []) is a non-mapping that must be REJECTED below — the old
+    # `or {}` coerced those into a valid-looking empty mapping (fail-open).
+    _yaml_only = {} if _yaml_loaded is None else _yaml_loaded
+    if not isinstance(_yaml_only, dict):
+        raise ValueError(f"Configuration file {requested_path.name} must be a YAML mapping (key: value), not {type(_yaml_only).__name__}")
+    yaml_keys_lower = {str(k).lower() for k in _yaml_only}
+    unknown_yaml_keys = sorted(k for k in yaml_keys_lower if k not in known_fields and k not in _DYNACONF_INTERNAL_KEYS)
+    if unknown_yaml_keys:
+        raise ValueError(
+            f"Unknown configuration keys in {requested_path.name}: {unknown_yaml_keys}. Check for typos. Valid top-level keys: {sorted(known_fields)}"
+        )
+
+    # Use Dynaconf's YAML scalar semantics on the same text, without its file
+    # search, automatic .local overlays, includes or global environment loader.
+    dynaconf_settings = Settings(
+        dynaconf_skip_loaders=True,
+        AUTO_CAST_FOR_DYNACONF=True,  # Unset, the library asks the process environment.
+        MERGE_ENABLED_FOR_DYNACONF=True,
+        DOTTED_LOOKUP_FOR_DYNACONF=True,
+        NESTED_SEPARATOR_FOR_DYNACONF="__",
+    )
+    if _yaml_only:
+        contents.seek(0)
+        try:
+            document = dynaconf_yaml.safe_load(contents)
+        except DuplicateKeyError as exc:
+            # The text of the library shows the value.
+            line = exc.problem_mark.line + 1
+            raise ValueError(
+                f"{requested_path.name}: the key in line {line} stands twice in its section; rename or remove one of them"
+            ) from None
+        # The names of the file are compared before the environment is mixed in: a variable is written in capitals and replaces a value of the file.
+        normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in document.items()})
+        sections = {key.upper(): value for key, value in normalized.items() if key in known_fields}
+        dynaconf_settings.update(sections, loader_identifier=str(config_path))
+    _refuse_two_variables_for_one_setting(dynaconf_settings)
+    env_loader.load_from_env(dynaconf_settings, prefix="ELSPETH")
+    normalized = _lowercase_schema_keys({key: _section_value(key, value) for key, value in dynaconf_settings.as_dict().items()})
+    return {key: value for key, value in normalized.items() if key in known_fields}
+
+
+def load_store_settings(config_path: Path) -> tuple[LandscapeSettings, PayloadStoreSettings]:
+    """Say where the audit database and the payloads of :func:`load_settings` are, before any secret is loaded.
+
+    A ``${VAR}`` in a value is still text here.
+    """
+    merged = _merge_file_and_variables(config_path)
+    return (
+        LandscapeSettings.model_validate(merged.get("landscape", {})),
+        PayloadStoreSettings.model_validate(merged.get("payload_store", {})),
+    )
+
+
 def load_settings(
     config_path: Path,
     *,
@@ -390,7 +506,7 @@ def load_settings(
     2. Config file (settings.yaml)
     3. Defaults from Pydantic schema - lowest priority
 
-    Environment variable format: ELSPETH_DATABASE__URL for nested keys.
+    Environment variable format: ELSPETH_LANDSCAPE__URL for nested keys.
 
     Args:
         config_path: Path to YAML configuration file
@@ -402,47 +518,8 @@ def load_settings(
         ValidationError: If configuration fails Pydantic validation
         FileNotFoundError: If config file doesn't exist
     """
-    from dynaconf import Dynaconf
-
-    # Explicit check for file existence (Dynaconf silently accepts missing files)
-    if not config_path.exists():
-        raise FileNotFoundError(f"Config file not found: {config_path}")
-
-    # Load from file + environment
-    dynaconf_settings = Dynaconf(
-        envvar_prefix="ELSPETH",
-        settings_files=[str(config_path)],
-        environments=False,  # No [default]/[production] sections
-        load_dotenv=False,  # Don't auto-load .env
-        merge_enabled=True,  # Deep merge nested dicts
-    )
-
-    # Dynaconf returns uppercase keys; convert to lowercase for Pydantic
-    raw_dict = dynaconf_settings.as_dict()
-    raw_config = _lowercase_schema_keys(raw_dict)
-
-    # Reject unknown YAML keys before filtering. Only check keys that originate
-    # from the YAML file, NOT from environment variables. Dynaconf captures ALL
-    # ELSPETH_* env vars (e.g., ELSPETH_LOG_LEVEL → "log_level") and injects
-    # them into raw_config. These are legitimate runtime env vars, not typos.
-    known_fields = set(ElspethSettings.model_fields.keys())
-    with open(config_path) as _f:
-        _yaml_loaded = yaml.safe_load(_f)
-    # ONLY an empty document (None) means "no keys". Every other falsy document
-    # (false, 0, "", []) is a non-mapping that must be REJECTED below — the old
-    # `or {}` coerced those into a valid-looking empty mapping (fail-open).
-    _yaml_only = {} if _yaml_loaded is None else _yaml_loaded
-    if not isinstance(_yaml_only, dict):
-        raise ValueError(f"Configuration file {config_path.name} must be a YAML mapping (key: value), not {type(_yaml_only).__name__}")
-    yaml_keys_lower = {str(k).lower() for k in _yaml_only}
-    unknown_yaml_keys = sorted(k for k in yaml_keys_lower if k not in known_fields and k not in _DYNACONF_INTERNAL_KEYS)
-    if unknown_yaml_keys:
-        raise ValueError(
-            f"Unknown configuration keys in {config_path.name}: {unknown_yaml_keys}. Check for typos. Valid top-level keys: {sorted(known_fields)}"
-        )
-
-    # Filter Dynaconf internals (now safe — all non-known keys are Dynaconf's)
-    raw_config = {k: v for k, v in raw_config.items() if k in known_fields}
+    raw_config = _merge_file_and_variables(config_path)
+    config_path = config_path.absolute()
     from elspeth.plugins.infrastructure.power_automate_nonlive import has_power_automate_components, project_power_automate_nonlive
 
     if power_automate_archive is not None:

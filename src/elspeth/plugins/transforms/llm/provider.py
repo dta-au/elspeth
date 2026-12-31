@@ -18,42 +18,146 @@ via their Audited*Client (D2 from architecture remediation).
 
 from __future__ import annotations
 
-import json
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+import math
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import StrEnum
 from typing import Any, Protocol, TypedDict, runtime_checkable
 
+import httpx
+
 from elspeth.contracts import Call, CallStatus, CallType, RunMode
 from elspeth.contracts.audit_protocols import CallRecorder
-from elspeth.contracts.call_data import CallPayload
+from elspeth.contracts.call_data import CallPayload, LLMCallError, LLMCallRequest, LLMCallResponse
+from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.completion_verdict import CompletionCheck, accepts_finish_reason, completion_error
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
-from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
+from elspeth.contracts.malformed_response import (
+    MalformedResponseError,
+    MalformedResponseReason,
+    ResponseRefusedError,
+    ResponseRefusedReason,
+)
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
-from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
+from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.core.canonical import canonical_json
+from elspeth.core.llm_pricing import provider_cost_from_response
+from elspeth.plugins.infrastructure.clients.base import CallTiming
+from elspeth.plugins.infrastructure.clients.http import ResponseParse
+from elspeth.plugins.infrastructure.clients.llm import EmptyCompletionError, public_llm_error_category, wire_failure
+from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
 
 
-@observation_boundary(
-    tier=3,
-    source="HTTP LLM response body before strict completion validation",
-    source_param="body",
-    suppresses=("R1", "R5"),
-    invariant="Malformed JSON or absent usage remains unknown; valid counters are retained even when completion content is refused.",
-)
-def observe_http_token_usage(body: bytes) -> TokenUsage:
-    """Preserve consumed tokens independently of completion admissibility."""
-    try:
-        data = json.loads(body)
-    except (ValueError, UnicodeError, RecursionError):
-        return UNKNOWN_TOKEN_USAGE
-    if not isinstance(data, dict):
-        return UNKNOWN_TOKEN_USAGE
-    return TokenUsage.from_dict(data.get("usage"))
+@dataclass(frozen=True, slots=True)
+class CompletionEnvelope:
+    """HTTP has established the envelope shape. The LLM still has to judge its contents."""
+
+    data: Mapping[str, object]
+    choice: Mapping[str, object]
+    message: Mapping[str, object]
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "data", "choice", "message")
+
+
+class CompletionParser:
+    """One HTTP attempt. Only a validated envelope can become a completion.
+
+    A rejected reply may still declare a stop or report billable usage.
+    Retain that observation independently of the cached transport verdict.
+    """
+
+    def __init__(self, *, contract_matches: Callable[[httpx.Response], bool] | None = None) -> None:
+        self._contract_matches = contract_matches
+        self.data: Mapping[str, object] | None = None
+        self.transport = ResponseParse(self._parse)
+
+    @property
+    def usage(self) -> TokenUsage:
+        if self.data is None or "usage" not in self.data:
+            return UNKNOWN_TOKEN_USAGE
+        return TokenUsage.from_dict(self.data["usage"])
+
+    def _capture(self, data: object) -> None:
+        self.data = data if isinstance(data, dict) else None
+
+    def _read(self, response: httpx.Response) -> object:
+        self.data = None
+        try:
+            text = decode_response_text(response, media="json")
+        except (MalformedResponseError, ResponseRefusedError) as header_error:
+            # A malformed field cannot override a stop in an otherwise readable
+            # UTF-8 document. The original header error still rejects the reply.
+            try:
+                text = response.content.decode("utf-8")
+                parse_response_json(text, check_depth=True, observe=self._capture)
+            except (UnicodeDecodeError, MalformedResponseError, ResponseRefusedError):
+                raise header_error from None
+            raise
+        return parse_response_json(text, check_depth=True, observe=self._capture)
+
+    def observe_error(self, response: httpx.Response) -> bool:
+        """Observe an HTTP failure. Only valid documents can establish a service code."""
+        try:
+            self._read(response)
+        except (MalformedResponseError, ResponseRefusedError, ResponseAdmissionError):
+            return False
+        return True
+
+    def _parse(self, response: httpx.Response) -> CompletionEnvelope:
+        if self._contract_matches is not None and not self._contract_matches(response):
+            self.observe_error(response)
+            raise MalformedResponseError("Gateway LLM request failed", reason=MalformedResponseReason.COMPLETION_CONTRACT)
+        data = self._read(response)
+        reason = MalformedResponseReason.COMPLETION_ENVELOPE
+        if not isinstance(data, dict):
+            raise MalformedResponseError(f"Response is not a JSON object: {type(data).__name__}", reason=reason)
+        choices = data["choices"] if "choices" in data else None
+        if not choices:
+            raise MalformedResponseError("Empty or missing choices in response", reason=reason)
+        first_choice = choices[0] if isinstance(choices, list) else None
+        if not isinstance(first_choice, dict):
+            raise MalformedResponseError("Malformed response structure: choices[0]", reason=reason)
+        message = first_choice["message"] if "message" in first_choice else None
+        if not isinstance(message, dict):
+            raise MalformedResponseError("Malformed response structure: message.content", reason=reason)
+        try:
+            canonical_json(data)
+            return CompletionEnvelope(data, first_choice, message)
+        except (ValueError, RecursionError) as exc:
+            raise ResponseRefusedError("Unrepresentable completion response", reason=ResponseRefusedReason.JSON_CANONICAL_LIMIT) from exc
+
+    def require(
+        self, response: httpx.Response, *, classify_failure: Callable[[object, str], LLMClientError] = wire_failure
+    ) -> CompletionEnvelope:
+        """Classify a rejected reply for the LLM while retaining the HTTP reason."""
+        try:
+            return self.transport(response)
+        except MalformedResponseError as exc:
+            message = "Response is not valid JSON" if exc.reason is MalformedResponseReason.INVALID_JSON else str(exc)
+            raise classify_failure(self.data, message) from exc
+        except ResponseAdmissionError as exc:
+            raise MalformedGenerationError("malformed_response", message="Completion response has no body") from exc
+        except ResponseRefusedError as exc:
+            # Overflow in usage violates the completion contract independently
+            # of the reader's numeric range. Elsewhere, keep the local refusal.
+            if exc.reason is ResponseRefusedReason.JSON_LIMIT:
+                match self.data:
+                    case {"usage": dict() as usage} if any(type(value) is float and not math.isfinite(value) for value in usage.values()):
+                        raise classify_failure(self.data, "Non-finite value in usage") from exc
+            failure = classify_failure(self.data, "Completion response exceeds local admission policy")
+            # A structured query can retry truncation, but it cannot change
+            # the reader's admission policy by asking for another generation.
+            if not failure.retryable and not isinstance(failure, EmptyCompletionError):
+                raise failure from exc
+            raise LLMClientError("Completion response exceeds local admission policy") from exc
 
 
 class _AuditClientKwargs(TypedDict):
@@ -151,6 +255,39 @@ class LLMAuditParent:
             raise RuntimeError("validated row parent lost state_id")
         return recorder.allocate_call_index(self.state_id, member_token=self._require_member_token(), work_item=self._require_work_item())
 
+    def admit_http_completion(
+        self,
+        recorder: CallRecorder,
+        *,
+        request: LLMCallRequest,
+        timing: CallTiming | None,
+        pricing_model: str | None,
+        approved_prompt_artifact_hash: str | None,
+        call_mode_session: CallModeSession | None,
+        governance: LLMCallGovernance | None,
+    ) -> HTTPCompletionAudit:
+        """Admit the semantic attempt before HTTP acquires capacity."""
+        if call_mode_session is not None and call_mode_session.mode is RunMode.VERIFY:
+            call_mode_session.preflight_verify_request(
+                call_type=CallType.LLM,
+                request_data=request.to_dict(),
+                current_state_id=self.state_id,
+                current_operation_id=self.operation_id,
+            )
+        if call_mode_session is not None and call_mode_session.mode is RunMode.REPLAY:
+            governance = None
+        return HTTPCompletionAudit(
+            parent=self,
+            recorder=recorder,
+            request=request,
+            timing=CallTiming() if timing is None else timing,
+            pricing_model=pricing_model or request.model,
+            approved_prompt_artifact_hash=approved_prompt_artifact_hash,
+            call_mode_session=call_mode_session,
+            governance=governance,
+            attempt_id=governance.before_call() if governance is not None else None,
+        )
+
     def record_call(
         self,
         recorder: CallRecorder,
@@ -162,6 +299,7 @@ class LLMAuditParent:
         response_data: CallPayload | None = None,
         error: CallPayload | None = None,
         latency_ms: float | None = None,
+        limiter_wait_ms: float | None = None,
         approved_prompt_artifact_hash: str | None = None,
         token_usage: TokenUsage = UNKNOWN_TOKEN_USAGE,
         call_mode_session: CallModeSession | None = None,
@@ -180,11 +318,15 @@ class LLMAuditParent:
             )
             actual_response = None if response_data is None else response_data.to_dict()
             actual_error = None if error is None else error.to_dict()
-            recorded_response = None if evidence.response_data is None else deep_thaw(evidence.response_data)
-            recorded_error = None if evidence.error_data is None else deep_thaw(evidence.error_data)
-            if evidence.status is not status or recorded_response != actual_response or recorded_error != actual_error:
+            if evidence.status is not status:
+                raise AuditIntegrityError("Replayed semantic LLM call has contradictory usable-response classification")
+            if canonical_json(evidence.response_data) != canonical_json(actual_response) or canonical_json(
+                evidence.error_data
+            ) != canonical_json(actual_error):
                 raise AuditIntegrityError("Replayed semantic LLM response differs from its source call")
             source_call_id = evidence.source_call_id
+            latency_ms = evidence.latency_ms
+            limiter_wait_ms = evidence.limiter_wait_ms
         if call_mode_session is not None and call_mode_session.mode is RunMode.VERIFY:
             call_mode_session.admit_verify_call(
                 call_type=call_type,
@@ -204,6 +346,7 @@ class LLMAuditParent:
                 response_data=response_data,
                 error=error,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 approved_prompt_artifact_hash=approved_prompt_artifact_hash,
                 token_usage=token_usage,
                 source_call_id=source_call_id,
@@ -224,6 +367,7 @@ class LLMAuditParent:
                 response_data=response_data,
                 error=error,
                 latency_ms=latency_ms,
+                limiter_wait_ms=limiter_wait_ms,
                 approved_prompt_artifact_hash=approved_prompt_artifact_hash,
                 token_usage=token_usage,
                 source_call_id=source_call_id,
@@ -298,6 +442,23 @@ _FINISH_REASON_FAILURES: dict[FinishReason, FinishReasonFailure] = {
 }
 
 
+def check_generation_finish(finish_reason: ParsedFinishReason, *, structured: bool, call_id: str | None) -> None:
+    """Raise only for finish signals that warrant another generation."""
+    if finish_reason is FinishReason.LENGTH and structured:
+        raise MalformedGenerationError("response_truncated", call_id=call_id)
+    if finish_reason is FinishReason.TOOL_CALLS:
+        raise MalformedGenerationError("unexpected_tool_calls", call_id=call_id)
+
+
+def check_smoke_finish(finish_reason: ParsedFinishReason, *, call_id: str | None = None) -> None:
+    """The preflight smoke request has no structured output contract."""
+    check_generation_finish(finish_reason, structured=False, call_id=call_id)
+    if not accepts_finish_reason(finish_reason):
+        error = LLMClientError("Provider preflight returned an unusable finish reason")
+        error.call_id = call_id
+        raise error
+
+
 def classify_finish_reason_failure(finish_reason: ParsedFinishReason) -> FinishReasonFailure | None:
     """Return a bounded failure verdict, or ``None`` for accepted completion forms.
 
@@ -305,8 +466,9 @@ def classify_finish_reason_failure(finish_reason: ParsedFinishReason) -> FinishR
     value fails closed. The returned description is independent of transform
     row/query context so source and transform plugins can share the verdict.
     """
-    if finish_reason is None or finish_reason == FinishReason.STOP:
+    if accepts_finish_reason(finish_reason):
         return None
+    assert finish_reason is not None
     if isinstance(finish_reason, FinishReason):
         if finish_reason in _FINISH_REASON_FAILURES:
             return _FINISH_REASON_FAILURES[finish_reason]
@@ -316,7 +478,7 @@ def classify_finish_reason_failure(finish_reason: ParsedFinishReason) -> FinishR
     return FinishReasonFailure(
         reason="unexpected_finish_reason",
         finish_reason=raw_value,
-        error_message=f"Unexpected finish reason: {raw_value}",
+        error_message="Unexpected finish reason",
     )
 
 
@@ -397,6 +559,7 @@ class LLMQueryResult:
     usage: TokenUsage
     model: str
     finish_reason: ParsedFinishReason = None
+    call_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.content or not self.content.strip():
@@ -412,6 +575,87 @@ class LLMQueryResult:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class HTTPCompletionAudit:
+    """One logical attempt paired with one HTTP dispatch or local refusal."""
+
+    parent: LLMAuditParent
+    recorder: CallRecorder
+    request: LLMCallRequest
+    timing: CallTiming
+    pricing_model: str
+    approved_prompt_artifact_hash: str | None
+    call_mode_session: CallModeSession | None
+    governance: LLMCallGovernance | None
+    attempt_id: str | None
+
+    def record_completion(
+        self, result: LLMQueryResult, raw_response: Mapping[str, object], completion_check: CompletionCheck | None
+    ) -> LLMQueryResult:
+        cost, source = provider_cost_from_response(raw_response, pricing_model=self.pricing_model)
+        response = LLMCallResponse(
+            content=result.content,
+            model=result.model,
+            pricing_model=self.pricing_model,
+            provider_cost=cost,
+            provider_cost_source=source,
+            usage=result.usage,
+            raw_response=raw_response,
+        )
+        error = completion_error(result.finish_reason, response, completion_check)
+        call_id = self._record(result.usage, response=response, error=error)
+        return replace(result, call_id=call_id)
+
+    def record_header_refusal(self) -> LLMClientError:
+        """Settle an admitted attempt whose transport rejected final headers."""
+        error = LLMCallError.invalid_header()
+        refusal = LLMClientError(error.message)
+        refusal.call_id = self._record(UNKNOWN_TOKEN_USAGE, error=error)
+        return refusal
+
+    def record_failure(self, exc: LLMClientError | LimiterWaitExceeded | LimiterWaitInterrupted, parser: CompletionParser) -> None:
+        if isinstance(exc, LimiterWaitInterrupted):
+            self._record(UNKNOWN_TOKEN_USAGE, error=LLMCallError.interrupted_before_send())
+            return
+        if isinstance(exc, LimiterWaitExceeded):
+            self._record(UNKNOWN_TOKEN_USAGE, error=LLMCallError.from_limiter_refusal(exc))
+            return
+        cost, source = provider_cost_from_response(parser.data, pricing_model=self.pricing_model)
+        error = LLMCallError(
+            type=type(exc).__name__,
+            message=str(exc) or type(exc).__name__,
+            retryable=exc.retryable,
+            category=public_llm_error_category(exc),
+            pricing_model=self.pricing_model,
+            provider_cost=cost,
+            provider_cost_source=source,
+        )
+        exc.call_id = self._record(parser.usage, error=error)
+
+    def _record(self, usage: TokenUsage, *, error: LLMCallError | None, response: LLMCallResponse | None = None) -> str:
+        call = self.parent.record_call(
+            self.recorder,
+            call_index=self.parent.allocate_call_index(self.recorder),
+            call_type=CallType.LLM,
+            status=CallStatus.SUCCESS if error is None else CallStatus.ERROR,
+            request_data=self.request,
+            response_data=response,
+            error=error,
+            token_usage=usage,
+            latency_ms=self.timing.latency_ms,
+            limiter_wait_ms=self.timing.limiter_wait_ms,
+            approved_prompt_artifact_hash=self.approved_prompt_artifact_hash,
+            call_mode_session=self.call_mode_session,
+            call_id=self.attempt_id,
+            created_at=self.governance.timestamp_for_outcome(self.attempt_id) if self.governance is not None else None,
+        )
+        if self.governance is not None:
+            if self.attempt_id is None:
+                raise RuntimeError("Governed LLM call has no admission attempt")
+            self.governance.after_call(self.attempt_id, call.call_id)
+        return call.call_id
+
+
 @runtime_checkable
 class LLMProvider(Protocol):
     """What LLMTransform needs from a provider. Narrow interface.
@@ -423,6 +667,9 @@ class LLMProvider(Protocol):
     - ContentPolicyError: content filtering (not retryable)
     - ContextLengthError: context too long (not retryable)
     - LLMClientError: other failures (not retryable)
+
+    Local limiter refusals raise LimiterWaitExceeded before any request is sent.
+    Callers can provide a fresh CallTiming to observe either outcome.
 
     Note: LLMClientError (exception in plugins/clients/llm.py) is NOT the
     same as LLMCallError (frozen dataclass in contracts/call_data.py for
@@ -438,6 +685,8 @@ class LLMProvider(Protocol):
         max_tokens: int | None,
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
+        completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMQueryResult: ...
 
     def runtime_preflight(self, *, operation_id: str, model: str, temperature: float | None, coordination_token: CoordinationToken) -> None:

@@ -157,12 +157,14 @@ gates:
     routes:
       'true': no_results
       'false': candidates_found
+    on_error: failures
   - name: classify_candidate_set
     input: classify_details
     condition: "row['candidate_count'] == 1"
     routes:
       'true': one_candidate
       'false': ambiguous_candidates
+    on_error: failures
 
 sinks:
   one_candidate:

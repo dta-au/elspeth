@@ -28,6 +28,8 @@ from sqlalchemy import CheckConstraint, delete, insert, select, update
 from elspeth.contracts import NodeType, PipelineRow, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, RunLeadershipLostError, RunMembershipLostError, RunWorkerEvictedError
+from elspeth.contracts.payload_identity import PayloadRunMode
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.landscape.database import LandscapeDB, begin_write
@@ -36,6 +38,7 @@ from elspeth.core.landscape.run_coordination_repository import (
     RunCoordinationRepository,
     verify_and_extend_leader_fence,
 )
+from elspeth.core.landscape.scheduler.work_items import work_item_id
 from elspeth.core.landscape.scheduler_repository import TokenSchedulerRepository
 from elspeth.core.landscape.schema import (
     active_worker_fence_clause,
@@ -84,6 +87,8 @@ def _insert_run(db: LandscapeDB, run_id: str) -> None:
                 started_at=NOW,
                 config_hash=fake_sha256("cfg"),
                 settings_json="{}",
+                payload_mode=PayloadRunMode.AUDIT_ONLY,
+                rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
                 canonical_version="v1",
                 status=RunStatus.RUNNING.value,
                 openrouter_catalog_sha256="0" * 64,
@@ -144,7 +149,7 @@ def _seed_ready_item(db: LandscapeDB, run_id: str, *, sequence: int = 0) -> str:
     with db.engine.begin() as conn:
         conn.execute(
             insert(token_work_items_table).values(
-                work_item_id=f"work-{token_id}",
+                work_item_id=work_item_id(run_id, token_id, NODE_ID, 1),
                 run_id=run_id,
                 token_id=token_id,
                 row_id=row_id,

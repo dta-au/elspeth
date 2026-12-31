@@ -10,8 +10,9 @@ import threading
 import traceback
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import timedelta
+from io import BufferedReader
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -22,9 +23,13 @@ import structlog
 from sqlalchemy import Engine, event, func, insert, select, update
 from sqlalchemy.engine import Connection
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.proposal_admission import stand_in_admission
+from tests.helpers.stage_entry import require_stage_entry
 
 from elspeth.contracts.advisory_locks import ELSPETH_BLOB_CUSTODY_LOCK_CLASSID, ELSPETH_SESSIONS_LOCK_CLASSID
 from elspeth.contracts.blobs import BlobForkWriteFence
+from elspeth.contracts.composer_effect_receipts import UserRequest
+from elspeth.web.blobs import service as blob_service_module
 from elspeth.web.blobs.protocol import BlobForkFenceLostError
 from elspeth.web.blobs.service import BlobServiceImpl, _require_live_fork_write_fence
 from elspeth.web.coordination import repository as coordination_repository
@@ -212,6 +217,7 @@ async def test_postgres_composer_proposal_stale_predecessor_writes_nothing_befor
             arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             arguments_redacted_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             base_state_id=None,
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="composer-web:user-alice",
             session_operation_context=predecessor,
         )
@@ -271,6 +277,7 @@ async def test_postgres_composer_proposal_stale_predecessor_writes_nothing_befor
             arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             arguments_redacted_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             base_state_id=None,
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="composer-web:user-alice",
             session_operation_context=successor,
         )
@@ -321,6 +328,7 @@ async def test_postgres_composer_proposal_reject_stale_predecessor_writes_nothin
             arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             arguments_redacted_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             base_state_id=None,
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="composer-web:user-alice",
             session_operation_context=compose_context,
         )
@@ -450,6 +458,7 @@ async def test_postgres_composer_proposal_accept_stale_predecessor_writes_nothin
             arguments_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             arguments_redacted_json={"sources": {}, "nodes": [], "edges": [], "outputs": []},
             base_state_id=None,
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="composer-web:user-alice",
             session_operation_context=compose_context,
         )
@@ -492,6 +501,7 @@ async def test_postgres_composer_proposal_accept_stale_predecessor_writes_nothin
             proposal_id=proposal.id,
             expected_current_state_id=None,
             state=CompositionStateData(is_valid=True),
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="user:alice",
             session_operation_context=predecessor,
         )
@@ -554,6 +564,7 @@ async def test_postgres_composer_proposal_accept_stale_predecessor_writes_nothin
             proposal_id=proposal.id,
             expected_current_state_id=None,
             state=CompositionStateData(is_valid=True),
+            admission=stand_in_admission("set_pipeline", session_id),
             actor="user:alice",
             session_operation_context=successor,
         )
@@ -575,7 +586,10 @@ async def test_postgres_composer_proposal_accept_stale_predecessor_writes_nothin
         accepted_event = accepted_events[0]
         assert committed.status == committed_row.status == "committed"
         assert committed_row.committed_state_id == state_id == str(committed.committed_state_id)
-        assert accepted_event.payload == {"committed_state_id": state_id}
+        assert accepted_event.payload == {
+            "committed_state_id": state_id,
+            "admission": stand_in_admission("set_pipeline", session_id).to_record(),
+        }
         assert committed_row.audit_event_id == accepted_event.id == str(committed.audit_event_id)
         assert committed_row.updated_at == accepted_event.created_at == states[0].created_at
     finally:
@@ -793,6 +807,7 @@ async def test_postgres_dual_fence_atomic_takeover_stale_refusal_and_fs_has_no_c
             b"a,b\n1,2\n",
             "text/csv",
             session_operation_context=create_lease.context,
+            origin=UserRequest(),
         )
     finally:
         await create_lease.close()
@@ -908,14 +923,14 @@ async def test_postgres_dual_fence_atomic_takeover_stale_refusal_and_fs_has_no_c
 
     entered = threading.Event()
     release = threading.Event()
-    original_read_bytes = Path.read_bytes
+    original_open = blob_service_module._open_custody_content
 
-    def paused_read_bytes(path: Path) -> bytes:
+    def paused_open(storage: Path, *, blob_id: str, session_fd: int | None) -> AbstractContextManager[BufferedReader]:
         entered.set()
         assert release.wait(timeout=10)
-        return original_read_bytes(path)
+        return original_open(storage, blob_id=blob_id, session_fd=session_fd)
 
-    with patch.object(Path, "read_bytes", paused_read_bytes):
+    with patch.object(blob_service_module, "_open_custody_content", paused_open):
         copy_task = asyncio.create_task(
             blobs.copy_blobs_for_fork(
                 parent.id,
@@ -1060,6 +1075,7 @@ async def test_postgres_target_rename_holds_no_connection_and_release_cannot_dea
             b"x\n1\n",
             "text/csv",
             session_operation_context=create_lease.context,
+            origin=UserRequest(),
         )
     finally:
         await create_lease.close()
@@ -1191,6 +1207,7 @@ async def test_postgres_target_rename_paused_copy_reds_at_finalize_when_the_pare
             b"x\n1\n",
             "text/csv",
             session_operation_context=create_lease.context,
+            origin=UserRequest(),
         )
     finally:
         await create_lease.close()
@@ -1697,13 +1714,14 @@ async def test_postgres_postcommit_purge_failure_remains_discoverable(
     (blob_dir / "payload.csv").write_bytes(b"recover me\n")
 
     def fail_payload_rmtree(path: str | os.PathLike[str]) -> None:
+        entered()
         payload = Path(path)
         assert payload.name == "payload"
         assert payload.parent.parent.name == str(session.id)
         raise OSError("secret purge path detail")
 
     monkeypatch.setattr(shutil, "rmtree", fail_payload_rmtree)
-    with pytest.raises(QuarantineCleanupError) as exc_info:
+    with require_stage_entry() as entered, pytest.raises(QuarantineCleanupError) as exc_info:
         await first.archive_session(session.id)
 
     rendered = "\n".join(

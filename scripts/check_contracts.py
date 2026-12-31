@@ -51,21 +51,28 @@ into the pin file. Re-pin with ``--write-census`` in the same commit that
 changes a soft site.
 
 Usage:
-    python scripts/check_contracts.py
-    python scripts/check_contracts.py --no-fail-on-stale  # Skip stale check
-    python scripts/check_contracts.py --write-census      # Re-pin the soft-mapping census
+    python scripts/check_contracts.py --census-base "$(git merge-base HEAD refs/remotes/origin/main)"
+    python scripts/check_contracts.py --census-base REF --no-fail-on-stale
+    python scripts/check_contracts.py --no-census-base
+    python scripts/check_contracts.py --write-census
 
 Exit codes:
     0: All contracts properly centralized
     1: Violations found or stale whitelist entries
+    2: no census-base choice given (or invalid arguments)
 """
 
 from __future__ import annotations
 
 import argparse
 import ast
+import os
+import subprocess
 import sys
+from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
@@ -290,13 +297,13 @@ class DictAliasIndex:
         return ".".join(parts)
 
     @classmethod
-    def build(cls, src_dir: Path) -> DictAliasIndex:
+    def build(cls, src_dir: Path, *, sources: Mapping[Path, str] | None = None) -> DictAliasIndex:
         """Parse every file once and record its module-level dict[str, Any] aliases."""
         index = cls()
-        for py_file in src_dir.rglob("*.py"):
-            try:
-                tree = ast.parse(py_file.read_text())
-            except (SyntaxError, UnicodeDecodeError):
+        paths = src_dir.rglob("*.py") if sources is None else sources
+        for py_file in paths:
+            tree = _parse_census_source(py_file, None if sources is None else sources[py_file])
+            if tree is None:
                 continue
             names: set[str] = set()
             # Module scope only: tree.body, never ast.walk. An alias bound inside a
@@ -316,13 +323,12 @@ class DictAliasIndex:
                 index._by_module[cls._module_name(py_file, src_dir)] = frozenset(names)
         return index
 
-    def names_in_scope(self, py_file: Path, src_dir: Path) -> frozenset[str]:
+    def names_in_scope(self, py_file: Path, src_dir: Path, *, source: str | None = None) -> frozenset[str]:
         """Return the alias names ``py_file`` can refer to: its own plus those it imports."""
         module = self._module_name(py_file, src_dir)
         in_scope = set(self._by_module.get(module, frozenset()))
-        try:
-            tree = ast.parse(py_file.read_text())
-        except (SyntaxError, UnicodeDecodeError):
+        tree = _parse_census_source(py_file, source)
+        if tree is None:
             return frozenset(in_scope)
         package = module.rsplit(".", 1)[0] if "." in module else module
         for node in ast.walk(tree):
@@ -1003,6 +1009,12 @@ class HardcodeLiteralVisitor(ast.NodeVisitor):
         self.generic_visit(node)
 
 
+def _is_runtime_mapping(name: str) -> bool:
+    from elspeth.contracts.config.alignment import NESTED_SETTINGS_TO_RUNTIME
+
+    return (name.startswith("Runtime") and name.endswith("Config")) or name in NESTED_SETTINGS_TO_RUNTIME.values()
+
+
 def extract_from_settings_accesses(runtime_path: Path) -> dict[str, set[str]]:
     """Extract all settings.X accesses from from_settings() methods in a file.
 
@@ -1024,7 +1036,7 @@ def extract_from_settings_accesses(runtime_path: Path) -> dict[str, set[str]]:
     result: dict[str, set[str]] = {}
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name.startswith("Runtime") and node.name.endswith("Config"):
+        if isinstance(node, ast.ClassDef) and _is_runtime_mapping(node.name):
             # Find from_settings() method in this class
             for item in node.body:
                 if isinstance(item, ast.FunctionDef) and item.name == "from_settings":
@@ -1066,7 +1078,7 @@ def extract_from_settings_field_mappings(runtime_path: Path) -> dict[str, list[t
     result: dict[str, list[tuple[str, str]]] = {}
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name.startswith("Runtime") and node.name.endswith("Config"):
+        if isinstance(node, ast.ClassDef) and _is_runtime_mapping(node.name):
             # Find from_settings() method in this class
             for item in node.body:
                 if isinstance(item, ast.FunctionDef) and item.name == "from_settings":
@@ -1105,7 +1117,7 @@ def check_field_name_mappings(runtime_path: Path) -> list[FieldMappingViolation]
     Returns:
         List of FieldMappingViolation for misrouted fields
     """
-    from elspeth.contracts.config.alignment import FIELD_MAPPINGS, SETTINGS_TO_RUNTIME
+    from elspeth.contracts.config.alignment import FIELD_MAPPINGS, NESTED_SETTINGS_TO_RUNTIME, SETTINGS_TO_RUNTIME
 
     # Get all runtime_field=settings.X mappings from from_settings() methods
     runtime_mappings = extract_from_settings_field_mappings(runtime_path)
@@ -1113,7 +1125,7 @@ def check_field_name_mappings(runtime_path: Path) -> list[FieldMappingViolation]
     violations: list[FieldMappingViolation] = []
 
     # For each Settings -> Runtime mapping that has field renames
-    for settings_class, runtime_class in SETTINGS_TO_RUNTIME.items():
+    for settings_class, runtime_class in (SETTINGS_TO_RUNTIME | NESTED_SETTINGS_TO_RUNTIME).items():
         if settings_class not in FIELD_MAPPINGS:
             # No renamed fields for this class - skip
             continue
@@ -1172,7 +1184,7 @@ def extract_from_settings_hardcodes(runtime_path: Path) -> dict[str, list[tuple[
     result: dict[str, list[tuple[str, object]]] = {}
 
     for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name.startswith("Runtime") and node.name.endswith("Config"):
+        if isinstance(node, ast.ClassDef) and _is_runtime_mapping(node.name):
             # Find from_settings() method in this class
             for item in node.body:
                 if isinstance(item, ast.FunctionDef) and item.name == "from_settings":
@@ -1337,7 +1349,7 @@ def check_from_settings_coverage(
     Returns:
         List of FieldCoverageViolation for orphaned fields
     """
-    from elspeth.contracts.config.alignment import SETTINGS_TO_RUNTIME
+    from elspeth.contracts.config.alignment import NESTED_SETTINGS_TO_RUNTIME, SETTINGS_TO_RUNTIME
 
     # Get all settings.X accesses from from_settings() methods
     runtime_accesses = extract_from_settings_accesses(runtime_path)
@@ -1345,7 +1357,7 @@ def check_from_settings_coverage(
     violations: list[FieldCoverageViolation] = []
 
     # For each Settings -> Runtime mapping, check coverage
-    for settings_class, runtime_class in SETTINGS_TO_RUNTIME.items():
+    for settings_class, runtime_class in (SETTINGS_TO_RUNTIME | NESTED_SETTINGS_TO_RUNTIME).items():
         if runtime_class not in runtime_accesses:
             # No from_settings() method found - skip (different check handles this)
             continue
@@ -1487,6 +1499,20 @@ _SOFT_CONTAINERS: Final[dict[str, str]] = {
     "MutableMapping": "MutableMapping",
 }
 
+_ERASURE_ANNOTATIONS: Final = {
+    "Any": "erasure:Any",
+    "typing.Any": "erasure:Any",
+    "object": "erasure:object",
+    "builtins.object": "erasure:object",
+    "dict": "erasure:dict",
+    "builtins.dict": "erasure:dict",
+    "Dict": "erasure:dict",
+    "typing.Dict": "erasure:dict",
+    "Mapping": "erasure:Mapping",
+    "typing.Mapping": "erasure:Mapping",
+    "collections.abc.Mapping": "erasure:Mapping",
+}
+
 
 @dataclass(frozen=True)
 class CensusSite:
@@ -1579,11 +1605,24 @@ def _annassign_target(node: ast.AnnAssign) -> str:
     return dotted if dotted is not None else ast.unparse(node.target)
 
 
-def census_file(file_path: Path, aliases: frozenset[str] = frozenset()) -> list[CensusSite]:
-    """Every soft-mapping occurrence in one file, in source order (see :data:`CENSUS_METHOD`)."""
+def _parse_census_source(file_path: Path, source: str | None) -> ast.Module | None:
+    """Parse supplied text, or the live file when no text was supplied."""
     try:
-        tree = ast.parse(file_path.read_text())
+        return ast.parse(file_path.read_text() if source is None else source)
     except (SyntaxError, UnicodeDecodeError):
+        return None
+
+
+def census_file(
+    file_path: Path,
+    aliases: frozenset[str] = frozenset(),
+    *,
+    source: str | None = None,
+    include_erasure: bool = False,
+) -> list[CensusSite]:
+    """Every soft-mapping occurrence, with optional bare parameter and return forms."""
+    tree = _parse_census_source(file_path, source)
+    if tree is None:
         return []
 
     parent_map: dict[int, ast.AST] = {}
@@ -1604,8 +1643,13 @@ def census_file(file_path: Path, aliases: frozenset[str] = frozenset()) -> list[
     sites: list[CensusSite] = []
     relative_path = str(file_path)
 
-    def record(line: int, context: str, position: str, annotation: ast.expr, *, boundary: bool) -> None:
-        for form in iter_soft_mapping_forms(annotation, aliases):
+    def record(line: int, context: str, position: str, annotation: ast.expr, *, boundary: bool, signature: bool = True) -> None:
+        forms = iter_soft_mapping_forms(annotation, aliases)
+        if include_erasure and signature and not forms:
+            erasure = _ERASURE_ANNOTATIONS.get(_dotted_name(annotation) or "")
+            if erasure is not None:
+                forms.append(erasure)
+        for form in forms:
             sites.append(CensusSite(relative_path, line, context, position, form, boundary))
 
     for node in ast.walk(tree):
@@ -1626,16 +1670,24 @@ def census_file(file_path: Path, aliases: frozenset[str] = frozenset()) -> list[
             if node.returns is not None:
                 record(node.lineno, context, "return", node.returns, boundary=False)
         elif isinstance(node, ast.AnnAssign):
-            record(node.lineno, context_of(node), f"annassign:{_annassign_target(node)}", node.annotation, boundary=False)
+            record(node.lineno, context_of(node), f"annassign:{_annassign_target(node)}", node.annotation, boundary=False, signature=False)
     return sites
 
 
-def build_census(src_dir: Path, alias_index: DictAliasIndex | None = None) -> list[CensusSite]:
+def build_census(
+    src_dir: Path,
+    alias_index: DictAliasIndex | None = None,
+    *,
+    sources: Mapping[Path, str] | None = None,
+    include_erasure: bool = False,
+) -> list[CensusSite]:
     """Every soft-mapping occurrence under ``src_dir`` (contracts/ included), file order sorted."""
     sites: list[CensusSite] = []
-    for py_file in sorted(src_dir.rglob("*.py")):
-        aliases = alias_index.names_in_scope(py_file, src_dir) if alias_index is not None else frozenset()
-        sites.extend(census_file(py_file, aliases))
+    paths = src_dir.rglob("*.py") if sources is None else sources
+    for py_file in sorted(paths):
+        source = None if sources is None else sources[py_file]
+        aliases = alias_index.names_in_scope(py_file, src_dir, source=source) if alias_index is not None else frozenset()
+        sites.extend(census_file(py_file, aliases, source=source, include_erasure=include_erasure))
     return sites
 
 
@@ -1796,6 +1848,235 @@ def check_soft_mapping_census(
     return CensusReport(False, tuple(lines), totals, tuple(drifts))
 
 
+@dataclass(frozen=True, order=True)
+class CensusIdentity:
+    """The location and form of a site, independent of line numbers."""
+
+    file: str
+    context: str
+    position: str
+    form: str
+    boundary: bool
+
+    def describe(self) -> str:
+        return f"{self.file}: {self.context} {self.position} {self.form}" + (" [boundary]" if self.boundary else "")
+
+
+@dataclass(frozen=True)
+class CensusIncreaseReason:
+    count: int
+    reason: str
+
+
+def _census_git(*args: str, input_data: bytes | None = None) -> bytes:
+    result = subprocess.run(["git", "--no-replace-objects", *args], input=input_data, capture_output=True, check=False)
+    if result.returncode:
+        raise ValueError(result.stderr.decode(errors="replace").strip() or f"git {args[0]} exited {result.returncode}")
+    return result.stdout
+
+
+def _read_census_base(ref: str, src_dir: Path) -> tuple[str, dict[Path, str]]:
+    """Read historical Python source as blobs, without loading any base modules."""
+    try:
+        commit = _census_git("rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").strip().decode()
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot resolve census base {ref!r}. Supply a commit or ref present in local history: {exc}") from exc
+
+    try:
+        entries = _census_git("ls-tree", "-r", "-z", "--full-tree", commit, "--", src_dir.as_posix())
+        blobs: list[tuple[bytes, Path]] = []
+        for entry in entries.split(b"\0"):
+            if not entry:
+                continue
+            metadata, raw_path = entry.split(b"\t", 1)
+            mode, kind, oid = metadata.split()
+            if kind == b"blob" and mode in (b"100644", b"100755") and raw_path.endswith(b".py"):
+                blobs.append((oid, Path(os.fsdecode(raw_path))))
+
+        batch = BytesIO(_census_git("cat-file", "--batch", input_data=b"".join(oid + b"\n" for oid, _ in blobs)))
+        sources: dict[Path, str] = {}
+        for oid, path in blobs:
+            header = batch.readline().split()
+            if len(header) != 3 or header[:2] != [oid, b"blob"] or not header[2].isdigit():
+                raise ValueError(f"{path}: expected a Python source blob")
+            size = int(header[2])
+            content = batch.read(size)
+            if len(content) != size or batch.read(1) != b"\n":
+                raise ValueError(f"{path}: incomplete blob")
+            try:
+                sources[path] = content.decode("utf-8")
+            except UnicodeDecodeError:
+                continue  # The live census also omits files it cannot decode.
+        return commit, sources
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Cannot read census base {ref!r} ({commit}): {exc}") from exc
+
+
+def _policy_text(entry: Mapping[object, object], key: str, location: str) -> str:
+    value = entry.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{location}: expected a non-empty {key}")
+    return value
+
+
+def _parse_census_increases(source: str, path: Path) -> tuple[tuple[str, ...], dict[CensusIdentity, list[CensusIncreaseReason]]]:
+    data = yaml.safe_load(source)
+    if not isinstance(data, dict) or not isinstance(data.get("scope"), list) or not isinstance(data.get("reasons"), list):
+        raise ValueError(f"{path}: expected scope and reasons lists")
+    scopes: set[str] = set()
+    for scope in data["scope"]:
+        if (
+            not isinstance(scope, str)
+            or not scope.startswith("src/elspeth/")
+            or scope.rstrip("/") == "src/elspeth"
+            or Path(scope).as_posix() != scope.removesuffix("/")
+            or ".." in Path(scope).parts
+            or scope in scopes
+        ):
+            raise ValueError(f"{path}: invalid or repeated scope prefix {scope!r}")
+        scopes.add(scope)
+    if not scopes:
+        raise ValueError(f"{path}: scope must not be empty")
+
+    reasons: dict[CensusIdentity, list[CensusIncreaseReason]] = defaultdict(list)
+    keys = {"file", "context", "position", "form", "boundary", "count", "reason"}
+    for number, entry in enumerate(data["reasons"], 1):
+        location = f"{path}: reason entry {number}"
+        if not isinstance(entry, dict) or entry.keys() != keys:
+            raise ValueError(f"{location}: expected fields {', '.join(sorted(keys))}")
+        file = _policy_text(entry, "file", location)
+        context = _policy_text(entry, "context", location)
+        position = _policy_text(entry, "position", location)
+        form = _policy_text(entry, "form", location)
+        reason = _policy_text(entry, "reason", location)
+        boundary, count = entry["boundary"], entry["count"]
+        if form not in SOFT_MAPPING_FORMS and form not in _ERASURE_ANNOTATIONS.values():
+            raise ValueError(f"{location}: unknown form {form!r}")
+        if not isinstance(boundary, bool) or type(count) is not int or count < 1:
+            raise ValueError(f"{location}: expected a boolean boundary and positive integer count")
+        reasons[CensusIdentity(file, context, position, form, boundary)].append(CensusIncreaseReason(count, reason))
+    return tuple(sorted(scopes, key=lambda prefix: (-len(prefix), prefix))), dict(reasons)
+
+
+def _read_census_base_reasons(commit: str, policy: Path) -> dict[CensusIdentity, list[CensusIncreaseReason]]:
+    """Read reasons from the base policy blob, if the path exists in that tree."""
+    try:
+        entry = _census_git("ls-tree", "-z", "--full-tree", commit, "--", policy.as_posix())
+        if not entry:
+            return {}
+        metadata, _ = entry.split(b"\t", 1)
+        mode, kind, oid = metadata.split()
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise ValueError("expected a regular file")
+        source = _census_git("cat-file", "blob", oid.decode()).decode("utf-8")
+        _, reasons = _parse_census_increases(source, policy)
+        return reasons
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise ValueError(f"Cannot read census base reasons policy {commit}:{policy}: {exc}") from exc
+
+
+def _census_identities(sites: list[CensusSite]) -> Counter[CensusIdentity]:
+    return Counter(CensusIdentity(site.file, site.context, site.position, site.form, site.boundary) for site in sites)
+
+
+def _scope_for(file: str, scopes: tuple[str, ...]) -> str | None:
+    return next(
+        (prefix for prefix in scopes if file.startswith(prefix) and (prefix.endswith("/") or "/" not in file[len(prefix) :])),
+        None,
+    )
+
+
+def _census_delta_lines(added: Counter[CensusIdentity], removed: Counter[CensusIdentity], scopes: tuple[str, ...]) -> list[str]:
+    """Summarize both sides of the diff, including zero-net changes."""
+    totals: dict[tuple[str, str, str, str], list[int]] = defaultdict(lambda: [0, 0])
+    positions: dict[tuple[str, str, str], tuple[Counter[tuple[str, bool]], Counter[tuple[str, bool]]]] = {}
+    lines: list[str] = []
+    for index, (sites, sign) in enumerate(((added, "+"), (removed, "-"))):
+        for site, count in sorted(sites.items()):
+            scope = _scope_for(site.file, scopes)
+            label = " [outside scope]" if scope is None else ""
+            lines.append(f"  {sign}{count} {site.describe()}{label}")
+            parts = Path(site.file).parts
+            package = scope or "/".join(parts[: min(3, len(parts) - 1)]) + "/"
+            column = f"{BOUNDARY_COLUMN}/{site.form}" if site.boundary else site.form
+            for granularity, group in (("file", site.file), ("package", package)):
+                totals[granularity, group, label, column][index] += count
+            by_position = positions.setdefault((site.file, site.context, site.position), (Counter(), Counter()))
+            by_position[index][site.form, site.boundary] += count
+
+    for (granularity, group, label, column), (plus, minus) in sorted(totals.items()):
+        lines.append(f"  Delta {granularity} {group}{label}: {column} +{plus}/-{minus}, net {plus - minus:+d}")
+
+    for (file, context, position), (after, before) in sorted(positions.items()):
+        for (form, boundary), old_count in sorted(before.items()):
+            moved = min(old_count, after[form, not boundary])
+            if moved:
+                direction = "boundary -> soft" if boundary else "soft -> boundary"
+                lines.append(f"  Boundary movement: {file}: {context} {position} {form} {direction} ({moved})")
+                after[form, not boundary] -= moved
+                before[form, boundary] -= moved
+        old_forms, new_forms = _describe_census_forms(+before), _describe_census_forms(+after)
+        if old_forms and new_forms:
+            lines.append(f"  Form swap: {file}: {context} {position} {old_forms} -> {new_forms}")
+    return lines
+
+
+def _describe_census_forms(forms: Counter[tuple[str, bool]]) -> str:
+    return ", ".join(
+        form + (" [boundary]" if boundary else "") + (f" ({count} occurrences)" if count > 1 else "")
+        for (form, boundary), count in sorted(forms.items())
+    )
+
+
+def check_census_ratchet(src_dir: Path, ref: str, policy: Path, alias_index: DictAliasIndex) -> tuple[bool, list[str]]:
+    """Compare live and historical occurrences under one counting rule."""
+    try:
+        commit, sources = _read_census_base(ref, src_dir)
+        scopes, reasons = _parse_census_increases(policy.read_text(encoding="utf-8"), policy)
+        base_reasons = _read_census_base_reasons(commit, policy)
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        return False, [f"❌ Soft-mapping ratchet: {exc}"]
+
+    carried = 0
+    active_reasons: dict[CensusIdentity, list[CensusIncreaseReason]] = defaultdict(list)
+    for site, entries in reasons.items():
+        prior_entries = Counter(base_reasons.get(site, ()))
+        for entry in entries:
+            if prior_entries[entry]:
+                prior_entries[entry] -= 1
+                carried += 1
+            else:
+                active_reasons[site].append(entry)
+
+    base_aliases = DictAliasIndex.build(src_dir, sources=sources)
+    base = _census_identities(build_census(src_dir, base_aliases, sources=sources, include_erasure=True))
+    live = _census_identities(build_census(src_dir, alias_index, include_erasure=True))
+    added, removed = live - base, base - live
+    baseline_erasure = sum(count for site, count in base.items() if site.form.startswith("erasure:") and _scope_for(site.file, scopes))
+    lines = [
+        f"Soft-mapping ratchet against {ref!r} ({commit}): {added.total()} additions, {removed.total()} removals",
+        f"  Base erasure sites in scope: {baseline_erasure}",
+        f"  Carried reason entries: {carried}",
+        *_census_delta_lines(added, removed, scopes),
+    ]
+    ok = True
+    for site in sorted(added.keys() | active_reasons.keys()):
+        entries = active_reasons.get(site, [])
+        recorded = sum(entry.count for entry in entries)
+        scoped_count = added[site] if _scope_for(site.file, scopes) else 0
+        if recorded > scoped_count:
+            ok = False
+            lines.append(f"  Stale reason: {site.describe()} (recorded {recorded}, scoped additions {scoped_count})")
+        else:
+            for entry in entries:
+                lines.append(f"  Recorded reason: {site.describe()} ({entry.count}): {entry.reason}")
+        if recorded < scoped_count:
+            ok = False
+            lines.append(f"  Unexplained addition: {site.describe()} (needs reason for {scoped_count - recorded})")
+    verdict = "✅ Soft-mapping ratchet passed" if ok else f"❌ Soft-mapping ratchet failed: reconcile scoped additions with {policy}"
+    return ok, [verdict, *lines]
+
+
 def main() -> int:
     """Run the contracts enforcement check."""
     parser = argparse.ArgumentParser(description="Check that cross-boundary types are in contracts/ and whitelist entries are valid")
@@ -1809,7 +2090,20 @@ def main() -> int:
         action="store_true",
         help="Re-pin config/cicd/soft-mapping-census.yaml from the live tree instead of comparing against it",
     )
+    census_base_choice = parser.add_mutually_exclusive_group()
+    census_base_choice.add_argument(
+        "--census-base", metavar="REF", help="Require reviewed reasons for scoped increases against this Git commit"
+    )
+    census_base_choice.add_argument("--no-census-base", action="store_true", help="Skip the census increase-reason ratchet")
     args = parser.parse_args()
+    if args.census_base is None and not args.no_census_base and not args.write_census:
+        print(
+            "Pass --census-base REF or --no-census-base. CI uses git merge-base HEAD refs/remotes/origin/main for branch pushes.",
+            file=sys.stderr,
+        )
+        return 2
+    if args.no_census_base:
+        print("census increase-reason ratchet NOT run (--no-census-base)")
 
     src_dir = Path("src/elspeth")
     contracts_dir = src_dir / "contracts"
@@ -1949,6 +2243,14 @@ def main() -> int:
         has_violations = True
         for line in census.lines:
             print(line)
+
+    if args.census_base is not None:
+        ratchet_ok, ratchet_lines = check_census_ratchet(
+            src_dir, args.census_base, Path("config/cicd/soft-mapping-increases.yaml"), alias_index
+        )
+        for line in ratchet_lines:
+            print(line)
+        has_violations = has_violations or not ratchet_ok
 
     if has_violations:
         return 1

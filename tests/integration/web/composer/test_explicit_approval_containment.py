@@ -21,14 +21,17 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_effect_receipts import UserRequest
+from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
 from elspeth.web.composer.state import CompositionState, ValidationSummary
-from elspeth.web.composer.tools import execute_tool as real_execute_tool
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.models import blobs_table, chat_messages_table, composition_states_table
 from elspeth.web.sessions.protocol import CompositionStateData
+from tests.helpers.tool_calls import execute_tool as real_execute_tool
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _count_rows,
     _fake_llm_response,
@@ -37,7 +40,10 @@ from tests.integration.web.composer.test_freeform_proposal_prevalidation import 
     _incremental_base_state,
     _inline_pipeline_args,
     _persisted_tool_content,
+    _raw_fake_llm_response,
     _ScriptedLLM,
+    _ScriptedProvider,
+    _stored_pipeline_state,
     _tool_turn,
     _valid_pipeline_args,
 )
@@ -49,7 +55,7 @@ def _metadata_call(call_id: str, name: str) -> dict[str, Any]:
     return {"id": call_id, "name": "set_metadata", "arguments": {"patch": {"name": name}}}
 
 
-def _tool_feedback(llm: _ScriptedLLM, snapshot_index: int, call_id: str) -> dict[str, Any]:
+def _tool_feedback(llm: _ScriptedLLM | _ScriptedProvider, snapshot_index: int, call_id: str) -> dict[str, Any]:
     matches = [m for m in llm.message_snapshots[snapshot_index] if m.get("role") == "tool" and m["tool_call_id"] == call_id]
     assert len(matches) == 1
     payload = json.loads(matches[0]["content"])
@@ -182,7 +188,11 @@ async def test_batch_with_two_staged_edits_is_refused_before_effects_then_one_co
     assert _tool_feedback(early_llm, 1, "call_state")["success"] is True
     # One audited outcome per attempted call, in order, none of them advancing the version.
     assert [inv.tool_call_id for inv in refused_result.tool_invocations] == ["call_first", "call_state", "call_second"]
-    assert all(inv.status is ComposerToolStatus.SUCCESS for inv in refused_result.tool_invocations)
+    assert [inv.status for inv in refused_result.tool_invocations] == [
+        ComposerToolStatus.FAILED,
+        ComposerToolStatus.SUCCESS,
+        ComposerToolStatus.FAILED,
+    ]
     assert all(inv.version_before == inv.version_after == state.version for inv in refused_result.tool_invocations)
     assert sorted(_persisted_tool_call_ids(harness)) == ["call_first", "call_second", "call_state"]
 
@@ -197,6 +207,28 @@ async def test_batch_with_two_staged_edits_is_refused_before_effects_then_one_co
         ("call_complete", "set_pipeline", "pending")
     ]
     assert _count_rows(harness.engine, composition_states_table) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_call_outside_the_offer_does_not_count_as_a_pipeline_change(tmp_path: Path) -> None:
+    harness = _harness(tmp_path)
+    state = _incremental_base_state(tmp_path)
+    sent = [tool for tool in composer_loop_tool_definitions(ToolContractDialect.NONE) if tool["function"]["name"] != "set_pipeline"]
+    llm = _ScriptedLLM(
+        _fake_llm_response(
+            tool_calls=(
+                _metadata_call("call_offered", "first"),
+                {"id": "call_refused", "name": "set_pipeline", "arguments": _valid_pipeline_args(tmp_path, metadata_name="second")},
+            )
+        ),
+        _fake_llm_response(content="One change awaits your approval."),
+    )
+    with patch("elspeth.web.composer.service.composer_loop_tool_definitions", return_value=sent):
+        await _compose(harness, llm, state)
+
+    assert _tool_feedback(llm, 1, "call_refused")["error_code"] == "tool_not_offered"
+    (proposal,) = await harness.sessions.list_composition_proposals(UUID(harness.session_id))
+    assert proposal.tool_name == "set_metadata" and proposal.status == "pending"
 
 
 @pytest.mark.asyncio
@@ -296,14 +328,7 @@ async def test_single_staged_edit_records_one_proposal_with_truthful_feedback(tm
 
 def _complete_state(tmp_path: Path) -> CompositionState:
     arguments = _valid_pipeline_args(tmp_path)
-    return CompositionState.from_dict(
-        {
-            **arguments,
-            "version": 7,
-            "metadata": {"description": "", **arguments["metadata"]},
-            "outputs": [{"name": output["sink_name"], **output} for output in arguments["outputs"]],
-        }
-    )
+    return _stored_pipeline_state(arguments, sources={"source": arguments["source"]}, version=7)
 
 
 def _composer_validation(harness: _Harness, state: CompositionState) -> ValidationSummary:
@@ -404,15 +429,8 @@ def _linear_state(tmp_path: Path, *, standing_error: bool) -> CompositionState:
                 "options": {"schema": {"mode": "observed"}},
             }
         )
-    return CompositionState.from_dict(
-        {
-            **arguments,
-            "nodes": nodes,
-            "version": 7,
-            "metadata": {"description": "", **arguments["metadata"]},
-            "outputs": [{"name": output["sink_name"], **output} for output in arguments["outputs"]],
-        }
-    )
+    arguments["nodes"] = nodes
+    return _stored_pipeline_state(arguments, sources={"source": arguments["source"]}, version=7)
 
 
 @pytest.mark.asyncio
@@ -508,7 +526,12 @@ async def test_destructive_blob_proposals_keep_staging_beside_one_composition_pr
     for index in range(2):
         with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as operation:
             blob = await BlobServiceImpl(harness.engine, tmp_path).create_blob(
-                UUID(harness.session_id), f"retained-{index}.txt", b"original", "text/plain", session_operation_context=operation
+                UUID(harness.session_id),
+                f"retained-{index}.txt",
+                b"original",
+                "text/plain",
+                session_operation_context=operation,
+                origin=UserRequest(),
             )
         blob_ids.append(str(blob.id))
     llm = _ScriptedLLM(
@@ -547,11 +570,16 @@ async def test_pending_proposal_cap_still_bounds_blob_proposals_and_excludes_imm
     for index in range(10):
         with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as operation:
             blob = await BlobServiceImpl(harness.engine, tmp_path).create_blob(
-                UUID(harness.session_id), f"retained-{index}.txt", b"original", "text/plain", session_operation_context=operation
+                UUID(harness.session_id),
+                f"retained-{index}.txt",
+                b"original",
+                "text/plain",
+                session_operation_context=operation,
+                origin=UserRequest(),
             )
         deletions.append({"id": f"call_delete_{index}", "name": "delete_blob", "arguments": {"blob_id": str(blob.id)}})
-    llm = _ScriptedLLM(
-        _fake_llm_response(
+    llm = _ScriptedProvider(
+        _raw_fake_llm_response(
             tool_calls=(
                 {"id": "call_state", "name": "get_pipeline_state", "arguments": {}},
                 {
@@ -562,9 +590,12 @@ async def test_pending_proposal_cap_still_bounds_blob_proposals_and_excludes_imm
                 *deletions,
             )
         ),
-        _fake_llm_response(content="Awaiting approval."),
+        _raw_fake_llm_response(content="Awaiting approval."),
     )
-    result = await _compose(harness, llm, state)
+    with patch("litellm.acompletion", new=llm.complete):
+        result = await harness.service.compose(
+            "Change the pipeline.", [], state, session_id=harness.session_id, user_id=_USER, user_message_id=harness.user_message_id
+        )
     assert len(result.tool_invocations) == 12
     assert _tool_feedback(llm, 1, "call_create_blob")["success"] is True
     proposals = await harness.sessions.list_composition_proposals(UUID(harness.session_id))
@@ -581,7 +612,7 @@ async def test_pending_blob_only_proposal_does_not_block_a_composition_proposal(
     state = _incremental_base_state(tmp_path)
     with fenced_operation_context(harness.engine, harness.session_id, operation_kind=SessionOperationKind.CREATE) as operation:
         blob = await BlobServiceImpl(harness.engine, tmp_path).create_blob(
-            UUID(harness.session_id), "retained.txt", b"original", "text/plain", session_operation_context=operation
+            UUID(harness.session_id), "retained.txt", b"original", "text/plain", session_operation_context=operation, origin=UserRequest()
         )
     llm = _ScriptedLLM(
         _tool_turn("call_blob", "delete_blob", {"blob_id": str(blob.id)}),
@@ -638,6 +669,57 @@ async def test_stale_pending_proposal_is_named_as_reject_only(tmp_path: Path) ->
         )
     message = _assert_refused(_tool_feedback(llm, 1, "call_blocked"), error_code="approval_proposal_pending", version=state.version)
     assert str(stale.id) in message
+    assert "can no longer be accepted" in message
+    assert "must reject it" in message
+    assert "accept or reject" not in message
+
+
+@pytest.mark.asyncio
+async def test_baseless_pending_proposal_is_reject_only_once_a_state_exists(tmp_path: Path) -> None:
+    """A graph proposal staged before the session had a state cannot be accepted once one exists.
+
+    The accept route refuses it (the stored call never saw the state that now
+    exists), so the refusal must not offer accepting it.
+    """
+    harness = _harness(tmp_path)
+    state = _incremental_base_state(tmp_path)
+    baseless = await harness.sessions.create_composition_proposal(
+        session_id=UUID(harness.session_id),
+        tool_call_id="call_baseless_leftover",
+        tool_name="set_metadata",
+        summary="Proposal staged before any saved state.",
+        rationale="Its base is no state at all.",
+        affects=("metadata",),
+        arguments_json={"patch": {"name": "baseless"}},
+        arguments_redacted_json={"patch": {"name": "baseless"}},
+        base_state_id=None,
+        actor="test",
+    )
+    seed = CompositionStateData(
+        sources={},
+        nodes=[],
+        edges=[],
+        outputs=[],
+        metadata_={"name": "Untitled Pipeline", "description": ""},
+        is_valid=False,
+    )
+    current = await harness.sessions.save_composition_state(UUID(harness.session_id), seed, provenance="session_seed")
+    llm = _ScriptedLLM(
+        _tool_turn("call_blocked", "set_metadata", {"patch": {"name": "blocked"}}),
+        _fake_llm_response(content="An old proposal is in the way."),
+    )
+    with patch.object(harness.service._provider_gateway, "_call_llm", new=llm):
+        await harness.service.compose(
+            "Rename it.",
+            [],
+            state,
+            session_id=harness.session_id,
+            current_state_id=str(current.id),
+            user_id=_USER,
+            user_message_id=harness.user_message_id,
+        )
+    message = _assert_refused(_tool_feedback(llm, 1, "call_blocked"), error_code="approval_proposal_pending", version=state.version)
+    assert str(baseless.id) in message
     assert "can no longer be accepted" in message
     assert "must reject it" in message
     assert "accept or reject" not in message

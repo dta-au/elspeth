@@ -35,6 +35,7 @@ gates:
   - name: variant_fork
     input: routed
     condition: "True"
+    on_error: discard
     routes:
       'true': fork
       'false': output

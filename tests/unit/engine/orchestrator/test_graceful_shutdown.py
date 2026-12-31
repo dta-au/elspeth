@@ -9,18 +9,28 @@ These tests don't need database access — they verify:
 
 from __future__ import annotations
 
+import hashlib
+import os
 import signal
 import threading
+import time
+from collections import Counter
 from dataclasses import dataclass, field
+from operator import attrgetter
 from types import SimpleNamespace
 from unittest.mock import create_autospec, patch
+
+import pytest
 
 from elspeth.contracts import RunStatus
 from elspeth.contracts.barrier_scalars import BarrierScalars
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
+from elspeth.contracts.coordination import StopCause
 from elspeth.contracts.errors import GracefulShutdownError
 from elspeth.contracts.events import RunCompletionStatus
 from elspeth.core.checkpoint import CheckpointManager
+from elspeth.engine.orchestrator.run_state import interrupted_run
+from elspeth.engine.orchestrator.types import ExecutionCounters
 
 
 @dataclass(slots=True)
@@ -116,6 +126,24 @@ class TestGracefulShutdownError:
         assert err.routed_destinations == {}
 
 
+def test_a_stopped_run_reports_every_count_of_its_loop() -> None:
+    counts = ExecutionCounters(
+        rows_processed=21,
+        rows_succeeded=8,
+        rows_failed=1,
+        rows_routed_success=2,
+        rows_routed_failure=3,
+        rows_quarantined=4,
+        rows_sent_to_fallback=5,
+        rows_forked=1,
+        routed_destinations=Counter({"review": 2}),
+    )
+    stopped = interrupted_run("run", counts)
+    reported = {name: value for name, value in vars(stopped).items() if name != "run_id"}
+    assert reported == {name: attrgetter(name)(counts) for name in reported}
+    assert (stopped.run_id, stopped.rows_split_or_combined) == ("run", True)
+
+
 class TestRunStatusInterrupted:
     """Tests for INTERRUPTED enum values."""
 
@@ -143,7 +171,7 @@ class TestShutdownHandlerContext:
         original_sigint = signal.getsignal(signal.SIGINT)
         original_sigterm = signal.getsignal(signal.SIGTERM)
 
-        with shutdown_handler_context() as event:
+        with shutdown_handler_context() as (event, _cause):
             # Inside: handlers should be different from original
             current_sigint = signal.getsignal(signal.SIGINT)
             assert current_sigint != original_sigint
@@ -157,7 +185,7 @@ class TestShutdownHandlerContext:
         """Context manager yields a threading.Event that starts unset."""
         from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 
-        with shutdown_handler_context() as event:
+        with shutdown_handler_context() as (event, _cause):
             assert isinstance(event, threading.Event)
             assert not event.is_set()
 
@@ -165,7 +193,7 @@ class TestShutdownHandlerContext:
         """Signal handler sets the event when invoked."""
         from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 
-        with shutdown_handler_context() as event:
+        with shutdown_handler_context() as (event, _cause):
             assert not event.is_set()
             # Simulate signal by calling the handler directly
             handler = signal.getsignal(signal.SIGINT)
@@ -173,29 +201,121 @@ class TestShutdownHandlerContext:
             handler(signal.SIGINT, None)
             assert event.is_set()
 
-    def test_second_signal_restores_default_handler(self) -> None:
-        """After first signal, SIGINT handler is restored to default (force-kill)."""
+    @pytest.mark.parametrize("ends_a_wait", [False, True])
+    def test_a_second_interrupt_ends_a_wait_or_the_process_and_a_third_one_the_process(self, ends_a_wait: bool) -> None:
         from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 
-        with shutdown_handler_context():
-            handler = signal.getsignal(signal.SIGINT)
-            assert callable(handler)
-            handler(signal.SIGINT, None)
+        asked: list[bool] = []
 
-            # After first signal, SIGINT should now be default_int_handler
-            assert signal.getsignal(signal.SIGINT) == signal.default_int_handler
+        def ends_waits() -> bool:
+            asked.append(event.is_set())
+            return ends_a_wait
+
+        def interrupts() -> bool:
+            try:
+                signal.raise_signal(signal.SIGINT)
+                time.sleep(0.5)  # An interrupt that is still on its way arrives here.
+            except KeyboardInterrupt:
+                return True
+            return False
+
+        with shutdown_handler_context(ends_waits=ends_waits) as (event, _cause):
+            assert [interrupts(), interrupts(), interrupts()] == [False, not ends_a_wait, True]
+        assert asked == [True]
+
+    def test_two_signals_inside_one_call_are_two_signals(self) -> None:
+        """No handler runs before the call returns. The second signal ends what the call waits for."""
+        from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
+
+        held = threading.Lock()
+        held.acquire()
+        handler_ran: list[bool] = []
+
+        def ends_waits() -> bool:
+            handler_ran.append(signal.getsignal(signal.SIGINT) is not first)
+            return True
+
+        def send() -> None:
+            for _ in range(2):
+                time.sleep(0.2)
+                os.kill(os.getpid(), signal.SIGINT)
+
+        sender = threading.Thread(target=send)
+        with shutdown_handler_context(ends_waits=ends_waits) as (event, _cause):
+            first = signal.getsignal(signal.SIGINT)
+            sender.start()
+            # A call into C that no signal cuts short.
+            hashlib.pbkdf2_hmac("sha512", b"", b"", 4_000_000)
+            sender.join()
+            assert event.wait(60)
+        assert handler_ran == [False]
 
     def test_sigterm_signal_restores_default_sigterm_handler(self) -> None:
         """After first SIGTERM, a second SIGTERM must not re-enter graceful handling."""
         from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
 
-        with shutdown_handler_context() as event:
+        with shutdown_handler_context() as (event, _cause):
             handler = signal.getsignal(signal.SIGTERM)
             assert callable(handler)
             handler(signal.SIGTERM, None)
 
             assert event.is_set()
             assert signal.getsignal(signal.SIGTERM) == signal.SIG_DFL
+
+    @pytest.mark.parametrize("received", [signal.SIGTERM, signal.SIGINT])
+    def test_either_signal_names_the_host_as_the_cause_of_the_stop(self, received: signal.Signals) -> None:
+        """Both stop the process and not the run: a host that ends it, and the person at the terminal who pauses it."""
+        from elspeth.engine.orchestrator.shutdown import shutdown_handler_context
+
+        with shutdown_handler_context() as (event, named):
+            handler = signal.getsignal(received)
+            assert callable(handler)
+            handler(received, None)
+
+            assert event.is_set()
+            assert named() is StopCause.HOST
+
+
+class TestStopSignalContext:
+    """Who names the cause of a stop: the caller for its own signal, the process's signals for themselves."""
+
+    @staticmethod
+    def _names_the_user() -> StopCause:
+        return StopCause.USER
+
+    @pytest.mark.parametrize("names_a_cause", [True, False])
+    def test_a_callers_signal_comes_back_with_the_callers_cause_and_no_handler_is_installed(self, names_a_cause: bool) -> None:
+        from elspeth.engine.orchestrator.shutdown import stop_signal_context
+
+        callers = threading.Event()
+        cause = self._names_the_user if names_a_cause else None
+        handlers = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+
+        with stop_signal_context(callers, cause) as (event, named):
+            assert (event, named) == (callers, cause)
+            assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == handlers
+
+    def test_without_a_callers_signal_the_processs_signals_stop_the_run_and_name_the_cause(self) -> None:
+        from elspeth.engine.orchestrator.shutdown import stop_signal_context
+
+        with stop_signal_context(None, None) as (event, named):
+            handler = signal.getsignal(signal.SIGTERM)
+            assert callable(handler)
+            handler(signal.SIGTERM, None)
+
+            assert event.is_set()
+            assert named is not None and named() is StopCause.HOST
+
+    def test_a_cause_without_the_callers_signal_is_refused(self) -> None:
+        from elspeth.contracts.errors import OrchestrationInvariantError
+        from elspeth.engine.orchestrator.shutdown import stop_signal_context
+
+        handlers = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+
+        with pytest.raises(OrchestrationInvariantError, match="pass shutdown_event with it"):
+            stop_signal_context(None, self._names_the_user)
+
+        assert (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM)) == handlers
 
 
 class TestCheckpointInterruptedProgress:
@@ -419,7 +539,11 @@ class TestCheckpointInterruptedProgress:
                 sink_executor_cls.return_value.write.side_effect = write_side_effect
 
                 orchestrator._sink_flush.write_pending_to_sinks(
-                    factory=SimpleNamespace(execution=object(), data_flow=object()),
+                    # No output write is open: the run was not cut.
+                    factory=SimpleNamespace(
+                        execution=SimpleNamespace(sink_effects=SimpleNamespace(get_open_pipeline_effects=lambda _run_id: ())),
+                        data_flow=object(),
+                    ),
                     run_id="run-x",
                     config=config,
                     ctx=SimpleNamespace(shutdown_event=None),
@@ -428,6 +552,7 @@ class TestCheckpointInterruptedProgress:
                     sink_id_map={"output": "sink-output"},
                     edge_map={},
                     sink_step=1,
+                    declared_input_proof={},
                     on_token_written_factory=on_token_written_factory,
                     scheduler_terminalizer=processor,
                 )

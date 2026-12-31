@@ -128,7 +128,7 @@ def test_recompose_generic_composer_service_error_still_502_without_failure_code
 
 
 def _credential_refusal(surface: str) -> CredentialMaterialRefused:
-    finding = find_credential_material({"value": "sk-" + "c" * 24}, purpose="admission")
+    finding = find_credential_material({"value": "sk-" + "c" * 24})
     assert finding is not None
     return CredentialMaterialRefused(surface=surface, finding=finding)
 

@@ -7,6 +7,8 @@ import inspect
 import json
 import types
 
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
+
 WORKER = "src/elspeth/web/sessions/composer_async_worker.py"
 METHODS = (
     "_run_started",
@@ -95,9 +97,9 @@ def code_for(tree, owners):
 GRAMMARS = {
     "_run_started": "3bac6518c02e38c7556a14d4b2db4d98d07fe26f623486fd93d158f8af13804f",
     "_run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
-    "_reconcile_failed_adoption": "275bf719b88e638c990f9da7217588ed581cdfdee326dba3813d547dd4f41ce4",
+    "_reconcile_failed_adoption": "6953a8c18c62561cbf0d9f21f28dc2120f7aabe380856736a6b4896e7b26ba18",
     "_reserve_failed_terminal_projection": "2eac0f1a376009eea11cac52de3d2d70f6fad279400b87162b3a162dcdcbbe66",
-    "_settle_failure": "ae4a49d8b16a30aa398d1dc69088ffff43b36d27e4059db27cef13faf9931ca8",
+    "_settle_failure": "0df03b0efac2258513aaa7330ba27acfbaabf81e4be28fb20b0681912e805aca",
     "_recover_failed_adoption": "cc360dcce49988785bb88b1b30241f9d099e19654599b0f784b1856f33fb469e",
 }
 IMPORT_GRAMMAR = "3b442f921115a868c5b933f82f0681432b524512986f3ff1478cf65b97c2bc64"
@@ -199,6 +201,8 @@ def worker_six_local_contracts(units):
                 "qualification": "SOURCE_SCOPE_KIND_ORIGIN_UNKNOWN",
             }
         )
+    if not failures:
+        failures.extend(reviewed_outline_failures("worker six", selected))
     if failures:
         return (failures, receipt)
     rows = []
@@ -288,8 +292,8 @@ def worker_six_local_contracts(units):
 
 
 SUPPLIER_IMPORT_GRAMMARS = {
-    "elspeth.web.coordination.lifecycle": "3f71a5261ad1f880340240640fa10a6c784bba1726112c93621c177612d69909",
+    "elspeth.web.coordination.lifecycle": "5820641a211116077c5209cc90f1e41372a46782e73a255aeec3ff93dcf91b7a",
     "elspeth.contracts.session_operation": "64ee5d516987d7b041060d4e50942522660437bafdb01f40054ad67431417306",
     "elspeth.web.required_sql_outcomes": "6ab23511eebf3383ddcdcfbcc511b8dae4b1c358df3e02781732ffb460b741c7",
-    "elspeth.web.sessions.composer_operations": "747dacdbbb06c576e01bb44de86d6df77b5eb26b914cf0ea296f68fed5b81758",
+    "elspeth.web.sessions.composer_operations": "26e212e9286b0af48098c882c2464f12da0f43c1d296b9945e6047e5a003e780",
 }

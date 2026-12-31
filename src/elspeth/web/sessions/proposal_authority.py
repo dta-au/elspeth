@@ -9,13 +9,14 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 from uuid import UUID
 
-from pydantic import ValidationError
+from pydantic import JsonValue, ValidationError
 from sqlalchemy import Connection, func, select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, PipelineDispatchAuditPayload
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json, is_lower_sha256_hex, stable_hash
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.compartments import is_compartment_id
 from elspeth.web.composer.authority_hashing import composer_authority_hash
 from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
@@ -23,11 +24,12 @@ from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.pipeline_proposal import (
     composition_content_hash,
 )
+from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, indexed_invocation_call_id
 from elspeth.web.coordination.repository import (
     _ForkCreationTransaction,
 )
 from elspeth.web.sessions._persist_payload import RedactedToolRow
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
 from elspeth.web.sessions.models import (
     chat_messages_table,
     composition_states_table,
@@ -44,13 +46,13 @@ from elspeth.web.sessions.proposal_decoder import (
     _TOOL_PROPOSAL_CREATED_FIELDS as _TOOL_PROPOSAL_CREATED_FIELDS,
 )
 from elspeth.web.sessions.proposal_decoder import (
-    _TOOL_PROPOSAL_CREATED_SCHEMA as _TOOL_PROPOSAL_CREATED_SCHEMA,
-)
-from elspeth.web.sessions.proposal_decoder import (
     _classify_authoritative_composition_proposal as _classify_authoritative_composition_proposal,
 )
 from elspeth.web.sessions.proposal_decoder import (
     _pipeline_audit_payload_hash as _pipeline_audit_payload_hash,
+)
+from elspeth.web.sessions.proposal_decoder import (
+    _pipeline_creation_reference as _pipeline_creation_reference,
 )
 from elspeth.web.sessions.proposal_decoder import (
     _pipeline_private_arguments_hash as _pipeline_private_arguments_hash,
@@ -73,6 +75,9 @@ from elspeth.web.sessions.proposal_decoder import (
 from elspeth.web.sessions.proposal_decoder import (
     _restore_authoritative_pipeline_proposal as _restore_authoritative_pipeline_proposal,
 )
+from elspeth.web.sessions.proposal_decoder import (
+    _tool_proposal_created_payload as _tool_proposal_created_payload,
+)
 from elspeth.web.sessions.protocol import (
     AuthoritativePipelineProposal,
     CompositionStateData,
@@ -94,18 +99,7 @@ _PROPOSAL_COMPOSER_PROVENANCE_FIELDS = (
 )
 
 
-_PIPELINE_REJECTION_REASONS = frozenset(
-    {
-        "operator_rejected",
-        "candidate_executor_mismatch",
-        "validation_failed",
-        "no_change",
-        "policy_changed",
-        "base_conflict",
-        "request_cancelled",
-        "superseded",
-    }
-)
+_PIPELINE_REJECTION_REASONS = frozenset(literal_values(PipelineProposalRejectionReason))
 
 _PIPELINE_ACCEPTED_FIELDS = frozenset(
     {
@@ -150,6 +144,8 @@ class _PipelineCreatedEventPayload(TypedDict):
     provenance_hash: str
     audit_payload_hash: str
     composer_operation: dict[str, str | int] | None
+    admission_reference: str
+    candidate_evidence_id: str | None
 
 
 class _PipelineAcceptedEventPayload(TypedDict):
@@ -178,6 +174,7 @@ class _PipelineRejectedEventPayload(TypedDict):
 
 def _pipeline_created_payload(
     *,
+    session_id: UUID,
     plan: PipelinePlanResult,
     user_message_id: UUID | None,
     composer_model_identifier: str,
@@ -190,9 +187,16 @@ def _pipeline_created_payload(
 ) -> _PipelineCreatedEventPayload:
     proposal = plan.proposal
     tool_arguments_hash = composer_authority_hash(proposal.pipeline)
+    if plan.admission is None:
+        raise AuditIntegrityError("pipeline proposal creation requires the admission of its call")
+    reference = _pipeline_creation_reference(
+        plan.admission, session_id=session_id, candidate_evidence_id=plan.candidate_evidence_id, base=proposal.base
+    )
     payload: _PipelineCreatedEventPayload = {
         "schema": _PIPELINE_CREATED_SCHEMA,
         "composer_operation": None,
+        "admission_reference": reference,
+        "candidate_evidence_id": plan.candidate_evidence_id,
         "tool_call_id": plan.tool_call_id,
         "tool_name": "set_pipeline",
         "status": "pending",
@@ -327,31 +331,22 @@ def _pipeline_rejected_payload(
     }
 
 
-def _load_pipeline_dispatch_envelope_groups(conn: Connection, *, session_id: str) -> Mapping[str, tuple[object, ...]]:
+def _load_pipeline_dispatch_envelope_groups(conn: Connection, *, session_id: str) -> Mapping[str, tuple[JsonValue, ...]]:
     """Read the session's ``tool_calls`` once and group envelopes by invocation call id.
 
-    The grouping is an exact partition for dispatch custody, not a filter:
-    :func:`_pipeline_dispatch_recovery_from_envelope` returns ``None`` before
-    any validation for a non-dict envelope, a non-dict ``invocation``, or an
-    ``invocation.tool_call_id`` unequal to the expected (exact ``str``) call
-    id, and a JSON-decoded non-string can never equal a string. Every other
-    envelope is kept, in row and list order, duplicates included, so the
-    duplicate and mismatch verdicts are the same as a scan of every row.
+    The owner selects candidates by exact call id. Recovery decodes matching
+    envelopes in row and list order, preserving duplicates and malformed
+    same-call evidence for the custody verdict.
     """
     rows = conn.execute(select(chat_messages_table.c.tool_calls).where(chat_messages_table.c.session_id == session_id)).fetchall()
-    groups: dict[str, list[object]] = {}
+    groups: dict[str, list[JsonValue]] = {}
     for row in rows:
-        tool_calls = row.tool_calls
+        tool_calls: JsonValue = row.tool_calls
         if type(tool_calls) is not list:
             continue
         for envelope in tool_calls:
-            if type(envelope) is not dict:
-                continue
-            invocation = envelope["invocation"] if "invocation" in envelope else None
-            if type(invocation) is not dict:
-                continue
-            tool_call_id = invocation["tool_call_id"] if "tool_call_id" in invocation else None
-            if type(tool_call_id) is not str:
+            tool_call_id = indexed_invocation_call_id(envelope)
+            if tool_call_id is None:
                 continue
             if tool_call_id not in groups:
                 groups[tool_call_id] = []
@@ -377,9 +372,9 @@ class PipelineDispatchEnvelopeIndex:
     def __init__(self, conn: Connection, *, session_id: str) -> None:
         self._conn = conn
         self._session_id = session_id
-        self._groups: Mapping[str, tuple[object, ...]] | None = None
+        self._groups: Mapping[str, tuple[JsonValue, ...]] | None = None
 
-    def envelopes_for(self, conn: Connection, *, session_id: str, tool_call_id: str) -> tuple[object, ...]:
+    def envelopes_for(self, conn: Connection, *, session_id: str, tool_call_id: str) -> tuple[JsonValue, ...]:
         """Return every envelope whose ``invocation.tool_call_id`` equals ``tool_call_id``."""
         if conn is not self._conn or session_id != self._session_id:
             raise AuditIntegrityError("pipeline dispatch envelope index was used outside its transaction")
@@ -422,37 +417,21 @@ def _persisted_pipeline_dispatch_content_hashes(
 
 
 def _pipeline_dispatch_recovery_from_envelope(
-    envelope: object,
+    envelope: JsonValue,
     *,
     expected_tool_call_id: str,
 ) -> PipelineDispatchRecovery | None:
-    """Restore one successful same-call dispatch; ignore unrelated and failed attempts."""
-    if type(envelope) is not dict:
+    """Restore one successful same-call dispatch; ignore unrelated, failed and staged attempts."""
+    if indexed_invocation_call_id(envelope) != expected_tool_call_id:
         return None
-    invocation = envelope["invocation"] if "invocation" in envelope else None
-    if type(invocation) is not dict:
-        return None
-    tool_call_id = invocation["tool_call_id"] if "tool_call_id" in invocation else None
-    if tool_call_id != expected_tool_call_id:
-        return None
-    envelope_kind = envelope["_kind"] if "_kind" in envelope else None
-    if envelope_kind != "audit":
-        raise AuditIntegrityError("pipeline dispatch envelope kind is malformed")
-    tool_name = invocation["tool_name"] if "tool_name" in invocation else None
-    if tool_name != "set_pipeline":
+    invocation = StoredToolInvocation.from_envelope(envelope)
+    if invocation.tool_name != "set_pipeline":
         raise AuditIntegrityError("pipeline dispatch call id is bound to a different tool")
-    raw_status = invocation["status"] if "status" in invocation else None
-    if type(raw_status) is not str:
-        raise AuditIntegrityError("pipeline dispatch status is malformed")
-    try:
-        status = ComposerToolStatus(raw_status)
-    except (TypeError, ValueError) as exc:
-        raise AuditIntegrityError("pipeline dispatch status is malformed") from exc
-    if status is not ComposerToolStatus.SUCCESS:
+    if invocation.status is not ComposerToolStatus.SUCCESS or invocation.staged_proposal_id is not None:
         return None
-    binding = PipelineDispatchAuditBinding.from_persisted_envelope(envelope)
-    result_canonical = invocation["result_canonical"] if "result_canonical" in invocation else None
-    if type(result_canonical) is not str:
+    binding = PipelineDispatchAuditBinding.from_stored_invocation(invocation)
+    result_canonical = invocation.result_canonical
+    if result_canonical is None:
         raise AuditIntegrityError("pipeline dispatch result canonical is malformed")
     try:
         result_payload = json.loads(result_canonical)
@@ -466,7 +445,7 @@ def _pipeline_dispatch_recovery_from_envelope(
     content_hash = result_payload["pipeline_content_hash"] if "pipeline_content_hash" in result_payload else None
     if not is_lower_sha256_hex(content_hash):
         raise AuditIntegrityError("pipeline dispatch result content hash is malformed")
-    return PipelineDispatchRecovery(binding=binding, executor_content_hash=content_hash)
+    return PipelineDispatchRecovery(binding=binding, executor_content_hash=content_hash, version_before=invocation.version_before)
 
 
 def _normalize_optional_provenance_text(value: str | None) -> str | None:
@@ -674,25 +653,7 @@ def _verify_committed_pipeline_authority(
         raise AuditIntegrityError("committed pipeline proposal terminal event pointer is malformed")
     if row.committed_state_id is None:
         raise AuditIntegrityError("committed pipeline proposal is missing committed state")
-    dispatch_payload = payload["dispatch"]
-    if type(dispatch_payload) is not dict or set(dispatch_payload) != {
-        "tool_call_id",
-        "tool_name",
-        "status",
-        "arguments_hash",
-        "result_hash",
-    }:
-        raise AuditIntegrityError("committed pipeline proposal dispatch binding is malformed")
-    try:
-        dispatch = PipelineDispatchAuditBinding(
-            tool_call_id=dispatch_payload["tool_call_id"],
-            tool_name=dispatch_payload["tool_name"],
-            status=ComposerToolStatus(dispatch_payload["status"]),
-            arguments_hash=dispatch_payload["arguments_hash"],
-            result_hash=dispatch_payload["result_hash"],
-        )
-    except (TypeError, ValueError) as exc:
-        raise AuditIntegrityError("committed pipeline proposal dispatch binding is malformed") from exc
+    dispatch = PipelineDispatchAuditBinding.from_payload(payload["dispatch"])
     state_row = conn.execute(
         select(composition_states_table)
         .where(composition_states_table.c.session_id == sid)
@@ -701,7 +662,7 @@ def _verify_committed_pipeline_authority(
     if state_row is None:
         raise AuditIntegrityError("committed pipeline proposal state is missing")
     state_record = service._row_to_state_record(state_row)
-    state_hash = composition_content_hash(state_from_record(state_record))
+    state_hash = composition_content_hash(state_from_committed_record(state_record))
     expected = _pipeline_accepted_payload(
         authority=authority,
         state_id=str(state_record.id),
@@ -746,27 +707,7 @@ def _verify_rejected_pipeline_authority(
         raise AuditIntegrityError("rejected pipeline proposal terminal payload is malformed")
     reason = _validated_pipeline_rejection_reason(payload["reason_code"])
     dispatch_payload = payload["dispatch"]
-    if dispatch_payload is None:
-        dispatch = None
-    elif type(dispatch_payload) is dict and set(dispatch_payload) == {
-        "tool_call_id",
-        "tool_name",
-        "status",
-        "arguments_hash",
-        "result_hash",
-    }:
-        try:
-            dispatch = PipelineDispatchAuditBinding(
-                tool_call_id=dispatch_payload["tool_call_id"],
-                tool_name=dispatch_payload["tool_name"],
-                status=ComposerToolStatus(dispatch_payload["status"]),
-                arguments_hash=dispatch_payload["arguments_hash"],
-                result_hash=dispatch_payload["result_hash"],
-            )
-        except (TypeError, ValueError) as exc:
-            raise AuditIntegrityError("rejected pipeline proposal dispatch binding is malformed") from exc
-    else:
-        raise AuditIntegrityError("rejected pipeline proposal dispatch binding is malformed")
+    dispatch = PipelineDispatchAuditBinding.from_payload(dispatch_payload) if dispatch_payload is not None else None
     if reason == "candidate_executor_mismatch" and dispatch is None:
         raise AuditIntegrityError("rejected pipeline proposal mismatch outcome is missing dispatch evidence")
     expected = _pipeline_rejected_payload(authority=authority, reason=reason, dispatch=dispatch)

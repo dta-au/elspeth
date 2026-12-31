@@ -26,14 +26,18 @@ Reference for ELSPETH environment variables and `.env` configuration.
 
 ## Automatic .env Loading
 
-ELSPETH automatically loads environment variables from a `.env` file when you run any command. This eliminates the need to manually `source .env` before running pipelines.
+An `elspeth` command loads the `.env` file of the folder you start it in. This eliminates the need to manually `source .env` before running pipelines.
 
 **How it works:**
 
-1. When any `elspeth` command runs, it looks for `.env` in the current directory
-2. If not found, it searches parent directories
-3. Variables from `.env` are loaded into the environment
+1. The command looks for `.env` in the folder you start it in, and in no other folder
+2. `--env-file PATH` before the command loads that file instead
+3. A line on stderr gives the path of the file whose variables were loaded: `Environment loaded from /path/to/.env`
 4. Existing environment variables are **not** overwritten
+
+Commands run with `--managed` load no `.env` file. The LiteLLM library has a
+`.env` search of its own, which ELSPETH keeps off by setting
+`LITELLM_MODE=PRODUCTION` unless you export another value.
 
 ---
 
@@ -41,23 +45,43 @@ ELSPETH automatically loads environment variables from a `.env` file when you ru
 
 | Variable | Purpose | When Required |
 |----------|---------|---------------|
-| `ELSPETH_FINGERPRINT_KEY` | Secret fingerprinting | Config contains API keys or passwords |
+| `ELSPETH_FINGERPRINT_KEY` | Secret fingerprinting | Config contains API keys or passwords, or a web address in a row or redirect needs a fingerprint |
 | `ELSPETH_SIGNING_KEY` | Example signed audit-export key | Named by `landscape.export.signing_secret_ref` when `signing_mode: hmac_sha256` |
 
 ### ELSPETH_FINGERPRINT_KEY
 
-Used to HMAC-hash API keys and passwords before storing them in the audit trail. This ensures secrets are never stored in plain text while still allowing verification of which credentials were used.
+Used to HMAC-hash API keys and passwords before storing them in the audit trail. This ensures secrets are never stored in plain text while still allowing verification of which credentials were used. The exception is `ELSPETH_ALLOW_RAW_SECRETS=true`, which is for development only. In that mode, if the key is absent, ordinary credential-named string options are stored as written, while a database URL records only that a password is present.
 
-Without this key, ELSPETH will refuse to run if your config contains API keys. This prevents accidental secret leakage to audit databases.
+By default, ELSPETH will refuse to run without this key if your config contains API keys. This prevents accidental secret leakage to audit databases.
+The same holds for a fixed web address with a credential in its query, such as `?api_key=...`, `?sig=...`, `?jwt=...` or the `?code=...` of an Azure function, in the `url` of `web_scrape` or `blob_fetch`.
+If a row supplies the address or a redirect leads to it, a missing key fails only that row. The reason names the variable and omits the address.
 
 ```bash
 # Generate and set a secure key, then persist it in the deployment secret store
 export ELSPETH_FINGERPRINT_KEY="$(python -c 'import secrets; print(secrets.token_hex(32))')"
 ```
 
+With a fingerprint key, the id of a step and the configuration hashes of a run
+are made from the options of the step, with a fingerprint in the place of each
+credential. A fingerprinted run is therefore resumed with the options, the
+passwords and the fingerprint key that it started with. With another password
+or key, or with a key for a run that started without one, the resume is refused
+before anything is written. The message names the steps and options concerned;
+put the old values back and the run goes on. Before you change the key, let
+interrupted runs finish. Replay and verify of a finished fingerprinted run need
+the same passwords and the same key too: with another one they end with exit
+code 4 and "Replay execution settings differ", and with the old values they run.
+A run does not depend on the key if its options hold no text under a
+credential-like name, such as `api_key` or `customer_key`, no database URL with a
+password, no configured `web_scrape` request headers and no web address
+with a credential in its query. Without a key, in
+developer mode, the id reads credential-named options as the audit record holds
+them. In developer mode without a fingerprint key, a changed password in a
+database URL is not noticed during resume.
+
 ### ELSPETH_SIGNING_KEY
 
-Used to HMAC-sign exported audit records for integrity verification. Only required if you enable signed exports in your landscape configuration.
+An example name for the HMAC key used to sign audit exports. Set the variable named by `landscape.export.signing_secret_ref` when `signing_mode` is `hmac_sha256`.
 
 ---
 
@@ -65,19 +89,20 @@ Used to HMAC-sign exported audit records for integrity verification. Only requir
 
 | Variable | Purpose | Default |
 |----------|---------|---------|
-| `ELSPETH_ALLOW_RAW_SECRETS` | Skip fingerprinting (development only) | `false` |
+| `ELSPETH_ALLOW_RAW_SECRETS` | Allow missing fingerprint key (development only) | `false` |
 | `ELSPETH_KEYVAULT_ALLOWED_VAULT_URLS` | Pin `secrets.vault_url` to exact vaults | unset (approved-suffix check only) |
-| `DATABASE_URL` | CLI/MCP audit database connection | `sqlite:///./data/audit.db` |
+| `ELSPETH_LANDSCAPE__URL` | Override the CLI pipeline’s `landscape.url` | `sqlite:///./data/audit.db` when omitted from settings |
+| `ELSPETH_DATABASE_URL` | Landscape MCP connection when `--database` is omitted | unset |
 | `ELSPETH_WEB__REGISTRATION_MODE` | Local-auth registration mode: `open`, `email_verified`, or `closed` | `open` |
 | `ELSPETH_WEB__WORKFLOW_GOVERNANCE` | Workflow-governance mode and readiness prerequisites: `off` or `on` | `off` |
 | `ELSPETH_WEB__PUBLIC_BASE_URL` | Public origin used to generate email-verification links on non-local hosts | unset |
 
 ### ELSPETH_ALLOW_RAW_SECRETS
 
-**Development only.** When set to `true`, allows running pipelines without `ELSPETH_FINGERPRINT_KEY` even when configs contain secrets. Secrets will be stored in plain text in the audit trail.
+**Development only.** When set to `true`, allows running pipelines without `ELSPETH_FINGERPRINT_KEY` even when configs contain secrets. Without the key, credential-named string options are stored as written. A configured fingerprint key still applies.
 
-Configured `web_scrape` request headers still require `ELSPETH_FINGERPRINT_KEY`
-in this mode. Their HMAC fingerprints preserve request identity for replay and
+Power Automate secrets and configured `web_scrape` request headers still
+require `ELSPETH_FINGERPRINT_KEY` in this mode. Their HMAC fingerprints preserve request identity for replay and
 verify without exposing header values through an unkeyed digest.
 
 **Never use in production.** This is intended only for local development and testing.
@@ -97,7 +122,9 @@ export ELSPETH_KEYVAULT_ALLOWED_VAULT_URLS="https://elspeth-prod-vault.vault.azu
 Controls local Composer registration. `open` creates active local users
 immediately, `email_verified` creates pending users and writes one-use
 verification links to `data/email-verifications.jsonl`, and `closed` disables
-self-registration.
+self-registration. A verification link verifies the address. The user then signs
+in with their password, and the account waits for an administrator from that
+first sign-in on.
 
 Non-local `email_verified` deployments must also set
 `ELSPETH_WEB__PUBLIC_BASE_URL` to a public origin, for example
@@ -120,9 +147,8 @@ stays `on`; a supplied blank marking is rejected during settings validation.
 
 ## LLM Provider Variables
 
-These keys serve CLI/batch pipelines directly. The web application reads the
-same names for its Composer models and for server-scoped LLM profile
-credentials — see [Web LLM Configuration](#web-llm-configuration).
+Reference these names with `${VAR}` in CLI/batch plugin options. For the
+credentials used by Composer and server-scoped LLM profiles, see [Web LLM Configuration](#web-llm-configuration).
 
 ### OpenRouter
 
@@ -151,7 +177,7 @@ a target.
 
 | Variable | Allowed values / purpose |
 | --- | --- |
-| `ELSPETH_WEB__DEPLOYMENT_TARGET` | `default`, `docker-compose`, `linux-systemd`, `aws-ecs`, `azure-container-apps`, or `kubernetes`. `azure-container-apps` ships a Bicep bundle under `deploy/azure-container-apps/`, but remains a program under acceptance rather than a supported platform. |
+| `ELSPETH_WEB__DEPLOYMENT_TARGET` | `default`, `docker-compose`, `linux-systemd`, `aws-ecs`, `azure-container-apps`, or `kubernetes`. `azure-container-apps` ships a Bicep bundle under `deploy/azure-container-apps/` for the supported Single/sticky configuration. |
 | `ELSPETH_WEB__DEPLOYMENT_STATE_MODE` | `auto`, `sqlite-single`, or `external-postgresql`. Production cloud targets require `external-postgresql`; native Linux can use `sqlite-single` on one host. |
 | `ELSPETH_WEB__TRUSTED_PROXY_HOSTS` | JSON array of numeric IP addresses or strict CIDR networks for the peers allowed to supply `X-Forwarded-For` and `X-Forwarded-Proto`. Default `[]` ignores forwarding headers. Wildcards, unspecified addresses, hostnames, and all-address networks are refused. Configure the actual connecting proxy peers; ingress must overwrite untrusted client forwarding headers and the backend must be inaccessible to public clients. `FORWARDED_ALLOW_IPS` does not override this setting. |
 | `ELSPETH_WEB__INSTANCE_ID` | Optional. Pins the identity this process presents on every response (`X-Elspeth-Instance`), in `/api/system/status`, and as the owner of the session-operation fences it acquires. 1-128 characters of `[A-Za-z0-9._-]` with a leading alphanumeric. Leave unset in production: each process mints a fresh `web-<uuid4>` at startup, which is what keeps two replicas distinguishable. |
@@ -161,20 +187,32 @@ a target.
 | `ELSPETH_WEB__PAYLOAD_STORE_PATH` | Persistent payload directory. Payload persistence is separate from database persistence. |
 | `ELSPETH_WEB__SECRET_KEY` | Required session-token signing secret. Generate at least 32 random bytes and keep the value stable across restarts. |
 | `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` | Required base64-encoded shareable-link signing key. Generate with `openssl rand -base64 32` and keep the value stable across restarts. |
+| `ELSPETH_WEB__SECRET_WIRING_ALLOWLIST` | JSON array of exact secret-wiring rules. Azure Blob SAS and service-principal rules require `secret` and `origin`; managed-identity rules use `option_key: "use_managed_identity"`, omit `secret`, and require `origin`. |
 | `ELSPETH_WEB__COMPOSER_MAX_COMPOSITION_TURNS` | Required positive maximum for Composer build/revision turns. The standalone Docker example uses `15`. |
 | `ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS` | Required positive prompt-token limit of the model gateway in front of the Composer. There is no default; the server will not start without it. To keep its conservative token estimate under this limit, the Composer leaves out history: earlier turns of the conversation only, never the turn in progress. This applies to compose-loop, planner and advisor requests. A request still over the estimate once no history is left to leave out is sent and recorded as over the estimate (`over_estimate`); the estimate never stops a request. For compose-loop and planner requests only `COMPOSER_PLANNER_MAX_REQUEST_BYTES` refuses one. The advisor leaves out earlier turns by age (see "Advisor input allowance" below for its other bounds) and does not use the shed marks or the byte maximum. When the provider or gateway rejects a compose-loop, planner, optional reply or advisor review request as over the model's context limit, or a provider or proxy refuses it with HTTP 413, the request is sent once more with every earlier turn left out; it is never resent unchanged. On the direct Anthropic route a 413 is not recognised and stays an ordinary rejected request. A context-limit rejection is recognised from a structured code in the provider's error, from the client library's context-window exception (which the library assigns on some routes by matching the provider's message), or from a fixed list of gateway wordings; one recognised by none of these fails as an ordinary provider error. If the resend is rejected too: a compose-loop or planner turn is refused as too large (as it is when there was no earlier turn to leave out), the optional reply is reported unavailable as before, and the advisor review is recorded as a rejected request. The standalone Docker example uses `200000` as a placeholder; set your gateway's actual limit. |
 | `ELSPETH_WEB__COMPOSER_CONTEXT_SHED_ABOVE` | Optional fraction of the token cap above which history (earlier turns) is shed from compose-loop and planner requests. Default `0.85`; must be above 0 and at most 1. |
 | `ELSPETH_WEB__COMPOSER_CONTEXT_SHED_TO` | Optional target fraction of the token cap; when protected content (everything but earlier turns) exceeds this target, shedding targets the high mark. History left out stays out until the whole request is back under this mark. Default `0.60`; must be above 0, below 1 and below `COMPOSER_CONTEXT_SHED_ABOVE`. |
 | `ELSPETH_WEB__COMPOSER_PLANNER_MAX_REQUEST_BYTES` | Optional positive maximum bytes per compose-loop or planner provider request, measured as sent (the JSON of its messages and tools). When unset, it is 8 bytes per token of `COMPOSER_CONTEXT_MAX_PROMPT_TOKENS` (1,600,000 for a 200,000-token limit), the largest request that could fit that limit at any plausible tokenization; before 0.8.18 the default was a fixed `983040` (960 KiB). An explicit value is used as set. When a gateway or proxy in front of the model limits request bodies, set this below that limit. It is the only limit that refuses one of these requests: a request still over it once every earlier turn is left out is refused, and the turn in progress is never cut to fit. Advisor and review calls are not bounded by it. |
 | `ELSPETH_WEB__COMPOSER_MAX_DISCOVERY_TURNS` | Required positive maximum for Composer discovery turns. The standalone Docker example uses `10`. |
-| `ELSPETH_WEB__COMPOSER_TIMEOUT_SECONDS` | Required positive Composer timeout in seconds. The standalone Docker example uses `180.0`. |
+| `ELSPETH_WEB__COMPOSER_TIMEOUT_SECONDS` | Required positive Composer timeout in seconds. The standalone Docker example uses `300.0`. |
 | `ELSPETH_WEB__COMPOSER_RATE_LIMIT_PER_MINUTE` | Required positive per-user Composer request limit. The standalone Docker example uses `60`. |
+| `ELSPETH_WEB__EXECUTION_RATE_LIMIT` | Optional JSON object controlling external calls during Web pipeline runs. Uses the [rate limit settings](configuration.md#rate-limit-settings) shape, for example `{"default_requests_per_minute":120,"services":{"openrouter":{"limiter_wait_seconds":10}}}`. The operator supplies this policy independently of the per-user Composer request limit. |
 | `WEB_CONCURRENCY` | Web worker count. Set exactly `1` for every supported deployment. |
+
+For local SQLite files, any overrides of `ELSPETH_WEB__SESSION_DB_URL`
+and `ELSPETH_WEB__LANDSCAPE_URL` must name [plain files](configuration.md#database-urls)
+without query options. Use distinct files for sessions, Landscape and local
+authentication. Symlink targets and hard links to another store are refused.
 
 For `aws-ecs`, both PostgreSQL URLs must include `sslmode=verify-full` and one
 nonblank `sslrootcert` value naming the trusted CA bundle. Startup and
 `elspeth doctor aws-ecs` reject omitted, plaintext, and non-verifying TLS modes
 before opening a database connection.
+
+For `azure-container-apps`, both PostgreSQL URLs need `sslmode=verify-full`
+and `sslrootcert=system` or an absolute CA file path. Specify these directly
+in the URL. See the [Azure installation guide](../runbooks/azure-container-apps-cold-install.md#4-store-secrets-in-key-vault)
+for the query parameters and credential encoding rules.
 
 The image includes both PostgreSQL clients, not the PostgreSQL server. Use
 `postgresql+psycopg://` for psycopg v3 or `postgresql+psycopg2://` for
@@ -195,7 +233,7 @@ once at startup: restart the web service after changing any of them.
 | --- | --- | --- |
 | Composer primary model | The Composer chat/tool loop that authors pipelines | `ELSPETH_WEB__COMPOSER_MODEL` |
 | Composer advisor model | The mandatory independent reviewer inside the compose loop | `ELSPETH_WEB__COMPOSER_ADVISOR_MODEL` |
-| Operator LLM profiles | The `llm` transform inside web-authored pipelines | `ELSPETH_WEB__LLM_PROFILES` |
+| Operator LLM profiles | The `llm` source and transform inside web-authored pipelines | `ELSPETH_WEB__LLM_PROFILES` |
 | Default LLM profile | The deployment's standard profile: offered first to authors, used by the Composer's worked examples, and the one the first-run tutorial runs on | `ELSPETH_WEB__DEFAULT_LLM_PROFILE` |
 
 ### Composer models
@@ -206,6 +244,14 @@ LiteLLM model identifiers. Use a provider-prefixed form (`bedrock/...`,
 `gpt-*`, `o1*`, `o3*`, and `o4*` names infer OpenAI, and unprefixed `claude*`
 names infer Anthropic; any other unprefixed name makes the Composer
 unavailable with a provider-inference error.
+
+At startup, ELSPETH loads LiteLLM to check the primary and advisor routes.
+For each role, the provider LiteLLM resolves from the model and endpoint
+must match the provider inferred from the model. If they differ, startup
+stops and names both providers. Use `bedrock/<model-id>` for Bedrock. If an
+`azure_ai/` model resolves to Azure OpenAI, use `azure/<deployment>` for that
+endpoint. Unset `USE_LITELLM_PROXY` if it redirects a role to an unintended
+provider.
 
 The defaults (`gpt-5.5` primary, `anthropic/claude-sonnet-4-6` advisor) are
 development conveniences. Production deployments should set both explicitly.
@@ -294,9 +340,9 @@ a guard on a deployment that has one, clear that role's object (a literal JSON
 either. See [Composer prompt guard](composer-prompt-guard.md) for the
 endpoint/credential objects and the failure behaviour.
 
-Composer credentials come from the web process environment, keyed by the
-inferred provider. Both the primary and the advisor contract must be
-satisfied:
+Unless a role has a [paired endpoint and key](#pointing-composer-at-your-own-openai-compatible-endpoint),
+its credentials come from the web process environment. Check the inferred
+provider for each role.
 
 | Inferred provider | Required environment variable |
 | --- | --- |
@@ -306,6 +352,14 @@ satisfied:
 | `anthropic` | `ANTHROPIC_API_KEY` |
 | `azure` | One of `AZURE_API_KEY`, `AZURE_OPENAI_API_KEY`, or `AZURE_AD_TOKEN` |
 | `azure_ai` | `AZURE_AI_API_KEY` |
+
+At startup and before dispatch, ELSPETH checks provider environment settings
+that can supply request headers. This includes shared `OPENAI_*` and
+`LITELLM_*` settings on every supported route. If a value fails the HTTP
+client's header checks, correct or unset the reported variable and restart
+the service. Check `LITELLM_USER_AGENT` for line breaks if the `User-Agent`
+header is refused. Local file paths such as `OPENAI_IDENTITY_TOKEN_FILE`
+can contain non-ASCII characters.
 
 A missing or empty required key does not stop the service: the Composer is
 reported unavailable, with the missing variable named, through the sanitized
@@ -335,7 +389,14 @@ continues, and escape-hatch turns on that route fail until the route or
 provider, auth, or network failures do not block boot; they are logged as
 `composer_boot_probe_transient_failure` (tool schemas or structured-output
 conformance unverified at boot), and the Composer is exercised again at
-first use. The routes each Composer role resolved to are logged once at
+first use.
+
+**Not yet met in 0.8.21:** startup builds these requests but sends none of
+them, and logs `composer_boot_probe_not_qualified`. It does not verify
+provider access or tool contract acceptance. Check both yourself before you
+open the service to users.
+
+The routes each Composer role resolved to are logged once at
 startup as `composer_tool_contract_resolved`.
 
 ### Advisor input allowance
@@ -466,19 +527,14 @@ Under `forward_to_endpoint`, hosted OpenAI (a bare model such as `gpt-5.5`
 with no endpoint, which is the Azure Container Apps bicep default) and Azure
 OpenAI routes with an api-version of at least `2024-08-01` send `strict`
 straight to the provider, and no live endpoint has yet been shown to accept
-it from ELSPETH. The startup probe sends that request, and a rejection on the
-planner route stops the app, so the first boot after opting in is that
-route's live acceptance test; `preferred` or `off` is the remedy. A rejection
-of the advisor-model `hatch_terminal` request is logged and does not stop
-boot.
+it from ELSPETH. Check acceptance on the configured route before relying on
+strict contracts. If the provider rejects them, use `preferred` or `off`.
 
 ### Pointing Composer at your own OpenAI-compatible endpoint
 
-Each Composer role can be pointed at any endpoint that speaks the OpenAI
-Chat Completions shape — a self-hosted proxy, an agency translation layer,
-the ELSPETH LLM compatibility gateway, or a local development server —
-instead of the provider LiteLLM would otherwise infer from the model prefix.
-The two roles are configured independently.
+Configure each role independently to use an OpenAI-compatible Chat
+Completions endpoint, such as the ELSPETH LLM compatibility gateway or a
+local development server.
 
 | Variable | Purpose |
 | --- | --- |
@@ -487,18 +543,11 @@ The two roles are configured independently.
 | `ELSPETH_WEB__COMPOSER_ADVISOR_ENDPOINT_BASE_URL` | Base URL for the **advisor** role. |
 | `ELSPETH_WEB__COMPOSER_ADVISOR_ENDPOINT_API_KEY` | Bearer credential presented to that endpoint. |
 
-All four are unset by default. With a role's endpoint unset, no base URL and
-no API key are added to that role's provider calls at all, and the deployment
-behaves exactly as it did before these settings existed.
-
-**An endpoint and its credential must be configured together.** Setting a
-base URL without its key — or a key without its base URL — fails startup.
-This is a credential-containment rule, not tidiness: when no API key is
-supplied, LiteLLM resolves one from the web process environment. An endpoint
-configured without a paired credential would therefore take whichever ambient
-provider key happened to be set (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and
-so on) and send it to the endpoint you configured. Startup fails closed
-rather than disclose one provider's credential to another party.
+**Configure each endpoint and its credential together.** All four settings
+are unset by default. For each role, supply both settings or leave both unset.
+The endpoint key must be nonblank printable ASCII with no leading or trailing
+spaces. For an `azure/` role with an explicit endpoint key, unset
+`AZURE_OPENAI_AD_TOKEN` in the web process so the role has a single credential.
 
 **Neither role inherits the other's endpoint.** The advisor is the
 independent reviewer of the primary Composer's work, and the two-model
@@ -506,11 +555,11 @@ independence rule exists to keep their failure modes separate. An operator
 may legitimately run the advisor direct against its provider while the
 primary goes through a gateway, or the reverse. There is no shared default.
 
-**Setting an endpoint does not rewrite the model identifier.** LiteLLM shapes
-the request from the model prefix, not from the base URL, so an endpoint that
-expects OpenAI-shaped requests normally wants an `openai/`-prefixed or bare
-OpenAI-name value in `ELSPETH_WEB__COMPOSER_MODEL`. That remains the
-operator's lever and is deliberately not automated.
+**Match the model prefix to the endpoint.** For an OpenAI-compatible
+gateway, use `openai/<model>` in `ELSPETH_WEB__COMPOSER_MODEL` or
+`ELSPETH_WEB__COMPOSER_ADVISOR_MODEL`. LiteLLM can select a different
+provider from the endpoint when given a bare model name. ELSPETH
+[checks both routes](#composer-models) and keeps the model names you supplied.
 
 **URL rules.** The base URL must be HTTPS, carry no embedded user
 information, and carry no query string or fragment. A path is allowed and
@@ -532,7 +581,7 @@ establishes on-box egress, so only the numeric form is accepted.
 
 The startup boot probe covers whichever endpoint is configured for each role,
 so a misconfigured endpoint fails at startup rather than at a user's first
-turn.
+turn. **Not yet met in 0.8.21:** the probe sends no requests to these endpoints.
 
 Before configuring either role this way, read
 [Custom LLM Endpoints](#custom-llm-endpoints) — it sets out what ELSPETH can
@@ -541,7 +590,7 @@ and cannot tell you about an endpoint you chose.
 ### Operator LLM profiles (`ELSPETH_WEB__LLM_PROFILES`)
 
 Web authors never choose a provider, model, endpoint, or credential for an
-`llm` transform. The operator defines named **profiles**, and the web `llm`
+`llm` source or transform. The operator defines named **profiles**, and the web `llm`
 node's public schema exposes exactly one selector: a required `profile`
 field whose enum is the set of profile aliases usable by that signed-in
 user. Every private binding (`provider`, `model`, `api_key`, `endpoint`,
@@ -549,40 +598,35 @@ user. Every private binding (`provider`, `model`, `api_key`, `endpoint`,
 pipeline state and audit records store only the opaque alias.
 
 `ELSPETH_WEB__LLM_PROFILES` is a JSON object mapping alias → profile
-definition. Aliases are lowercase identifiers (letters/digits, words joined
+definition. Aliases start with a lowercase letter (lowercase letters/digits, words joined
 with `-` or `_`).
 
 | Field | Applies to | Notes |
 | --- | --- | --- |
-| `provider` | all | `bedrock`, `openrouter`, or `azure` |
+| `provider` | all | `bedrock`, `openrouter`, `azure` or `gateway` |
 | `model` | all | Bedrock: LiteLLM `bedrock/<model-id>` form. Azure: must equal `deployment_name`. |
 | `pricing_model` | all | Optional LiteLLM catalogue identity for cost calculation, separate from the routed deployment/model. Operator-owned; an authored node cannot override it. |
-| `credential_scope` | openrouter, azure | `server` or `user`. Required for these providers; forbidden for Bedrock. |
-| `credential_ref` | openrouter, azure | Uppercase secret name (for example `OPENROUTER_API_KEY`). Required for these providers; forbidden for Bedrock. |
+| `credential_scope` | all | `server` or `user`. Required for OpenRouter and Azure. Gateway requires `server`. Optional with `credential_ref` for Bedrock. |
+| `credential_ref` | all | Uppercase secret name (for example `OPENROUTER_API_KEY`). Required for OpenRouter, Azure and gateway. Optional with `credential_scope` for Bedrock. |
 | `base_url` | openrouter | Optional OpenAI-compatible API base URL. HTTPS is required except for an explicit loopback HTTP endpoint such as `http://127.0.0.1:8199/v1`. |
-| `region_name` | bedrock | Optional; the ambient AWS region applies when omitted. Forbidden for OpenRouter and Azure. |
-| `endpoint`, `deployment_name`, `api_version` | azure | `endpoint` (HTTPS, credential-free) and `deployment_name` are required for Azure; all three are forbidden for other providers. |
-| `timeout_seconds` | openrouter | Only OpenRouter profiles accept an explicit timeout (default 60, max 300 seconds). |
-| `max_tokens` | all | Optional completion-token cap. |
+| `region_name` | bedrock | Optional; the ambient AWS region applies when omitted. Forbidden for other providers. |
+| `endpoint` | azure, gateway | Required. Use a credential-free HTTPS URL for Azure. For gateway use the [versioned base URL](configuration.md#the-gateway-provider). |
+| `deployment_name`, `api_version` | azure | Deployment name required, API version optional. |
+| `contract_major`, `required_capabilities` | gateway | Both required. Set `contract_major` to `1` and list the [required capabilities](configuration.md#the-gateway-provider) without duplicates. |
+| `timeout_seconds` | openrouter, gateway | Positive request timeout (default 60, max 300 seconds). |
+| `max_tokens` | all | Optional completion-token cap from 1 to 131072. |
 | `temperature` | all | Optional `0.0`–`2.0` number or `null`. An absent key or explicit `null` omits temperature in completion and runtime-preflight requests. Numbers are sent unchanged. Before 0.8.5, non-Azure providers implicitly sent `0.0`; set it explicitly to retain that request behavior where supported. Check [model and reasoning-mode compatibility](configuration.md#environment-configuration) before setting a value. |
 
 Credential rules:
 
-- **Bedrock profiles are keyless by default.** With no credential they
-  authenticate through the AWS default credential chain of the web process
-  (the ECS task role on AWS). A Bedrock profile may instead name an Amazon
-  Bedrock API key: set `credential_scope` and `credential_ref` together
-  (conventionally `AWS_BEARER_TOKEN_BEDROCK`) and the key is sent as a bearer
-  token. Setting only one of the two is a startup error. A profile carries a
-  single reference, so the static IAM credentials (`aws_access_key_id`,
-  `aws_secret_access_key`, optional `aws_session_token`) are available only
-  as explicit `llm` node options, each wired through
-  `ELSPETH_WEB__SECRET_WIRING_ALLOWLIST`; the API key and the IAM pair are
-  mutually exclusive. Note that LiteLLM prefers a process-level
-  `AWS_BEARER_TOKEN_BEDROCK` environment variable over SigV4 signing, so do
-  not set it on a deployment that should authenticate with IAM credentials
-  or a task role.
-- **OpenRouter and Azure profiles are credentialed.** With
+- **Bedrock profiles are keyless by default.** Leave `AWS_BEARER_TOKEN_BEDROCK`
+  unset to use the AWS default credential chain, including the ECS task role.
+  For a Bedrock API key, set `credential_scope` and `credential_ref` together.
+  Setting only one fails startup. A profile carries a single reference.
+  For a source or transform with an [explicit IAM pair](configuration.md#aws-bedrock-llm),
+  validation refuses a nonempty `AWS_BEARER_TOKEN_BEDROCK`.
+- **OpenRouter, Azure and gateway profiles are credentialed.** For Azure OpenAI,
+  unset `AZURE_OPENAI_AD_TOKEN` when the profile supplies an API key. With
   `credential_scope: server`, the `credential_ref` name resolves as an
   environment variable of the web process; the name must appear in
   `ELSPETH_WEB__SERVER_SECRET_ALLOWLIST` (JSON array; default
@@ -594,8 +638,8 @@ Credential rules:
   reference resolves through the signed-in user's own uploaded secret store
   instead.
 - **Server-only mode.** `ELSPETH_WEB__USER_SECRETS_ENABLED=false` (default
-  `true`) disables user-scoped secrets end to end: `POST` and `DELETE
-  /api/secrets` return 403 (`user_secrets_disabled`), previously stored user
+  `true`) disables user-scoped secrets end to end: `POST /api/secrets` and `DELETE
+  /api/secrets/{name}` return 403 (`user_secrets_disabled`), previously stored user
   secrets are neither listed nor resolved and no longer shadow a server
   secret of the same name, the "API keys & secrets" panel renders read-only,
   and any profile with `credential_scope: user` becomes unusable. Only names
@@ -607,8 +651,8 @@ for that user. When a user has no usable profile at all, the `llm` transform
 is hidden from that user's discovery and authoring surfaces entirely;
 CSV/JSON/text authoring is unaffected.
 
-Example — one keyless Bedrock profile and one server-credentialed OpenRouter
-profile (collapse each value to a single line in an environment file):
+Example — one keyless Bedrock profile and two server-credentialed OpenRouter
+profiles (collapse each value to a single line in an environment file):
 
 ```bash
 ELSPETH_WEB__LLM_PROFILES='{
@@ -618,6 +662,9 @@ ELSPETH_WEB__LLM_PROFILES='{
 }'
 ELSPETH_WEB__DEFAULT_LLM_PROFILE=sonnet
 ```
+
+For the local `chaosllm` profile, add `CHAOSLLM_API_KEY` to
+`ELSPETH_WEB__SERVER_SECRET_ALLOWLIST` and set it in the web process.
 
 Malformed values fail startup with sanitized errors: JSON fields report
 "must be valid JSON object/array", and profile validation names the failing
@@ -630,8 +677,8 @@ alias. That profile is the general-purpose one: it is listed first in the
 `profile` enum authors see, it is the alias the Composer's worked examples use,
 and the first-run tutorial's `llm` node runs on it.
 
-**The relationship runs one way.** A deployment offering LLM authoring needs a
-standard profile, and the tutorial uses that standard profile. The tutorial does
+**The relationship runs one way.** LLM authoring can use any usable profile.
+The tutorial needs the standard profile. The tutorial does
 not need — and should not have — a profile of its own. A dedicated alias called
 something like `tutorial` is a mistake: the alias is visible to authors and lands
 in the audit trail, so every unrelated pipeline ends up citing a tutorial-shaped
@@ -707,18 +754,19 @@ protected plugin-policy variables (`ELSPETH_WEB__PLUGIN_ALLOWLIST`,
 `ELSPETH_WEB__LLM_PROFILES`, `ELSPETH_WEB__DEFAULT_LLM_PROFILE`, and the
 two Bedrock Guardrail variables) plus `ELSPETH_WEB__COMPOSER_MODEL` and
 `ELSPETH_WEB__COMPOSER_ADVISOR_MODEL` into the web task definition. Its
-`variables.tf` requires both Composer models to be `bedrock/...` ids and
-requires them to differ. The scenario defines two keyless Bedrock profiles named
+Bedrock deployments (scenarios A and B) require two distinct `bedrock/...` ids.
+Scenario C uses gateway aliases and gateway profiles instead.
+The Bedrock scenarios define two keyless profiles named
 for the tier they provide — `standard` (the Composer model) and `fast` (the
-Composer advisor model) — and points `ELSPETH_WEB__DEFAULT_LLM_PROFILE` at
+Composer advisor model) — and point `ELSPETH_WEB__DEFAULT_LLM_PROFILE` at
 `standard`, so the tutorial shares the ordinary general-purpose profile instead
 of owning a dedicated one.
 
 Those are defaults, not fixed values. Each of the seven is a module variable
 (`plugin_allowlist`, `plugin_preferences`, `plugin_control_modes`,
 `llm_profiles`, `default_llm_profile`, `prompt_guardrail`, `content_guardrail`),
-forwarded from both scenario roots and defaulting to null; an unset variable
-renders exactly the policy above. Set them in your `scenario-*.tfvars` — the
+forwarded from the scenario A and B roots and defaulting to null; an unset variable
+renders exactly the policy above. Set them in your `scenario-*.tfvars` for scenario A or B — the
 example files carry a commented block for each.
 
 **The `bedrock:InvokeModel` grant follows `llm_profiles`.** It is derived from
@@ -749,7 +797,8 @@ sets `ELSPETH_WEB__COMPOSER_MODEL` and `ELSPETH_WEB__COMPOSER_ADVISOR_MODEL`
 (`openrouter/...` ids), `OPENROUTER_API_KEY`, `ELSPETH_WEB__LLM_PROFILES`
 (a server-scoped OpenRouter profile referencing `OPENROUTER_API_KEY`), and
 `ELSPETH_WEB__DEFAULT_LLM_PROFILE` together, alongside
-`ELSPETH_FINGERPRINT_KEY` so server-scoped credentials resolve. See the
+`ELSPETH_FINGERPRINT_KEY` so server-scoped credentials resolve. Configure
+both [authoring prompt guards](composer-prompt-guard.md) as well. See the
 [Ansible Ubuntu deployment runbook](../runbooks/ansible-ubuntu-deployment.md).
 
 ---
@@ -766,10 +815,11 @@ startup checking that the minimum cannot provide.
 No ELSPETH code knows anything about the endpoint. You supply the address and
 the credential, and the ordinary provider does the rest.
 
-**Pipeline (CLI, batch, and YAML-authored web pipelines).** The `llm`
+**Pipeline (CLI and batch).** The `llm`
 transform's OpenRouter provider already takes a `base_url`. Set it, with the
 matching `api_key`, and the transform talks to your endpoint instead of
-OpenRouter. See
+OpenRouter. For web pipelines, set `base_url` in the operator profile
+and select the profile in the pipeline. See
 [Configuration Reference → Custom OpenAI-compatible endpoints](configuration.md#custom-openai-compatible-endpoints).
 
 **Composer.** Use the four `ELSPETH_WEB__COMPOSER_*ENDPOINT_*` settings
@@ -863,13 +913,14 @@ as zero, on both paths. A run whose costs cannot be accounted for says so.
 path, a recognised finish reason is recorded as itself and an unrecognised
 one is preserved verbatim, so a truncation or filter signal from the endpoint
 cannot arrive at review looking like a clean completion. The Composer call
-record carries no finish reason at all, so this protection does not extend to
-the Composer path.
+record stores `finish_reason` when supplied.
 
-**Every call is recorded with request and response hashes.** Each audited
-call row carries a stable hash of the request payload and, on success, of the
-response payload, so a specific answer can be correlated back to the exact
-request that produced it. Composer calls hash the message history and the
+**Each finished call is recorded with request and response hashes.** A call is
+recorded when it ends. A call that is open when its run is stopped can be
+missing from the record, although the provider may have processed and charged
+it. Each audited call row carries a stable hash of the request payload and, on
+success, of the response payload, so a specific answer can be correlated back
+to the exact request that produced it. Composer calls hash the message history and the
 tool specification on the same basis.
 
 #### What ELSPETH does not detect
@@ -921,7 +972,7 @@ execution, so an author can never read or forge them. Credentials come from the
 AWS default SDK chain; grant Bedrock permissions to the task role and never put
 access keys or custom endpoints in profile or pipeline configuration.
 
-**On AWS ECS the Terraform module creates both Guardrails; do not hand-author
+**On AWS ECS with Bedrock the Terraform module creates both Guardrails; do not hand-author
 their identifiers.** `deploy/aws-ecs/terraform/modules/scenario` declares an
 `aws_bedrock_guardrail` per control, versions it, and renders the resulting
 identifier and version into `ELSPETH_WEB__BEDROCK_GUARDRAIL_PROFILES` under the
@@ -963,11 +1014,11 @@ chain — the ECS task role in a container deployment.
 
 The web surface is profiled instead. `ELSPETH_WEB__AWS_TEXTRACT_PROFILES` is a
 JSON array of operator-owned document profiles, each carrying exactly `alias`,
-`bucket`, and `key_prefix`. Under a profile a web author selects an opaque
+`bucket` and optionally `key_prefix`. Under a profile a web author selects an opaque
 `profile` alias plus the ordinary per-node author options; `bucket`,
 `key_prefix`, and `region` are operator-owned bindings lowered only for
 execution, so rows carry relative object keys rather than bucket names. The
-region is not per-node here — it comes from the ambient `AWS_REGION`, and
+region is not per-node here — it comes from `AWS_REGION` or `AWS_DEFAULT_REGION` (both must agree), and
 `ELSPETH_WEB__DEPLOYMENT_AWS_REGION` is rejected at startup as reserved.
 
 Two other things gate it:
@@ -993,7 +1044,7 @@ text must be treated as untrusted content.
 
 AWS-backed plugins (`aws_s3` source and sink, the two Bedrock Guardrail
 controls, Textract, and the `llm` transform with `provider: bedrock`) resolve
-credentials through the standard AWS SDK chain rather than ELSPETH-specific
+credentials by default through the standard AWS SDK chain rather than ELSPETH-specific
 variables. In a container deployment that means the task role; locally it means
 whatever `AWS_PROFILE` / `AWS_REGION` and the usual `AWS_*` variables resolve
 to. Do not place access keys in plugin options.
@@ -1104,14 +1155,14 @@ Used by `azure_blob` source and sink plugins.
 
 | Variable | Purpose |
 |----------|---------|
-| `OTEL_ENDPOINT` | OTLP endpoint URL (non-sensitive; can be set in YAML instead) |
-| `OTEL_TOKEN` | Auth token for OTLP exporter (sensitive) |
+| `OTEL_ENDPOINT` | Example variable for the required `options.endpoint` in YAML (`${OTEL_ENDPOINT}`) |
+| `OTEL_TOKEN` | Example token referenced in `options.headers.authorization` (sensitive) |
 
 ### Azure Application Insights
 
 | Variable | Purpose |
 |----------|---------|
-| `APPLICATIONINSIGHTS_CONNECTION_STRING` | Application Insights connection string (sensitive) |
+| `APPLICATIONINSIGHTS_CONNECTION_STRING` | Reference in `options.connection_string` for the Azure Monitor exporter (sensitive) |
 
 ### Datadog
 
@@ -1125,7 +1176,7 @@ Used by `azure_blob` source and sink plugins.
 
 ELSPETH automatically detects and fingerprints fields containing secrets based on naming patterns:
 
-**Exact matches:**
+**Exact matches include:**
 - `api_key`
 - `token`
 - `password`
@@ -1138,14 +1189,17 @@ ELSPETH automatically detects and fingerprints fields containing secrets based o
 - `*_token`
 - `*_password`
 - `*_credential`
+- `*_connection_string`
 
-Fields matching these patterns in your configuration will be HMAC-hashed using `ELSPETH_FINGERPRINT_KEY` before being stored in the audit trail.
+Matching ignores case and treats hyphens like underscores. `data_key` and
+`alternate_key` are structural exceptions. With `ELSPETH_FINGERPRINT_KEY`
+set, matching string values are fingerprinted before audit storage.
 
 ---
 
 ## Example .env File
 
-Create a `.env` file in your project root:
+Create a `.env` file in the folder you start `elspeth` from:
 
 ```bash
 # .env - ELSPETH environment configuration
@@ -1265,6 +1319,9 @@ The fingerprint key affects how secrets appear in audit trails. Changing it mid-
 
 When you rotate an LLM provider API key, the new key gets a new fingerprint automatically. The `ELSPETH_FINGERPRINT_KEY` should remain stable to maintain audit consistency.
 
+Finish or abandon interrupted fingerprinted runs before you change either: such
+a run is resumed with the password and the key that it started with.
+
 ---
 
 ## Skipping .env Loading
@@ -1291,7 +1348,8 @@ When running ELSPETH in containers, pass environment variables directly:
 docker run --rm \
   -e ELSPETH_FINGERPRINT_KEY="${ELSPETH_FINGERPRINT_KEY}" \
   -e OPENROUTER_API_KEY="${OPENROUTER_API_KEY}" \
-  -e DATABASE_URL="sqlite:////app/data/audit.db" \
+  -e ELSPETH_LANDSCAPE__URL="sqlite:////app/data/audit.db" \
+  -e ELSPETH_PAYLOAD_STORE__BASE_PATH=/app/data/payloads \
   -v elspeth-data:/app/data \
   -v $(pwd)/config:/app/config:ro \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG:?set IMAGE_TAG to an exact published tag} \
@@ -1307,9 +1365,14 @@ services:
     environment:
       - ELSPETH_FINGERPRINT_KEY=${ELSPETH_FINGERPRINT_KEY}
       - OPENROUTER_API_KEY=${OPENROUTER_API_KEY}
-      - DATABASE_URL=${DATABASE_URL:-sqlite:////app/data/audit.db}
+      - ELSPETH_LANDSCAPE__URL=sqlite:////app/data/audit.db
+      - ELSPETH_PAYLOAD_STORE__BASE_PATH=/app/data/payloads
+    command: ["run", "--settings", "/app/config/pipeline.yaml", "--execute"]
     volumes:
+      - ./config:/app/config:ro
       - elspeth-data:/app/data
+volumes:
+  elspeth-data: {}
 ```
 
 See the [Docker Deployment Guide](../guides/docker.md) for complete container usage instructions.

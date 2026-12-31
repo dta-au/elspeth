@@ -29,7 +29,6 @@ from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.progress import ComposerProgressRegistry
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
-from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.middleware.rate_limit import ComposerRateLimiter
@@ -46,6 +45,7 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.composer_operations import install_composer_async_worker
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 # --------------------------------------------------------------------------- #

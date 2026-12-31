@@ -25,11 +25,12 @@ from collections.abc import Sequence
 from typing import Any
 
 import pytest
-from sqlalchemy import select
+from sqlalchemy import select, update
 
-from elspeth.contracts import Determinism, PipelineRow, RunStatus
+from elspeth.contracts import Determinism, PipelineRow, RoutingMode, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
 from elspeth.core.config import CheckpointSettings
 from elspeth.core.landscape import execution_repository
@@ -44,6 +45,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     transform_errors_table,
 )
+from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.executors.aggregation import AggregationExecutor
 from elspeth.engine.orchestrator import Orchestrator
@@ -615,23 +617,64 @@ def test_a_recorded_verdict_whose_members_are_held_twice_in_the_journal_is_refus
     """
     transform = _FailOnceThenSumBatchTransform()
     env = _pipeline(tmp_path, transform, error_sink=CollectSink("quarantine"))
-    _crash_sequence([(AggregationExecutor, "execute_flush", AggregationExecutor.execute_flush, True)], 1, monkeypatch)
-    with pytest.raises(RuntimeError, match="injected crash"):
-        env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"])
-    run_id = _run_id(env["db"])
-    with env["db"].write_connection() as conn:
-        held = conn.execute(
-            select(token_work_items_table)
-            .where(token_work_items_table.c.run_id == run_id)
-            .where(token_work_items_table.c.status == "blocked")
-            .order_by(token_work_items_table.c.ingest_sequence)
-        ).all()
+    execute_flush = AggregationExecutor.execute_flush
+
+    def duplicate_after_verdict(self: AggregationExecutor, *, ctx: PluginContext, **kwargs: Any) -> None:
+        execute_flush(self, ctx=ctx, **kwargs)
+        leader = ctx.require_coordination_token()
+        assert isinstance(ctx.payload_store, PluginPayloadStore)
+        scheduler = RecorderFactory(env["db"], payload_store=ctx.payload_store.run).scheduler
+        held = scheduler.list_blocked_barrier_items(run_id=leader.run_id)
         assert len(held) == 3, "precondition: the verdict's members are still BLOCKED behind it"
-        duplicate = dict(held[1]._mapping)
-        duplicate["work_item_id"] = f"{duplicate['work_item_id']}-dup"
-        # The schema admits it: work items are unique per (token, cursor node, attempt), not per hold.
-        duplicate["attempt"] = duplicate["attempt"] + 1
-        conn.execute(token_work_items_table.insert().values(**duplicate))
+        original = held[1]
+        assert original.barrier_key is not None and original.barrier_adopted_epoch == leader.leader_epoch
+        # Publish a second attempt under its own item identity while the run is live.
+        duplicate = scheduler.enqueue_ready_claimed(
+            member_token=leader.membership,
+            token_id=original.token_id,
+            row_id=original.row_id,
+            node_id=original.node_id,
+            step_index=original.step_index,
+            ingest_sequence=original.ingest_sequence,
+            row_payload_json=original.row_payload_json,
+            attempt=original.attempt + 1,
+            on_success_sink=original.on_success_sink,
+            lineage_path=original.lineage_path,
+            lease_owner=leader.worker_id,
+            lease_seconds=300,
+        )
+        scheduler.mark_blocked(
+            member_token=leader.membership,
+            work_item_id=duplicate.work_item_id,
+            queue_key=original.queue_key,
+            barrier_key=original.barrier_key,
+            row_payload_json=original.row_payload_json,
+            expected_lease_owner=leader.worker_id,
+        )
+        # Duplicate only the adopted journal hold. The batch has one membership
+        # and one BUFFERED witness for this token, exactly as the verdict recorded.
+        adoption = scheduler.adopt_blocked_barrier_item(
+            work_item_id=duplicate.work_item_id,
+            token_id=original.token_id,
+            barrier_key=original.barrier_key,
+            membership=None,
+            buffered_outcome=None,
+            coordination_token=leader,
+        )
+        assert adoption.adopted
+        holds = scheduler.list_blocked_barrier_items(run_id=leader.run_id)
+        assert len(holds) == 4
+        assert {item.work_item_id for item in holds if item.token_id == original.token_id} == {
+            original.work_item_id,
+            duplicate.work_item_id,
+        }
+        raise RuntimeError("injected crash")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AggregationExecutor, "execute_flush", duplicate_after_verdict)
+        with pytest.raises(RuntimeError, match="injected crash"):
+            env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"])
+    run_id = _run_id(env["db"])
 
     with pytest.raises(AuditIntegrityError, match=r"Recorded FAILED verdict of batch '[^']+' does not match its exact BLOCKED membership"):
         _resume(env, run_id)
@@ -639,3 +682,46 @@ def test_a_recorded_verdict_whose_members_are_held_twice_in_the_journal_is_refus
     audit = _audit(env["db"], run_id)
     assert audit["work_statuses"] == {"blocked"}, "refused before the disposition: every hold is still BLOCKED"
     assert audit["terminals"] == [], "and no member was handed on or given a terminal"
+
+
+@pytest.mark.timeout(180)
+@pytest.mark.parametrize("disagree", [True, False], ids=["disagreeing-divert-reason", "agreeing-control"])
+def test_resume_refuses_a_recorded_verdict_whose_divert_attests_another_reason(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch, disagree: bool
+) -> None:
+    """The flush's DIVERT must attest the reason its members and FAILED state recorded.
+
+    The replacement hash and reference agree with each other and name a stored
+    payload, so only a comparison with the recorded verdict can refuse them.
+    """
+    transform = _FailOnceThenSumBatchTransform()
+    error_sink = CollectSink("quarantine")
+    env = _pipeline(tmp_path, transform, error_sink=error_sink)
+    _crash_sequence([(AggregationExecutor, "execute_flush", AggregationExecutor.execute_flush, True)], 1, monkeypatch)
+    with pytest.raises(RuntimeError, match="injected crash"):
+        env["orchestrator"].run(env["config"], graph=env["graph"], payload_store=env["payload_store"])
+    run_id = _run_id(env["db"])
+    with env["db"].write_connection() as conn:
+        event = conn.execute(select(routing_events_table).where(routing_events_table.c.run_id == run_id)).one()
+        assert event.mode == RoutingMode.DIVERT.value
+        assert event.reason_ref == event.reason_hash
+        if disagree:
+            other_reason = env["payload_store"].store(b'{"error":"different","reason":"batch_failed"}')
+            assert other_reason != event.reason_hash
+            conn.execute(
+                update(routing_events_table)
+                .where(routing_events_table.c.event_id == event.event_id)
+                .values(reason_hash=other_reason, reason_ref=other_reason)
+            )
+
+    if disagree:
+        with pytest.raises(AuditIntegrityError):
+            _resume(env, run_id)
+    else:
+        _resume(env, run_id)
+
+    audit = _audit(env["db"], run_id)
+    assert transform.batch_calls == 1, "the plugin is not re-invoked"
+    assert error_sink.results == ([] if disagree else _ROWS)
+    assert audit["work_statuses"] == ({"blocked"} if disagree else {"terminal"})
+    assert len(audit["terminals"]) == (0 if disagree else 3)

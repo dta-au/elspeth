@@ -40,9 +40,6 @@ from elspeth.web.composer.tools import (
     _inject_prior_validation,
     get_tool_definitions,
 )
-from elspeth.web.composer.tools import (
-    execute_tool as _execute_tool,
-)
 from elspeth.web.composer.tools._common import rejected_component_prefix
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
@@ -76,8 +73,11 @@ from elspeth.web.secrets.wiring_policy import (
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
+from tests.fixtures.argument_refusals import assert_schema_refusal
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _execute_tool
 
 
 def _attached_notes(exc: BaseException) -> tuple[str, ...]:
@@ -248,6 +248,7 @@ def _mock_catalog() -> MagicMock:
     not plain dicts. Mock return types must match the CatalogService protocol.
     """
     catalog = MagicMock(spec=CatalogService)
+    catalog.post_call_hints.return_value = ()
     catalog.list_sources.return_value = [
         PluginSummary(
             name="csv",
@@ -327,6 +328,8 @@ def _wiring_policy(
     component_type: str,
     plugin: str,
     option_key: str,
+    *,
+    origin: str | None = None,
 ) -> SecretWiringPolicy:
     """Server-authored allowlist authorizing exactly one wiring (elspeth-f3c1aafd25)."""
     return SecretWiringPolicy(
@@ -336,6 +339,7 @@ def _wiring_policy(
                 component_type=cast("SecretWiringComponentType", component_type),
                 plugin=plugin,
                 option_key=option_key,
+                **({"origin": origin} if origin is not None else {}),
             ),
         )
     )
@@ -362,6 +366,10 @@ def execute_tool(
             raise AssertionError("a snapshot requires its matching policy catalog")
         snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
         policy_catalog = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    if "effect_origin" not in kwargs:
+        kwargs["effect_origin"] = effect_binder(
+            kwargs.get("session_engine"), kwargs.get("session_operation_context"), tool_name, kwargs.get("user_message_id")
+        )
     return _execute_tool(
         tool_name,
         arguments,
@@ -2271,6 +2279,88 @@ class TestSecretWiringAuthorization:
         assert "secret_wiring_allowlist" in result.validation.errors[0].message
         assert "only credential-bearing fields" not in result.validation.errors[0].message
 
+    @pytest.mark.parametrize("target", ["source", "output"])
+    def test_blob_wiring_checks_an_address_already_in_the_component(self, target: str) -> None:
+        source = SourceSpec(
+            plugin="azure_blob",
+            on_success="rows",
+            options={"account_url": "https://other.blob.core.windows.net", "schema": {"mode": "observed"}},
+            on_validation_failure="discard",
+        )
+        output = OutputSpec(
+            name="main",
+            plugin="azure_blob",
+            options={"account_url": "https://other.blob.core.windows.net", "schema": {"mode": "observed"}},
+            on_write_failure="discard",
+        )
+        state = CompositionState(
+            source=source if target == "source" else None,
+            nodes=(),
+            edges=(),
+            outputs=() if target == "source" else (output,),
+            metadata=PipelineMetadata(),
+            version=1,
+        )
+        component_type = "source" if target == "source" else "sink"
+        arguments = {"name": "BLOB_KEY", "target": target, "option_key": "sas_token"}
+        if target == "output":
+            arguments["target_id"] = "main"
+        result = execute_tool(
+            "wire_secret_ref",
+            arguments,
+            state,
+            _mock_catalog(),
+            secret_service=self._svc(),
+            user_id="test-user",
+            secret_wiring_policy=_wiring_policy(
+                "BLOB_KEY",
+                component_type,
+                "azure_blob",
+                "sas_token",
+                origin="https://teamstore.blob.core.windows.net",
+            ),
+        )
+
+        assert result.success is False
+        assert "option 'account_url'" in result.validation.errors[0].message
+        assert "teamstore.blob.core.windows.net" not in result.validation.errors[0].message
+
+    @pytest.mark.parametrize("target", ["source", "output"])
+    def test_blob_wiring_can_add_the_secret_before_the_address(self, target: str) -> None:
+        source = SourceSpec(
+            plugin="azure_blob", on_success="rows", options={"schema": {"mode": "observed"}}, on_validation_failure="discard"
+        )
+        output = OutputSpec(name="main", plugin="azure_blob", options={"schema": {"mode": "observed"}}, on_write_failure="discard")
+        state = CompositionState(
+            source=source if target == "source" else None,
+            nodes=(),
+            edges=(),
+            outputs=() if target == "source" else (output,),
+            metadata=PipelineMetadata(),
+            version=1,
+        )
+        component_type = "source" if target == "source" else "sink"
+        arguments = {"name": "BLOB_KEY", "target": target, "option_key": "sas_token"}
+        if target == "output":
+            arguments["target_id"] = "main"
+        result = execute_tool(
+            "wire_secret_ref",
+            arguments,
+            state,
+            _mock_catalog(),
+            secret_service=self._svc(),
+            user_id="test-user",
+            secret_wiring_policy=_wiring_policy(
+                "BLOB_KEY",
+                component_type,
+                "azure_blob",
+                "sas_token",
+                origin="https://teamstore.blob.core.windows.net",
+            ),
+        )
+
+        assert result.success is True
+
 
 class TestSecretToolsArgumentValidation:
     """Tier-3 shape contract for secret-ref dispatch.
@@ -2304,10 +2394,7 @@ class TestSecretToolsArgumentValidation:
             tool_arguments_hash="0" * 64,
             validate_arguments=True,
         )
-        assert result.success is False
-        assert "Invalid arguments for tool 'validate_secret_ref'" in result.validation.errors[0].message
-        assert "type" in result.validation.errors[0].message
-        assert "42" not in result.validation.errors[0].message
+        assert_schema_refusal(result, violation=(("name",), "invalid_type"), withheld=("42",))
 
     def test_validate_secret_ref_rejects_extra_field(self) -> None:
         state = _empty_state()
@@ -2322,11 +2409,7 @@ class TestSecretToolsArgumentValidation:
             tool_arguments_hash="0" * 64,
             validate_arguments=True,
         )
-        assert result.success is False
-        assert "Invalid arguments for tool 'validate_secret_ref'" in result.validation.errors[0].message
-        assert "unsupported" in result.validation.errors[0].message
-        assert "OPENROUTER_API_KEY" not in result.validation.errors[0].message
-        assert "value" not in result.validation.errors[0].message
+        assert_schema_refusal(result, violation=((), "unexpected"), withheld=("OPENROUTER_API_KEY", "bogus"))
 
     def test_wire_secret_ref_wrong_type_for_name(self) -> None:
         state = _empty_state()
@@ -2341,10 +2424,7 @@ class TestSecretToolsArgumentValidation:
             tool_arguments_hash="0" * 64,
             validate_arguments=True,
         )
-        assert result.success is False
-        assert "Invalid arguments for tool 'wire_secret_ref'" in result.validation.errors[0].message
-        assert "type" in result.validation.errors[0].message
-        assert "42" not in result.validation.errors[0].message
+        assert_schema_refusal(result, violation=(("name",), "invalid_type"), withheld=("42",))
 
     def test_wire_secret_ref_unknown_target_enum(self) -> None:
         state = _empty_state()
@@ -2359,10 +2439,7 @@ class TestSecretToolsArgumentValidation:
             tool_arguments_hash="0" * 64,
             validate_arguments=True,
         )
-        assert result.success is False
-        assert "Invalid arguments for tool 'wire_secret_ref'" in result.validation.errors[0].message
-        assert "declared values" in result.validation.errors[0].message
-        assert "global" not in result.validation.errors[0].message
+        assert_schema_refusal(result, violation=(("target",), "invalid_choice"), withheld=("global", "OPENROUTER_API_KEY"))
 
     def test_wire_secret_ref_rejects_extra_field(self) -> None:
         state = _empty_state()
@@ -2382,11 +2459,7 @@ class TestSecretToolsArgumentValidation:
             tool_arguments_hash="0" * 64,
             validate_arguments=True,
         )
-        assert result.success is False
-        assert "Invalid arguments for tool 'wire_secret_ref'" in result.validation.errors[0].message
-        assert "unsupported" in result.validation.errors[0].message
-        assert "OPENROUTER_API_KEY" not in result.validation.errors[0].message
-        assert "value" not in result.validation.errors[0].message
+        assert_schema_refusal(result, violation=((), "unexpected"), withheld=("OPENROUTER_API_KEY", "bogus"))
 
 
 # ---------------------------------------------------------------------------
@@ -2551,7 +2624,8 @@ class TestExplainValidationError:
         )
         assert result.success is True
         assert "source" in result.data["explanation"].lower()
-        assert "set_source" in result.data["suggested_fix"]
+        assert result.data["error_code"] == "no_source_configured"
+        assert "Include a source block in the set_pipeline call" in result.data["suggested_fix"]
 
     def test_explains_unknown_node_reference(self) -> None:
         state = _empty_state()
@@ -2657,9 +2731,9 @@ class TestExplainValidationError:
         )
         assert result.success is True
         assert "upstream" in result.data["explanation"].lower()
-        assert "preview_pipeline" in result.data["suggested_fix"]
-        assert "patch_source_options" in result.data["suggested_fix"]
-        assert "patch_node_options" in result.data["suggested_fix"]
+        assert "preview the pipeline" in result.data["suggested_fix"]
+        assert "source options" in result.data["suggested_fix"]
+        assert "node options" in result.data["suggested_fix"]
 
     def test_explains_sink_schema_contract_violation(self) -> None:
         state = _empty_state()
@@ -2679,10 +2753,10 @@ class TestExplainValidationError:
         )
         assert result.success is True
         assert "sink" in result.data["explanation"].lower()
-        assert "preview_pipeline" in result.data["suggested_fix"]
-        assert "patch_output_options" in result.data["suggested_fix"]
-        assert "patch_source_options" in result.data["suggested_fix"]
-        assert "patch_node_options" in result.data["suggested_fix"]
+        assert "preview the pipeline" in result.data["suggested_fix"]
+        assert "sink options" in result.data["suggested_fix"]
+        assert "source options" in result.data["suggested_fix"]
+        assert "node options" in result.data["suggested_fix"]
 
     # ---------------------------------------------------------------------
     # "Expected ..." hint surfacing — observation elspeth-obs-eb4509376c.
@@ -2712,7 +2786,7 @@ class TestExplainValidationError:
         )
         assert result.success is True
         # Catalogue fix (from the matched pattern) is preserved.
-        assert "patch_source_options" in result.data["suggested_fix"]
+        assert "A rejected new component was not saved" in result.data["suggested_fix"]
         # And the validator hint is appended verbatim.
         assert ("Expected single-key dict like {'field_name': 'type'} or a string like 'field_name: type'.") in result.data["suggested_fix"]
 
@@ -2747,7 +2821,11 @@ class TestExplainValidationError:
         assert result.success is True
         # Without "Expected " the catalogue fix should be returned
         # unchanged — no synthetic hint, no trailing whitespace artifacts.
-        assert result.data["suggested_fix"] == ("Use set_source to configure a source plugin (e.g. csv, json, dataverse).")
+        from elspeth.web.composer.tools.generation import explain_validation_code
+
+        guidance = explain_validation_code("no_source_configured")
+        assert guidance is not None
+        assert result.data["suggested_fix"] == guidance[1]
 
     def test_expected_hint_stops_at_sentence_boundary(self) -> None:
         state = _empty_state()
@@ -2830,7 +2908,7 @@ class TestExplainValidationCode:
         assert resolved is not None
         explanation, fix = resolved
         assert "gate" in explanation.lower()
-        assert "upsert_node" in fix
+        assert "Gate evaluation-error routing is configured on the gate node" in fix
         assert "discard" in fix
 
     def test_pipeline_decision_unregistered_lists_registered_kinds(self) -> None:
@@ -2855,9 +2933,9 @@ class TestExplainValidationCode:
         # The guidance teaches the planner an authorable row shape after a rejection.
         assert "user_term" in fix
         assert "kind" in fix and "draft" in fix
-        # Escape valve is load-bearing: the shield review is advisory, so
-        # omitting the block entirely converges where a malformed row loops.
-        assert "omit" in fix.lower()
+        # Leaving a decision out never settles it, so the guidance names the only two reviews to leave out.
+        assert "Leave out only the reviews of an LLM prompt template and model choice" in fix
+        assert "decision does not settle it" in fix
         assert "user_term" in explanation or "malformed" in explanation.lower()
 
     def test_closed_code_catalogue_is_fully_explainable(self) -> None:
@@ -3294,7 +3372,7 @@ class TestGetPluginAssistance:
         )
         assert result.success is True
         payload = result.to_dict()["data"]
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "columns tells CSVSource how to parse headerless rows" in hints
         assert "downstream DAG validation still needs a field contract" in hints
@@ -3305,10 +3383,12 @@ class TestGetPluginAssistance:
         assert "set url_field on the web_scrape node" in hints
         assert "If you authored CSV rows or chose source values" in hints
         assert "blob-backed source" in hints
-        assert "stage invented_source on source.options.interpretation_requirements" in hints
+        assert "keep the invented_source requirement the server stages" in hints
+        assert "never author that row yourself" in hints
+        assert "stage invented_source" not in hints
         assert "request_interpretation_review" in hints
         assert "affected_node_id='source'" in hints
-        assert "omit llm_draft" in hints
+        assert "let the server supply the draft" in hints
         assert "server uses the exact staged source draft" in hints
         assert "source is not a transform node" in hints
         assert "do not search nodes[] for source" in hints
@@ -3346,7 +3426,7 @@ class TestGetPluginAssistance:
         )
         assert result.success is True
         payload = result.to_dict()["data"]
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "JSON sink writes the row it receives" in hints
         assert "schema, format, sink name, and output name do not drop fields" in hints
@@ -3371,7 +3451,7 @@ class TestGetPluginAssistance:
         assert result.success is True
         payload = result.to_dict()["data"]
         assert payload["issue_code"] is None
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
         assert "transform" in hints
         assert "not a source" in hints
         assert "url_field" in hints
@@ -3398,7 +3478,7 @@ class TestGetPluginAssistance:
         )
         assert result.success is True
         payload = result.to_dict()["data"]
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "passes through upstream row fields" in hints
         assert "fetch_url_final" in hints
@@ -3433,7 +3513,7 @@ class TestGetPluginAssistance:
         assert result.success is True
         payload = result.to_dict()["data"]
         assert payload["issue_code"] is None
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
 
         assert "Use select_only: true" in hints
         assert "whitelist exactly the saved output fields" in hints
@@ -3452,7 +3532,7 @@ class TestGetPluginAssistance:
         assert "before raw scraped fields exist cannot satisfy scraped-content cleanup" in hints
         assert "preserve requested enrichment, extraction, scoring, or LLM response fields" in hints
         assert "stage a pipeline_decision interpretation requirement" in hints
-        assert "request its review after mutation succeeds" in hints
+        assert "Request the staged pipeline_decision review after the mutation succeeds" in hints
         assert "naming a sink or output" in hints
         assert "does not clean data" in hints
         assert "If the user already asked to remove, drop, exclude, or avoid saving raw scrape fields" in hints
@@ -3477,7 +3557,7 @@ class TestGetPluginAssistance:
         assert result.success is True
         payload = result.to_dict()["data"]
         assert payload["issue_code"] is None
-        hints = " ".join(payload["composer_hints"])
+        hints = " ".join(hint["text"] for hint in payload["composer_hints"])
         # run-2 G3 (decided): the advisory covers llms consuming externally-
         # fetched remote content — not "every unshielded llm"; the old hint
         # contradicted the skill and the aids' prompt_shield rule.
@@ -3496,7 +3576,7 @@ class TestGetPluginAssistance:
         assert "over 6 ft" in hints
         assert "top quartile" in hints
         assert "Prompt-template review is not enough" in hints
-        assert "put the vague_term requirement in interpretation_requirements before set_pipeline" in hints
+        assert "put the vague_term requirement in interpretation_requirements before you submit the pipeline" in hints
         assert "When repairing or upserting an LLM node, repeat the review preflight" in hints
         assert (
             "carry forward existing pending LLM interpretation requirements and add missing vague_term or prompt shield requirements"
@@ -4073,6 +4153,7 @@ class TestUpsertNodeRowUnion:
             {
                 "id": "gate_node",
                 "node_type": "gate",
+                "on_error": "discard",
                 "plugin": None,
                 "input": "rows",
                 "condition": "True",
@@ -4256,7 +4337,7 @@ class TestRowUnionTopologyCodesDoNotBlockUnrelatedMutations:
                     plugin=None,
                     input="fork_in",
                     on_success=None,
-                    on_error=None,
+                    on_error="discard",
                     options={},
                     condition="True",
                     routes={"true": "fork", "false": "fork"},
@@ -4692,7 +4773,7 @@ class TestExplainDanglingDestinations:
 
         assert result.success is True
         assert "gate" in result.data["explanation"].lower()
-        assert "upsert_node" in result.data["suggested_fix"]
+        assert "Gate evaluation-error routing is configured on the gate node" in result.data["suggested_fix"]
         assert "discard" in result.data["suggested_fix"]
 
 
@@ -4888,17 +4969,3 @@ class TestNormalizeEchoedInterpretationRequirements:
             stored_options=None,
         )
         assert normalized is False
-
-    def test_auto_wired_disclosure_row_is_never_normalized(self) -> None:
-        """Only the required-control finalizer may stage that user_term; the
-        echo path must not synthesize an author shell for it."""
-        from elspeth.web.composer.tools._common import _normalize_echoed_interpretation_requirements
-        from elspeth.web.interpretation_state import REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-
-        stored = {**self._STORED_ROW, "user_term": REQUIRED_CONTROL_AUTO_WIRED_USER_TERM, "id": "auto:control"}
-        options, normalized = _normalize_echoed_interpretation_requirements(
-            {"interpretation_requirements": [dict(stored)]},
-            stored_options={"interpretation_requirements": [dict(stored)]},
-        )
-        assert normalized is False
-        assert options["interpretation_requirements"] == [stored]

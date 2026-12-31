@@ -6,7 +6,8 @@ import hashlib
 import json
 import os
 import stat
-from contextlib import suppress
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Final
@@ -26,6 +27,7 @@ from elspeth.contracts.audit_export import (
 )
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.core.config import AuditExportContentStoreSettings, LandscapeExportSettings
+from elspeth.core.descriptor import close_on_error
 
 _DIRECTORY_FLAGS: Final = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 _FILE_READ_FLAGS: Final = os.O_RDONLY | os.O_NOFOLLOW
@@ -70,15 +72,13 @@ def _ensure_absolute_directory(path: Path) -> int:
 def _open_absolute_directory(path: Path) -> int:
     absolute = Path(os.path.abspath(os.fspath(path)))
     current = os.open(absolute.anchor, _DIRECTORY_FLAGS)
-    try:
-        for part in absolute.parts[1:]:
+    for part in absolute.parts[1:]:
+        with close_on_error(current):
             child = os.open(part, _DIRECTORY_FLAGS, dir_fd=current)
+        with close_on_error(child):
             os.close(current)
-            current = child
-        return current
-    except BaseException:
-        os.close(current)
-        raise
+        current = child
+    return current
 
 
 def _ensure_directory_at(parent_fd: int, name: str) -> int:
@@ -89,15 +89,20 @@ def _ensure_directory_at(parent_fd: int, name: str) -> int:
 
 def _open_namespace(root_fd: int, namespace: str, *, create: bool) -> int:
     current = os.dup(root_fd)
-    try:
-        for part in namespace.split("/"):
+    for part in namespace.split("/"):
+        with close_on_error(current):
             child = _ensure_directory_at(current, part) if create else os.open(part, _DIRECTORY_FLAGS, dir_fd=current)
+        with close_on_error(child):
             os.close(current)
-            current = child
-        return current
-    except BaseException:
-        os.close(current)
-        raise
+        current = child
+    return current
+
+
+@contextmanager
+def _closing_directory(descriptor: int) -> Iterator[None]:
+    with close_on_error(descriptor):
+        yield
+    os.close(descriptor)
 
 
 def _read_exact_file(parent_fd: int, name: str, descriptor: AuditExportContentDescriptor) -> bytes:
@@ -183,22 +188,18 @@ class FilesystemAuditExportContentStore:
         self._content_store_id = validate_credential_free_identifier(settings.content_store_id, "content_store_id")
         self._namespace = validate_content_namespace(settings.namespace)
         root_fd = _ensure_absolute_directory(self._root)
-        try:
+        with _closing_directory(root_fd):
             self._root_identity = os.fstat(root_fd)
             namespace_fd = _open_namespace(root_fd, self._namespace, create=True)
-            try:
+            with _closing_directory(namespace_fd):
                 objects_fd = _ensure_directory_at(namespace_fd, "objects")
-                candidates_fd = _ensure_directory_at(namespace_fd, "candidates")
-                os.fsync(objects_fd)
-                os.fsync(candidates_fd)
-                os.close(objects_fd)
-                os.close(candidates_fd)
+                with close_on_error(objects_fd):
+                    candidates_fd = _ensure_directory_at(namespace_fd, "candidates")
+                with _closing_directory(candidates_fd), _closing_directory(objects_fd):
+                    os.fsync(objects_fd)
+                    os.fsync(candidates_fd)
                 os.fsync(namespace_fd)
-            finally:
-                os.close(namespace_fd)
             os.fsync(root_fd)
-        finally:
-            os.close(root_fd)
 
     @property
     def content_store_id(self) -> str:
@@ -213,22 +214,21 @@ class FilesystemAuditExportContentStore:
 
     def _open_root(self) -> int:
         descriptor = _open_absolute_directory(self._root)
-        observed = os.fstat(descriptor)
-        if observed.st_dev != self._root_identity.st_dev or observed.st_ino != self._root_identity.st_ino:
-            os.close(descriptor)
-            raise OSError("audit-export content-store root identity changed")
+        with close_on_error(descriptor):
+            observed = os.fstat(descriptor)
+            if observed.st_dev != self._root_identity.st_dev or observed.st_ino != self._root_identity.st_ino:
+                raise OSError("audit-export content-store root identity changed")
         return descriptor
 
     def _open_area(self, area: str, *, create: bool = False) -> tuple[int, int]:
         root_fd = self._open_root()
-        try:
+        with close_on_error(root_fd):
             namespace_fd = _open_namespace(root_fd, self._namespace, create=False)
-            area_fd = _ensure_directory_at(namespace_fd, area) if create else os.open(area, _DIRECTORY_FLAGS, dir_fd=namespace_fd)
-            os.close(namespace_fd)
+            with close_on_error(namespace_fd):
+                area_fd = _ensure_directory_at(namespace_fd, area) if create else os.open(area, _DIRECTORY_FLAGS, dir_fd=namespace_fd)
+            with close_on_error(area_fd):
+                os.close(namespace_fd)
             return root_fd, area_fd
-        except BaseException:
-            os.close(root_fd)
-            raise
 
     @staticmethod
     def _candidate_dir(candidates_fd: int, candidate_id: str, *, create: bool) -> int:

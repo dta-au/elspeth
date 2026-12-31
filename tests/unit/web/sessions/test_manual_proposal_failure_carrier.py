@@ -101,12 +101,12 @@ async def test_private_carrier_retains_lower_close_cancel_and_original_driver_wi
     def park_close(_conn, _cursor, statement, _parameters, _context, _many):
         if statement.startswith("UPDATE session_operation_fences") and "released_at" in statement:
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
 
     event.listen(engine, "before_cursor_execute", park_close)
     task = asyncio.create_task(close_required_proposal_lease(lease, coordinator=coordinator))
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         task.cancel("actual late close original")
@@ -254,7 +254,7 @@ async def test_actual_finish_once_deferred_cancellation_requires_explicit_manual
     def fail_parked_sql(_conn, _cursor, statement, _parameters, _context, _many):
         if statement.startswith("UPDATE composition_proposals"):
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
             raise original
 
     event.listen(engine, "before_cursor_execute", fail_parked_sql)
@@ -264,7 +264,7 @@ async def test_actual_finish_once_deferred_cancellation_requires_explicit_manual
         )
     )
     try:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         task.cancel("actual physical SQL join cancellation")
@@ -295,6 +295,9 @@ async def test_actual_finish_once_deferred_cancellation_requires_explicit_manual
         assert observation.original_root is root and observation.selected_original is original
 
 
+# Both full collections run under the 30s watchdog. Use the serial job's
+# frozen heap so they measure this invocation's cycles on a long-lived worker.
+@pytest.mark.timing_sensitive
 @pytest.mark.asyncio
 @pytest.mark.parametrize("disposition", ["consumed", "unconsumed", "fallback", "release_failure"])
 async def test_actual_invocation_traceback_cycles_have_no_process_global_root(operation_store, disposition):

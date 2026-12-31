@@ -6,7 +6,7 @@
 #   source ─(raw)─> [fork_gate] ─┬─ path_a ─> truncate(20) ─(trunc_a)─┐
 #                                 └─ path_b ─> truncate(50) ─(trunc_b)─┤
 #                                                                       ├─ [merge_results]
-#                                                            (merged)──> [route_output] ─> output
+#                                                            (merge_results)──> [route_output] ─> output
 #
 # Both branches emit the same set of fields (id, product, price, category,
 # description). Every field collides on union merge because both branches
@@ -49,6 +49,7 @@ gates:
   fork_to:
     - path_a
     - path_b
+  on_error: discard
 
 - name: route_output
   input: merge_results
@@ -56,6 +57,7 @@ gates:
   routes:
     'true': output
     'false': output
+  on_error: discard
 
 transforms:
 # Branch A: aggressive truncation — 20 chars
@@ -105,3 +107,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/fork_coalesce/runs/union_last_wins.db
+
+payload_store:
+  base_path: examples/fork_coalesce/runs/payloads/union_last_wins

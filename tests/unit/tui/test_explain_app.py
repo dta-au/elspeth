@@ -462,6 +462,7 @@ class TestArtifactForLineage:
             node_id="sink-1",
             step_index=0,
             attempt=0,
+            claim_first_attempt=0,
             status=NodeStateStatus.COMPLETED,
             input_hash="in-hash",
             started_at=datetime.now(UTC),

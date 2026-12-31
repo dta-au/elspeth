@@ -262,6 +262,39 @@ def test_invented_source_authorship_has_one_answer_across_skill_aids_and_schema_
         assert "pending requirements" not in note
 
 
+@pytest.mark.parametrize("dialect", list(ToolContractDialect))
+def test_source_blob_binding_contract_on_both_tool_surfaces(dialect: ToolContractDialect) -> None:
+    from elspeth.web.composer.provider_gateway import composer_loop_tool_definitions
+
+    for name, tools in (
+        ("set_pipeline", composer_loop_tool_definitions(dialect)),
+        ("emit_pipeline_proposal", planner_tool_definitions(dialect=dialect)),
+    ):
+        (tool,) = (entry["function"] for entry in tools if entry["function"]["name"] == name)
+        source = tool["parameters"]["properties"]["pipeline"]["properties"]["source"]
+        for field, value_type in (("blob_id", "string"), ("inline_blob", "object")):
+            binding = source["properties"][field]
+            assert set(binding["type"]) == {value_type, "null"}
+            assert "null means absent" in binding["description"]
+        assert "Two non-null bindings are ambiguous and rejected" in source["description"]
+        assert source["type"] == "object"
+
+
+def test_source_blob_binding_guidance_agrees_across_skill_and_planner() -> None:
+    from elspeth.web.catalog.policy_view import PolicyCatalogView
+    from elspeth.web.composer.planner_authoring_aids import build_planner_authoring_aids
+    from elspeth.web.dependencies import create_catalog_service
+    from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+
+    catalog = create_catalog_service()
+    view = PolicyCatalogView.for_trained_operator(catalog, PluginAvailabilitySnapshot.for_trained_operator(catalog))
+    rules = build_planner_authoring_aids(view)["source_custody"]["rules"]
+    core = " ".join(load_pipeline_capability_core().replace("`", "").split())
+    for guidance in (core, " ".join(rules)):
+        assert "For source.blob_id and source.inline_blob, null means absent" in guidance
+        assert "Two non-null bindings are ambiguous and rejected" in guidance
+
+
 def test_capability_coverage_is_exactly_derived_from_canonical_authorities() -> None:
     actual_fields = canonical_capability_fields(canonical_set_pipeline_schema())
 
@@ -273,7 +306,7 @@ def test_capability_coverage_is_exactly_derived_from_canonical_authorities() -> 
     assert "timeout_seconds" in actual_fields["node"]
 
 
-def test_gate_capability_documents_node_level_error_policy_and_fail_fast_omission() -> None:
+def test_gate_capability_requires_a_node_level_error_choice_and_explains_discard() -> None:
     core = load_pipeline_capability_core()
     gate_section = core.split("[capability-node:gate]", 1)[1].split("[capability-node:aggregation]", 1)[0]
 
@@ -281,7 +314,12 @@ def test_gate_capability_documents_node_level_error_policy_and_fail_fast_omissio
     assert "on_error" in gate_section
     assert "discard" in gate_section
     assert "sink" in gate_section
-    assert "fail-fast" in gate_section
+    assert "requires node-level `on_error`" in gate_section
+    assert "unknown route" in gate_section and "neither a boolean nor text" in gate_section
+    assert "null" in gate_section and "a number" in gate_section and "a list" in gate_section
+    assert "eligible enclosing closer" in gate_section
+    assert "send those rows to no output" in gate_section and "Ask the user" in gate_section
+    assert "fail-fast" not in gate_section
 
 
 def test_capability_field_extraction_detects_new_structural_field() -> None:

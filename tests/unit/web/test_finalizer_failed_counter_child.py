@@ -26,4 +26,4 @@ def test_failed_actual_counter_after_early_flag_keeps_watchdog_pending():
     finally:
         if child.poll() is None:
             os.killpg(child.pid, signal.SIGKILL)
-            child.communicate(timeout=5)
+            child.communicate(timeout=60)

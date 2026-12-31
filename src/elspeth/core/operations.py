@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from sqlalchemy.exc import SQLAlchemyError
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
+from elspeth.contracts.secret_scrub import render_exception_for_audit, scrub_payload_for_audit
 
 if TYPE_CHECKING:
     from elspeth.contracts import Operation, OperationType
@@ -60,11 +60,7 @@ def _render_exception(exc: BaseException) -> str:
     """
     if isinstance(exc, SQLAlchemyError):
         return type(exc).__name__
-    try:
-        message = scrub_text_for_audit(str(exc))
-    except BaseException:
-        return type(exc).__name__
-    return message if message else type(exc).__name__
+    return render_exception_for_audit(exc)
 
 
 class OperationHandle:
@@ -222,6 +218,10 @@ def track_operation(
             # exception — audit corruption is categorically worse than any
             # operation-level error.
             if isinstance(db_error, contract_errors.TIER_1_ERRORS):
+                # Its own cause says why the record could not be written, and
+                # stays. The operation's error is in its context either way.
+                if db_error.__cause__ is not None:
+                    raise
                 raise db_error from original_exception
             # If there was an original exception, let it propagate (DB error is logged).
             # If the operation succeeded but audit failed, we MUST raise the DB error.

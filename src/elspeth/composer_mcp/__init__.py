@@ -7,7 +7,7 @@ and CompositionState for state mutation/validation.
 
 
 def create_server(*args, **kwargs):  # type: ignore[no-untyped-def]
-    """Create a composer MCP server instance. Requires the [mcp] extra."""
+    """Create a composer MCP server instance. Requires the [mcp] and [webui] extras."""
     from elspeth.composer_mcp.server import create_server as _create_server
 
     return _create_server(*args, **kwargs)
@@ -21,7 +21,12 @@ def main() -> None:
     """
     import runpy
     import sys
+    from importlib.util import find_spec
     from pathlib import Path
+
+    # The tools are those of the web composer, so its packages are needed too.
+    if find_spec("mcp") is None or find_spec("fastapi") is None:
+        sys.exit("elspeth-composer requires the [mcp] and [webui] extras. Install with: uv sync --frozen --extra mcp --extra webui")
 
     directory = Path(__file__).resolve().parent
     supervisor = str(directory / "portable_supervisor.py")

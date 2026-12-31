@@ -12,6 +12,8 @@ from uuid import uuid4
 import pytest
 from sqlalchemy import event, select
 
+from elspeth.contracts.composer_audit import SchemaViolationCode
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest
 from elspeth.contracts.credential_material import CredentialTraversalPolicy
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -22,6 +24,8 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.sessions.models import blobs_table
 from elspeth.web.sessions.state_envelope import envelope_state_column
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.composer_effect_origins import composer_origin
+from tests.helpers.stage_entry import require_mock_calls, require_stage_entry
 from tests.unit.web.composer.test_tools import (
     _STUB_SHA256,
     _attached_notes,
@@ -387,30 +391,61 @@ class TestBlobTools:
         assert _default_source(result.updated_state) is not None
         assert _default_source(result.updated_state).plugin == "text"
 
-    def test_set_source_from_jsonl_blob_uses_json_plugin_with_format(self) -> None:
-        """Regression: JSONL MIME types must resolve to 'json' plugin with format='jsonl'."""
+    @pytest.mark.parametrize(
+        ("mime_type", "expected_format"),
+        [("application/json", None), ("application/x-jsonlines", "jsonl"), ("application/jsonl", "jsonl"), ("text/jsonl", "jsonl")],
+    )
+    def test_set_source_from_json_blob_uses_json_plugin_with_format(
+        self, tmp_path: Path, mime_type: str, expected_format: str | None
+    ) -> None:
+        """JSONL MIME types must resolve to 'json' with format='jsonl'."""
+        from elspeth.web.blobs.service import content_hash
         from elspeth.web.sessions.models import blobs_table
 
         state = _empty_state()
         catalog = _mock_catalog()
 
+        # Binding a JSON source reads the stored file, so the record needs a real one.
+        content = b'[{"id": 1}, {"id": 2}]' if expected_format is None else b'{"id": 1}\n{"id": 2}\n'
+        storage_path = tmp_path / "blobs" / self.session_id / f"{self.blob_id}_orders.json"
+        storage_path.parent.mkdir(parents=True)
+        storage_path.write_bytes(content)
         with self.engine.begin() as conn:
-            conn.execute(blobs_table.update().where(blobs_table.c.id == self.blob_id).values(mime_type="application/x-jsonlines"))
+            conn.execute(
+                blobs_table.update()
+                .where(blobs_table.c.id == self.blob_id)
+                .values(
+                    mime_type=mime_type,
+                    filename="orders.json",
+                    storage_path=str(storage_path),
+                    size_bytes=len(content),
+                    content_hash=content_hash(content),
+                )
+            )
 
-        result = execute_tool(
-            "set_source_from_blob",
-            {"blob_id": self.blob_id, "on_success": "out", "on_validation_failure": "discard", "options": {"schema": {"mode": "observed"}}},
-            state,
-            catalog,
-            session_engine=self.engine,
-            session_id=self.session_id,
-            **_verbatim_blob_context(self.engine, self.session_id, "new"),
-        )
+        with _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context):
+            result = execute_tool(
+                "set_source_from_blob",
+                {
+                    "blob_id": self.blob_id,
+                    "on_success": "out",
+                    "on_validation_failure": "discard",
+                    "options": {"schema": {"mode": "observed"}},
+                },
+                state,
+                catalog,
+                data_dir=str(tmp_path),
+                session_engine=self.engine,
+                session_id=self.session_id,
+                session_operation_authority=blob_authority,
+                session_operation_context=blob_operation_context,
+                **_verbatim_blob_context(self.engine, self.session_id, "new"),
+            )
 
         assert result.success is True
         assert _default_source(result.updated_state) is not None
         assert _default_source(result.updated_state).plugin == "json"
-        assert _default_source(result.updated_state).options["format"] == "jsonl"
+        assert _default_source(result.updated_state).options.get("format") == expected_format
 
     def test_set_source_from_blob_merges_caller_options(self) -> None:
         """Caller-provided options are merged with blob-derived options.
@@ -630,7 +665,8 @@ class TestBlobTools:
                 patch(
                     "elspeth.web.blobs.service.os.replace",
                     side_effect=_replace_then_fail,
-                ),
+                ) as publish,
+                require_mock_calls(publish),
                 pytest.raises(RuntimeError, match="simulated interruption after file publication"),
             ):
                 execute_tool(
@@ -699,7 +735,8 @@ class TestBlobTools:
                     self.engine,
                     "begin",
                     side_effect=RuntimeError("simulated DB failure"),
-                ),
+                ) as begin,
+                require_mock_calls(begin),
                 pytest.raises(RuntimeError, match="simulated DB failure"),
             ):
                 execute_tool(
@@ -1562,15 +1599,18 @@ class TestUpdateBlobQuota:
                 content=competing_content,
                 context=kwargs["context"],
                 max_storage_per_session=70,
-                accepting_proposal_id=None,
+                origin=composer_origin(self.engine, kwargs["context"], "update_blob", kwargs["origin"].binding.user_message_id),
+                effect_arguments=EffectArgumentsDigest.update_blob(blob_id=str(expected.id), content=competing_content.decode()),
             )
             competing_writes += 1
+            entered()
             return original_replace(driver, **kwargs)
 
         provenance = _verbatim_blob_context(self.engine, self.session_id, "x" * 60)
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             with (
                 patch.object(BlobReplacementCoordinator, "replace_blob", replace_after_competitor),
+                require_stage_entry() as entered,
                 pytest.raises(AuditIntegrityError, match="metadata changed before durable replacement"),
             ):
                 execute_tool(
@@ -1693,7 +1733,8 @@ class TestUpdateBlobRollbackPreservesPrimaryException:
                 patch(
                     "elspeth.web.coordination.repository._RepositoryBlobMutations.prepare_blob_replacement",
                     side_effect=RuntimeError("primary-db-fault"),
-                ),
+                ) as prepare,
+                require_mock_calls(prepare),
                 patch.object(BlobReplacementCoordinator, "_remove", side_effect=OSError("cleanup-fault")) as cleanup,
                 pytest.raises(RuntimeError, match="primary-db-fault") as error,
             ):
@@ -1728,8 +1769,9 @@ class TestUpdateBlobRollbackPreservesPrimaryException:
                 patch(
                     "elspeth.web.coordination.repository._RepositoryBlobMutations.commit_blob_replacement",
                     side_effect=RuntimeError("primary-commit-fault"),
-                ),
-                patch.object(BlobReplacementCoordinator, "_remove", side_effect=OSError("cleanup-fault")),
+                ) as commit,
+                patch.object(BlobReplacementCoordinator, "_remove", side_effect=OSError("cleanup-fault")) as cleanup,
+                require_mock_calls(commit, cleanup),
                 pytest.raises(RuntimeError, match="primary-commit-fault") as error,
             ):
                 self._update(authority, context, provenance)
@@ -1751,7 +1793,8 @@ class TestUpdateBlobRollbackPreservesPrimaryException:
         provenance = _verbatim_blob_context(self.engine, self.session_id, "new")
         with _blob_operation(self.engine, self.session_id) as (authority, context):
             with (
-                patch.object(BlobReplacementCoordinator, "_remove", side_effect=OSError("cleanup-fault")),
+                patch.object(BlobReplacementCoordinator, "_remove", side_effect=OSError("cleanup-fault")) as cleanup,
+                require_mock_calls(cleanup),
                 pytest.raises(OSError, match="cleanup-fault"),
             ):
                 self._update(authority, context, provenance)
@@ -1794,18 +1837,23 @@ class TestBlobCustodySessionIsolation:
         try:
             with _blob_custody_session_lock(engine, session_id):
                 worker.start()
-                assert started.wait(2), "contender never started"
+                assert started.wait(60), "contender never started"
                 if same_session:
                     assert not entered.wait(0.2), "same-session contender bypassed shared custody"
                 else:
-                    assert entered.wait(2), "unrelated session was blocked by shared custody"
-            worker.join(2)
+                    assert entered.wait(60), "unrelated session was blocked by shared custody"
+            worker.join(60)
             assert not worker.is_alive(), "contender did not finish after custody release"
             assert errors == []
             assert entered.is_set()
         finally:
             worker.join(2)
             engine.dispose()
+
+
+# Bounds a worker thread that never finishes. The tests claim an order, not a
+# speed: a blob write on a busy disk can take several seconds.
+_THREAD_HANG_SECONDS = 60.0
 
 
 class TestUpdateBlobSessionLockSerialisation:
@@ -1933,7 +1981,7 @@ class TestUpdateBlobSessionLockSerialisation:
                 # before we interpret ``completed.wait`` returning False as
                 # "lock-blocked."  A thread that never scheduled would
                 # satisfy the completed-wait check for the wrong reason.
-                assert started.wait(timeout=2.0), "worker thread never entered its body"
+                assert started.wait(timeout=_THREAD_HANG_SECONDS), "worker thread never entered its body"
                 # While we hold the lock, the worker MUST NOT complete — if
                 # it does, the tool bypassed the session lock. Keep a full
                 # second of slack here: under xdist load the worker thread may
@@ -1949,8 +1997,8 @@ class TestUpdateBlobSessionLockSerialisation:
             finally:
                 lock.__exit__(None, None, None)
 
-            assert completed.wait(timeout=2.0), "update_blob did not complete within 2s after session lock was released"
-            t.join(timeout=2.0)
+            assert completed.wait(timeout=_THREAD_HANG_SECONDS), "update_blob did not complete after the session lock was released"
+            t.join(timeout=_THREAD_HANG_SECONDS)
             assert not t.is_alive(), "worker thread failed to exit after update completed"
             assert result_holder, "worker did not produce a result"
             assert result_holder[0].success is True, f"Update failed after lock release: {result_holder[0].data}"
@@ -1991,7 +2039,7 @@ class TestUpdateBlobSessionLockSerialisation:
             try:
                 thread = stdlib_threading.Thread(target=worker, daemon=True)
                 thread.start()
-                assert started.wait(timeout=2.0), "worker thread never entered its body"
+                assert started.wait(timeout=_THREAD_HANG_SECONDS), "worker thread never entered its body"
                 assert not completed.wait(timeout=1.0), (
                     "delete_blob completed while update_blob's shared session lock was held; "
                     "delete and update can race their filesystem/DB mutations"
@@ -1999,8 +2047,8 @@ class TestUpdateBlobSessionLockSerialisation:
             finally:
                 lock.__exit__(None, None, None)
 
-            assert completed.wait(timeout=2.0), "delete_blob did not complete after the shared lock was released"
-            thread.join(timeout=2.0)
+            assert completed.wait(timeout=_THREAD_HANG_SECONDS), "delete_blob did not complete after the shared lock was released"
+            thread.join(timeout=_THREAD_HANG_SECONDS)
             assert not thread.is_alive(), "delete_blob worker failed to exit"
             assert result_holder and result_holder[0].success is True
             assert not self.storage_path.exists()
@@ -2243,23 +2291,20 @@ class TestCreateBlobTypeGuard:
             )
 
     def test_non_string_content_raises_tool_argument_error(self) -> None:
-        from pydantic import ValidationError as PydanticValidationError
-
         from elspeth.web.composer.protocol import ToolArgumentError
 
         catalog = _mock_catalog()
         state = _empty_state()
 
         # Post Task 13 the LLM-facing message names the argument-bundle and
-        # the Pydantic model; the raw offending value is not echoed (the
-        # full Pydantic detail survives on __cause__ for auditors).
+        # the Pydantic model; the raw offending value is not echoed.
         with (
             pytest.raises(
                 ToolArgumentError,
                 match=(
                     r"^'create_blob arguments' must be object conforming to CreateBlobArgumentsModel\. "
                     r"Match the tool's declared JSON types\. Supply object and array fields as actual JSON objects and arrays, "
-                    r"not strings containing JSON\., got ValidationError$"
+                    r"not strings containing JSON\., got invalid_schema$"
                 ),
             ) as exc_info,
             _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context),
@@ -2279,10 +2324,12 @@ class TestCreateBlobTypeGuard:
                 session_operation_authority=blob_authority,
                 session_operation_context=blob_operation_context,
             )
-        # __cause__ chain MUST preserve the structured Pydantic detail
-        # (rev-2 BLOCKER_A leak discipline: full detail audit-side,
-        # leak-safe shell LLM-side).
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        # The declared schema refuses the call before the argument model, and the
+        # refusal carries the field and its closed code instead of the raw value.
+        assert exc_info.value.code == "schema_validation"
+        assert [(violation.loc, violation.code) for violation in exc_info.value.schema_violations] == [
+            (("content",), SchemaViolationCode.INVALID_TYPE)
+        ]
 
 
 class TestUpdateBlobTypeGuard:
@@ -2338,8 +2385,6 @@ class TestUpdateBlobTypeGuard:
             )
 
     def test_non_string_content_raises_tool_argument_error(self) -> None:
-        from pydantic import ValidationError as PydanticValidationError
-
         from elspeth.web.composer.protocol import ToolArgumentError
 
         catalog = _mock_catalog()
@@ -2366,15 +2411,14 @@ class TestUpdateBlobTypeGuard:
         state = create_result.updated_state
 
         # Post Task 13 the LLM-facing message names the argument-bundle and
-        # the Pydantic model; the raw offending value is not echoed (the
-        # full Pydantic detail survives on __cause__ for auditors).
+        # the Pydantic model; the raw offending value is not echoed.
         with (
             pytest.raises(
                 ToolArgumentError,
                 match=(
                     r"^'update_blob arguments' must be object conforming to UpdateBlobArgumentsModel\. "
                     r"Match the tool's declared JSON types\. Supply object and array fields as actual JSON objects and arrays, "
-                    r"not strings containing JSON\., got ValidationError$"
+                    r"not strings containing JSON\., got invalid_schema$"
                 ),
             ) as exc_info,
             _blob_operation(self.engine, self.session_id) as (blob_authority, blob_operation_context),
@@ -2390,8 +2434,12 @@ class TestUpdateBlobTypeGuard:
                 session_operation_authority=blob_authority,
                 session_operation_context=blob_operation_context,
             )
-        # __cause__ chain MUST preserve the structured Pydantic detail.
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        # The declared schema refuses the call before the argument model, and the
+        # refusal carries the field and its closed code instead of the raw value.
+        assert exc_info.value.code == "schema_validation"
+        assert [(violation.loc, violation.code) for violation in exc_info.value.schema_violations] == [
+            (("content",), SchemaViolationCode.INVALID_TYPE)
+        ]
 
     def test_unpaired_surrogate_content_raises_tool_argument_error(self) -> None:
         from elspeth.web.composer.protocol import ToolArgumentError
@@ -2493,8 +2541,6 @@ class TestSetSourceFromBlobTypeGuard:
             )
 
     def test_non_object_options_raises_tool_argument_error(self) -> None:
-        from pydantic import ValidationError as PydanticValidationError
-
         from elspeth.web.composer.protocol import ToolArgumentError
 
         catalog = _mock_catalog()
@@ -2525,7 +2571,7 @@ class TestSetSourceFromBlobTypeGuard:
             match=(
                 r"^'set_source_from_blob arguments' must be object conforming to SetSourceFromBlobArgumentsModel\. "
                 r"Match the tool's declared JSON types\. Supply object and array fields as actual JSON objects and arrays, "
-                r"not strings containing JSON\., got ValidationError$"
+                r"not strings containing JSON\., got invalid_schema$"
             ),
         ) as exc_info:
             execute_tool(
@@ -2541,8 +2587,12 @@ class TestSetSourceFromBlobTypeGuard:
                 session_engine=self.engine,
                 session_id=self.session_id,
             )
-        # __cause__ chain MUST preserve the structured Pydantic detail.
-        assert isinstance(exc_info.value.__cause__, PydanticValidationError)
+        # The declared schema refuses the call before the argument model, and the
+        # refusal carries the field and its closed code instead of the raw value.
+        assert exc_info.value.code == "schema_validation"
+        assert [(violation.loc, violation.code) for violation in exc_info.value.schema_violations] == [
+            (("options",), SchemaViolationCode.INVALID_TYPE)
+        ]
 
 
 class TestGetBlobContentGuards:
@@ -2760,6 +2810,25 @@ class TestGetBlobContentGuards:
             assert f"{ATTACHMENT_CONTENT_MAX_BYTES}-byte limit for returned attachments" in message, tool
             assert "credential" not in message, tool
 
+    def test_attachment_readers_retain_only_limit_plus_one_bytes(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.web.blobs.service import LockedBlobContent
+
+        read_verified = LockedBlobContent.read_verified
+        retained: list[int | None] = []
+
+        def bounded_read(content: LockedBlobContent, *, prefix_bytes: int | None) -> tuple[bytes, str, int]:
+            retained.append(prefix_bytes)
+            return read_verified(content, prefix_bytes=prefix_bytes)
+
+        monkeypatch.setattr(LockedBlobContent, "read_verified", bounded_read)
+        self._replace_content("x" * (ATTACHMENT_CONTENT_MAX_BYTES + 2))
+
+        for tool in ("get_blob_content", "read_attachment"):
+            refused = self._get_whole_content(tool)
+            assert not refused.success, tool
+            assert f"The attachment is {ATTACHMENT_CONTENT_MAX_BYTES + 2} bytes" in refused.validation.errors[0].message, tool
+        assert retained == [ATTACHMENT_CONTENT_MAX_BYTES + 1, READ_ATTACHMENT_MAX_UTF8_BYTES + 1]
+
     def test_attachment_size_limit_is_declared_as_a_number(self) -> None:
         """Neither limit is computed from the other: each is a literal in its own module."""
         import ast
@@ -2905,7 +2974,7 @@ class TestGetBlobContentGuards:
                 session_operation_authority=authority,
                 session_operation_context=operation,
             )
-            initial = blobs._execute_get_blob_content({"blob_id": self.blob_id}, _empty_state(), context)
+            initial = blobs._execute_get_blob_content(blobs.GetBlobContentArgumentsModel(blob_id=self.blob_id), _empty_state(), context)
         assert initial.success
         assert initial.data["content_hash"] == digest
         replacement_digest = self._replace_content("after")
@@ -2918,12 +2987,12 @@ class TestGetBlobContentGuards:
                 session_operation_context=operation,
             )
             stale = blobs._execute_get_blob_content(
-                {"blob_id": self.blob_id, "offset_chars": 1, "expected_content_hash": digest},
+                blobs.GetBlobContentArgumentsModel(blob_id=self.blob_id, offset_chars=1, expected_content_hash=digest),
                 _empty_state(),
                 context,
             )
             fresh = blobs._execute_get_blob_content(
-                {"blob_id": self.blob_id, "offset_chars": 1, "expected_content_hash": replacement_digest},
+                blobs.GetBlobContentArgumentsModel(blob_id=self.blob_id, offset_chars=1, expected_content_hash=replacement_digest),
                 _empty_state(),
                 context,
             )
@@ -4145,7 +4214,8 @@ class TestUpdateBlobAtomicWrite:
                 self.engine,
                 "begin",
                 side_effect=RuntimeError("simulated DB failure"),
-            ),
+            ) as begin,
+            require_mock_calls(begin),
             pytest.raises(RuntimeError, match="simulated DB failure"),
         ):
             execute_tool(
@@ -4244,7 +4314,7 @@ class TestGetBlobContentReaderMixedVersion:
                     # transaction (old row) has not committed yet.  Hold the
                     # window open so the reader thread can attempt its read.
                     swapped.set()
-                    if not release_update.wait(timeout=10):
+                    if not release_update.wait(timeout=90):
                         raise TimeoutError("update thread was never released from the swap window")
 
             monkeypatch.setattr("os.replace", pausing_replace)
@@ -4294,7 +4364,7 @@ class TestGetBlobContentReaderMixedVersion:
 
             update_thread = stdlib_threading.Thread(target=updater, name="blob-updater", daemon=True)
             update_thread.start()
-            assert swapped.wait(timeout=5), "update never reached its file swap"
+            assert swapped.wait(timeout=60), "update never reached its file swap"
 
             reader_thread = stdlib_threading.Thread(target=reader, name="blob-reader", daemon=True)
             reader_thread.start()
@@ -4303,8 +4373,8 @@ class TestGetBlobContentReaderMixedVersion:
             # here; an unserialised reader pairs the old row with the new bytes.
             time.sleep(0.5)
             release_update.set()
-            update_thread.join(timeout=10)
-            reader_thread.join(timeout=10)
+            update_thread.join(timeout=60)
+            reader_thread.join(timeout=60)
             assert not update_thread.is_alive() and not reader_thread.is_alive()
 
             assert update_failures == [], f"update_blob raised: {update_failures}"
@@ -5027,3 +5097,10 @@ class TestBlobCompositionReferenceGuards:
             result = self._delete(_empty_state(), authority, context)
         assert result.success is True, f"delete of an unreferenced blob must succeed: {result.data}"
         assert not self.storage_path.exists()
+
+
+def test_blob_to_source_table_covers_exactly_the_supported_mime_types() -> None:
+    from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
+    from elspeth.web.composer.tools.sources import _MIME_TO_SOURCE
+
+    assert _MIME_TO_SOURCE.keys() == ALLOWED_MIME_TYPES

@@ -7,16 +7,16 @@
 #
 # The mirror image of settings.yaml. There, one model saw two prompts; here,
 # two models see the SAME prompt. The rubric text below is byte-identical
-# between the arms — the only difference in the whole file is `model:`. Run
+# between the arms — the only difference in the assessment options is `model:`. Run
 # both and the pair isolates one factor each, which is the point: an A/B whose
 # arms differ in two ways measures neither.
 #
-# The graph, the barrier and the statistics are identical to settings.yaml;
-# see that file for why row_union rather than coalesce or a queue, and why the
+# The graph shape, barrier and comparison plugin match settings.yaml.
+# See that file for why row_union rather than coalesce or a queue, and why the
 # arms are fail-closed with each other.
 #
 # Prerequisite: ChaosLLM on port 8199 with this directory's chaos_config.yaml.
-# Use ./examples/ab_llm_experiment/run.sh, which runs both configs in turn.
+# Use ./examples/ab_llm_experiment/run.sh, which runs all three configs in turn.
 
 sources:
   primary:
@@ -42,6 +42,7 @@ gates:
   fork_to:
   - arm_a
   - arm_b
+  on_error: discard
 
 transforms:
 # ARM A — the incumbent model.
@@ -184,3 +185,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/ab_llm_experiment/runs/audit_models.db
+
+payload_store:
+  base_path: examples/ab_llm_experiment/runs/payloads/audit_models

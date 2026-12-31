@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ast
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
 
+from elspeth_lints.core.ast_dump import stable_ast_dump
 from elspeth_lints.core.protocols import Finding, RuleContext, RuleMetadata, RuleScope
 from elspeth_lints.rules.contract_invariants.portable_sqlite_insert.metadata import RULE_ID, RULE_METADATA, SUGGESTION
 
@@ -31,34 +33,24 @@ class PortableSQLiteInsertRule:
 
 def find_portable_sqlite_insert_findings(tree: ast.AST, file_path: str) -> list[Finding]:
     """Return findings for unpaired SQLite insert usage and misbound dialect branches."""
-    bindings_by_call = _import_bindings(tree)
+    bindings = _import_bindings(tree)
     sqlite_imports = _insert_imports(tree, module=_SQLITE_INSERT_MODULE)
-    sqlite_module_calls = _insert_module_calls(tree, bindings_by_call, module=_SQLITE_INSERT_MODULE)
-    if not sqlite_imports and not sqlite_module_calls:
+    sqlite_module_calls = _insert_module_calls(tree, bindings, module=_SQLITE_INSERT_MODULE)
+    references = _builder_references(tree, bindings)
+    if not sqlite_imports and all(reference.dialect != "sqlite" for reference in references.values()):
         return []
 
     postgresql_imports = _insert_imports(tree, module=_POSTGRESQL_INSERT_MODULE)
-    postgresql_module_calls = _insert_module_calls(tree, bindings_by_call, module=_POSTGRESQL_INSERT_MODULE)
+    postgresql_module_calls = _insert_module_calls(tree, bindings, module=_POSTGRESQL_INSERT_MODULE)
     compared_dialects = _compared_dialect_names(tree)
     if (not postgresql_imports and not postgresql_module_calls) or not _SUPPORTED_DIALECTS.issubset(compared_dialects):
         findings = [_import_finding(file_path=file_path, node=node) for node in sqlite_imports]
         findings.extend(_module_call_finding(file_path=file_path, node=node) for node in sqlite_module_calls)
         return sorted(findings, key=lambda finding: (finding.line, finding.column))
 
-    builder_dialects = _builder_dialects(sqlite_imports, postgresql_imports)
-    aliases = _dialect_name_aliases(tree)
-    return [
-        _misbound_branch_finding(
-            file_path=file_path,
-            node=call,
-            branch_dialect=branch_dialect,
-            builder_name=builder_name,
-            builder_dialect=builder_dialect,
-        )
-        for call, branch_dialect, builder_name, builder_dialect in _misbound_builder_calls(
-            tree, aliases, builder_dialects, bindings_by_call
-        )
-    ]
+    dispatch = _DialectDispatchVisitor(file_path, _dialect_name_aliases(tree), references)
+    dispatch.visit(tree)
+    return sorted(dispatch.all_findings(), key=lambda finding: (finding.line, finding.column))
 
 
 def _insert_imports(tree: ast.AST, *, module: str) -> list[ast.ImportFrom]:
@@ -69,11 +61,11 @@ def _insert_imports(tree: ast.AST, *, module: str) -> list[ast.ImportFrom]:
     ]
 
 
-def _import_bindings(tree: ast.AST) -> dict[ast.Call, dict[str, str]]:
-    """Map each call to the import bindings visible in its lexical scope."""
+def _import_bindings(tree: ast.AST) -> dict[ast.expr, dict[str, str]]:
+    """Map each name and attribute to the import bindings visible in its lexical scope."""
     visitor = _ImportBindingVisitor()
     visitor.visit(tree)
-    return visitor.bindings_by_call
+    return visitor.bindings
 
 
 class _ScopeImportCollector(ast.NodeVisitor):
@@ -124,10 +116,10 @@ class _BindingScope:
 
 
 class _ImportBindingVisitor(ast.NodeVisitor):
-    """Record import bindings at calls while preserving lexical-scope ownership."""
+    """Record import bindings at names and attributes while preserving lexical-scope ownership."""
 
     def __init__(self) -> None:
-        self.bindings_by_call: dict[ast.Call, dict[str, str]] = {}
+        self.bindings: dict[ast.expr, dict[str, str]] = {}
         self._scopes: list[_BindingScope] = []
 
     def visit_Module(self, node: ast.Module) -> None:
@@ -154,9 +146,13 @@ class _ImportBindingVisitor(ast.NodeVisitor):
             self.visit(type_param)
         self._visit_scope(node.body, kind="class")
 
-    def visit_Call(self, node: ast.Call) -> None:
+    def visit_Name(self, node: ast.Name) -> None:
         if self._scopes:
-            self.bindings_by_call[node] = self._scopes[-1].resolved
+            self.bindings[node] = self._scopes[-1].resolved
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        if self._scopes:
+            self.bindings[node] = self._scopes[-1].resolved
         self.generic_visit(node)
 
     def _visit_function_definition(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
@@ -204,7 +200,7 @@ class _ImportBindingVisitor(ast.NodeVisitor):
         return dict(parent.inherited if parent.kind == "class" else parent.resolved)
 
 
-def _insert_module_calls(tree: ast.AST, bindings_by_call: dict[ast.Call, dict[str, str]], *, module: str) -> list[ast.Call]:
+def _insert_module_calls(tree: ast.AST, bindings: dict[ast.expr, dict[str, str]], *, module: str) -> list[ast.Call]:
     """Return calls that reach ``<module>.insert`` through an imported module binding."""
     target = f"{module}.insert"
     return [
@@ -212,14 +208,14 @@ def _insert_module_calls(tree: ast.AST, bindings_by_call: dict[ast.Call, dict[st
         for node in ast.walk(tree)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
-        and _dotted_call_target(node.func, bindings_by_call.get(node, {})) == target
+        and _dotted_target(node.func, bindings.get(node.func, {})) == target
     ]
 
 
-def _dotted_call_target(func: ast.Attribute, bindings: dict[str, str]) -> str | None:
-    """Resolve an attribute-chain call target to its import-derived dotted path."""
+def _dotted_target(expression: ast.expr, bindings: dict[str, str]) -> str | None:
+    """Resolve a name or attribute chain to its import-derived dotted path."""
     parts: list[str] = []
-    node: ast.expr = func
+    node = expression
     while isinstance(node, ast.Attribute):
         parts.append(node.attr)
         node = node.value
@@ -248,20 +244,24 @@ def _compared_dialect_names(tree: ast.AST) -> frozenset[str]:
 
 
 def _dialect_name_aliases(tree: ast.AST) -> frozenset[str]:
-    aliases: set[str] = set()
+    """Return the names and attributes assigned from a dialect name, directly or through another alias."""
+    assignments: list[tuple[str, ast.expr]] = []
     for node in ast.walk(tree):
-        if isinstance(node, (ast.Assign, ast.AnnAssign)):
-            value = node.value
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            if value is not None and _is_direct_dialect_name(value):
-                aliases.update(target.id for target in targets if isinstance(target, ast.Name))
-        elif isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name) and _is_direct_dialect_name(node.value):
-            aliases.add(node.target.id)
-    return frozenset(aliases)
+            assignments.extend((ast.unparse(target), node.value) for target in targets if isinstance(target, (ast.Name, ast.Attribute)))
+        elif isinstance(node, ast.NamedExpr):
+            assignments.append((node.target.id, node.value))
+    aliases: frozenset[str] = frozenset()
+    while True:
+        extended = frozenset(target for target, value in assignments if _is_dialect_name_expression(value, aliases))
+        if extended == aliases:
+            return aliases
+        aliases = extended
 
 
 def _is_dialect_name_expression(node: ast.expr, aliases: frozenset[str]) -> bool:
-    return _is_direct_dialect_name(node) or (isinstance(node, ast.Name) and node.id in aliases)
+    return _is_direct_dialect_name(node) or (isinstance(node, (ast.Name, ast.Attribute)) and ast.unparse(node) in aliases)
 
 
 def _is_direct_dialect_name(node: ast.expr) -> bool:
@@ -270,71 +270,112 @@ def _is_direct_dialect_name(node: ast.expr) -> bool:
     )
 
 
-def _builder_dialects(sqlite_imports: list[ast.ImportFrom], postgresql_imports: list[ast.ImportFrom]) -> dict[str, str]:
-    """Map each imported insert-builder name to its owning dialect; ambiguous names are dropped."""
-    dialects: dict[str, str] = {}
-    ambiguous: set[str] = set()
-    for dialect, imports in (("sqlite", sqlite_imports), ("postgresql", postgresql_imports)):
-        for node in imports:
-            for alias in node.names:
-                if alias.name != "insert":
-                    continue
-                bound_name = alias.asname or alias.name
-                if dialects.get(bound_name, dialect) != dialect:
-                    ambiguous.add(bound_name)
-                dialects[bound_name] = dialect
-    for name in ambiguous:
-        del dialects[name]
-    return dialects
+@dataclass(frozen=True, slots=True)
+class _BuilderReference:
+    name: str
+    dialect: str
 
 
-def _misbound_builder_calls(
-    tree: ast.AST,
-    aliases: frozenset[str],
-    builder_dialects: dict[str, str],
-    bindings_by_call: dict[ast.Call, dict[str, str]],
-) -> list[tuple[ast.Call, str, str, str]]:
-    """Return builder calls bound to a dialect branch that executes the other dialect's builder.
+def _builder_references(tree: ast.AST, bindings: dict[ast.expr, dict[str, str]]) -> dict[ast.expr, _BuilderReference]:
+    """Map each expression that names a dialect insert builder, called or not, to that builder."""
+    owners = {f"{_SQLITE_INSERT_MODULE}.insert": "sqlite", f"{_POSTGRESQL_INSERT_MODULE}.insert": "postgresql"}
+    references: dict[ast.expr, _BuilderReference] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, (ast.Name, ast.Attribute)):
+            continue
+        target = _dotted_target(node, bindings.get(node, {}))
+        if target in owners:
+            references[node] = _BuilderReference(ast.unparse(node), owners[target])
+    return references
 
-    Each call is attributed to its innermost enclosing single-dialect guard, so
-    nested dispatches rebind their own bodies rather than inheriting the outer
-    branch's dialect.
+
+class _DialectDispatchVisitor(ast.NodeVisitor):
+    """Check every builder reference against the dialects its own branch admits.
+
+    A guard's body rebinds the admitted dialects to the one it selects; its
+    ``else`` arm removes that dialect from those already admitted. A SQLite
+    builder must sit in a SQLite-only branch, and the outermost function that
+    holds it must also name a PostgreSQL builder for each such branch: a
+    complete dispatch elsewhere in the module says nothing about this one.
     """
-    misbound: list[tuple[ast.Call, str, str, str]] = []
 
-    def visit(node: ast.AST, branch_dialect: str | None) -> None:
-        if isinstance(node, ast.If):
-            guard_dialect = _single_dialect_guard(node.test, aliases)
-            visit(node.test, branch_dialect)
-            for stmt in node.body:
-                visit(stmt, guard_dialect if guard_dialect is not None else branch_dialect)
-            for stmt in node.orelse:
-                visit(stmt, branch_dialect)
+    def __init__(self, file_path: str, aliases: frozenset[str], references: dict[ast.expr, _BuilderReference]) -> None:
+        self._file_path = file_path
+        self._aliases = aliases
+        self._references = references
+        self._admitted = _SUPPORTED_DIALECTS
+        self._function: ast.AST | None = None
+        self._findings: dict[ast.AST | None, list[Finding]] = {}
+        self._builders: dict[ast.AST | None, dict[str, list[ast.expr]]] = {}
+
+    def all_findings(self) -> list[Finding]:
+        findings = [finding for owned in self._findings.values() for finding in owned]
+        for function, builders in self._builders.items():
+            # A misbound branch already reported is why the counts differ.
+            if function not in self._findings and len(builders["sqlite"]) > len(builders["postgresql"]):
+                findings.extend(_unpaired_dispatch_finding(file_path=self._file_path, node=node) for node in builders["sqlite"])
+        return findings
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_function(node)
+
+    def visit_If(self, node: ast.If) -> None:
+        self._visit_branches(node.test, node.body, node.orelse)
+
+    def visit_IfExp(self, node: ast.IfExp) -> None:
+        self._visit_branches(node.test, [node.body], [node.orelse])
+
+    def visit_Name(self, node: ast.Name) -> None:
+        self._check_reference(node)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        self._check_reference(node)
+        self.generic_visit(node)
+
+    def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        outer = self._function
+        if outer is None:
+            self._function = node
+        self.generic_visit(node)
+        self._function = outer
+
+    def _visit_branches(self, test: ast.expr, body: Sequence[ast.AST], orelse: Sequence[ast.AST]) -> None:
+        admitted = self._admitted
+        selected = _single_dialect_guard(test, self._aliases)
+        self.visit(test)
+        self._admitted = admitted if selected is None else frozenset({selected})
+        for child in body:
+            self.visit(child)
+        self._admitted = admitted if selected is None else admitted - {selected}
+        for child in orelse:
+            self.visit(child)
+        self._admitted = admitted
+
+    def _check_reference(self, node: ast.expr) -> None:
+        reference = self._references.get(node)
+        if reference is None:
             return
-        if branch_dialect is not None and isinstance(node, ast.Call):
-            builder = _call_builder(node, bindings_by_call.get(node, {}), builder_dialects)
-            if builder is not None:
-                builder_name, builder_dialect = builder
-                if builder_dialect != branch_dialect:
-                    misbound.append((node, branch_dialect, builder_name, builder_dialect))
-        for child in ast.iter_child_nodes(node):
-            visit(child, branch_dialect)
-
-    visit(tree, None)
-    return sorted(misbound, key=lambda item: (item[0].lineno, item[0].col_offset))
-
-
-def _call_builder(node: ast.Call, bindings: dict[str, str], builder_dialects: dict[str, str]) -> tuple[str, str] | None:
-    """Return the display name and owning dialect of the insert builder a call invokes, if any."""
-    if isinstance(node.func, ast.Name):
-        dialect = builder_dialects.get(node.func.id)
-        return None if dialect is None else (node.func.id, dialect)
-    if isinstance(node.func, ast.Attribute):
-        dotted = _dotted_call_target(node.func, bindings)
-        for module, dialect in ((_SQLITE_INSERT_MODULE, "sqlite"), (_POSTGRESQL_INSERT_MODULE, "postgresql")):
-            if dotted == f"{module}.insert":
-                return ast.unparse(node.func), dialect
-    return None
+        self._builders.setdefault(self._function, {"sqlite": [], "postgresql": []})[reference.dialect].append(node)
+        if self._admitted == {reference.dialect}:
+            return
+        if self._admitted == _SUPPORTED_DIALECTS:
+            # An unguarded PostgreSQL builder is the fall-through arm of a
+            # SQLite guard that already returned.
+            if reference.dialect == "sqlite":
+                self._findings.setdefault(self._function, []).append(_unguarded_builder_finding(file_path=self._file_path, node=node))
+            return
+        self._findings.setdefault(self._function, []).append(
+            _misbound_branch_finding(
+                file_path=self._file_path,
+                node=node,
+                branch_dialect=next(iter(self._admitted), "unsupported"),
+                builder_name=reference.name,
+                builder_dialect=reference.dialect,
+            )
+        )
 
 
 def _single_dialect_guard(test: ast.expr, aliases: frozenset[str]) -> str | None:
@@ -389,7 +430,23 @@ def _module_call_finding(*, file_path: str, node: ast.Call) -> Finding:
     )
 
 
-def _misbound_branch_finding(*, file_path: str, node: ast.Call, branch_dialect: str, builder_name: str, builder_dialect: str) -> Finding:
+def _unguarded_builder_finding(*, file_path: str, node: ast.expr) -> Finding:
+    return _node_finding(
+        file_path=file_path,
+        node=node,
+        message="SQLite insert builder is reachable outside a branch that selects the sqlite dialect.",
+    )
+
+
+def _unpaired_dispatch_finding(*, file_path: str, node: ast.expr) -> Finding:
+    return _node_finding(
+        file_path=file_path,
+        node=node,
+        message="SQLite insert builder has no PostgreSQL insert builder paired with it in the same function.",
+    )
+
+
+def _misbound_branch_finding(*, file_path: str, node: ast.expr, branch_dialect: str, builder_name: str, builder_dialect: str) -> Finding:
     return _node_finding(
         file_path=file_path,
         node=node,
@@ -400,10 +457,10 @@ def _misbound_branch_finding(*, file_path: str, node: ast.Call, branch_dialect: 
     )
 
 
-def _node_finding(*, file_path: str, node: ast.ImportFrom | ast.Call, message: str) -> Finding:
+def _node_finding(*, file_path: str, node: ast.ImportFrom | ast.expr, message: str) -> Finding:
     lineno = node.lineno
     col_offset = node.col_offset
-    payload = f"{RULE_ID}|{file_path}|{lineno}|{col_offset}|{ast.dump(node, include_attributes=False)}"
+    payload = f"{RULE_ID}|{file_path}|{lineno}|{col_offset}|{stable_ast_dump(node)}"
     return Finding(
         rule_id=RULE_ID,
         file_path=file_path,

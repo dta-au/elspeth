@@ -74,14 +74,16 @@ database restore is a separate controlled recovery operation.
    project. In the sanitized test environment, run the canonical detached script:
 
    ```bash
+   cd "$HOTFIX_WORKTREE" && mkdir -p "$HOTFIX_TEST_RUN/logs"
    cd "$HOTFIX_WORKTREE" && \
-     mkdir -p "$HOTFIX_TEST_RUN/logs" "$HOTFIX_TEST_RUN/tmp"
-   cd "$HOTFIX_WORKTREE" && TMPDIR="$HOTFIX_TEST_RUN/tmp" \
      scripts/full-suite-gate.sh --execute --detach --root "$HOTFIX_WORKTREE" \
      --log-dir "$HOTFIX_TEST_RUN/logs" \
-     --pytest-args "--basetemp '$HOTFIX_TEST_RUN/pytest-temp'" \
      --workers 1 --stages ruff,mypy,contracts,lints,pytest
    ```
+
+   The gate exports `TMPDIR` and gives each pytest stage a basetemp inside its
+   run directory under `$HOTFIX_TEST_RUN/logs`; it deletes a stage's basetemp
+   when the stage passes.
 
    Wait for the recorded completion marker. Read all stage exit codes and the
    frozen-tree result; do not infer success from a running process or partial
@@ -253,21 +255,20 @@ database restore is a separate controlled recovery operation.
    cd "$HOTFIX_REPO" && sudo -n docker start "$HOTFIX_GATEWAY_ID"
    ```
 
-   Do not wait for web readiness before starting the gateway: configured startup
-   model probes may need it. The gateway must join the web's current namespace.
+   Do not wait for web readiness before starting the gateway. The gateway
+   must join the web's current namespace.
    Starting it before the web, or leaving it running in an old namespace, can
    make Composer unavailable despite an apparently running gateway.
    Check each start result and observed running state; if either fails, stop the
    candidate sequence and enter bounded rollback with ingress still closed.
 2. Within a bounded startup deadline, prove both recorded containers are running,
    the gateway binding still names the exact web ID, and the model gateway's
-   authenticated `/readyz` probe succeeds from the web namespace with the
-   configured model aliases. Read its bearer credential from the web environment
-   inside the container; save sanitized results only in approved storage.
-   Resolve the `/readyz` URL from the existing provider endpoint, send its existing
-   bearer header, and require the configured JSON `ready`/`model_aliases` contract.
-   Record boot-probe outcomes accurately: starting promptly reduces the gateway
-   race, but transient/unqualified probes can coexist with successful app boot.
+   `/readyz` probe succeeds from the web namespace with the configured model
+   aliases. Save sanitised results only in approved storage.
+   Request `/readyz` at the gateway origin without a bearer header and require
+   HTTP 200 and the configured JSON `ready`/`model_aliases` contract.
+   Composer sends no model requests at startup. Verify dispatch with the
+   canary in step 4.
 3. Require HTTP 200 from application `/api/health` and `/api/ready` locally and
    through the controlled operator/probe route on the existing public origin
    while ordinary users remain blocked. If the maintenance mechanism blocks

@@ -23,8 +23,8 @@ elspeth run --settings examples/reference_join/settings_chained.yaml --execute  
 
 | Config | Table | Rows | Ends |
 |---|---|---|---|
-| `settings.yaml` | `products.csv` (flat) | 5 | SUCCESS, exit 0 |
-| `settings_nested.yaml` | `products.json` (nested, one sparse entry) | 5 | SUCCESS, exit 0 |
+| `settings.yaml` | `products.csv` (flat) | 5 | COMPLETED, exit 0 |
+| `settings_nested.yaml` | `products.json` (nested, one sparse entry) | 5 | COMPLETED, exit 0 |
 | `settings_missing_product.yaml` | `products.csv` (flat) | 3 | **PARTIAL, exit 1 by design** |
 | `settings_multi.yaml` | `products.csv`, `regions.csv`, `tax_rates.csv` | 5 | **PARTIAL, exit 1 by design**: 4 enriched, 1 original row quarantined |
 | `settings_chained.yaml` | `product_aliases.csv`, `products.csv`, `fulfilment.csv` | 4 | **PARTIAL, exit 1 by design**: 3 enriched, 1 original row quarantined |
@@ -87,7 +87,7 @@ the first failing lookup stops processing. Closed source schemas reject
 unavailable external keys at validation; an observed source checks their
 presence for each row at execution.
 
-`on_miss: null` produces a null output, but null is an invalid key if a later
+`on_miss: "null"` produces a null output, but null is an invalid key if a later
 lookup consumes it. That consumer fails with `invalid_input`, even with its
 own null/default policy. A configured default string is looked up normally;
 if the string is absent from the next table, that lookup uses its own miss

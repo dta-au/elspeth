@@ -16,7 +16,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
@@ -26,8 +26,9 @@ import bcrypt
 import structlog
 
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.core.sqlite_inspection import static_sqlite_read
 from elspeth.web.async_workers import run_sync_in_worker
-from elspeth.web.auth.local_schema import admit_local_auth_schema, create_local_auth_schema
+from elspeth.web.auth.local_schema import LocalAuthSchemaError, admit_local_auth_schema, create_local_auth_schema
 from elspeth.web.auth.models import (
     AccessPending,
     AuthenticationError,
@@ -70,7 +71,6 @@ _slog = structlog.get_logger(__name__)
 
 _EMAIL_VERIFICATION_TOKEN_BYTES = 32
 _EMAIL_VERIFICATION_TOKEN_TTL_SECONDS = 24 * 60 * 60
-_EMAIL_VERIFICATION_AUDIT_RETRY_SECONDS = 5 * 60
 _TOKEN_AUDIT_INTENT_GRACE_SECONDS = 5 * 60
 _PENDING_REGISTRATION_RETENTION_SECONDS = 7 * 24 * 60 * 60
 _EMAIL_VERIFICATION_DELIVERY_FIELDS = frozenset(
@@ -280,6 +280,7 @@ def _open_owner_only_database(path: Path, *, read_only: bool = False) -> int:
 def _connect_owner_only_database(path: Path, *, read_only: bool = False) -> sqlite3.Connection:
     """Open SQLite through a validated, no-follow database descriptor."""
     descriptor = _open_owner_only_database(path, read_only=read_only)
+    conn: sqlite3.Connection | None = None
     try:
         identity = os.fstat(descriptor)
         descriptor_root = Path("/proc/self/fd")
@@ -288,26 +289,48 @@ def _connect_owner_only_database(path: Path, *, read_only: bool = False) -> sqli
         if not descriptor_root.is_dir():
             raise LocalAuthStorageSecurityError("Local auth storage requires a descriptor-backed filesystem path")
         connection_path = str(descriptor_root / str(descriptor))
-        conn = sqlite3.connect(f"file:{connection_path}?mode=ro", uri=True) if read_only else sqlite3.connect(connection_path)
-        try:
-            current = os.stat(path, follow_symlinks=False)
-            if not stat.S_ISREG(current.st_mode) or current.st_dev != identity.st_dev or current.st_ino != identity.st_ino:
-                raise LocalAuthStorageSecurityError("Local auth database path changed during secure open")
-        except BaseException:
-            conn.close()
-            raise
-        return conn
+        if read_only:
+            query = "mode=ro&immutable=1" if static_sqlite_read(path) else "mode=ro"
+            conn = sqlite3.connect(f"file:{connection_path}?{query}", uri=True)
+        else:
+            conn = sqlite3.connect(connection_path)
+        current = os.stat(path, follow_symlinks=False)
+        if not stat.S_ISREG(current.st_mode) or current.st_dev != identity.st_dev or current.st_ino != identity.st_ino:
+            raise LocalAuthStorageSecurityError("Local auth database path changed during secure open")
+        if not read_only:
+            conn.execute("PRAGMA synchronous=FULL")
+    except BaseException:
+        if conn is not None:
+            failed_connection = conn
+            conn = None
+            failed_connection.close()
+        raise
     finally:
-        os.close(descriptor)
+        try:
+            os.close(descriptor)
+        except BaseException:
+            if conn is not None:
+                conn.close()
+            raise
+    return conn
 
 
-def validate_existing_local_auth_store(path: Path) -> None:
+def validate_existing_local_auth_store(path: Path, *, require_current: bool = False) -> None:
     """Inspect a credential store without creating it or running constructor effects."""
     connection = _connect_owner_only_database(path, read_only=True)
     try:
-        admit_local_auth_schema(connection)
+        if admit_local_auth_schema(connection) and require_current:
+            raise LocalAuthSchemaError("Expected a current credential schema, but the database is empty")
     finally:
         connection.close()
+
+
+def initialize_local_auth_store(path: Path) -> None:
+    """Create or validate the credential schema without performing account maintenance."""
+    with closing(_connect_owner_only_database(path)) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if admit_local_auth_schema(conn):
+            create_local_auth_schema(conn)
 
 
 class LocalAuthProvider:
@@ -376,7 +399,7 @@ class LocalAuthProvider:
         self._token_issuer = token_issuer
         self._admit_identity = admit_identity
         self._retire_identity = retire_identity
-        self._ensure_schema()
+        initialize_local_auth_store(db_path)
         with self._connect(immediate=True) as conn:
             now = int(time.time())
             self._reap_stale_pending_registrations(conn, now=now)
@@ -406,12 +429,6 @@ class LocalAuthProvider:
                 conn.commit()
         finally:
             conn.close()
-
-    def _ensure_schema(self) -> None:
-        """Create only a fresh credential store; validate existing stores before writes."""
-        with self._connect(immediate=True) as conn:
-            if admit_local_auth_schema(conn):
-                create_local_auth_schema(conn)
 
     def create_user(
         self,
@@ -819,93 +836,33 @@ class LocalAuthProvider:
         died between the durable auth.db commit and the Landscape delivery
         (or between delivery and the intent clear). The Landscape callback is
         request-bound and cannot be replayed here, so reconciliation restores
-        the pre-issuance auth state instead: an open registration is
-        quarantined by deleting the never-audited account, and an email
-        verification is returned to its retryable unverified state. Either
-        way, no unaudited auth state survives silently.
+        the pre-issuance auth state instead: the open registration is
+        quarantined by deleting the never-audited account. No unaudited token
+        issuance survives silently.
+
+        Open registration is the only path that writes an intent. A row with
+        any other path is damaged. It stops its own account, at sign-in, and
+        nobody else's: the sweep reports it and leaves the account alone.
         """
+        damaged = conn.execute(
+            "SELECT intent_id, user_id FROM token_audit_intents WHERE issuance_path != 'register' ORDER BY created_at, intent_id"
+        ).fetchall()
+        for intent_id, user_id in damaged:
+            _slog.error("token_audit_intent_damaged", intent_id=intent_id, user_id=user_id)
         cutoff = now - _TOKEN_AUDIT_INTENT_GRACE_SECONDS
         stale = conn.execute(
             """
-            SELECT intent_id, user_id, issuance_path, token_hash, claimed_at
+            SELECT user_id
             FROM token_audit_intents
             WHERE created_at <= ?
+                AND user_id NOT IN (SELECT user_id FROM token_audit_intents WHERE issuance_path != 'register')
             ORDER BY created_at, intent_id
             """,
             (cutoff,),
         ).fetchall()
-        for intent_id, user_id, issuance_path, token_hash, claimed_at in stale:
-            if issuance_path == "register":
-                self._delete_user_rows(conn, user_id)
-                fully_restored = True
-            else:
-                fully_restored = self._restore_retryable_verification(
-                    conn,
-                    user_id=user_id,
-                    token_hash=token_hash,
-                    claimed_at=claimed_at,
-                    now=now,
-                    intent_id=intent_id,
-                )
-            _slog.warning(
-                "token_issued_audit_intent_reclaimed",
-                user_id=user_id,
-                issuance_path=issuance_path,
-                fully_restored=fully_restored,
-            )
-
-    def _restore_retryable_verification(
-        self,
-        conn: sqlite3.Connection,
-        *,
-        user_id: str,
-        token_hash: str | None,
-        claimed_at: int | None,
-        now: int,
-        intent_id: str,
-    ) -> bool:
-        """Return a claimed email verification to unverified, retryable state."""
-        retry_deadline = now + _EMAIL_VERIFICATION_AUDIT_RETRY_SECONDS
-        restored_user = conn.execute(
-            "UPDATE users SET email_verified = 0 WHERE user_id = ? AND email_verified = 1",
-            (user_id,),
-        )
-        restored_token = conn.execute(
-            """
-            UPDATE email_verification_tokens
-            SET used_at = NULL, expires_at = MAX(expires_at, ?)
-            WHERE token_hash = ? AND user_id = ? AND used_at = ?
-            """,
-            (retry_deadline, token_hash, user_id, claimed_at),
-        )
-        conn.execute("DELETE FROM token_audit_intents WHERE intent_id = ?", (intent_id,))
-        return restored_user.rowcount == 1 and restored_token.rowcount == 1
-
-    def _restore_retryable_verification_or_raise(
-        self,
-        user_id: str,
-        *,
-        token_hash: str,
-        claimed_at: int,
-        intent_id: str,
-    ) -> None:
-        """Compensate a delivered-or-failed verification audit, loudly on failure."""
-        try:
-            with self._connect(immediate=True) as conn:
-                restored = self._restore_retryable_verification(
-                    conn,
-                    user_id=user_id,
-                    token_hash=token_hash,
-                    claimed_at=claimed_at,
-                    now=int(time.time()),
-                    intent_id=intent_id,
-                )
-                if not restored:
-                    raise AuditIntegrityError("Email verification audit failure could not restore retryable state")
-        except AuditIntegrityError:
-            raise
-        except BaseException as restore_error:
-            raise AuditIntegrityError("Email verification audit failure could not restore retryable state") from restore_error
+        for (user_id,) in stale:
+            self._delete_user_rows(conn, user_id)
+            _slog.warning("token_issued_audit_intent_reclaimed", user_id=user_id, issuance_path="register")
 
     def register_email_verified_user(
         self,
@@ -1005,34 +962,23 @@ class LocalAuthProvider:
                     (int(time.time()), delivery_id),
                 )
 
-    def verify_email_and_issue_token(
-        self,
-        token: str,
-        *,
-        record_token_issued: Callable[[UserIdentity, str], None],
-    ) -> str:
-        """Consume, activate, and commit under one SQLite write fence, then audit.
+    def verify_email(self, token: str) -> None:
+        """Consume a one-use token and mark its account's address as verified.
 
-        Exactly one caller can claim the one-use token. The claim commits
-        together with a durable ``token_issued`` audit intent, then the
-        required Landscape write happens and the intent is cleared. A failed
-        commit therefore cannot leave a ``token_issued`` record for a token
-        that was never consumed, and a crash between commit and delivery
-        leaves an intent that the reclaim sweep resolves by restoring the
-        retryable unverified state. If the Landscape write fails in-process,
-        a compensating transaction performs the same restoration and grants a
-        bounded retry window before the original exception propagates; if
-        that restoration fails, the inconsistency surfaces as
-        :class:`AuditIntegrityError`.
+        That is all it does. A token shows that its holder can read the
+        account's mail; the password is what signs a person in. So this
+        issues no session token, admits no identity and reads no sign-in
+        state, and the link can be opened on any device.
+
+        The token and the account change in one SQLite write transaction, so
+        exactly one caller can consume a token.
         """
         token_hash = _verification_token_hash(token)
         now = int(time.time())
-        intent_id = secrets.token_urlsafe(18)
         with self._connect(immediate=True) as conn:
-            self._reclaim_stale_token_audit_intents(conn, now=now)
             row = conn.execute(
                 """
-                SELECT tokens.user_id, tokens.expires_at, tokens.used_at, users.email_verified, users.credential_generation
+                SELECT tokens.user_id, tokens.expires_at, tokens.used_at, users.email_verified
                 FROM email_verification_tokens AS tokens
                 JOIN users ON users.user_id = tokens.user_id
                 WHERE tokens.token_hash = ?
@@ -1041,7 +987,7 @@ class LocalAuthProvider:
             ).fetchone()
             if row is None:
                 raise AuthenticationError("Invalid email verification token")
-            user_id, expires_at, used_at, email_verified, credential_generation = row
+            user_id, expires_at, used_at, email_verified = row
             if used_at is not None:
                 raise AuthenticationError("Email verification token already used")
             if expires_at <= now:
@@ -1062,62 +1008,6 @@ class LocalAuthProvider:
             )
             if token_result.rowcount != 1 or user_result.rowcount != 1:
                 raise AuditIntegrityError("Email verification claim lost its transaction precondition")
-
-            conn.execute(
-                """
-                INSERT INTO token_audit_intents
-                    (intent_id, user_id, issuance_path, token_hash, claimed_at, created_at)
-                VALUES (?, ?, 'email_verification', ?, ?, ?)
-                """,
-                (intent_id, user_id, token_hash, now, now),
-            )
-
-        # Outside the auth.db transaction, for the same reason as the open
-        # registration path: the identity write lands in a different database.
-        # Same wall. This is the path that actually fires in a
-        # ``registration_mode="email_verified"`` deployment, where admission
-        # defaults to pending: without it the user completes verification,
-        # receives a 200 with a token, and then every authenticated route
-        # refuses that token with an error they cannot distinguish from an
-        # expired session.
-        identity_id = self._admitted_identity_id(user_id)
-        identity = UserIdentity(user_id=identity_id, username=user_id)
-        access_token = self._issue_token(identity_id, user_id, credential_generation=credential_generation)
-
-        try:
-            record_token_issued(identity, access_token)
-        except BaseException as audit_error:
-            self._restore_retryable_verification_or_raise(
-                user_id,
-                token_hash=token_hash,
-                claimed_at=now,
-                intent_id=intent_id,
-            )
-            raise audit_error
-        try:
-            with self._connect(immediate=True) as conn:
-                delivery_owned = self._clear_token_audit_intent(
-                    conn,
-                    intent_id=intent_id,
-                    user_id=user_id,
-                    issuance_path="email_verification",
-                )
-        except BaseException as mark_error:
-            self._restore_retryable_verification_or_raise(
-                user_id,
-                token_hash=token_hash,
-                claimed_at=now,
-                intent_id=intent_id,
-            )
-            raise AuditIntegrityError(
-                "Email verification was audited but its audit intent could not be cleared; "
-                "the verification was restored for an audited retry"
-            ) from mark_error
-        if not delivery_owned:
-            # The sweep that removed this exact intent already restored its
-            # auth state. A second compensation could clobber a later retry.
-            raise AuditIntegrityError("Token audit intent ownership was lost before delivery completion")
-        return access_token
 
     async def login(self, username: str, password: str) -> str:
         """Authenticate with username/password and return a JWT.
@@ -1149,6 +1039,9 @@ class LocalAuthProvider:
                 "SELECT password_hash, email_verified, credential_generation FROM users WHERE user_id = ?",
                 (username,),
             ).fetchone()
+            damaged_intent = conn.execute(
+                "SELECT 1 FROM token_audit_intents WHERE user_id = ? AND issuance_path != 'register'", (username,)
+            ).fetchone()
 
         if row is None:
             # Constant-time: hash against dummy to prevent timing oracle
@@ -1157,6 +1050,9 @@ class LocalAuthProvider:
 
         if not bcrypt.checkpw(password_bytes, row[0].encode()):
             raise AuthenticationError("Invalid credentials")
+
+        if damaged_intent is not None:
+            raise AuditIntegrityError("Stored token audit intent of this account has an unknown issuance path")
 
         if not row[1]:
             raise AuthenticationError("Email verification required")
@@ -1200,8 +1096,8 @@ class LocalAuthProvider:
 
         THE SINGLE ADMISSION WALL. Every path that mints a token calls this,
         not ``_admit``, because D12 is a property of ISSUANCE and not of
-        logging in: registration and email verification hand out a token too,
-        and a wall that only one of the three paths honours is not a wall.
+        logging in: open registration hands out a token too, and a wall that
+        only one of the two paths honours is not a wall.
 
         Getting this wrong is quiet rather than loud. The issued token is
         inert -- ``principal_is_active`` refuses it at authenticate and

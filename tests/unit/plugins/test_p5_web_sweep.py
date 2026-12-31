@@ -39,11 +39,12 @@ import respx
 from elspeth.contracts import CallStatus, CallType
 from elspeth.contracts.audit import Call
 from elspeth.contracts.call_mode import ReplaySSRFRequest
+from elspeth.contracts.http_policy import HTTPAuditPolicy
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.core.security import web as security_web
 from elspeth.plugins.transforms import web_scrape_fingerprint
 from elspeth.testing import make_pipeline_row
-from tests.fixtures.factories import make_context
+from tests.fixtures.factories import accept_http_response, make_context
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
 _PUBLIC_IP = "93.184.216.34"
@@ -307,10 +308,11 @@ def test_full_fingerprint_collects_second_page_response_context() -> None:
 
 def test_full_fingerprint_hashes_persisted_final_url_rendering() -> None:
     body = b"<p>hi</p>"
-    requested = "https://example.com/page?q=a%20b"
+    persisted = "https://example.com/page?q=a%20b"
+    requested = f"{persisted}#part"
     row = _scrape("full", requested, httpx.Response(200, headers={"content-type": "text/html"}, content=body))
-    assert row["fetch_url_final"] == "https://example.com/page?q=a+b"
-    assert row["fingerprint"] == _expected_full_fingerprint("hi", [("https://example.com/page?q=a+b", body)])
+    assert row["fetch_url_final"] == persisted
+    assert row["fingerprint"] == _expected_full_fingerprint("hi", [(persisted, body)])
     assert row["fingerprint"] != _expected_full_fingerprint("hi", [(requested, body)])
 
 
@@ -451,9 +453,9 @@ def test_no_follow_admits_only_httpx_redirect_targets(status: int) -> None:
             request = validate_url_for_ssrf(_PAGE)
             if status == 302:
                 with pytest.raises(SSRFBlockedError):
-                    client.get_ssrf_safe(request, follow_redirects=False)
+                    client.get_ssrf_safe(request, response_classifier=accept_http_response, follow_redirects=False)
             else:
-                response, _, _ = client.get_ssrf_safe(request, follow_redirects=False)
+                response, _, _ = client.get_ssrf_safe(request, response_classifier=accept_http_response, follow_redirects=False)
                 assert response.status_code == status
     assert route.call_count == 1
     assert recorder.indices == [0]
@@ -586,7 +588,7 @@ def test_blob_fetch_row_url_with_del_is_a_row_error_and_never_fetched(monkeypatc
     )
     fetched: list[object] = []
 
-    def _fetch(safe_request: object, _ctx: object) -> tuple[httpx.Response, str, Call]:
+    def _fetch(safe_request: object, _ctx: object, *, parse: object) -> tuple[httpx.Response, str, Call]:
         fetched.append(safe_request)
         return (
             httpx.Response(200, content=b"x", headers={"content-type": "text/csv"}, request=httpx.Request("GET", "https://e.com/")),
@@ -661,7 +663,7 @@ def test_pagination_link_header_with_control_character_is_refused(char: str) -> 
     response = httpx.Response(200, headers=[("link", f"<https://example.com/p2{char}>; rel=next")])
     refused: ValueError | None = None
     try:
-        discover_next_url(response, "https://example.com/", PaginationConfig(mode="link_header"))
+        discover_next_url(response, "https://example.com/", PaginationConfig(mode="link_header"), audit_policy=HTTPAuditPolicy.GENERIC)
     except ValueError as exc:
         refused = exc
     assert refused is not None

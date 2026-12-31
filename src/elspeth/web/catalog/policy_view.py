@@ -16,13 +16,17 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginI
 from elspeth.web.plugin_policy.profiles import LoweredPluginConfig, OperatorProfileRegistry
 
 if TYPE_CHECKING:
-    from elspeth.contracts.plugin_assistance import PluginAssistance
+    from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
     from elspeth.web.composer.state import CompositionState
     from elspeth.web.plugin_policy.validation import PluginPolicyValidationResult, ProfileAwareValidationResult
 
 # At most three distinct states were measured per tool call; eight leaves room
 # without holding more than a handful of states the round already holds.
 _VALIDATION_MEMO_MAX_ENTRIES: Final = 8
+
+
+class PluginNotEnabledError(Exception):
+    """The request's policy snapshot does not admit this plugin."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,7 +221,7 @@ class PolicyCatalogView:
 
     def _require_available(self, plugin_id: PluginId) -> None:
         if plugin_id not in self.snapshot.available:
-            raise ValueError("plugin_not_enabled")
+            raise PluginNotEnabledError("plugin_not_enabled")
 
     def unavailable_reason(self, plugin_id: PluginId) -> PluginUnavailableReason | None:
         """Return the closed policy reason for an identity, or ``None``."""
@@ -353,7 +357,7 @@ class PolicyCatalogView:
         plugin_name: str,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         plugin_id = PluginId(plugin_type, plugin_name)
         self._require_available(plugin_id)
         return self._full.post_call_hints(

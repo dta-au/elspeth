@@ -25,6 +25,10 @@ describe("durable composer observation policy", () => {
       "This conversation is too large for the composer to continue. Start a new session, or shorten your request.",
     );
   });
+  it("offers no retry for a damaged stored request", () => {
+    expect(composer.isComposePermanentRefusal("composer_operation_damaged")).toBe(true);
+    expect(composer.isComposeRefreshOnlyFailureCode("composer_operation_damaged")).toBe(false);
+  });
   it("distinguishes observation detachment from explicit Stop", () => {
     expect(composer.COMPOSE_TIMEOUT_ABORT_REASON).toBe("compose_timeout");
     expect(composer.COMPOSE_USER_CANCEL_ABORT_REASON).toBe("compose_user_cancel");

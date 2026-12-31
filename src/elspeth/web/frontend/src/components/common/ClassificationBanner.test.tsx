@@ -59,7 +59,7 @@ describe("ClassificationBanner", () => {
     // The marking is static page identity. The reserved band's urgent
     // tenants (app notices, run outcome) own the live-region semantics; a
     // role here would make singular getByRole queries ambiguous and announce
-    // ambient identity as news (recent-code-hints 2026-08-13 convention).
+    // ambient identity as news.
     render(<ClassificationBanner level="unofficial" />);
     const banner = screen.getByTestId("classification-banner");
     expect(banner).not.toHaveAttribute("role");

@@ -18,17 +18,18 @@ import asyncio
 import hashlib
 import sys
 import tempfile
-from collections.abc import Iterator, Mapping
+from collections.abc import AsyncIterator, Coroutine, Iterator, Mapping
+from contextlib import ExitStack
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, cast
 from urllib.parse import quote
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import structlog
 from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.types import Receive, Scope, Send
@@ -36,7 +37,7 @@ from starlette.types import Receive, Scope, Send
 from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.trust_boundary import trust_boundary
-from elspeth.web.async_workers import run_sync_in_worker
+from elspeth.web.async_workers import run_stream_read_in_worker, run_sync_in_worker
 from elspeth.web.auth.middleware import require_pipeline_user
 from elspeth.web.auth.models import AuthenticationError, UserIdentity
 from elspeth.web.auth.session_token import SessionBinding
@@ -51,6 +52,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.coordination.contracts import SessionOperationKind
 from elspeth.web.coordination.identity_authority import RepositoryIdentityAuthority
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.coordination.websocket_ticket_authority import RepositorySessionWebsocketTicketAuthority
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.execution.accounting import load_run_accounting_for_settings
@@ -60,19 +62,27 @@ from elspeth.web.execution.diagnostics import (
     llm_safe_diagnostics_snapshot,
     load_run_diagnostics_for_settings,
 )
+from elspeth.web.execution.envelope import EnvironmentReferenceEnvelopeRefused, LiteralCredentialEnvelopeRefused
 from elspeth.web.execution.errors import (
     BlobSourcePathMismatchError,
     CompletionGateIntegrityError,
     ExecuteRequestValidationError,
     ExecutionApprovalRequired,
     ExecutionReadinessError,
+    InvalidRunEventCursorError,
+    NoCompositionStateError,
     PipelineValidationError,
     RunSessionIntegrityError,
     SemanticContractViolationError,
     UnresolvedInterpretationPlaceholderError,
+    interpretation_review_http_detail,
 )
 from elspeth.web.execution.fanout_guard import FANOUT_GUARD_ERROR_TYPE, ExecutionFanoutGuardRequired
-from elspeth.web.execution.http_errors import pipeline_validation_http_exception
+from elspeth.web.execution.http_errors import (
+    ExecutionAcknowledgementRequired,
+    interpretation_review_http_exception,
+    pipeline_validation_http_exception,
+)
 from elspeth.web.execution.outputs import (
     RunOutputsAuditUnavailableError,
     filesystem_path_candidates,
@@ -88,6 +98,7 @@ from elspeth.web.execution.schemas import (
     CancelledData,
     CompletedData,
     ExecuteRequest,
+    ExecuteResponse,
     FailedData,
     RunDiagnosticsEvaluationResponse,
     RunDiagnosticsResponse,
@@ -99,6 +110,7 @@ from elspeth.web.execution.schemas import (
     RunOutputsResponse,
     RunResultsResponse,
     RunStatusResponse,
+    RunWaitingFrame,
     ValidationResult,
     WebSocketTicketResponse,
     revalidated_with_discard_summary,
@@ -117,14 +129,20 @@ from elspeth.web.required_work import (
     RequiredWorkCoordinator,
     RequiredWorkRole,
 )
-from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.converters import state_from_committed_record
+from elspeth.web.sessions.http_group_reduction import http_route_template, preserve_http_exception_context, reduce_for_http
 from elspeth.web.sessions.ownership import verify_session_ownership
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import (
+    DAMAGED_RUN_DETAIL,
+    CompositionStateNotFoundError,
+    DamagedRunRecordError,
     RunDiagnosticsAuditAuthority,
     RunDiagnosticsAuthorityLostError,
     RunEventRecord,
+    RunNotFoundError,
     RunRecord,
+    SessionNotFoundError,
     SessionServiceProtocol,
     TerminalSessionRunStatus,
 )
@@ -136,9 +154,28 @@ from elspeth.web.sessions.routes._helpers import (
 
 slog = structlog.get_logger()
 _ARTIFACT_SNAPSHOT_CHUNK_SIZE = 1024 * 1024
+_DOWNLOAD_WAIT_SECONDS = 60
+_downloads: dict[str, _UserDownloads] = {}
+_ARTIFACT_BYTES_CONTENT = {"application/octet-stream": {"schema": {"type": "string", "format": "binary"}}}
+_ARTIFACT_DOWNLOAD_HEADERS = {
+    "Content-Disposition": {"schema": {"type": "string"}},
+    "Accept-Ranges": {"schema": {"type": "string", "enum": ["bytes"]}},
+    "Content-Length": {"schema": {"type": "integer"}},
+}
 
 
 # ── Dependency providers (using app.state, matching existing pattern) ──
+
+
+class _UserDownloads:
+    def __init__(self) -> None:
+        self.slots = asyncio.Semaphore(4)
+        self.requests = 0  # Includes waiting requests.
+
+
+async def _download_lifetime() -> AsyncIterator[ExitStack]:
+    with ExitStack() as cleanup:
+        yield cleanup
 
 
 async def _get_execution_service(request: Request) -> ExecutionService:
@@ -404,13 +441,14 @@ class _TempSnapshotStreamingResponse(StreamingResponse):
             _unlink_path(self._snapshot_path)
 
 
-def _copy_artifact_to_temp_snapshot(path: Path, snapshot_dir: Path) -> _ArtifactFileSnapshot:
+def _copy_artifact_to_temp_snapshot(path: Path, snapshot_dir: Path, cleanup: ExitStack) -> _ArtifactFileSnapshot:
     digest = hashlib.sha256()
     size_bytes = 0
     temp_path: Path | None = None
     snapshot_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         with (
+            path.open("rb") as source,
             tempfile.NamedTemporaryFile(
                 "wb",
                 prefix="elspeth-run-output-",
@@ -418,9 +456,9 @@ def _copy_artifact_to_temp_snapshot(path: Path, snapshot_dir: Path) -> _Artifact
                 delete=False,
                 dir=snapshot_dir,
             ) as temp_file,
-            path.open("rb") as source,
         ):
             temp_path = Path(temp_file.name)
+            cleanup.callback(_unlink_path, temp_path)
             while chunk := source.read(_ARTIFACT_SNAPSHOT_CHUNK_SIZE):
                 size_bytes += len(chunk)
                 digest.update(chunk)
@@ -443,9 +481,10 @@ async def _verified_artifact_file_snapshot(
     artifact: RunOutputArtifact,
     *,
     snapshot_dir: Path,
+    cleanup: ExitStack,
 ) -> _ArtifactFileSnapshot:
     try:
-        snapshot = await run_sync_in_worker(_copy_artifact_to_temp_snapshot, resolved, snapshot_dir)
+        snapshot = await run_stream_read_in_worker(_copy_artifact_to_temp_snapshot, resolved, snapshot_dir, cleanup)
     except FileNotFoundError:
         raise _artifact_purged_or_moved_http(artifact) from None
 
@@ -506,6 +545,7 @@ async def _verified_artifact_file_snapshot_from_candidates(
     data_dir: str | Path,
     session_id: str | None,
     snapshot_dir: Path,
+    cleanup: ExitStack,
 ) -> tuple[Path, _ArtifactFileSnapshot]:
     candidates = _resolved_allowed_artifact_paths(
         artifact,
@@ -521,6 +561,7 @@ async def _verified_artifact_file_snapshot_from_candidates(
                 resolved,
                 artifact,
                 snapshot_dir=snapshot_dir,
+                cleanup=cleanup,
             )
         except _ArtifactPurgedOrMovedError as exc:
             purged_error = exc
@@ -577,6 +618,24 @@ async def _verified_artifact_preview_head_from_candidates(
 # Run-ownership verification remains here — only execution/ runs care.
 
 
+async def _existing_keyed_execution(
+    service: SessionServiceProtocol, session_id: UUID, state_id: UUID | None, run_id: UUID | None
+) -> dict[str, str] | None:
+    if run_id is None:
+        return None
+    run = await service.find_run(run_id)
+    if run is None:
+        return None
+    if run.session_id != session_id or run.id != run_id:
+        raise contract_errors.AuditIntegrityError("Keyed run does not belong to its derived session identity")
+    if run.state_id != state_id:
+        raise HTTPException(
+            status_code=409,
+            detail={"error_type": "execution_key_conflict", "detail": "This execution key already identifies a different revision."},
+        )
+    return {"run_id": str(run.id)}
+
+
 async def _verify_run_ownership(run_id: UUID, user: UserIdentity, request: Request) -> RunRecord:
     """Verify the run exists and belongs to the current user's session.
 
@@ -589,13 +648,14 @@ async def _verify_run_ownership(run_id: UUID, user: UserIdentity, request: Reque
     session_service: SessionServiceProtocol = request.app.state.session_service
     settings: WebSettings = request.app.state.settings
     try:
+        # A row that cannot be read keeps the general integrity answer here: its owner is not known yet.
         run = await session_service.get_run(run_id)
-    except ValueError:
+    except RunNotFoundError:
         raise HTTPException(status_code=404, detail="Run not found") from None
 
     try:
         session = await session_service.get_session(run.session_id)
-    except ValueError:
+    except SessionNotFoundError:
         raise HTTPException(status_code=404, detail="Run not found") from None
 
     if session.archived_at is not None or session.user_id != user.user_id or session.auth_provider_type != settings.auth_provider:
@@ -650,7 +710,7 @@ async def _load_run_status_snapshot_with_accounting(
     session_service: SessionServiceProtocol = app.state.session_service
     try:
         run_record = await session_service.get_run(run_id)
-    except ValueError as exc:
+    except RunNotFoundError as exc:
         raise _RunStatusNotFoundError from exc
 
     accounting = None
@@ -677,12 +737,7 @@ async def _load_run_status_snapshot_with_accounting(
         if run_record.landscape_run_id in accounting_batch.accounting:
             accounting = accounting_batch.accounting[run_record.landscape_run_id]
 
-    try:
-        status = await service.get_status(run_id, accounting=accounting, run_record=run_record)
-    except ValidationError:
-        raise
-    except ValueError as exc:
-        raise _RunStatusNotFoundError from exc
+    status = await service.get_status(run_id, accounting=accounting, run_record=run_record)
     return _LoadedRunStatus(response=status, record=run_record)
 
 
@@ -926,7 +981,7 @@ def create_execution_router() -> APIRouter:
         """Dry-run validation using real engine code paths.
 
         Before delegating, both arms run the backend surfacer in repair mode
-        over the state they are about to validate (elspeth-03f5728c33): a
+        over the session's newest state (elspeth-03f5728c33): a
         compose that dies after persisting its mutating turn (deferred
         cancellation, convergence timeout, plugin crash) never reaches the
         finalize surfacer, leaving pending interpretation requirements with
@@ -950,7 +1005,7 @@ def create_execution_router() -> APIRouter:
                 current_record = await session_service.get_current_state(session_id)
                 if current_record is not None:
                     await interpretation_surfacing.surface_pending_interpretation_reviews(
-                        state_from_record(current_record),
+                        state_from_committed_record(current_record),
                         session_id=str(session_id),
                         current_state_id=str(current_record.id),
                         only_missing_evidence=True,
@@ -961,23 +1016,27 @@ def create_execution_router() -> APIRouter:
                     session_operation_context=lease.context,
                     user_id=user.user_id,
                 )
+            # Check ownership before reading a saved state; an unreadable owned
+            # row is an integrity failure, not a missing one.
             try:
-                state_record = await session_service.get_state(state_id)
-            except ValueError as exc:
+                state_record = await session_service.get_state(state_id, visible_session_id=session_id)
+            except CompositionStateNotFoundError as exc:
                 raise HTTPException(status_code=404, detail="State not found") from exc
-            if state_record.session_id != session_id:
-                raise HTTPException(status_code=404, detail="State not found")
             # The web UI always validates by explicit state_id (executionStore
-            # passes the loaded head), so the requested snapshot gets the same
-            # repair pass as the None arm above, under the same BLOB_READ lease.
-            composition_state = state_from_record(state_record)
-            await interpretation_surfacing.surface_pending_interpretation_reviews(
-                composition_state,
-                session_id=str(session_id),
-                current_state_id=str(state_record.id),
-                only_missing_evidence=True,
-                session_operation_context=lease.context,
-            )
+            # passes the loaded head), so the head gets the same repair pass as
+            # in the None arm above, under the same BLOB_READ lease. An older
+            # version is validated as it stands: its reviews are not the newest
+            # draft's, and nothing is decided or carded for that one here.
+            composition_state = state_from_committed_record(state_record)
+            current_record = await session_service.get_current_state(session_id)
+            if current_record is not None and current_record.id == state_record.id:
+                await interpretation_surfacing.surface_pending_interpretation_reviews(
+                    composition_state,
+                    session_id=str(session_id),
+                    current_state_id=str(state_record.id),
+                    only_missing_evidence=True,
+                    session_operation_context=lease.context,
+                )
             return await service.validate_state(
                 composition_state,
                 session_operation_context=lease.context,
@@ -986,11 +1045,59 @@ def create_execution_router() -> APIRouter:
                 completion_gates=parse_completion_gates(state_record.composer_meta),
             )
         finally:
-            await lease.close()
+            close_error: BaseExceptionGroup[BaseException] | None = None
+            try:
+                await lease.close()
+            except BaseExceptionGroup as error:
+                close_error = error
+            if close_error is not None:
+                with preserve_http_exception_context(close_error):
+                    raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
     @router.post(
         "/api/sessions/{session_id}/execute",
         status_code=202,
+        response_model=ExecuteResponse,
+        responses={
+            409: {
+                "description": (
+                    "Execution conflicts with current state. For execution_admission_busy, retry the same key and revision. "
+                    "execution_key_conflict means the key already identifies a different revision."
+                ),
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["detail"],
+                            "properties": {
+                                "detail": {"anyOf": [{"type": "object"}, {"type": "string"}]},
+                                "error_type": {"type": "string"},
+                            },
+                        }
+                    }
+                },
+            },
+            422: {
+                "description": "The request or workflow is invalid. execution_key_requires_state_id requires a pinned state_id.",
+                "content": {
+                    "application/json": {
+                        "schema": {
+                            "type": "object",
+                            "required": ["detail"],
+                            "properties": {
+                                "detail": {
+                                    "anyOf": [{"type": "array", "items": {"type": "object"}}, {"type": "object"}, {"type": "string"}]
+                                },
+                            },
+                        }
+                    }
+                },
+            },
+            428: {
+                "model": ExecutionAcknowledgementRequired,
+                "description": "Display the indicated risk and resubmit the reviewed revision with its acknowledgement token.",
+            },
+        },
     )
     async def execute_pipeline(
         session_id: UUID,
@@ -1011,15 +1118,49 @@ def create_execution_router() -> APIRouter:
         settings: WebSettings = request.app.state.settings
         fanout_ack_token = execute_request.fanout_ack_token if execute_request is not None else None
         secret_ack_token = execute_request.secret_ack_token if execute_request is not None else None
-        obligation, lease = await acquire_execute_lease(
-            session_service,
-            request.app.state.execution_lease_release_registry,
-            session_id=session_id,
-        )
+        key = execute_request.execution_key if execute_request is not None else None
+        requested_run_id = None
+        if key is not None:
+            if state_id is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"error_type": "execution_key_requires_state_id", "detail": "Pin state_id when using an execution key."},
+                )
+            # Unkeyed runs use UUIDv4. The v5 ID and its pinned revision commit
+            # together in the existing fenced run admission transaction.
+            requested_run_id = uuid5(session_id, f"elspeth:execute:v1:{key}")
+            replay = await _existing_keyed_execution(session_service, session_id, state_id, requested_run_id)
+            if replay is not None:
+                return replay
+        try:
+            obligation, lease = await acquire_execute_lease(
+                session_service,
+                request.app.state.execution_lease_release_registry,
+                session_id=session_id,
+            )
+        except SessionOperationRecordDamagedError:
+            # Nobody holds the session: there is nothing to try again for.
+            raise
+        except SessionOperationConflictError:
+            # The owner may have admitted our run between the read and claim.
+            replay = await _existing_keyed_execution(session_service, session_id, state_id, requested_run_id)
+            if replay is not None:
+                return replay
+            if requested_run_id is not None:
+                raise HTTPException(
+                    status_code=409,
+                    detail={"error_type": "execution_admission_busy", "detail": "Session busy. Retry with the same key and revision."},
+                ) from None
+            raise
         transferred = False
         request_cancellation: asyncio.CancelledError | None = None
         try:
             obligation.assert_business_dispatch(lease.context)
+            # A previous holder may already have completed and released the
+            # fence after our first read. Recheck under the acquired fence.
+            replay = await _existing_keyed_execution(session_service, session_id, state_id, requested_run_id)
+            if replay is not None:
+                return replay
             run_id = await service.execute(
                 session_id,
                 state_id,
@@ -1028,6 +1169,7 @@ def create_execution_router() -> APIRouter:
                 auth_provider_type=settings.auth_provider,
                 fanout_ack_token=fanout_ack_token,
                 secret_ack_token=secret_ack_token,
+                requested_run_id=requested_run_id,
             )
             transferred = True
         except asyncio.CancelledError as error:
@@ -1140,15 +1282,7 @@ def create_execution_router() -> APIRouter:
             # Structured 422 with the same payload shape /validate
             # surfaces. Status 422 (Unprocessable Entity) — the
             # request was syntactically valid but the composition
-            # fails plugin-declared semantic contracts. The
-            # bare-ValueError branch below maps to 404 because most
-            # other ValueErrors at this site are state-not-found
-            # cases that echo the caller's own input; semantic
-            # violations are NOT state-not-found and need their own
-            # status. SemanticContractViolationError IS a
-            # ValueError, so this handler MUST sit above the bare
-            # ``except ValueError`` (the catch-order discipline hook
-            # enforces that).
+            # fails plugin-declared semantic contracts.
             raise HTTPException(
                 status_code=422,
                 detail={
@@ -1179,26 +1313,16 @@ def create_execution_router() -> APIRouter:
                 },
             ) from exc
         except UnresolvedInterpretationPlaceholderError as exc:
-            # F-17 / F-21 (Phase 5b Task 5 follow-on). Structured 422 with
-            # the structured interpretation-review sites so the frontend
-            # banner can list every unresolved site without parsing the
-            # message string. The legacy ``placeholders`` field is preserved
-            # for transform/vague-term callers during the contract migration.
-            # 422 mirrors the SemanticContractViolationError precedent
-            # above — the request was syntactically valid but the
-            # composition state is not yet executable until the operator
-            # resolves the surfaced placeholders. Placement: above the
-            # ``except ExecuteRequestValidationError`` (which maps to 400)
-            # and the bare ``except ValueError`` (which maps to 404) so
-            # this 422 path is reached for the specific exception type.
+            # The banner lists every open site without parsing the message.
+            pending_detail = interpretation_review_http_detail(exc.sites, retry="execute")
             raise HTTPException(
                 status_code=422,
                 detail={
-                    "error_type": "interpretation_placeholder_unresolved",
-                    "detail": str(exc),
+                    "error_type": pending_detail["error_type"],
+                    "detail": pending_detail["detail"],
                     "kind": "interpretation_placeholder_unresolved",
-                    "message": str(exc),
-                    "placeholders": [{"node_id": node_id, "term": term} for node_id, term in exc.placeholders],
+                    "message": pending_detail["detail"],
+                    "placeholders": pending_detail["placeholders"],
                     "interpretation_sites": [
                         {
                             "component_id": site.component_id,
@@ -1214,9 +1338,7 @@ def create_execution_router() -> APIRouter:
             # Fail-closed pre-run validation: the composed pipeline failed the
             # dry-run validate_pipeline BEFORE any run was created. 422 mirrors the
             # SemanticContractViolationError precedent (syntactically valid request,
-            # non-executable composition). MUST sit above ``except ValueError`` (404)
-            # and ``except ExecuteRequestValidationError`` (400) — PipelineValidationError
-            # subclasses ValueError. The structured ``errors`` mirror the /validate
+            # non-executable composition). The structured ``errors`` mirror the /validate
             # ValidationResult.errors shape so the frontend banner needs no string parsing.
             raise pipeline_validation_http_exception(exc) from exc
         except PromptFileReviewStale as exc:
@@ -1234,54 +1356,21 @@ def create_execution_router() -> APIRouter:
                     "blockers": [blocker.model_dump() for blocker in exc.blockers],
                 },
             ) from exc
-        except InterpretationReviewCapacityError as exc:
-            public_detail = "Source data-contract review analysis exceeds the bounded work limit."
+        except (InterpretationReviewCapacityError, InterpretationReviewIntegrityError) as exc:
+            raise interpretation_review_http_exception(exc, operation="execute") from exc
+        except (LiteralCredentialEnvelopeRefused, EnvironmentReferenceEnvelopeRefused) as exc:
             raise HTTPException(
                 status_code=422,
                 detail={
-                    "error_type": "source_data_contract_analysis_limit_exceeded",
-                    "kind": "source_data_contract_analysis_limit_exceeded",
-                    "detail": public_detail,
-                    "message": public_detail,
-                    "component_id": exc.component_id,
-                    "component_type": exc.component_type,
-                    "review_kind": exc.kind.value,
+                    "error_type": exc.reason.value,
+                    "detail": "The pipeline contains content that cannot be saved for execution.",
                 },
-            ) from exc
-        except InterpretationReviewIntegrityError as exc:
-            # A resolved interpretation review no longer matches the artifact
-            # it attested (the strict materializer's drift guards). This is a
-            # conflict between stored review evidence and the current
-            # composition, NOT a missing state, so it must not fall into the
-            # bare ``except ValueError`` 404 below. The class subclasses
-            # ValueError, so this handler MUST sit above that arm. The detail is
-            # fixed copy naming the component: the raw integrity message names
-            # hash domains and never reaches the response body.
-            public_detail = (
-                f"The approved {exc.kind.value} review for {exc.component_type} {exc.component_id!r} "
-                "no longer matches the current pipeline, so the run was not started."
-            )
-            raise HTTPException(
-                status_code=409,
-                detail={
-                    "error_type": "interpretation_review_drift",
-                    "kind": "interpretation_review_drift",
-                    "detail": public_detail,
-                    "message": public_detail,
-                    "component_id": exc.component_id,
-                    "component_type": exc.component_type,
-                    "review_kind": exc.kind.value,
-                },
-            ) from exc
+            ) from None
         except ExecuteRequestValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from None
-        except ValueError as exc:
-            # Remaining ValueError sources are non-IDOR: the user's
-            # OWN session having no composition state (when state_id
-            # is None). Caller-authored request validation failures
-            # (path allowlist, malformed blob_ref) raise
-            # ExecuteRequestValidationError above and return 400.
-            raise HTTPException(status_code=404, detail=str(exc)) from None
+        except NoCompositionStateError:
+            # An unpinned execute found no checkpoint in the owned session.
+            raise HTTPException(status_code=404, detail="State not found") from None
         finally:
             if not transferred and not obligation.completion_required:
                 await _close_execute_lease_before_transfer(lease, cancellation=request_cancellation, primary=sys.exception())
@@ -1488,6 +1577,7 @@ def create_execution_router() -> APIRouter:
                 ),
             ) from exc
         except ComposerAdmissionRefused as exc:
+            await _persist_diagnostics_llm_calls(plugin_crash_pending=True)
             if isinstance(exc, CredentialMaterialRefused):
                 raise HTTPException(status_code=422, detail=exc.to_payload()) from exc
             raise HTTPException(
@@ -1500,9 +1590,9 @@ def create_execution_router() -> APIRouter:
                 status_code=502,
                 detail={"error_type": "run_diagnostics_explanation_failed", "detail": str(exc)},
             ) from exc
-        except BaseException:
+        except BaseException as error:
             await _persist_diagnostics_llm_calls(plugin_crash_pending=True)
-            raise
+            unwind_error = error
         else:
             try:
                 await _persist_diagnostics_llm_calls(plugin_crash_pending=False)
@@ -1520,13 +1610,20 @@ def create_execution_router() -> APIRouter:
                     },
                 ) from lost
 
-        explanation, working_view = _parse_run_diagnostics_working_view(explanation, diagnostics)
-        return RunDiagnosticsEvaluationResponse(
-            run_id=status.run_id,
-            generated_at=datetime.now(UTC),
-            explanation=explanation,
-            working_view=working_view,
-        )
+            explanation, working_view = _parse_run_diagnostics_working_view(explanation, diagnostics)
+            return RunDiagnosticsEvaluationResponse(
+                run_id=status.run_id,
+                generated_at=datetime.now(UTC),
+                explanation=explanation,
+                working_view=working_view,
+            )
+
+        with preserve_http_exception_context(unwind_error):
+            raise reduce_for_http(
+                unwind_error,
+                method=request.method,
+                route=http_route_template(request),
+            )
 
     @router.post("/api/runs/{run_id}/cancel")
     async def cancel_run(
@@ -1535,11 +1632,20 @@ def create_execution_router() -> APIRouter:
         user: Annotated[UserIdentity, Depends(require_pipeline_user)],
         service: ExecutionService = Depends(_get_execution_service),  # noqa: B008
     ) -> dict[str, str | bool]:
-        """Cancel a run. Idempotent on terminal runs."""
+        """Cancel a run. Idempotent on terminal runs. 409 when the request is stored and a damaged record keeps it waiting."""
         await _verify_run_ownership(run_id, user, request)
         try:
             await service.cancel(run_id, user=user)
             status = await _load_run_status_with_accounting(run_id, app=request.app, service=service)
+        except DamagedRunRecordError as damage:
+            session_service: SessionServiceProtocol = request.app.state.session_service
+            run = await session_service.get_run(run_id)
+            if run.cancel_requested_at is None or run.status in RUN_STATUS_TERMINAL_VALUES:
+                raise
+            raise HTTPException(
+                status_code=409,
+                detail=f"{DAMAGED_RUN_DETAIL} Your request to stop the run is kept and takes effect once the record is repaired.",
+            ) from damage
         except _RunStatusNotFoundError:
             raise _run_not_found_http() from None
         except (ValidationError, _RunStatusIntegrityError) as exc:
@@ -1659,18 +1765,19 @@ def create_execution_router() -> APIRouter:
             return
 
         reader = websocket.app.state.run_progress_reader
-        if reader is not None:
-            if not isinstance(reader, RepositoryRunProgressReader):
-                raise TypeError("Run progress reader is not configured")
-            await _stream_durable_run_progress(websocket, run_id, user, service, reader, after_sequence, binding)
+        if not isinstance(reader, RepositoryRunProgressReader):
+            raise TypeError("Run progress reader is not configured")
+        if not reader.runs_in_this_process:
+            await _until_either_side_ends(
+                websocket, _poll_durable_run_progress(websocket, run_id, user, service, reader, after_sequence, binding)
+            )
             return
 
         # IDOR protection: verify authenticated user owns this run's session
         try:
             run_ownership = await service.verify_run_ownership(user, run_id)
-            if not run_ownership:
-                await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
-                return
+        except RunNotFoundError:
+            run_ownership = False
         except RunSessionIntegrityError as integrity_exc:
             # Tier-1 sessions-DB corruption: an existing run references a
             # session row that does not exist. This is NOT a Tier-3 not-found
@@ -1694,166 +1801,23 @@ def create_execution_router() -> APIRouter:
                     )
                 finally:
                     raise integrity_exc
-        except ValueError:
+        except ValueError as integrity_exc:
+            try:
+                slog.error("websocket_run_ownership_integrity_error", run_id=run_id, exc_class=type(integrity_exc).__name__)
+            finally:
+                try:
+                    await websocket.close(
+                        code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run ownership check failed internal integrity validation"
+                    )
+                finally:
+                    raise integrity_exc
+        if not run_ownership:
             await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
             return
 
-        # Subscribe BEFORE checking terminal status to close the race
-        # window where a run finishes between get_status() and subscribe().
-        # If subscribed first, any terminal event broadcast during the check
-        # lands in the queue and won't be lost.
-        queue = broadcaster.subscribe(run_id)
-        try:
-            # Seed: if the run already reached a terminal state before the
-            # client connected (short runs, page refresh), send the terminal
-            # status immediately and close.
-            try:
-                current_snapshot = await _load_run_status_snapshot_with_accounting(UUID(run_id), app=websocket.app, service=service)
-            except _RunStatusNotFoundError:
-                await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
-                return
-            except (ValidationError, _RunStatusIntegrityError) as integrity_exc:
-                # Tier-1 accounting projection failed integrity validation on
-                # the seed snapshot. The close frame is the routed outcome for
-                # the external client, but the operator needs the detail to
-                # diagnose the divergence — Landscape carries the run audit,
-                # not this projection failure, so slog is the only channel
-                # (the logging-telemetry-policy skill §Logging Policy:
-                # audit-system failure).
-                try:
-                    slog.error(
-                        "websocket_run_status_integrity_error",
-                        run_id=run_id,
-                        phase="seed",
-                        exc_class=type(integrity_exc).__name__,
-                    )
-                finally:
-                    try:
-                        await websocket.close(
-                            code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run status failed internal accounting validation"
-                        )
-                    finally:
-                        raise integrity_exc
-            current = current_snapshot.response
-            max_replayed_sequence = after_sequence
-            replayed_terminal = False
-            for persisted in await websocket.app.state.session_service.list_run_events(UUID(run_id)):
-                if not await _run_stream_authorized(websocket, user, binding):
-                    await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
-                    return
-                if persisted.sequence <= max_replayed_sequence:
-                    continue
-                replay_event = _run_event_from_record(persisted)
-                await websocket.send_json(replay_event.model_dump(mode="json"))
-                max_replayed_sequence = max(max_replayed_sequence, persisted.sequence)
-                if replay_event.event_type in ("completed", "cancelled", "failed"):
-                    replayed_terminal = True
-            if replayed_terminal:
-                await websocket.close(code=RunStreamCloseCode.NORMAL)
-                return
-            if current.status in RUN_STATUS_TERMINAL_VALUES:
-                event = _build_terminal_run_event(current, cancelled_run_record=current_snapshot.record)
-                if not await _run_stream_authorized(websocket, user, binding):
-                    await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
-                    return
-                await websocket.send_json(event.model_dump(mode="json"))
-                await websocket.close(code=RunStreamCloseCode.NORMAL)
-                return
-            while True:
-                if not await _run_stream_authorized(websocket, user, binding):
-                    await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
-                    return
-                try:
-                    event = await asyncio.wait_for(queue.get(), timeout=1.0)
-                except TimeoutError:
-                    # Idle timeout — a terminal broadcast may have been missed.
-                    # Re-check authoritative run status instead of sending an
-                    # ad-hoc payload outside the RunEvent contract.
-                    try:
-                        try:
-                            current_snapshot = await _load_run_status_snapshot_with_accounting(
-                                UUID(run_id), app=websocket.app, service=service
-                            )
-                        except _RunStatusNotFoundError as vanished_exc:
-                            # Tier-1 referential corruption, NOT the seed path's
-                            # client-facing not-found. The seed snapshot proved
-                            # this run row existed, and no ELSPETH writer deletes
-                            # a ``runs`` row: ``decide_and_soft_archive`` physically
-                            # deletes only a session with NO durable history and
-                            # soft-archives one that has a run, and run admission
-                            # shares the per-session ARCHIVE fence, so the
-                            # ``runs.session_id`` cascade never fires for an
-                            # existing run. A row that vanished mid-stream is
-                            # an invariant breach, reclassified here so the
-                            # integrity arm below records it, closes 1011 and
-                            # re-raises; closing 4004 would launder corruption
-                            # into a benign client answer.
-                            raise _RunStatusIntegrityError(
-                                f"Run {run_id} row vanished after the seed snapshot proved it existed"
-                            ) from vanished_exc
-                    except (ValidationError, _RunStatusIntegrityError) as integrity_exc:
-                        # Same Tier-1 integrity failure handling as the seed
-                        # path, on the idle-timeout recheck. Record the detail
-                        # before signalling internal-error close (see seed
-                        # handler above for the logging-channel rationale).
-                        try:
-                            slog.error(
-                                "websocket_run_status_integrity_error",
-                                run_id=run_id,
-                                phase="idle_recheck",
-                                exc_class=type(integrity_exc).__name__,
-                            )
-                        finally:
-                            try:
-                                await websocket.close(
-                                    code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run status failed internal accounting validation"
-                                )
-                            finally:
-                                raise integrity_exc
-                    current = current_snapshot.response
-                    if current.status in RUN_STATUS_TERMINAL_VALUES:
-                        terminal_event = _build_terminal_run_event(current, cancelled_run_record=current_snapshot.record)
-                        if not await _run_stream_authorized(websocket, user, binding):
-                            await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
-                            return
-                        await websocket.send_json(terminal_event.model_dump(mode="json"))
-                        await websocket.close(code=RunStreamCloseCode.NORMAL)
-                        break
-                    continue
-                if event.event_sequence is not None and event.event_sequence <= max_replayed_sequence:
-                    continue
-                if not await _run_stream_authorized(websocket, user, binding):
-                    await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
-                    return
-                await websocket.send_json(event.model_dump(mode="json"))
-                if event.event_sequence is not None:
-                    max_replayed_sequence = event.event_sequence
-                # "error" events are non-terminal (per-row exceptions).
-                # "completed", "cancelled", and "failed" are terminal.
-                if event.event_type in ("completed", "cancelled", "failed"):
-                    await websocket.close(code=RunStreamCloseCode.NORMAL)
-                    break
-        except WebSocketDisconnect:
-            pass  # Client disconnected — fall through to finally
-        except (ConnectionError, OSError) as exc:
-            # Not split into BACKEND_UNAVAILABLE. This arm cannot see a backend
-            # outage: the only database read in the loop above is
-            # `_load_run_status_snapshot_with_accounting`, which raises
-            # SQLAlchemyError and so escapes past here entirely. What lands
-            # here is `send_json` to a socket the client has already dropped,
-            # which is why the close below is itself wrapped -- there is
-            # usually no longer a peer to receive any code at all.
-            slog.error(
-                "websocket_handler_error",
-                run_id=run_id,
-                error=str(exc),
-            )
-            try:
-                await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Internal server error")
-            except (WebSocketDisconnect, ConnectionError, OSError) as close_err:
-                slog.error("websocket_close_failed", run_id=run_id, error=str(close_err))
-        finally:
-            broadcaster.unsubscribe(run_id, queue)
+        await _until_either_side_ends(
+            websocket, _relay_live_run_progress(websocket, run_id, user, service, reader, broadcaster, after_sequence, binding)
+        )
 
     # NOTE on placement: the run-outputs endpoints sit AFTER
     # websocket_run_progress in this file rather than next to
@@ -1908,12 +1872,36 @@ def create_execution_router() -> APIRouter:
                 },
             ) from exc
 
-    @router.get("/api/runs/{run_id}/outputs/{artifact_id}/content")
+    @router.get(
+        "/api/runs/{run_id}/outputs/{artifact_id}/content",
+        response_class=Response,
+        openapi_extra={
+            "parameters": [
+                {
+                    "name": "Range",
+                    "in": "header",
+                    "required": False,
+                    "description": "Request one byte range, e.g. bytes=0-1023.",
+                    "schema": {"type": "string"},
+                }
+            ]
+        },
+        responses={
+            200: {"description": "Complete artifact bytes.", "content": _ARTIFACT_BYTES_CONTENT, "headers": _ARTIFACT_DOWNLOAD_HEADERS},
+            206: {
+                "description": "Requested byte range.",
+                "content": _ARTIFACT_BYTES_CONTENT,
+                "headers": {**_ARTIFACT_DOWNLOAD_HEADERS, "Content-Range": {"schema": {"type": "string"}}},
+            },
+            416: {"description": "Invalid or unsatisfiable byte range.", "headers": {"Content-Range": {"schema": {"type": "string"}}}},
+        },
+    )
     async def get_run_output_content(
         run_id: UUID,
         artifact_id: str,
         request: Request,
         user: Annotated[UserIdentity, Depends(require_pipeline_user)],
+        cleanup: Annotated[ExitStack, Depends(_download_lifetime, scope="request")],
         service: ExecutionService = Depends(_get_execution_service),  # noqa: B008
     ) -> Any:
         """Stream the bytes of one artefact written by a run.
@@ -1970,6 +1958,25 @@ def create_execution_router() -> APIRouter:
 
         data_dir = request.app.state.settings.data_dir
 
+        downloads = _downloads.setdefault(user.user_id, _UserDownloads())
+        downloads.requests += 1
+
+        @cleanup.callback
+        def finish_request() -> None:
+            downloads.requests -= 1
+            if not downloads.requests:
+                del _downloads[user.user_id]
+
+        try:
+            async with asyncio.timeout(_DOWNLOAD_WAIT_SECONDS):
+                await downloads.slots.acquire()
+        except TimeoutError:
+            detail = "Four of your downloads are still running. Try again when one has finished."
+            raise HTTPException(status_code=429, detail=detail) from None
+        cleanup.callback(downloads.slots.release)
+        if await request.is_disconnected():
+            return Response(status_code=499)
+
         # Audit-evidence integrity: the artifact row and the on-disk file are
         # read-mutable in principle, so an in-allowlist file can be overwritten
         # after the run. Verify the current bytes match the audit-recorded size
@@ -1984,6 +1991,7 @@ def create_execution_router() -> APIRouter:
             data_dir=data_dir,
             session_id=str(run.session_id),
             snapshot_dir=Path(request.app.state.settings.data_dir) / ".run-output-snapshots",
+            cleanup=cleanup,
         )
         try:
             byte_range = _requested_byte_range(request, size_bytes=snapshot.size_bytes)
@@ -2122,16 +2130,12 @@ async def _run_stream_authorized(websocket: WebSocket, user: UserIdentity, bindi
         return False
 
 
-async def _stream_durable_run_progress(
-    websocket: WebSocket,
-    run_id: str,
-    user: UserIdentity,
-    service: ExecutionService,
-    reader: RepositoryRunProgressReader,
-    after_sequence: int,
-    binding: SessionBinding,
-) -> None:
-    """Join the database poller when either peer or producer closes."""
+async def _until_either_side_ends(websocket: WebSocket, events: Coroutine[Any, Any, None]) -> None:
+    """Send the events of a run until they end or the browser does.
+
+    A stop of the server closes every socket and then waits for its handler.
+    One that only sends would notice neither before the run's next event.
+    """
 
     async def watch_disconnect() -> None:
         while True:
@@ -2140,17 +2144,211 @@ async def _stream_durable_run_progress(
                 return
 
     disconnect = asyncio.create_task(watch_disconnect(), name="run-progress-disconnect")
-    poller = asyncio.create_task(
-        _poll_durable_run_progress(websocket, run_id, user, service, reader, after_sequence, binding), name="run-progress-poll"
-    )
+    sender = asyncio.create_task(events, name="run-progress-events")
     try:
-        done, _ = await asyncio.wait((disconnect, poller), return_when=asyncio.FIRST_COMPLETED)
+        done, _ = await asyncio.wait((disconnect, sender), return_when=asyncio.FIRST_COMPLETED)
         for task in done:
             task.result()
     finally:
         disconnect.cancel()
-        poller.cancel()
-        await asyncio.gather(disconnect, poller, return_exceptions=True)
+        sender.cancel()
+        await asyncio.gather(disconnect, sender, return_exceptions=True)
+
+
+async def _close_stream_of_damaged_run(websocket: WebSocket, run_id: str, *, phase: str, damage: DamagedRunRecordError) -> None:
+    """End the stream for good; the page then reads the run list, which says that the record is damaged.
+
+    Not raised again: recovery has reported the damage, and the application's handler for it answers HTTP requests only.
+    """
+    try:
+        slog.error("websocket_run_status_integrity_error", run_id=run_id, phase=phase, exc_class=type(damage).__name__)
+    finally:
+        await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run record failed integrity validation")
+
+
+async def _say_whether_it_waits(websocket: WebSocket, run_id: str, said: datetime | None) -> datetime | None:
+    """Tell the listener when the run begins or ends to wait for the audit database. Return what the listener now knows."""
+    since: datetime | None = await run_sync_in_worker(websocket.app.state.audit_waits.since, run_id)
+    if since != said:
+        await websocket.send_json(RunWaitingFrame(run_id=run_id, since=since).model_dump(mode="json"))
+    return since
+
+
+async def _relay_live_run_progress(
+    websocket: WebSocket,
+    run_id: str,
+    user: UserIdentity,
+    service: ExecutionService,
+    reader: RepositoryRunProgressReader,
+    broadcaster: ProgressBroadcaster,
+    after_sequence: int,
+    binding: SessionBinding,
+) -> None:
+    """Send the present state of a run of this process, then its events as they happen."""
+    # Subscribe BEFORE checking terminal status to close the race
+    # window where a run finishes between get_status() and subscribe().
+    # If subscribed first, any terminal event broadcast during the check
+    # lands in the queue and won't be lost.
+    queue = broadcaster.subscribe(run_id)
+    try:
+        # Seed: if the run already reached a terminal state before the
+        # client connected (short runs, page refresh), send the terminal
+        # status immediately and close.
+        try:
+            current_snapshot = await _load_run_status_snapshot_with_accounting(UUID(run_id), app=websocket.app, service=service)
+        except _RunStatusNotFoundError:
+            await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
+            return
+        except DamagedRunRecordError as damage:
+            await _close_stream_of_damaged_run(websocket, run_id, phase="seed", damage=damage)
+            return
+        except (ValueError, _RunStatusIntegrityError) as integrity_exc:
+            # Tier-1 accounting projection failed integrity validation on
+            # the seed snapshot. The close frame is the routed outcome for
+            # the external client, but the operator needs the detail to
+            # diagnose the divergence — Landscape carries the run audit,
+            # not this projection failure, so slog is the only channel
+            # (the logging-telemetry-policy skill §Logging Policy:
+            # audit-system failure).
+            try:
+                slog.error(
+                    "websocket_run_status_integrity_error",
+                    run_id=run_id,
+                    phase="seed",
+                    exc_class=type(integrity_exc).__name__,
+                )
+            finally:
+                try:
+                    await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run status failed internal accounting validation")
+                finally:
+                    raise integrity_exc
+        current = current_snapshot.response
+        max_replayed_sequence = after_sequence
+        replayed_terminal = False
+        stored = await run_sync_in_worker(reader.read_newest, identity_id=user.user_id, run_id=UUID(run_id), after_sequence=after_sequence)
+        if stored is None:
+            await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
+            return
+        for persisted in stored:
+            if not await _run_stream_authorized(websocket, user, binding):
+                await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
+                return
+            replay_event = _run_event_from_record(persisted)
+            await websocket.send_json(replay_event.model_dump(mode="json"))
+            max_replayed_sequence = persisted.sequence
+            if replay_event.event_type in ("completed", "cancelled", "failed"):
+                replayed_terminal = True
+        if replayed_terminal:
+            await websocket.close(code=RunStreamCloseCode.NORMAL)
+            return
+        if current.status in RUN_STATUS_TERMINAL_VALUES:
+            event = _build_terminal_run_event(current, cancelled_run_record=current_snapshot.record)
+            if not await _run_stream_authorized(websocket, user, binding):
+                await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
+                return
+            await websocket.send_json(event.model_dump(mode="json"))
+            await websocket.close(code=RunStreamCloseCode.NORMAL)
+            return
+        waiting_since: datetime | None = None
+        while True:
+            if not await _run_stream_authorized(websocket, user, binding):
+                await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
+                return
+            waiting_since = await _say_whether_it_waits(websocket, run_id, waiting_since)
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=1.0)
+            except TimeoutError:
+                # Idle timeout — a terminal broadcast may have been missed.
+                # Re-check authoritative run status instead of sending an
+                # ad-hoc payload outside the RunEvent contract.
+                try:
+                    try:
+                        current_snapshot = await _load_run_status_snapshot_with_accounting(UUID(run_id), app=websocket.app, service=service)
+                    except _RunStatusNotFoundError as vanished_exc:
+                        # Tier-1 referential corruption, NOT the seed path's
+                        # client-facing not-found. The seed snapshot proved
+                        # this run row existed, and no ELSPETH writer deletes
+                        # a ``runs`` row: ``decide_and_soft_archive`` physically
+                        # deletes only a session with NO durable history and
+                        # soft-archives one that has a run, and run admission
+                        # shares the per-session ARCHIVE fence, so the
+                        # ``runs.session_id`` cascade never fires for an
+                        # existing run. A row that vanished mid-stream is
+                        # an invariant breach, reclassified here so the
+                        # integrity arm below records it, closes 1011 and
+                        # re-raises; closing 4004 would launder corruption
+                        # into a benign client answer.
+                        raise _RunStatusIntegrityError(
+                            f"Run {run_id} row vanished after the seed snapshot proved it existed"
+                        ) from vanished_exc
+                except DamagedRunRecordError as damage:
+                    await _close_stream_of_damaged_run(websocket, run_id, phase="idle_recheck", damage=damage)
+                    return
+                except (ValueError, _RunStatusIntegrityError) as integrity_exc:
+                    # Same Tier-1 integrity failure handling as the seed
+                    # path, on the idle-timeout recheck. Record the detail
+                    # before signalling internal-error close (see seed
+                    # handler above for the logging-channel rationale).
+                    try:
+                        slog.error(
+                            "websocket_run_status_integrity_error",
+                            run_id=run_id,
+                            phase="idle_recheck",
+                            exc_class=type(integrity_exc).__name__,
+                        )
+                    finally:
+                        try:
+                            await websocket.close(
+                                code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run status failed internal accounting validation"
+                            )
+                        finally:
+                            raise integrity_exc
+                current = current_snapshot.response
+                if current.status in RUN_STATUS_TERMINAL_VALUES:
+                    terminal_event = _build_terminal_run_event(current, cancelled_run_record=current_snapshot.record)
+                    if not await _run_stream_authorized(websocket, user, binding):
+                        await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
+                        return
+                    await websocket.send_json(terminal_event.model_dump(mode="json"))
+                    await websocket.close(code=RunStreamCloseCode.NORMAL)
+                    break
+                continue
+            if event.event_sequence is not None and event.event_sequence <= max_replayed_sequence:
+                continue
+            if not await _run_stream_authorized(websocket, user, binding):
+                await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
+                return
+            await websocket.send_json(event.model_dump(mode="json"))
+            if event.event_sequence is not None:
+                max_replayed_sequence = event.event_sequence
+            # "error" events are non-terminal (per-row exceptions).
+            # "completed", "cancelled", and "failed" are terminal.
+            if event.event_type in ("completed", "cancelled", "failed"):
+                await websocket.close(code=RunStreamCloseCode.NORMAL)
+                break
+    except WebSocketDisconnect:
+        pass  # Client disconnected — fall through to finally
+    except InvalidRunEventCursorError:
+        await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
+    except (ConnectionError, OSError) as exc:
+        # Not split into BACKEND_UNAVAILABLE. This arm cannot see a backend
+        # outage: the only database read in the loop above is
+        # `_load_run_status_snapshot_with_accounting`, which raises
+        # SQLAlchemyError and so escapes past here entirely. What lands
+        # here is `send_json` to a socket the client has already dropped,
+        # which is why the close below is itself wrapped -- there is
+        # usually no longer a peer to receive any code at all.
+        slog.error(
+            "websocket_handler_error",
+            run_id=run_id,
+            error=str(exc),
+        )
+        try:
+            await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Internal server error")
+        except (WebSocketDisconnect, ConnectionError, OSError) as close_err:
+            slog.error("websocket_close_failed", run_id=run_id, error=str(close_err))
+    finally:
+        broadcaster.unsubscribe(run_id, queue)
 
 
 async def _poll_durable_run_progress(
@@ -2165,13 +2363,22 @@ async def _poll_durable_run_progress(
     """Poll bounded committed pages; local queues cannot supply peer events."""
     try:
         parsed_run_id = UUID(run_id)
+    except ValueError:
+        parsed_run_id = None
+    if parsed_run_id is None:
+        await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
+        return
+
+    # A new listener gets the present state, and after that every event.
+    read = reader.read_newest
+    waiting_since: datetime | None = None
+    try:
         while True:
             if not await _run_stream_authorized(websocket, user, binding):
                 await websocket.close(code=RunStreamCloseCode.AUTH_FAILED, reason="Session is no longer active")
                 return
-            records = await run_sync_in_worker(
-                reader.read_after, identity_id=user.user_id, run_id=parsed_run_id, after_sequence=after_sequence
-            )
+            records = await run_sync_in_worker(read, identity_id=user.user_id, run_id=parsed_run_id, after_sequence=after_sequence)
+            read = reader.read_after
             if records is None:
                 await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Run not found")
                 return
@@ -2210,10 +2417,15 @@ async def _poll_durable_run_progress(
                 await websocket.send_json(terminal.model_dump(mode="json"))
                 await websocket.close(code=RunStreamCloseCode.NORMAL)
                 return
+            waiting_since = await _say_whether_it_waits(websocket, run_id, waiting_since)
             await asyncio.sleep(0.25)
     except WebSocketDisconnect:
         return
-    except (ValidationError, contract_errors.AuditIntegrityError, _RunStatusIntegrityError, RunSessionIntegrityError) as exc:
+    except InvalidRunEventCursorError:
+        await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
+    except DamagedRunRecordError as damage:
+        await _close_stream_of_damaged_run(websocket, run_id, phase="durable_poll", damage=damage)
+    except (ValueError, contract_errors.AuditIntegrityError, _RunStatusIntegrityError, RunSessionIntegrityError) as exc:
         try:
             slog.error("websocket_run_status_integrity_error", run_id=run_id, phase="durable_poll", exc_class=type(exc).__name__)
         finally:
@@ -2221,8 +2433,6 @@ async def _poll_durable_run_progress(
                 await websocket.close(code=RunStreamCloseCode.INTERNAL_ERROR, reason="Run progress failed internal integrity validation")
             finally:
                 raise
-    except ValueError:
-        await websocket.close(code=RunStreamCloseCode.RUN_UNAVAILABLE, reason="Invalid run event cursor")
     except TRANSIENT_BACKEND_FAILURES as exc:
         # MUST stay above the broad arm below, which would otherwise shadow it:
         # every member of this tuple is a SQLAlchemyError subclass, so writing

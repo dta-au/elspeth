@@ -14,11 +14,13 @@ from pydantic import BaseModel
 from elspeth.contracts.errors import FrameworkBugError
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _serialize_provider_discovery_result
+from elspeth.web.composer.response_contracts import ResponseContract
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS
 from elspeth.web.composer.tools.declarations import ToolDeclaration, ToolKind
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
 
 TOOLS = ("get_expression_grammar", "get_audit_info")
 GOLDEN = Path(__file__).parent / "fixtures" / "discovery_response_scaffold.json"
@@ -32,7 +34,7 @@ def _assert_discovery_response_closure(declarations: tuple[ToolDeclaration, ...]
     discovery_kinds = {ToolKind.DISCOVERY, ToolKind.BLOB_DISCOVERY, ToolKind.SECRET_DISCOVERY}
     assert declarations
     for declaration in declarations:
-        assert (declaration.response_contract is not None) == (declaration.kind in discovery_kinds), declaration.name
+        assert isinstance(declaration.response_contract, ResponseContract) == (declaration.kind in discovery_kinds), declaration.name
 
 
 def test_live_discovery_declarations_have_exact_response_contract_closure() -> None:
@@ -58,7 +60,7 @@ def _produce(tool_name: str) -> ToolResult:
         catalog=MagicMock(spec=CatalogService),
         plugin_snapshot=MagicMock(spec=PluginAvailabilitySnapshot),
     )
-    return _declaration(tool_name).handler({}, state, context)
+    return call_declared_tool(_declaration(tool_name).name, {}, state, context)
 
 
 @pytest.mark.parametrize("tool_name", TOOLS)
@@ -272,3 +274,38 @@ def test_admitted_serialization_never_traverses_original_data(tool_name: str) ->
         persisted = admitted.to_tool_result()
     assert persisted.to_dict() == admitted.to_dict()
     assert serialize_tool_result(persisted) == expected
+
+
+_AUDIT_INFO_WIRE_KEYS = ("enabled", "composer_modifiable", "summary", "audit_export_summary")
+
+
+def test_audit_info_producer_keeps_exact_ordered_fields() -> None:
+    data = _produce("get_audit_info").data
+    assert isinstance(data, MappingProxyType)
+    assert tuple(data) == _AUDIT_INFO_WIRE_KEYS
+    assert data["enabled"] is True
+    assert data["composer_modifiable"] is False
+
+
+def test_audit_info_selected_encoder_keeps_exact_ordered_fields() -> None:
+    contract = _declaration("get_audit_info").response_contract
+    assert contract is not None
+    wire = contract.admit(
+        {"enabled": True, "composer_modifiable": False, "summary": "audit fact", "audit_export_summary": "export fact"}
+    ).to_wire()
+    assert isinstance(wire, dict)
+    assert tuple(wire) == _AUDIT_INFO_WIRE_KEYS
+    assert wire["enabled"] is True
+    assert wire["composer_modifiable"] is False
+    assert wire["summary"] == "audit fact"
+    assert wire["audit_export_summary"] == "export fact"
+
+
+@pytest.mark.parametrize("field", _AUDIT_INFO_WIRE_KEYS)
+def test_audit_info_admission_refuses_each_missing_field(field: str) -> None:
+    contract = _declaration("get_audit_info").response_contract
+    assert contract is not None
+    raw = dict(_produce("get_audit_info").data)
+    del raw[field]
+    with pytest.raises(FrameworkBugError, match="Malformed audit information response"):
+        contract.admit(raw)

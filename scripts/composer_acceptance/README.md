@@ -1,8 +1,10 @@
 # Composer live acceptance battery
 
-Ten synthetic workflows exercise ordinary Composer authoring, edits, interpretation reviews, validation, execution, output contents and audit accounting. The runner never submits or patches pipeline structure. Fixtures contain natural-language requests and data, not canonical graphs. This promotes the public HTTP workflow from the existing `evals/composer-harness/hardmode` harness into tracked, self-contained modules; the ignored historical evaluation archive is not required.
+Ten synthetic workflows exercise ordinary Composer authoring, edits, interpretation reviews, validation, execution, output contents and audit accounting. The runner never submits or patches pipeline structure. Fixtures contain natural-language requests and data, not canonical graphs. The public HTTP workflow is self-contained and uses the tracked fixtures in `tests/fixtures/composer_convergence/`.
 
 The separate parameterless-tool canary calls every production zero-argument tool using the full tool list, AUTO selection, Together routing and the production wire decoder. It proves wire conformance, not pipeline execution.
+
+For complaint triage, select `--case 05_complaint_sla` on the runner. The [manual operator variant](../../evals/composer-standard-battery/battery.md#complaint_triage) adds source-data and lookup-table authoring to the same classification and enrichment task.
 
 The isolated service enables the six optional transforms required by these fixtures: `batch_top_k`, `json_explode`, `keyword_filter`, `truncate`, `type_coerce`, and `value_transform`. All other fixture plugins use the standard mandatory Web policy. This allowlist is recorded in the service configuration and checked against the actual registry and fixtures before boot provider calls. The deployed plugin policy is never changed.
 
@@ -28,13 +30,15 @@ cd "$ACCEPTANCE_ROOT" && .venv/bin/python -m scripts.composer_acceptance.serve -
 
 Keep the service in its own terminal. Run the canary before starting the service; do not run two provider-ledger owners concurrently. The service binds only loopback and creates its own auth, session, Landscape and blob stores. It does not load a deployed session or change the deployed service. It refuses to resume an output directory if production/fixture/oracle content or effective service configuration changed. The runner checks the source fingerprint before starting and before accepting a pass, and checks custom fixture content too. Stop the service with Ctrl-C after the battery to write the final source fingerprint and budget totals; a changed source tree makes shutdown fail.
 
+On a fresh output directory the runner registers the battery account and a separate local administrator in the isolated store. It makes that account the store's administrator with the product's `composer users bootstrap-admin` command, only to grant the battery account its `user` workload role, because an administrator identity never holds a workload role. That command runs with `--no-dotenv` and without the session and Landscape store URL variables, so it writes to the isolated store whatever an operator `.env` says. Both credentials are saved, owner-only, only after the grant succeeds; if any step fails, use a fresh output directory. The service runs the Composer prompt guard in its local-run mode (`debug-when-unconfigured`), because the isolated store configures no guard; deployments keep the required default. A case with no recorded provider call, or one whose authentication was refused before its first provider call, is a failure.
+
 In another terminal with the same source path and variables:
 
 ```bash
 cd "$ACCEPTANCE_ROOT" && .venv/bin/python -m scripts.composer_acceptance.runner --execute --output "$ACCEPTANCE_OUT"
 ```
 
-Exit 0 means selected cases passed; 1 means at least one failed; 2 means actual interpretation cards await inspection. Each case is independently resumable. Read `cases/<id>/pending-reviews.json`, its fixture's `review_policy.constraints`, and the model's actual response. Confirm that drafts preserve the requested semantics, supplied data, source identity and operator model profile. Broad allowed review kinds never authorize blanket acceptance. For inspected cards only:
+The runner checks all saved results, including earlier cases outside `--case`. Exit 0 means all passed, 1 means at least one failed and 2 means interpretation cards await inspection with no failures. Each case is independently resumable. Read `cases/<id>/pending-reviews.json`, its fixture's `review_policy.constraints`, and the model's actual response. Confirm that drafts preserve the requested semantics, supplied data, source identity and operator model profile. Broad allowed review kinds never authorize blanket acceptance. For inspected cards only:
 
 ```bash
 cd "$ACCEPTANCE_ROOT" && .venv/bin/python -m scripts.composer_acceptance.runner --execute --output "$ACCEPTANCE_OUT" --case 05_complaint_sla --accept-reviewed EVENT_UUID --accept-reviewed ANOTHER_EVENT_UUID

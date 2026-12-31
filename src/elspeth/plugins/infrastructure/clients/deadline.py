@@ -6,7 +6,8 @@ without limit. Every audited HTTP request therefore runs inside one
 ``http_deadline_scope``: an absolute expiration that every network operation
 of every connection made by a ``deadline_bound_client`` shrinks its own
 timeout to, including redirect hops of the same logical request. The
-configured timeout is thus the request's total wall time.
+configured timeout bounds request time across all hops. Time spent waiting
+for local rate-limit admission is tracked separately.
 
 The public HTTPCore backend seam lets each blocking syscall use the remaining
 budget, including short TLS writes hidden beneath HTTP response buffering.
@@ -28,16 +29,17 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import partial
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, cast
 
 import httpcore
 import httpx
-
-# httpx's own reading of the proxy environment; reusing it keeps the mount keys
-# identical to the ones httpx builds, so each one is replaced (pinned httpx).
+from httpx._client import BaseClient
+from httpx._types import HeaderTypes
 from httpx._utils import get_environment_proxies
 
 import elspeth.contracts.errors as contract_errors
+from elspeth.contracts.http_header_values import require_http_header_pairs
+from elspeth.contracts.limiter_wait import exclude_limiter_waits
 
 _HTTP_DNS_CAPACITY = threading.BoundedSemaphore(8)
 
@@ -58,6 +60,10 @@ class HTTPDeadlineTransportError(httpx.HTTPError):
 
     def __init__(self) -> None:
         super().__init__(self.code)
+
+
+class InvalidRedirectURL(httpx.RemoteProtocolError):
+    """The ``Location`` of an answer gives no address that HTTPX can request."""
 
 
 @dataclass(frozen=True)
@@ -280,6 +286,7 @@ class DeadlineHTTPTransport(httpx.BaseTransport):
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
         self._deadline.remaining()
+        require_http_header_pairs(request.headers.raw)
         assert isinstance(request.stream, httpx.SyncByteStream)
         core_request = httpcore.Request(
             method=request.method,
@@ -327,21 +334,25 @@ _DEFAULT_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20
 def http_deadline_scope(total_seconds: float) -> Iterator[HTTPDeadline]:
     """Bind one absolute deadline to every network operation in this context.
 
-    ``total_seconds`` is the request's total wall time: connect, request
-    write, response headers and the full response body. A nested scope never
-    extends an outer one: the earlier expiration wins, so redirect hops and
-    helper calls share the caller's budget.
+    ``total_seconds`` covers connection, request write, response headers
+    and the full body across all hops. The clock pauses during local permit
+    waits. A nested scope can shorten the caller's budget.
     """
     if not math.isfinite(total_seconds) or total_seconds <= 0:
         raise ValueError("HTTP deadline must be a finite, positive number of seconds")
-    candidate = HTTPDeadline(time.monotonic() + total_seconds, clock=time.monotonic)
-    outer = _ACTIVE_HTTP_DEADLINE.get()
-    deadline = outer if outer is not None and outer.expires_at <= candidate.expires_at else candidate
-    token = _ACTIVE_HTTP_DEADLINE.set(deadline)
-    try:
-        yield deadline
-    finally:
-        _ACTIVE_HTTP_DEADLINE.reset(token)
+    with exclude_limiter_waits() as waits:
+        outer = _ACTIVE_HTTP_DEADLINE.get()
+        # A parent may have paused before this scope began. Compare remaining
+        # durations, because the two clocks can have different origins.
+        if outer is not None and outer.expires_at - outer.clock() <= total_seconds:
+            deadline = outer
+        else:
+            deadline = HTTPDeadline(waits.monotonic() + total_seconds, clock=waits.monotonic)
+        token = _ACTIVE_HTTP_DEADLINE.set(deadline)
+        try:
+            yield deadline
+        finally:
+            _ACTIVE_HTTP_DEADLINE.reset(token)
 
 
 def _scoped_timeout(phase_timeout: float | None, expired: type[httpcore.TimeoutException]) -> float:
@@ -603,6 +614,8 @@ class DeadlineBoundTransport(httpx.HTTPTransport):
         proxy: httpx.Proxy | None = None,
     ) -> None:
         ssl_context = httpx.create_ssl_context(verify=verify, trust_env=trust_env)
+        if proxy is not None:
+            require_http_header_pairs(proxy.headers.raw)
         backend = _ScopedDeadlineBackend()
         if proxy is None:
             self._pool = httpcore.ConnectionPool(
@@ -650,20 +663,126 @@ class DeadlineBoundTransport(httpx.HTTPTransport):
         else:
             raise ValueError(f"unsupported proxy scheme {proxy.url.scheme!r}")
 
+    def handle_request(self, request: httpx.Request) -> httpx.Response:
+        require_http_header_pairs(request.headers.raw)
+        return super().handle_request(request)
+
+
+def _admit_headers(headers: HeaderTypes | None) -> httpx.Headers | None:
+    """Pass HTTPX the exact snapshot admitted here, including duplicate fields."""
+    if headers is None:
+        return None
+    pairs: tuple[tuple[object, object], ...]
+    if isinstance(headers, httpx.Headers):
+        pairs = tuple(headers.raw)
+    elif isinstance(headers, Mapping):
+        pairs = tuple(headers.items())
+    else:
+        pairs = tuple(headers)
+    require_http_header_pairs(pairs)
+    return httpx.Headers(cast(HeaderTypes, pairs))
+
+
+class _GuardedBase(BaseClient):
+    """Shared HTTPX defaults and request construction, before string encoding."""
+
+    def __init__(self, *, headers: HeaderTypes | None = None, **kwargs: Any) -> None:
+        super().__init__(headers=_admit_headers(headers), **kwargs)
+
+    @property
+    def headers(self) -> httpx.Headers:
+        return super().headers
+
+    @headers.setter
+    def headers(self, headers: HeaderTypes) -> None:
+        setter = cast(property, BaseClient.headers).fset
+        if setter is None:
+            raise RuntimeError("HTTPX no longer supports replacing default headers")
+        setter(self, _admit_headers(headers))
+
+    def build_request(self, method: str, url: httpx.URL | str, *, headers: HeaderTypes | None = None, **kwargs: Any) -> httpx.Request:
+        return super().build_request(method, url, headers=_admit_headers(headers), **kwargs)
+
+    def _build_redirect_request(self, request: httpx.Request, response: httpx.Response) -> httpx.Request:
+        """Report each unusable ``Location`` as a fault of the answer.
+
+        HTTPX does so when it cannot parse the header. It raises ``InvalidURL``
+        or an IDNA error, which are no transport errors, when it cannot
+        complete the address, for example ``mailto:x``. It builds this request
+        also if it does not follow the redirect.
+        """
+        try:
+            return super()._build_redirect_request(request, response)
+        except (httpx.InvalidURL, UnicodeError):
+            raise InvalidRedirectURL("Invalid URL in location header", request=request) from None
+
+
+class GuardedClient(httpx.Client, _GuardedBase):
+    """Admit each transport dispatch after authentication and request hooks."""
+
+    def __del__(self) -> None:
+        """Release an open pool on collection, including SDK-managed clients."""
+        try:
+            if not self.is_closed:
+                self.close()
+        except Exception:
+            # Construction may have ended before the pool was initialized.
+            pass
+
+    def _send_single_request(self, request: httpx.Request) -> httpx.Response:
+        require_http_header_pairs(request.headers.raw)
+        return super()._send_single_request(request)
+
+
+class GuardedAsyncClient(httpx.AsyncClient, _GuardedBase):
+    """Async counterpart covering every selected transport and redirect."""
+
+    async def _send_single_request(self, request: httpx.Request) -> httpx.Response:
+        require_http_header_pairs(request.headers.raw)
+        return await super()._send_single_request(request)
+
+
+def deadline_bound_async_client(
+    *,
+    timeout: float | httpx.Timeout,
+    follow_redirects: bool = False,
+    trust_env: bool = True,
+    transport: httpx.AsyncBaseTransport | None = None,
+    headers: HeaderTypes | None = None,
+    limits: httpx.Limits = _DEFAULT_LIMITS,
+    event_hooks: Mapping[str, list[Callable[..., Any]]] | None = None,
+) -> GuardedAsyncClient:
+    """Use the caller's asynchronous transport and phase timeouts."""
+    return GuardedAsyncClient(
+        timeout=timeout,
+        follow_redirects=follow_redirects,
+        trust_env=trust_env,
+        transport=transport,
+        headers=headers,
+        limits=limits,
+        event_hooks=event_hooks,
+    )
+
 
 def deadline_bound_client(
     *,
-    timeout: float,
+    timeout: float | httpx.Timeout,
+    follow_redirects: bool = False,
+    transport: httpx.BaseTransport | None = None,
+    scoped: bool = True,
+    base_url: str = "",
+    headers: HeaderTypes | None = None,
+    limits: httpx.Limits = _DEFAULT_LIMITS,
     trust_env: bool = True,
     event_hooks: Mapping[str, list[Callable[..., Any]]] | None = None,
-) -> httpx.Client:
-    """The one httpx client factory for audited HTTP callers.
+) -> GuardedClient:
+    """Build a guarded client. Acceptance clients use scoped=False for HTTPX defaults.
 
-    Every request made with the returned client must run inside
-    ``http_deadline_scope``; a network operation outside one is a framework
-    bug and fails closed. ``timeout`` stays the per-phase ceiling; the scope
-    bounds the request's total wall time. Redirects are never followed by
-    httpx (callers validate every hop for SSRF themselves).
+    Requests on the default scoped transport must run inside
+    ``http_deadline_scope``. The scope bounds total request time excluding
+    permit waits. ``timeout`` sets the per-phase ceiling. Audited clients
+    validate their own redirects. SDK and acceptance clients can select
+    HTTPX's native transport.
 
     With ``trust_env`` httpx still selects proxies from ``HTTP(S)_PROXY`` /
     ``ALL_PROXY`` / ``NO_PROXY``; every proxy mount it would build is replaced,
@@ -673,14 +792,22 @@ def deadline_bound_client(
     redirect Location before httpx builds the next request).
     """
     mounts: dict[str, httpx.BaseTransport | None] = {}
-    if trust_env:
-        for pattern, proxy_url in get_environment_proxies().items():
-            mounts[pattern] = None if proxy_url is None else DeadlineBoundTransport(trust_env=True, proxy=httpx.Proxy(url=proxy_url))
-    return httpx.Client(
+    headers = _admit_headers(headers)
+    if scoped and transport is None:
+        if trust_env:
+            for pattern, proxy_url in get_environment_proxies().items():
+                mounts[pattern] = (
+                    None if proxy_url is None else DeadlineBoundTransport(trust_env=True, proxy=httpx.Proxy(url=proxy_url), limits=limits)
+                )
+        transport = DeadlineBoundTransport(trust_env=trust_env, limits=limits)
+    return GuardedClient(
         timeout=timeout,
-        follow_redirects=False,
+        follow_redirects=follow_redirects,
+        base_url=base_url,
+        headers=headers,
+        limits=limits,
         trust_env=trust_env,
-        transport=DeadlineBoundTransport(trust_env=trust_env),
+        transport=transport,
         mounts=mounts,
         event_hooks=None if event_hooks is None else {name: list(hooks) for name, hooks in event_hooks.items()},
     )

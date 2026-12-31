@@ -11,15 +11,20 @@ from botocore.exceptions import ClientError, EndpointConnectionError
 from tests.fixtures.mock_audit import mock_item_audit_authority
 
 from elspeth.contracts import CallStatus
+from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, PluginRetryableError
+from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.plugins.transforms.aws.textract_client import (
     TextractClient,
     TextractIdempotencyInvariantError,
+    TextractPoll,
     TextractResponseError,
     TextractServiceError,
     _mapping,
     _record_send_attempt,
+    _replay_error,
     build_textract_sdk_client,
 )
 
@@ -39,7 +44,7 @@ class FakeExecution:
         if self.fail_record:
             raise RuntimeError("audit unavailable")
         self.calls.append(kwargs)
-        return SimpleNamespace(id="call-1")
+        return SimpleNamespace(call_id=f"call-{len(self.calls)}")
 
 
 @dataclass
@@ -48,7 +53,7 @@ class FakeLimiter:
 
     def acquire(self, weight: int = 1, timeout: float | None = None) -> None:
         assert weight == 1
-        assert timeout == 30.0
+        assert timeout is None
         self.acquisitions += 1
 
 
@@ -84,6 +89,10 @@ def _metadata(*, retries: int = 0) -> dict[str, Any]:
         "HTTPStatusCode": 200,
         "HTTPHeaders": {"provider-header": "discard"},
     }
+
+
+def make_poll() -> TextractPoll:
+    return TextractPoll(feature_types=("FORMS",), s3_version=None, max_blocks=200_000, max_result_bytes=100_000, max_result_pages=1000)
 
 
 def _client(
@@ -124,25 +133,33 @@ def _start(client: TextractClient):
 @pytest.mark.parametrize("operation", ["start", "poll"])
 def test_limiter_refusal_is_audited_without_sdk_send(operation: str, monkeypatch: pytest.MonkeyPatch) -> None:
     sdk = FakeSDK()
-    client, recorder, _events, limiter = _client(sdk)
+    client, recorder, events, limiter = _client(sdk)
     waits: list[float | None] = []
 
     def refuse(weight: int = 1, timeout: float | None = None) -> None:
         waits.append(timeout)
-        raise TimeoutError("no permit")
+        raise LimiterWaitExceeded("aws_textract_document_analysis", 1.25)
 
     monkeypatch.setattr(limiter, "acquire", refuse)
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(LimiterWaitExceeded) as caught:
         if operation == "start":
             _start(client)
         else:
-            client.get_document_analysis(job_id="job-1", next_token=None)
-    assert type(caught.value).__name__ == "TextractRateLimitTimeout"
-    assert waits == [30.0]
+            client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
+    assert caught.value.retryable is False
+    assert waits == [None]
     assert sdk.start_requests == [] and sdk.get_requests == []
     assert len(recorder.calls) == 1
-    assert recorder.calls[0]["error"].to_dict()["wait_budget_seconds"] == 30.0
-    assert recorder.calls[0]["error"].to_dict()["request_sent"] is False
+    call = recorder.calls[0]
+    assert call["status"] is CallStatus.ERROR
+    assert call["error"].to_dict() == caught.value.to_audit_dict()
+    assert call["response_data"].to_dict() == {
+        "operation": "start_document_analysis" if operation == "start" else "get_document_analysis",
+        "status": "rate_limiter_refusal",
+        "attempts": 0,
+    }
+    assert call["latency_ms"] is events[0].latency_ms is None
+    assert call["limiter_wait_ms"] == events[0].limiter_wait_ms >= 0.0
 
 
 def test_start_records_before_telemetry_and_returns_job_id() -> None:
@@ -228,7 +245,7 @@ def test_get_retains_next_token_for_replay_only_in_protected_call_response(caplo
                 "JobStatus": "SUCCEEDED",
                 "DocumentMetadata": {"Pages": 1},
                 "AnalyzeDocumentModelVersion": "1.0",
-                "Blocks": [{"BlockType": "LINE", "Id": "line-1", "Text": marker}],
+                "Blocks": [{"BlockType": "LINE", "Id": "line-1", "Text": marker, "Page": 1}],
                 "NextToken": "opaque-next-token",
                 "ResponseMetadata": _metadata(retries=2),
             }
@@ -236,9 +253,10 @@ def test_get_retains_next_token_for_replay_only_in_protected_call_response(caplo
     )
     client, recorder, events, limiter = _client(sdk)
 
-    page = client.get_document_analysis(job_id="job-1", next_token=None)
+    page = client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
 
     assert page.next_token == "opaque-next-token"
+    assert recorder.calls[0]["status"] is CallStatus.SUCCESS
     assert page.semantic_response["Blocks"][0]["Text"] == marker
     assert sdk.get_requests == [{"JobId": "job-1", "MaxResults": 1000}]
     assert limiter.acquisitions == 1
@@ -268,11 +286,12 @@ def test_get_supplies_raw_next_token_only_to_sdk() -> None:
     )
     client, recorder, _, _ = _client(sdk)
 
-    page = client.get_document_analysis(job_id="job-1", next_token="private-token")
+    page = client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token="private-token")
 
     assert sdk.get_requests == [{"JobId": "job-1", "MaxResults": 1000, "NextToken": "private-token"}]
     assert page.next_token is None
     assert "private-token" not in repr(recorder.calls)
+    assert recorder.calls[0]["status"] is CallStatus.SUCCESS
     assert recorder.calls[0]["request_data"].to_dict()["next_token_present"] is True
 
 
@@ -311,7 +330,7 @@ def test_malformed_get_response_is_audited_and_fails_closed(response: object) ->
     client, recorder, _, _ = _client(sdk)
 
     with pytest.raises(TextractResponseError):
-        client.get_document_analysis(job_id="job-1", next_token=None)
+        client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
 
     assert recorder.calls[0]["status"] is CallStatus.ERROR
 
@@ -330,7 +349,7 @@ def test_unencodable_next_token_is_audited_before_failure() -> None:
     client, recorder, _, _ = _client(sdk)
 
     with pytest.raises(TextractResponseError):
-        client.get_document_analysis(job_id="job-1", next_token=None)
+        client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
 
     assert len(recorder.calls) == 1
     assert recorder.calls[0]["status"] is CallStatus.ERROR
@@ -356,7 +375,7 @@ def test_deep_provider_shape_is_audited_before_failure() -> None:
     client, recorder, _, _ = _client(sdk)
 
     with pytest.raises(TextractResponseError):
-        client.get_document_analysis(job_id="job-1", next_token=None)
+        client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
 
     assert len(recorder.calls) == 1
     assert recorder.calls[0]["status"] is CallStatus.ERROR
@@ -375,7 +394,7 @@ def test_oversized_semantic_response_is_audited_and_fails_closed() -> None:
     client, recorder, _, _ = _client(sdk, max_response_bytes=100)
 
     with pytest.raises(TextractResponseError, match="maximum response size"):
-        client.get_document_analysis(job_id="job-1", next_token=None)
+        client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
 
     assert recorder.calls[0]["error"].to_dict()["type"] == "response_too_large"
     assert "x" * 1000 not in repr(recorder.calls)
@@ -398,7 +417,7 @@ def test_oversized_semantic_response_is_rejected_before_deep_freeze(monkeypatch:
     client, recorder, _, _ = _client(sdk, max_response_bytes=100)
 
     with pytest.raises(TextractResponseError, match="maximum response size"):
-        client.get_document_analysis(job_id="job-1", next_token=None)
+        client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
 
     assert recorder.calls[0]["error"].to_dict()["type"] == "response_too_large"
 
@@ -411,6 +430,19 @@ def _client_error(code: str, *, message: str = "provider-private-message", retri
         },
         "StartDocumentAnalysis",
     )
+
+
+@pytest.mark.parametrize(("code", "expected"), [("ServiceÉchec", "ServiceÉchec"), ("failure-\ud800", "unknown")])
+def test_provider_error_code_can_be_recorded(code: str, expected: str) -> None:
+    client, recorder, _, _ = _client(FakeSDK(start_response=_client_error(code, retries=2)))
+    with pytest.raises(TextractServiceError) as raised:
+        _start(client)
+
+    (call,) = recorder.calls
+    assert canonical_json(call["error"].to_dict()) == canonical_json({"type": "service_error", "code": expected, "retryable": False})
+    assert call["response_data"].to_dict()["attempts"] == 3
+    assert raised.value.code == expected
+    assert not raised.value.retryable
 
 
 @pytest.mark.parametrize(
@@ -478,11 +510,53 @@ def test_transport_error_records_observed_attempts_not_configured_max() -> None:
     client, recorder, events, _ = _client(sdk)
 
     with pytest.raises(TextractServiceError) as exc_info:
-        client.get_document_analysis(job_id="job-1", next_token=None)
+        client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
 
     assert exc_info.value.code == "transport_error"
     assert recorder.calls[0]["response_data"].to_dict()["attempts"] == 2
     assert events[0].response_payload.to_dict()["attempts"] == 2
+
+
+def test_native_transport_error_records_sanitized_row_retry() -> None:
+    sdk = AttemptFiringSDK(get_responses=[ConnectionResetError("private socket detail")])
+    sdk.attempts_per_call = 2
+    client, recorder, events, _ = _client(sdk)
+    with pytest.raises(PluginRetryableError) as caught:
+        client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
+    assert caught.value.retryable
+    (call,) = recorder.calls
+    assert call["status"] is CallStatus.ERROR
+    assert call["response_data"].to_dict() == {"operation": "get_document_analysis", "status": "transport_error", "attempts": 2}
+    assert call["error"].to_dict() == {"type": "transport_error", "code": "connection", "retryable": True}
+    assert "private socket detail" not in repr((caught.value, recorder.calls, events))
+
+
+@pytest.mark.parametrize(
+    "change", [{"type": "service_error"}, {"code": "unknown"}, {"code": 1}, {"retryable": 1}, {"retryable": False}, {"extra": "unexpected"}]
+)
+def test_native_transport_replay_requires_exact_error_evidence(change: dict[str, object]) -> None:
+    operation = "start_document_analysis"
+    evidence = ReplayCallEvidence(
+        "source-call",
+        CallStatus.ERROR,
+        {"operation": operation, "status": "transport_error", "attempts": 1},
+        {"type": "transport_error", "code": "timeout", "retryable": True, **change},
+        1.0,
+    )
+    with pytest.raises(AuditIntegrityError):
+        _replay_error(evidence, operation=operation)
+
+
+def test_inline_replay_refuses_document_transport_evidence() -> None:
+    evidence = ReplayCallEvidence(
+        "source-call",
+        CallStatus.ERROR,
+        {"operation": "analyze_document", "status": "transport_error", "attempts": 1},
+        {"type": "transport_error", "code": "connection", "retryable": True},
+        1.0,
+    )
+    with pytest.raises(AuditIntegrityError):
+        _replay_error(evidence, operation="analyze_document", inline=True)
 
 
 def test_transport_attempt_counter_resets_between_calls() -> None:
@@ -497,7 +571,7 @@ def test_transport_attempt_counter_resets_between_calls() -> None:
         _start(client)
     sdk.attempts_per_call = 1
     with pytest.raises(TextractServiceError):
-        client.get_document_analysis(job_id="job-1", next_token=None)
+        client.get_document_analysis(poll=make_poll(), job_id="job-1", next_token=None)
 
     assert recorder.calls[0]["response_data"].to_dict()["attempts"] == 2
     assert recorder.calls[1]["response_data"].to_dict()["attempts"] == 1
@@ -648,3 +722,91 @@ def test_mapping_boundary_rejects_non_mapping_and_non_string_keys(value: object)
     # every SDK response passes through it before any member is read.
     with pytest.raises(TextractResponseError):
         _mapping(value)
+
+
+@pytest.mark.parametrize("inline", [False, True], ids=["poll", "inline"])
+@pytest.mark.parametrize("secondary", [False, True], ids=["classifier", "classifier-and-telemetry"])
+def test_unexpected_classifier_exception_is_audited_then_reraised(inline: bool, secondary: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json
+
+    from tests.unit.plugins.clients.test_http import recorded_row
+    from tests.unit.plugins.transforms.aws.test_textract_inline_client import FakeSyncSDK, _analyze
+
+    from elspeth.plugins.transforms.aws.textract_client import TextractInlineClient
+
+    failure = RuntimeError("private classifier detail")
+    telemetry_failure = TypeError("telemetry")
+
+    def emit(event: object) -> None:
+        if secondary:
+            raise telemetry_failure
+
+    def broken(*args: object, **kwargs: object) -> None:
+        raise failure
+
+    with recorded_row() as (ctx, factory):
+        with pytest.raises(RuntimeError) as exc:
+            if inline:
+                monkeypatch.setattr("elspeth.plugins.transforms.aws.textract_client.normalize_analyze_document_result", broken)
+                _analyze(
+                    TextractInlineClient(
+                        execution=factory.execution,
+                        state_id="state-1",
+                        run_id=ctx.run_id,
+                        member_token=ctx.require_member_token(),
+                        work_item=ctx.require_work_item(),
+                        region="ap-southeast-2",
+                        sdk_client=FakeSyncSDK(),
+                        max_response_bytes=100000,
+                        telemetry_emit=emit,
+                    )
+                )
+            else:
+                monkeypatch.setattr(TextractPoll, "admit", broken)
+                sdk = FakeSDK(get_responses=[{"ResponseMetadata": _metadata(), "JobStatus": "IN_PROGRESS"}])
+                client = TextractClient(
+                    execution=factory.execution,
+                    state_id="state-1",
+                    run_id=ctx.run_id,
+                    member_token=ctx.require_member_token(),
+                    work_item=ctx.require_work_item(),
+                    region="ap-southeast-2",
+                    sdk_client=sdk,
+                    max_response_bytes=100000,
+                    telemetry_emit=emit,
+                )
+                client.get_document_analysis(job_id="job-1", next_token=None, poll=make_poll())
+        assert exc.value is failure
+        if secondary:
+            assert exc.value.__cause__ is telemetry_failure
+        [call] = factory.execution.get_all_calls_for_run(ctx.run_id)
+        assert call.status is CallStatus.ERROR and call.error_json is not None
+        assert json.loads(call.error_json) == {"type": "RuntimeError", "reason": "classifier_failed", "retryable": False}
+        payload = factory.execution.get_call_response_data(call.call_id).data
+        assert payload is not None and payload["status"] == "classifier_failed" and "semantic_response" in payload
+
+
+def test_bad_block_on_continuation_is_rejected_on_its_own_call() -> None:
+    sdk = FakeSDK(
+        get_responses=[
+            {
+                "JobStatus": "SUCCEEDED",
+                "DocumentMetadata": {"Pages": 1},
+                "AnalyzeDocumentModelVersion": "1.0",
+                "Blocks": [{"BlockType": "LINE", "Id": "line-no-page"}],
+                "NextToken": "retained",
+                "ResponseMetadata": _metadata(),
+            }
+        ]
+    )
+    client, recorder, _, _ = _client(sdk)
+    poll = make_poll()
+    page = client.get_document_analysis(job_id="job-1", next_token=None, poll=poll)
+    assert page.verdict.row_error == {"reason": "malformed_response", "error_type": "result_validation"}
+    assert poll.pages == [] and poll.call_ids == []
+    [call] = recorder.calls
+    assert call["status"] is CallStatus.ERROR
+    assert call["error"].to_dict() == {"type": "malformed_response", "reason": "result.invalid_page", "retryable": False}
+    retained = call["response_data"].to_dict()
+    assert retained["next_token"] == "retained"
+    assert retained["semantic_response"]["Blocks"][0]["Id"] == "line-no-page"

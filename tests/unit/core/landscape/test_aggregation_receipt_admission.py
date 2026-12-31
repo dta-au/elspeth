@@ -98,7 +98,7 @@ def _complete(setup: RecorderSetup, verdict: Verdict) -> object:
         members=verdict.members,
         expansion_parent_token_id=verdict.parent,
         duration_ms=1.0,
-        success_reason=None,
+        success_reason_json=None,
         context_after=AggregationFlushContext(
             trigger_type=TriggerType.END_OF_SOURCE.value,
             buffer_size=2,

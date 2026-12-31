@@ -7,24 +7,30 @@ credential policy, not arbitrary-secret detection or an encrypted raw store.
 from __future__ import annotations
 
 import hashlib
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Final, cast
+from typing import Final, Literal, TypeIs, assert_never, cast
 
 from pydantic import JsonValue
 from rfc8785 import CanonicalizationError
 
+from elspeth.contracts.composer_admission import AdmissionEvidence, AdmittedOperation
+from elspeth.contracts.composer_audit import ComposerToolStatus
 from elspeth.contracts.credential_material import (
     CREDENTIAL_DETECTOR_VERSION,
-    KNOWN_CREDENTIAL_DETECTOR_VERSIONS,
     REDACTED_CREDENTIAL_TEXT,
     CredentialTraversalPolicy,
     find_credential_material,
     is_secret_field,
+    scrub_credential_material,
 )
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.contracts.hashing import canonical_json, canonical_json_loads
+from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads, is_lower_sha256_hex
+from elspeth.contracts.literal_values import literal_values
+from elspeth.web.composer.audit import PrivateCandidateStatus
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload, restore_composer_authority_payload
 from elspeth.web.composer.bounded_json import (
     JSON_MAX_DEPTH,
@@ -37,7 +43,7 @@ from elspeth.web.credential_guard import field_mapper_credential_options_project
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
 
 DIAGNOSTIC_EVIDENCE_KIND: Final = "composer_diagnostic_evidence"
-_SCHEMA: Final = "composer.private-tool-evidence.v1"
+DIAGNOSTIC_EVIDENCE_SCHEMA: Final = "composer.private-tool-evidence.v2"
 _REASONS: Final = frozenset(
     {
         "credential_field",
@@ -178,25 +184,24 @@ class ComposerDiagnosticEvidence:
     authority_arguments: DiagnosticPayload | None
     result: DiagnosticPayload
     wire_arguments: DiagnosticPayload
-    schema_version: str = _SCHEMA
+    schema_version: str = DIAGNOSTIC_EVIDENCE_SCHEMA
     detector_version: str = CREDENTIAL_DETECTOR_VERSION
+    # The admitted operation, which the call's other records only refer to.
+    admission: AdmissionEvidence | None = None
 
     def __post_init__(self) -> None:
         if (
             type(self.schema_version) is not str
-            or self.schema_version != _SCHEMA
+            or self.schema_version != DIAGNOSTIC_EVIDENCE_SCHEMA
             or type(self.detector_version) is not str
-            or self.detector_version not in KNOWN_CREDENTIAL_DETECTOR_VERSIONS
+            or self.detector_version != CREDENTIAL_DETECTOR_VERSION
         ):
             raise AuditIntegrityError("Private evidence schema or detector version is invalid")
         for value in (self.session_id, self.operation_id, self.tool_call_id, self.tool_name, self.status, self.evidence_id):
-            if (
-                type(value) is not str
-                or not value
-                or len(value) > 512
-                or find_credential_material(value, _POLICY, purpose="admission") is not None
-            ):
+            if type(value) is not str or not value or len(value) > 512 or find_credential_material(value, _POLICY) is not None:
                 raise AuditIntegrityError("Private evidence correlation metadata is invalid")
+        if self.status not in DiagnosticEvidenceIdentity.parse(self.evidence_id).statuses:
+            raise AuditIntegrityError("Private evidence status does not belong to its identity domain")
         if type(self.operation_epoch) is not int or self.operation_epoch < 1:
             raise AuditIntegrityError("Private evidence operation epoch is invalid")
         for payload in (self.arguments, self.result, self.wire_arguments):
@@ -210,9 +215,28 @@ class ComposerDiagnosticEvidence:
             raise AuditIntegrityError("Private evidence authority payload is invalid")
         if self.arguments.encoding != "json" or self.result.encoding != "json" or self.wire_arguments.encoding != "wire_text":
             raise AuditIntegrityError("Private evidence payload encoding does not match its role")
+        if self.admission is not None:
+            if type(self.admission) is not AdmissionEvidence:
+                raise AuditIntegrityError("Private evidence admission is not an owned record")
+            if (self.admission.arguments_hash is not None) != (self.arguments.disposition == "retained"):
+                raise AuditIntegrityError("Private evidence admission does not match the arguments kept beside it")
+            identity = DiagnosticEvidenceIdentity.parse(self.evidence_id)
+            if identity.domain == "planner-candidate":
+                attests = (
+                    self.tool_name == "emit_pipeline_proposal"
+                    and self.status != PrivateCandidateStatus.RECEIVED_NOT_DISPATCHED.value
+                    and self.authority_arguments is not None
+                )
+            else:
+                attests = identity.domain == "tool-authoring" and self.evidence_id == diagnostic_evidence_identity(
+                    "tool-authoring", self.tool_call_id
+                )
+            if not attests:
+                raise AuditIntegrityError("Private evidence cannot attest to an admitted operation")
 
     def to_dict(self) -> dict[str, JsonValue]:
         return {
+            "admission": cast("dict[str, JsonValue]", self.admission.to_dict()) if self.admission is not None else None,
             "schema_version": self.schema_version,
             "detector_version": self.detector_version,
             "session_id": self.session_id,
@@ -247,6 +271,7 @@ class ComposerDiagnosticEvidence:
             value,
             {
                 "schema_version",
+                "admission",
                 "detector_version",
                 "session_id",
                 "operation_id",
@@ -261,14 +286,19 @@ class ComposerDiagnosticEvidence:
                 "wire_arguments",
             },
         )
+        status = data["status"]
+        evidence_id = data["evidence_id"]
+        if type(status) is not str or type(evidence_id) is not str:
+            raise AuditIntegrityError("Private evidence correlation metadata is invalid")
         return cls(
             session_id=cast(str, data["session_id"]),
+            admission=AdmissionEvidence.from_dict(deep_thaw(data["admission"])) if data["admission"] is not None else None,
             operation_id=cast(str, data["operation_id"]),
             operation_epoch=cast(int, data["operation_epoch"]),
             tool_call_id=cast(str, data["tool_call_id"]),
             tool_name=cast(str, data["tool_name"]),
-            status=cast(str, data["status"]),
-            evidence_id=cast(str, data["evidence_id"]),
+            status=status,
+            evidence_id=evidence_id,
             arguments=DiagnosticPayload.from_dict(data["arguments"]),
             authority_arguments=DiagnosticPayload.from_dict(data["authority_arguments"])
             if data["authority_arguments"] is not None
@@ -379,7 +409,7 @@ def _project(
         if tool_name == "patch_output_options" and path == ("patch",):
             option_fields = (*option_fields, "url")
         for key, child in value.items():
-            if find_credential_material(key, _POLICY, purpose="conservative") is not None:
+            if find_credential_material(key, _POLICY) is not None:
                 reasons.add("recognized_credential")
                 continue
             structural = field_labels or (root and tool_name == "wire_secret_ref" and key == "option_key")
@@ -391,7 +421,7 @@ def _project(
                     max_width=JSON_MAX_ITEMS,
                     max_string_bytes=JSON_MAX_TOTAL_UTF8_BYTES,
                 )
-                if find_credential_material({key: child}, policy, purpose="conservative") is None:
+                if find_credential_material({key: child}, policy) is None:
                     projected[key] = child
                 else:
                     projected[key] = REDACTED_CREDENTIAL_TEXT
@@ -414,7 +444,7 @@ def _project(
             _project(item, tool_name=tool_name, additional_fields=additional_fields, reasons=reasons, path=(*path, index))
             for index, item in enumerate(value)
         ]
-    if type(value) is str and find_credential_material(value, _POLICY, purpose="conservative") is not None:
+    if type(value) is str and (find_credential_material(value, _POLICY) is not None or scrub_credential_material(value) != value):
         reasons.add("recognized_credential")
         return REDACTED_CREDENTIAL_TEXT
     return value
@@ -437,9 +467,90 @@ def _canonical_payload(
     return _retained(_project(value, tool_name=tool_name, additional_fields=additional_fields, reasons=reasons, root=True), reasons)
 
 
-def diagnostic_evidence_identity(domain: str, correlation: str) -> str:
+type DiagnosticEvidenceDomain = Literal[
+    "tool-authoring",
+    "tool-failure",
+    "provider-failure",
+    "provider-request",
+    "planner-candidate",
+    "operation-failure",
+]
+# Received-response receipts carry a readable identity rather than a digest.
+type ReceiptEvidenceDomain = Literal["planner-response"]
+type StoredEvidenceDomain = DiagnosticEvidenceDomain | ReceiptEvidenceDomain
+_DIAGNOSTIC_EVIDENCE_DOMAINS: Final = frozenset(literal_values(DiagnosticEvidenceDomain))
+_STORED_EVIDENCE_DOMAINS: Final = _DIAGNOSTIC_EVIDENCE_DOMAINS | frozenset(literal_values(ReceiptEvidenceDomain))
+_TOOL_AUTHORING_DOMAIN: Final[DiagnosticEvidenceDomain] = "tool-authoring"
+_RECEIPT_DOMAIN: Final[ReceiptEvidenceDomain] = "planner-response"
+_TOOL_AUTHORING_STATUSES: Final = frozenset(status.value for status in ComposerToolStatus)
+_PLANNER_CANDIDATE_STATUSES: Final = frozenset(status.value for status in PrivateCandidateStatus)
+_RECEIPT_ORDINAL: Final = re.compile(r"[1-9][0-9]*")
+# capture_received_response records at most 32 indexed slots, plus a summary.
+_RECEIPT_SLOTS: Final = frozenset({"summary", *(str(index) for index in range(32))})
+
+
+def _is_stored_evidence_domain(value: str) -> TypeIs[StoredEvidenceDomain]:
+    return value in _STORED_EVIDENCE_DOMAINS
+
+
+def _domain_statuses(domain: StoredEvidenceDomain) -> frozenset[str]:
+    """The statuses the producers of each evidence domain write."""
+    match domain:
+        case "tool-authoring":
+            return _TOOL_AUTHORING_STATUSES
+        case "tool-failure":
+            return frozenset({"tool_failure"})
+        case "provider-failure":
+            return frozenset({"provider_failure"})
+        case "provider-request":
+            return frozenset({"provider_request"})
+        case "planner-candidate":
+            return _PLANNER_CANDIDATE_STATUSES
+        case "operation-failure":
+            return frozenset({"operation_failure"})
+        case "planner-response":
+            return frozenset({"received_response"})
+        case _:
+            assert_never(domain)
+
+
+def _is_valid_identity(domain: object, correlation: object) -> bool:
+    if type(domain) is not str or type(correlation) is not str or not _is_stored_evidence_domain(domain):
+        return False
+    if domain == _RECEIPT_DOMAIN:
+        # The namespace may be a provider call id, so the fixed parts are
+        # taken from the right.
+        parts = correlation.rsplit(":", 2)
+        return len(parts) == 3 and parts[0] != "" and _RECEIPT_ORDINAL.fullmatch(parts[1]) is not None and parts[2] in _RECEIPT_SLOTS
+    return is_lower_sha256_hex(correlation)
+
+
+@dataclass(frozen=True, slots=True)
+class DiagnosticEvidenceIdentity:
+    """An evidence_id parsed into its producer domain and correlation."""
+
+    domain: StoredEvidenceDomain
+    correlation: str
+
+    def __post_init__(self) -> None:
+        if not _is_valid_identity(self.domain, self.correlation):
+            raise AuditIntegrityError("Private evidence identity is invalid")
+
+    @classmethod
+    def parse(cls, evidence_id: str) -> DiagnosticEvidenceIdentity:
+        domain, _, correlation = evidence_id.partition(":")
+        if not _is_stored_evidence_domain(domain):
+            raise AuditIntegrityError("Private evidence identity is invalid")
+        return cls(domain, correlation)
+
+    @property
+    def statuses(self) -> frozenset[str]:
+        return _domain_statuses(self.domain)
+
+
+def diagnostic_evidence_identity(domain: DiagnosticEvidenceDomain, correlation: str) -> str:
     """Keep owned evidence domains disjoint from arbitrary provider call IDs."""
-    if domain not in {"tool-authoring", "tool-failure", "provider-failure", "provider-request", "planner-candidate", "operation-failure"}:
+    if domain not in _DIAGNOSTIC_EVIDENCE_DOMAINS:
         raise AuditIntegrityError("Unknown private evidence identity domain")
     return f"{domain}:{hashlib.sha256(correlation.encode('utf-8')).hexdigest()}"
 
@@ -459,12 +570,18 @@ def build_private_tool_evidence(
     error_category: str | None = None,
     additional_credential_fields: tuple[str, ...] = (),
     evidence_id: str | None = None,
+    admission: AdmittedOperation | None = None,
 ) -> ComposerDiagnosticEvidence:
     """Build filtered evidence from owned canonical authoring/result payloads.
 
     Callers validate existing dispatch hashes before this boundary and stamp
     correlation from their session-operation authority, never caller JSON.
-    No input or credential-derived hashes are persisted by this builder.
+
+    No hash derived from an input or a credential is persisted beside a value
+    that was redacted, summarised or left out. The arguments hash of
+    ``admission`` is kept in two places only: private evidence that also holds
+    the complete arguments, and the events of an ordinary proposal, whose own
+    row holds them. All other records name the admission by its reference.
     """
     arguments = _canonical_payload(arguments_canonical, tool_name=tool_name, additional_fields=additional_credential_fields)
     if error_category in {"wire_json_invalid", "wire_json_bounds", "canonicalization"}:
@@ -529,6 +646,8 @@ def build_private_tool_evidence(
                         wire = _unavailable("semantic_mismatch", encoding="wire_text")
                     else:
                         wire = DiagnosticPayload("retained", "wire_text", raw_arguments, _digest(raw_arguments))
+    if admission is not None and type(admission) is not AdmittedOperation:
+        raise AuditIntegrityError("Private admission requires an owned operation")
     return ComposerDiagnosticEvidence(
         session_id,
         operation_id,
@@ -536,9 +655,16 @@ def build_private_tool_evidence(
         tool_call_id,
         tool_name,
         status,
-        diagnostic_evidence_identity("tool-authoring", tool_call_id) if evidence_id is None else evidence_id,
+        diagnostic_evidence_identity(_TOOL_AUTHORING_DOMAIN, tool_call_id) if evidence_id is None else evidence_id,
         arguments,
         authority,
         result,
         wire,
+        admission=AdmissionEvidence(
+            reference=admission.reference,
+            arguments_hash=admission.arguments_hash if arguments.disposition == "retained" else None,
+            scope=admission.scope,
+        )
+        if admission is not None
+        else None,
     )

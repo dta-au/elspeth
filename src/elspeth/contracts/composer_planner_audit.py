@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Any, Protocol
+from typing import Protocol, TypedDict
 
 
 class ComposerPlannerAttemptPhase(StrEnum):
@@ -52,33 +52,33 @@ class ComposerPlannerAttemptLedTo(StrEnum):
 
 
 class ComposerPlannerCode(StrEnum):
-    CANDIDATE_CONSTRUCTION_ERROR = "CANDIDATE_CONSTRUCTION_ERROR"
-    COMPLETION_TOKENS_EXCEEDED = "COMPLETION_TOKENS_EXCEEDED"
-    COMPOSITION_EXHAUSTED = "COMPOSITION_EXHAUSTED"
-    CONTEXT_BUDGET_EXHAUSTED = "CONTEXT_BUDGET_EXHAUSTED"
-    COST_CAP_EXCEEDED = "COST_CAP_EXCEEDED"
-    COST_UNAVAILABLE = "COST_UNAVAILABLE"
-    DECLINED = "DECLINED"
-    DISCOVERY_CYCLE = "DISCOVERY_CYCLE"
-    DISCOVERY_EXHAUSTED = "DISCOVERY_EXHAUSTED"
-    DISCOVERY_NO_GAIN = "DISCOVERY_NO_GAIN"
-    DISCOVERY_ONLY = "DISCOVERY_ONLY"
-    MALFORMED_RESPONSE = "MALFORMED_RESPONSE"
-    PROSE_REPLY = "PROSE_REPLY"
-    PROVIDER_CALLS_EXHAUSTED = "PROVIDER_CALLS_EXHAUSTED"
-    PROVIDER_ERROR = "PROVIDER_ERROR"
-    REPAIR_BLIND_REPEAT = "REPAIR_BLIND_REPEAT"
-    REPAIR_EXHAUSTED = "REPAIR_EXHAUSTED"
-    REQUEST_BYTES_EXHAUSTED = "REQUEST_BYTES_EXHAUSTED"
-    RESPONSE_TRUNCATED = "RESPONSE_TRUNCATED"
-    TIMEOUT = "TIMEOUT"
-    TOOL_CALLS_EXHAUSTED = "TOOL_CALLS_EXHAUSTED"
-    VALIDATION_FAILED = "VALIDATION_FAILED"
+    CANDIDATE_CONSTRUCTION_ERROR = "candidate_construction_error"
+    COMPLETION_TOKENS_EXCEEDED = "completion_tokens_exceeded"
+    COMPOSITION_EXHAUSTED = "composition_exhausted"
+    CONTEXT_BUDGET_EXHAUSTED = "context_budget_exhausted"
+    COST_CAP_EXCEEDED = "cost_cap_exceeded"
+    COST_UNAVAILABLE = "cost_unavailable"
+    DECLINED = "declined"
+    DISCOVERY_CYCLE = "discovery_cycle"
+    DISCOVERY_EXHAUSTED = "discovery_exhausted"
+    DISCOVERY_NO_GAIN = "discovery_no_gain"
+    MALFORMED_RESPONSE = "malformed_response"
+    PROSE_REPLY = "prose_reply"
+    PROVIDER_CALLS_EXHAUSTED = "provider_calls_exhausted"
+    PROVIDER_ERROR = "provider_error"
+    REPAIR_BLIND_REPEAT = "repair_blind_repeat"
+    REPAIR_EXHAUSTED = "repair_exhausted"
+    REQUEST_BYTES_EXHAUSTED = "request_bytes_exhausted"
+    RESPONSE_TRUNCATED = "response_truncated"
+    TIMEOUT = "timeout"
+    TOOL_CALLS_EXHAUSTED = "tool_calls_exhausted"
+    VALIDATION_FAILED = "validation_failed"
 
 
 class ComposerPlannerInformationClass(StrEnum):
     PIPELINE_CURRENT = "pipeline.current"
     PIPELINE_FULL = "pipeline.full"
+    PIPELINE_AUTHORING_DOCUMENT = "pipeline.authoring_document"
     PIPELINE_SOURCE = "pipeline.source"
     PIPELINE_COMPONENT = "pipeline.component"
     CATALOG_SELECTION = "catalog.selection"
@@ -124,6 +124,23 @@ def _safe_token(value: str) -> bool:
         and value[0] in "abcdefghijklmnopqrstuvwxyz"
         and all(character in "abcdefghijklmnopqrstuvwxyz0123456789_." for character in value)
     )
+
+
+class PlannerAttemptPayload(TypedDict):
+    """Serialized value-free evidence for one semantic planner attempt."""
+
+    ordinal: int
+    planner_call_ordinal: int
+    phase: str
+    outcome: str
+    planner_code: str | None
+    selected_tools: list[str]
+    requested_information: list[str]
+    new_information: list[str]
+    rejection_codes: list[str]
+    candidate_shape_hash: str | None
+    repeated_fingerprint: bool
+    led_to: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,7 +195,7 @@ class ComposerPlannerAttempt:
             raise TypeError("repeated_fingerprint must be an exact bool")
         _require_enum(self.led_to, ComposerPlannerAttemptLedTo, "led_to")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> PlannerAttemptPayload:
         return {
             "ordinal": self.ordinal,
             "planner_call_ordinal": self.planner_call_ordinal,
@@ -211,4 +228,5 @@ __all__ = [
     "ComposerPlannerAttemptRecorder",
     "ComposerPlannerCode",
     "ComposerPlannerInformationClass",
+    "PlannerAttemptPayload",
 ]

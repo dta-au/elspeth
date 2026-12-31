@@ -27,6 +27,7 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Literal
+from unittest.mock import patch
 from uuid import UUID
 
 import pytest
@@ -37,10 +38,13 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.checkpoint import CheckpointManager
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import checkpoints_table, run_start_admissions_table
+from elspeth.core.payload_ledger import files
+from elspeth.core.payload_ledger.activation import ActivationTarget
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.execution.service import close_execute_lease_before_transfer
 from elspeth.web.sessions.models import runs_table, session_operation_fences_table
 from elspeth.web.sessions.protocol import CompositionStateData
+from tests.fixtures.public_purge import _database_rows, assert_refused, tree_listing
 from tests.integration.web import test_execute_terminal_write_held as held
 from tests.integration.web.test_execute_terminal_write_held import (
     _bounded,
@@ -213,13 +217,14 @@ async def _scenario(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: _Case
         assert before["checkpoints"] == 0 and sum(purged) > 0, before
     # The worker writes nothing: the run stays a recovery candidate.
     assert after_worker["sessions"] == before["sessions"], after_worker
-    # A resume worker took the lease, and the one deferral is the worker's own
-    # precheck refusal, not one of recover_run's sites (which log the same event).
+    # A resume worker took the lease, and the one deferral is the worker's own:
+    # the engine's check that the run has ended, or the worker's check of the
+    # sources, not one of recover_run's sites (which log the same event).
     assert transferred is True
     expected_cause = {
-        "completed": "missing_baseline",
-        "empty": "missing_baseline",
-        "completed_with_failures": "missing_baseline",
+        "completed": "run_terminal",
+        "empty": "run_terminal",
+        "completed_with_failures": "run_terminal",
         "failed": "incomplete_source",
     }[case]
     assert deferrals == [expected_cause], deferrals
@@ -268,3 +273,44 @@ async def test_a_resume_worker_leaves_a_failed_run_to_recovery_and_frees_the_ses
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     await _scenario(tmp_path, monkeypatch, "failed")
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("cleanup", [False, True], ids=["intact", "cleanup-refused"])
+@_bounded
+async def test_resume_worker_after_failed_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup: bool) -> None:
+    """An exhausted source remains resumable even after a refused cleanup."""
+    control = tmp_path / "control"
+    control.mkdir(mode=0o700)
+    target = ActivationTarget(control / "record", "web", 1)
+    data = tmp_path / "data"
+    data.mkdir(mode=0o700)
+    async with _run_with_a_held_write(
+        data, monkeypatch, hold="progress event", give_up_seconds=0.2, deployment=target, snapshot_for_resume=True
+    ) as run:
+        await _ended_run(run)
+        assert run.audit_status() == "failed"
+        assert run.stored_status() == "running"
+        assert _audit_facts(run)["checkpoints"] > 0
+        assert _output(run) is None
+        with LandscapeDB.from_url(run.settings.get_landscape_url(), create_tables=False) as db:
+            if cleanup:
+                root = run.settings.get_payload_store_path()
+                before = (_database_rows(db), tree_listing(root), _saga(run))
+                assert_refused(["purge", "--yes"])
+                assert (_database_rows(db), tree_listing(root), _saga(run)) == before
+            with structlog.testing.capture_logs() as logs, patch.object(files, "read", wraps=files.read) as reads:
+                assert await _submit_resume_worker(run)
+                await run.until(lambda: _fence_released(run))
+                await run.until(run.thread_has_left_the_run)
+                deferrals = [
+                    (entry["run_id"], entry["refusal_kind"], entry["refusal_cause"])
+                    for entry in logs
+                    if entry["event"] == "run_worker_refusal_deferred_to_recovery"
+                ]
+                assert not deferrals and reads.called
+                output = _output(run)
+                assert output is not None and output.splitlines() == held.TEST_CSV.read_bytes().splitlines()
+            expected = "completed"
+            assert run.audit_status() == run.stored_status() == (await run.status())["status"] == expected
+            assert run.stored_terminal_events() == [expected]

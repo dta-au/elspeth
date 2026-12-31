@@ -59,6 +59,7 @@ class _RecorderDouble:
         self.has_completed_group_for_node = _CallRecorder(False)
         self.begin_node_state = _CallRecorder(SimpleNamespace(state_id="state_001"))
         self.complete_node_state = _CallRecorder()
+        self.complete_coalesce_failure = _CallRecorder()
 
 
 class _DataFlowDouble:
@@ -366,6 +367,7 @@ class TestCoalesceExecutorPipelineRow:
         # Outcome indicates failure, not held or merged
         assert outcome.failure_reason is not None
         assert "contract_type_conflict" in outcome.failure_reason
+        execution.complete_coalesce_failure.assert_called_once()
         assert outcome.held is False
         assert outcome.merged_token is None
 

@@ -17,7 +17,7 @@ Telemetry provides **real-time operational visibility** alongside the Landscape 
 
 **No Silent Failures:** Any telemetry emission point MUST either send what it has OR explicitly acknowledge "I have nothing" (with failure reason if applicable). Never silently swallow events or exceptions. This applies to `telemetry_emit` callbacks, `TelemetryManager.emit()`, exporter failures, and disabled states (log once at startup).
 
-**Correlation:** Telemetry events include `run_id` and `token_id`. Use these to cross-reference with `elspeth explain` or the Landscape MCP server.
+**Correlation:** Telemetry events include `run_id` and, where applicable, `token_id`. Use these to cross-reference with `elspeth explain` or the Landscape MCP server.
 
 Full configuration guide (exporters, granularity levels, backpressure): `docs/guides/telemetry.md`.
 
@@ -52,7 +52,7 @@ Everything that goes to telemetry should also go to audit, unless it lacks proba
 | Category | Example | Why no probative value |
 |----------|---------|----------------------|
 | **Operational metrics** | Checkpoint size, cache eviction counts, throughput counters | Describe system pressure, not data outcomes — no auditor asks "what was the checkpoint size when row 42 was processed?" |
-| **System health** | Exporter failure counts, journal drop rates, payload store errors | Meta-operational — about the observability infrastructure itself, not the data flowing through the pipeline |
+| **System health** | Exporter failure counts, journal drop rates | Meta-operational — about the observability infrastructure itself, not the data flowing through the pipeline |
 
 **Must audit** (even if also telemetered):
 
@@ -60,6 +60,7 @@ Everything that goes to telemetry should also go to audit, unless it lacks proba
 |----------|---------|--------------|
 | **Pipeline decisions** | Row processed, gate routed, transform applied, call made | Directly explains what happened to each row |
 | **Run lifecycle** | Run started/finished, phase transitions | Establishes timeline and system state for the run |
+| **Stored payloads** | `payload_missing`, `payload_damaged` | Recorded in `run_coordination_events` once per run, file and kind |
 | **Infrastructure lifecycle** | Plugin initialised, config loaded, provider connected, model selected | Establishes what the system state was when decisions were made — "which model was active?" is a valid audit question |
 
 ## The Primacy Test

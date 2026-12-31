@@ -29,11 +29,21 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.hashing import canonical_json_loads
-from elspeth.contracts.scheduler import SchedulerEventType, TokenWorkStatus
+from elspeth.contracts.hashing import canonical_json_loads, stable_hash
+from elspeth.contracts.scheduler import SchedulerEvent, SchedulerEventType, TokenWorkStatus
 from elspeth.core.canonical import canonical_json
+from elspeth.core.landscape.bind_budget import bind_budget_chunks
 from elspeth.core.landscape.errors import LandscapeRecordError
-from elspeth.core.landscape.schema import scheduler_events_table
+from elspeth.core.landscape.schema import runs_table, scheduler_events_table, token_work_items_table
+from elspeth.core.payload_ledger.uses import sites_on
+
+IMAGE_EVENTS = (
+    SchedulerEventType.ENQUEUE,
+    SchedulerEventType.MARK_BLOCKED,
+    SchedulerEventType.MARK_PENDING_SINK,
+    SchedulerEventType.RECOVER_EXPIRED_LEASE,
+    SchedulerEventType.RESUME_REQUEUE_FAILED,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,8 +91,8 @@ class SchedulerEventValues(TypedDict):
     event_id: str
 
 
-def _event_values(event: SchedulerEventRecord) -> SchedulerEventValues:
-    context_json = canonical_json({} if event.context is None else dict(event.context))
+def scheduler_event_id(event: SchedulerEventRecord | SchedulerEvent, context_json: str, envelope_hash: str | None) -> str:
+    """Use the same transition identity for publication and reinspection."""
     # Content identity only: event.recorded_at is deliberately absent (epoch 38).
     event_identity = canonical_json(
         {
@@ -103,9 +113,49 @@ def _event_values(event: SchedulerEventRecord) -> SchedulerEventValues:
             "work_item_id": event.work_item_id,
         }
     )
-    event_id = hashlib.sha256(event_identity.encode()).hexdigest()
+    transition = hashlib.sha256(event_identity.encode()).hexdigest()
+    if event.event_type in IMAGE_EVENTS:
+        if envelope_hash is None:
+            raise AuditIntegrityError("Missing queue image for scheduler transition")
+        return stable_hash((transition, envelope_hash))
+    return transition
+
+
+def _image_hashes(conn: Connection, records: Sequence[SchedulerEventRecord]) -> dict[str, str]:
+    """Bind the post-transition image on the writer's connection, even with zero files."""
+    from elspeth.core.landscape.scheduler.payloads import _Envelope
+
+    ids = sorted({record.work_item_id for record in records if record.event_type in IMAGE_EVENTS})
+    hashes: dict[str, str] = {}
+    items = token_work_items_table
+    for page in bind_budget_chunks(ids):
+        images = {}
+        groups: dict[tuple[str, str], list[str]] = {}
+        query = (
+            select(items, runs_table.c.payload_namespace)
+            .join(runs_table, runs_table.c.run_id == items.c.run_id)
+            .where(items.c.work_item_id.in_(page))
+        )
+        for row in conn.execute(query).mappings():
+            image = _Envelope.from_row(row)
+            images[image.prefix] = image
+            if row["payload_namespace"] is not None and image.pending_sink_name is None:
+                groups.setdefault((image.run_id, row["payload_namespace"]), []).append(image.prefix)
+        accepted: dict[str, list[tuple[str, str]]] = {prefix: [] for prefix in images}
+        for (run_id, namespace), prefixes in groups.items():
+            for use in sites_on(conn, namespace=namespace, run_id=run_id, prefixes=prefixes):
+                accepted[use.site[:64]].append((use.site, use.digest))
+        for prefix, image in images.items():
+            hashes[image.item_id] = image.evidence(accepted[prefix])
+    if len(hashes) != len(ids):
+        raise AuditIntegrityError("Missing work item for scheduler image event")
+    return hashes
+
+
+def _event_values(event: SchedulerEventRecord, hashes: Mapping[str, str]) -> SchedulerEventValues:
+    context_json = canonical_json({} if event.context is None else dict(event.context))
     values: SchedulerEventValues = {
-        "event_id": event_id,
+        "event_id": scheduler_event_id(event, context_json, hashes[event.work_item_id] if event.event_type in IMAGE_EVENTS else None),
         "run_id": event.run_id,
         "token_id": event.token_id,
         "work_item_id": event.work_item_id,
@@ -149,29 +199,31 @@ class SchedulerEventStore:
         to_lease_expires_at: datetime | None = None,
         caller_owner: str | None = None,
         context: Mapping[str, object] | None = None,
+        image_hash: str | None = None,
     ) -> None:
-        values = _event_values(
-            SchedulerEventRecord(
-                event_type=event_type,
-                run_id=run_id,
-                token_id=token_id,
-                work_item_id=work_item_id,
-                node_id=node_id,
-                from_status=from_status,
-                to_status=to_status,
-                from_lease_owner=from_lease_owner,
-                to_lease_owner=to_lease_owner,
-                from_attempt=from_attempt,
-                to_attempt=to_attempt,
-                recorded_at=recorded_at,
-                from_lease_expires_at=from_lease_expires_at,
-                to_lease_expires_at=to_lease_expires_at,
-                caller_owner=caller_owner,
-                context=context,
-            )
+        record = SchedulerEventRecord(
+            event_type=event_type,
+            run_id=run_id,
+            token_id=token_id,
+            work_item_id=work_item_id,
+            node_id=node_id,
+            from_status=from_status,
+            to_status=to_status,
+            from_lease_owner=from_lease_owner,
+            to_lease_owner=to_lease_owner,
+            from_attempt=from_attempt,
+            to_attempt=to_attempt,
+            recorded_at=recorded_at,
+            from_lease_expires_at=from_lease_expires_at,
+            to_lease_expires_at=to_lease_expires_at,
+            caller_owner=caller_owner,
+            context=context,
         )
-        event_id = values["event_id"]
         try:
+            if (image_hash is not None) != (event_type in IMAGE_EVENTS):
+                raise AuditIntegrityError("Expected an image hash exactly for image transitions")
+            values = _event_values(record, {} if image_hash is None else {work_item_id: image_hash})
+            event_id = values["event_id"]
             inserted_seq = conn.execute(
                 scheduler_events_table.insert().values(**values).returning(scheduler_events_table.c.seq)
             ).scalar_one()
@@ -190,8 +242,9 @@ class SchedulerEventStore:
         """Append a transition batch in caller order on the caller's transaction."""
         if not records:
             return
-        values = [_event_values(record) for record in records]
         try:
+            hashes = _image_hashes(conn, records)
+            values = [_event_values(record, hashes) for record in records]
             inserted = (
                 conn.execute(
                     scheduler_events_table.insert().returning(scheduler_events_table.c.seq, sort_by_parameter_order=True),

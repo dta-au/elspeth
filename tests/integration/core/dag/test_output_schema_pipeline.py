@@ -52,6 +52,9 @@ class MockSink:
         # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
         return frozenset(self.declared_required_fields)
 
+    def write_target(self) -> None:
+        return None
+
     name = "mock_sink"
     input_schema = None
     config: ClassVar[dict[str, Any]] = {}

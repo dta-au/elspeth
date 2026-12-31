@@ -354,8 +354,8 @@ async def test_staged_review_orphan_handoff_does_not_publish_unadmitted_narratio
     ]
     assert not any(segment.kind == "text" and saved_scope in segment.content for segment in projected.segments)
     history = _composer_chat_history([row])
-    assert all(message["content"] == "" for message in history)
-    assert not any(message["role"] == "assistant" for message in service._build_messages(history, simple_state, "Next request"))
+    assert all(message.content == "" for message in history)
+    assert not any(message.role == "assistant" for message in service._build_messages(history, simple_state, "Next request"))
     planner_context = _freeform_planner_conversation_context("Next request", history)
     assert planner_context is None or not planner_context.prior_assistant_messages
 

@@ -36,6 +36,14 @@ def _attempt(**overrides: object) -> ComposerPlannerAttempt:
     return ComposerPlannerAttempt(**defaults)  # type: ignore[arg-type]
 
 
+@pytest.mark.parametrize("code", list(ComposerPlannerCode))
+def test_planner_code_serialization_has_no_uppercase_alias(code: ComposerPlannerCode) -> None:
+    assert _attempt(planner_code=code).to_dict()["planner_code"] == code.name.lower()
+    assert ComposerPlannerCode(code.value) is code
+    with pytest.raises(ValueError):
+        ComposerPlannerCode(code.name)
+
+
 def test_attempt_serializes_only_closed_value_free_fields() -> None:
     payload = _attempt().to_dict()
 
@@ -44,7 +52,7 @@ def test_attempt_serializes_only_closed_value_free_fields() -> None:
         "planner_call_ordinal": 3,
         "phase": "candidate",
         "outcome": "candidate_rejected",
-        "planner_code": "VALIDATION_FAILED",
+        "planner_code": "validation_failed",
         "selected_tools": ["set_pipeline"],
         "requested_information": ["plugin.schema"],
         "new_information": [],
@@ -67,7 +75,7 @@ def test_attempt_is_frozen() -> None:
         ("planner_call_ordinal", 0, "planner_call_ordinal must be a positive exact integer"),
         ("phase", "candidate", "phase must be ComposerPlannerAttemptPhase"),
         ("outcome", "accepted", "outcome must be ComposerPlannerAttemptOutcome"),
-        ("planner_code", "VALIDATION_FAILED", "planner_code must be ComposerPlannerCode or None"),
+        ("planner_code", "validation_failed", "planner_code must be ComposerPlannerCode or None"),
         ("selected_tools", ["set_pipeline"], "selected_tools must be an exact tuple"),
         ("requested_information", [ComposerPlannerInformationClass.PLUGIN_SCHEMA], "requested_information must be an exact tuple"),
         ("new_information", [ComposerPlannerInformationClass.PLUGIN_SCHEMA], "new_information must be an exact tuple"),

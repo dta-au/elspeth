@@ -74,8 +74,13 @@ class ServiceRateLimitSettingsProtocol(Protocol):
     """
 
     @property
-    def requests_per_minute(self) -> int:
-        """Service-specific requests-per-minute limit."""
+    def requests_per_minute(self) -> int | None:
+        """Unset overrides inherit the parent's rate."""
+        ...
+
+    @property
+    def limiter_wait_seconds(self) -> float | None:
+        """Unset overrides inherit the parent's wait cap."""
         ...
 
 
@@ -91,6 +96,9 @@ class RateLimitSettingsProtocol(Protocol):
     def default_requests_per_minute(self) -> int:
         """Default requests per minute for unconfigured services."""
         ...
+
+    @property
+    def default_limiter_wait_seconds(self) -> float | None: ...
 
     @property
     def persistence_path(self) -> str | None:
@@ -228,6 +236,11 @@ class ServiceRateLimitProtocol(Protocol):
         """Service-specific requests-per-minute limit."""
         ...
 
+    @property
+    def limiter_wait_seconds(self) -> float | None:
+        """Resolved wait cap, or None for no cap."""
+        ...
+
 
 @runtime_checkable
 class RuntimeRateLimitProtocol(Protocol):
@@ -236,6 +249,8 @@ class RuntimeRateLimitProtocol(Protocol):
     These fields come from RateLimitSettings:
     - enabled: Whether rate limiting is active
     - default_requests_per_minute: Per-minute rate limit for services
+    - default_limiter_wait_seconds: Optional wait cap for services
+    - services: Unresolved overrides for the run policy
     - persistence_path: Optional SQLite path for cross-process persistence
 
     Plus one method needed by RateLimitRegistry:
@@ -250,6 +265,14 @@ class RuntimeRateLimitProtocol(Protocol):
     @property
     def default_requests_per_minute(self) -> int:
         """Default requests per minute for unconfigured services."""
+        ...
+
+    @property
+    def default_limiter_wait_seconds(self) -> float | None: ...
+
+    @property
+    def services(self) -> Mapping[str, ServiceRateLimitSettingsProtocol]:
+        """Unresolved overrides retain each value's origin for run evidence."""
         ...
 
     @property
@@ -294,7 +317,7 @@ class RuntimeCheckpointProtocol(Protocol):
 
     @property
     def frequency(self) -> int:
-        """Checkpoint every N rows (1 = every row, 0 = aggregation only)."""
+        """A checkpoint is due every N rows (1 = every row, 0 = aggregation only), at most once per output write."""
         ...
 
 

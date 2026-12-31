@@ -650,6 +650,7 @@ describe("InlineSourceCreatedTurn", () => {
       filename: "chat.csv",
       mimeType: "text/csv",
       contentPreview: "url\nhttps://example.gov.au",
+      previewCut: null,
       rowCount: 1,
       contentHash: "abc123def456789",
       provenance: "llm-generated",
@@ -688,7 +689,8 @@ describe("PluginCard", () => {
       example_use: "source:\n  plugin: csv\n  options:\n    path: data.csv",
       capability_tags: ["csv", "file"],
       audit_characteristics: ["io_read", "quarantine"],
-    } as PluginSummary;
+      composer_hints: [],
+    };
     const { container } = render(
       <PluginCard plugin={plugin} schema={null} onExpand={() => {}} />,
     );

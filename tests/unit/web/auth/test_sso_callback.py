@@ -23,6 +23,7 @@ from __future__ import annotations
 import base64
 import dataclasses
 import hashlib
+import hmac
 import json
 import threading
 from collections.abc import AsyncIterator
@@ -41,6 +42,7 @@ from elspeth.web.auth.providers import _mechanics
 from elspeth.web.auth.sso import (
     SSO_FAILURE_CATEGORIES,
     CallbackQuery,
+    CompletedCallback,
     ConsumedHandoff,
     RedeemedTokens,
     SsoAccessPending,
@@ -59,6 +61,7 @@ from elspeth.web.auth.sso import (
     failure_category,
     failure_location,
     fetch_userinfo,
+    handoff_cookie_name,
     handoff_location,
     login_callback,
     open_callback,
@@ -257,7 +260,7 @@ async def _walk(
     map_identity: Any = _mechanics.map_generic_oidc,
     nonce_override: str | None = None,
     **id_claims: Any,
-) -> str:
+) -> CompletedCallback:
     browser = _start(idp, client)
     code = idp.authorize(nonce=nonce_override if nonce_override is not None else browser.nonce, subject=subject, **id_claims)
     return await login_callback(
@@ -737,15 +740,18 @@ class TestLoginCallback:
     async def test_the_well_behaved_provider_yields_a_handoff_in_the_fragment(self, idp: FakeIdP) -> None:
         """THE POSITIVE CONTROL. Every refusal below is vacuous without it."""
         substrate = _Substrate()
-        location = await _walk(idp, _client(idp), substrate, subject="ada", preferred_username="ada.l")
+        completed = await _walk(idp, _client(idp), substrate, subject="ada", preferred_username="ada.l")
 
-        parts = urlsplit(location)
+        parts = urlsplit(completed.location)
         assert f"{parts.scheme}://{parts.netloc}{parts.path}" == f"{PUBLIC_BASE}/"
         assert parts.query == "", "nothing in the query string: it would reach the ALB and uvicorn logs"
         fragment = parse_qs(urlsplit("x://x/" + parts.fragment).query)
         (code,) = fragment["code"]
 
-        assert substrate.handoffs.issued == [(hashlib.sha256(code.encode()).hexdigest(), "id-ada", REQUEST_ID)]
+        cookie = completed.binding_cookie
+        assert cookie["key"] == handoff_cookie_name(code)
+        expected = hmac.new(cookie["value"].encode(), code.encode(), hashlib.sha256).hexdigest()
+        assert substrate.handoffs.issued == [(expected, "id-ada", REQUEST_ID)]
         assert [c.username for c in substrate.upserted] == ["ada.l"]
         assert substrate.recorded == [_Identity("id-ada", "ada.l", "active")]
 
@@ -759,9 +765,11 @@ class TestLoginCallback:
     @pytest.mark.asyncio
     async def test_the_handoff_code_is_never_stored_only_its_hash(self, idp: FakeIdP) -> None:
         substrate = _Substrate()
-        location = await _walk(idp, _client(idp), substrate)
-        code = parse_qs(urlsplit("x://x/" + urlsplit(location).fragment).query)["code"][0]
+        completed = await _walk(idp, _client(idp), substrate)
+        code = parse_qs(urlsplit("x://x/" + urlsplit(completed.location).fragment).query)["code"][0]
         assert code not in json.dumps(substrate.handoffs.issued)
+        assert completed.binding_cookie["value"] not in json.dumps(substrate.handoffs.issued)
+        assert code not in repr(completed) and completed.binding_cookie["value"] not in repr(completed)
         assert len(code) >= 43, "token_urlsafe(32) is 43 characters: sized as a credential"
 
     @pytest.mark.asyncio
@@ -876,9 +884,9 @@ class TestLoginCallback:
         complete tests pin it. A callback that refused here would leave the trail with no
         record that a pending person ever tried."""
         substrate = _Substrate(access_state=access_state)
-        location = await _walk(idp, _client(idp), substrate)
+        completed = await _walk(idp, _client(idp), substrate)
         assert [entry for entry, _ in substrate.journal] == ["upsert", "login", "handoff"]
-        assert "#/auth/callback?code=" in location
+        assert "#/auth/callback?code=" in completed.location
 
     @pytest.mark.asyncio
     async def test_a_jwks_outage_is_a_503_not_a_refusal(self, idp: FakeIdP) -> None:

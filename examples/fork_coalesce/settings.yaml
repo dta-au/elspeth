@@ -5,7 +5,7 @@
 #   source ─(raw)─> truncate ─(preprocessed)─> [fork_gate] ─┬─ path_a ─┐
 #                                                             └─ path_b ─┤
 #                                                                        ├─ [merge_results]
-#                                                              ─(merged)─> [route_output] ─> output
+#                                                              ─(merge_results)─> [route_output] ─> output
 #
 # Each input row is duplicated into two tokens (one per fork path).
 # The coalesce waits for both to arrive, then merges them using the
@@ -58,6 +58,7 @@ gates:
   fork_to:
     - path_a
     - path_b
+  on_error: discard
 
 # Route merged results to output sink
 - name: route_output
@@ -66,6 +67,7 @@ gates:
   routes:
     'true': output
     'false': output
+  on_error: discard
 
 coalesce:
 - name: merge_results
@@ -87,3 +89,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/fork_coalesce/runs/audit.db
+
+payload_store:
+  base_path: examples/fork_coalesce/runs/payloads/audit

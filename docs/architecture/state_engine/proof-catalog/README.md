@@ -3,8 +3,8 @@
 The [v3 catalog](v3/catalog.json) is the current finite proof universe for
 state-engine assessments: catalog schema 2 with assessment schema 3. It keeps
 the 73 stable legs and ten dimensions, replaces shared applicability profiles
-with an explicit policy for every case/profile/dimension cell (7,130 required
-executable cells), names every PB-09 first-party plugin and provider/auth
+with an explicit policy for every case/profile/dimension cell (7,290 required
+executable cells across 71 legs, with RM-09 and RM-10 retired), names every PB-09 first-party plugin and provider/auth
 variant as its own case, and records per-evidence runner, exact argv, and
 provenance. The committed [evidence selector manifest](v3/evidence_selectors.json)
 partitions every executable required cell exactly once across the closed lane
@@ -17,8 +17,10 @@ The stable namespaces are `TS-00..19`, `AUX-01..07`, `RC-01..07`,
 leader-seat and worker-registry changes are not hidden inside a generic fence.
 
 The [v2 catalog](v2/catalog.json) is frozen historical evidence. Its 73-leg
-identity and bytes remain available for strict reruns of v2 assessments, and
-its execution profiles are byte-equal to v3's. The [v1 catalog](v1/catalog.json)
+identity, vocabulary, execution profiles and bytes remain pinned for strict
+reruns of v2 assessments. Current runtime vocabulary, plugin inventory and
+supported-profile changes belong to v3, with its own profile pin and required
+case/selector amendments. The [v1 catalog](v1/catalog.json)
 remains immutable 68-leg history. New assessments must use v3.
 
 ## Catalog rules
@@ -43,7 +45,10 @@ remains immutable 68-leg history. New assessments must use v3.
   profile.
 - RM-09 and RM-10 retain their stable IDs as retired legs with reviewed N/A
   cells: QR removed both read models. PB-01 reflects durable PENDING_SINK
-  work for source-quarantined rows. RC-02 boundary composition stays required
+  work for source-quarantined rows. F-07 protects a lease that has not
+  run out, unless its worker has left the run. RM-05 lets go of a row that
+  another worker failed; the leader takes it back at the end of its input, or a
+  resume does at its start. RC-02 boundary composition stays required
   and has a retained public-resume test owner for the SQLite single-process
   profile; see the [v3 amendment](v3/README.md).
 - Unless a leg declares named cases, its required case is `leg-contract` for

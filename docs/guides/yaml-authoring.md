@@ -5,7 +5,7 @@ text. YAML and the Web Composer feed the same plugin contracts, graph validator,
 runtime, and Landscape audit trail. You do not need Composer or an LLM provider
 to run a pipeline made entirely from local data plugins.
 
-This guide describes the 0.8.9 YAML interface. It assumes ELSPETH is already
+This guide describes the 0.8.21 YAML interface. It assumes ELSPETH is already
 installed in an activated environment; check with `elspeth --version`. For
 source installation, see [Your First Pipeline](your-first-pipeline.md#step-1-install-elspeth).
 Use an approved checkout or installed version that supports the features you
@@ -132,7 +132,7 @@ For another small complete example, see
 | `queues`, `coalesce`, `row_unions`, `collectors`, `scopes`, `aggregations` | Explicit fan-in, fork joins, expansion groups, and batching, described below. |
 | `sinks` | A mapping of destination names to output plugins, options, and required `on_write_failure` decisions. |
 | `landscape` | The audit database connection. |
-| `payload_store`, `checkpoint` | Retained row/blob payloads and recovery settings. Keep them with the audit store if you need resume. |
+| `payload_store`, `checkpoint` | Retained row/blob payloads and recovery settings. Keep them with the audit store if you need resume. A payload directory belongs to one audit database: if you run several pipelines with separate databases from one folder, give each its own `payload_store.base_path`. |
 | `concurrency`, `retry`, `rate_limit` | Scheduling, transient retry, and service rate controls. |
 | `depends_on`, `commencement_gates` | Other pipelines and readiness checks that run before row processing. `collection_probes` must be empty or absent: no probe provider ships since 0.8.18. |
 
@@ -190,11 +190,17 @@ own requirements, such as LLM `required_input_fields`. Build-time admission
 checks that upstream guarantees satisfy downstream requirements. Explicit
 fixed/flexible fields provide guarantees automatically.
 
+A row that lacks a guaranteed field costs that row, not the run: at a source it
+follows `on_validation_failure`, at a step `on_error`. An aggregation sends the
+whole batch to `on_error`.
+
 Treat `guaranteed_fields` as the complete stable field API, not a partial hint.
 For example, guaranteeing only `id` does not prove that a sink can require
 `colour`, even if the data also contains it. With no observed guarantees,
 some sink requirements are deferred to per-row validation; consumers with
 explicit build-time input requirements still need a sufficient producer contract.
+A source rejects each row that lacks a guaranteed field and sends it where
+`on_validation_failure` says; the other rows go on.
 
 CSV headers are normalized (`First Name` becomes `first_name`, `Amount`
 becomes `amount`). Use those carried names in schema declarations, field
@@ -334,7 +340,7 @@ What to know before you run it:
   written. Quote them, so YAML does not read `1` or `true` as a number or a
   boolean.
 - **Misses.** A row whose key names no entry follows `on_miss`. The default,
-  `fail`, sends the original row through `on_error`. `null` writes null.
+  `fail`, sends the original row through `on_error`. `on_miss: "null"` writes null.
   `default` writes `default_content`. A missing key field or a key that is not
   a string is a row error under every policy.
 - **New fields only.** An output field must not already be on the arriving
@@ -385,10 +391,14 @@ Expressions use a restricted grammar, not arbitrary Python: comparisons,
 arithmetic, boolean operators, conditional expressions, subscripts, and approved
 builtins. Use `row['amount']` rather than arbitrary attribute access or imports.
 See [Expression Syntax](../reference/configuration.md#expression-syntax).
-Every possible result needs a route. A route to `discard` is an intentional,
-audited successful decision to end that branch. A gate's `on_error: discard`
-records a failed expression evaluation. Omitting gate `on_error` preserves
-fail-fast behavior for row-scoped evaluation failures.
+Give every gate an `on_error`. If a field is missing, a division fails, or the
+result has no route (including null), only that row goes there. Other rows
+continue. With some successes, the run ends `completed_with_failures` (exit 1).
+
+Name a sink to keep the row as the gate received it. Use `on_error: discard`
+only to lose the content deliberately. The audit keeps the reason and the
+failure (`gate_error_discarded`). A route to `discard` records a successful
+decision (`gate_discarded`).
 
 ### Forks and coalesce: one row, several analyses, one merged result
 
@@ -406,6 +416,7 @@ gates:
     condition: "True"
     routes: {"true": fork, "false": output}
     fork_to: [left, right]
+    on_error: discard  # True reads no fields and cannot fail on row data.
 
 transforms:
   - name: analyze_left
@@ -577,6 +588,12 @@ incomplete group; `best_effort` permits results from surviving members with
 the loss still audited. Collector plugin failure is settled as a whole-group
 verdict through scope policy and nesting.
 
+If a collector runs inside another scope or a fork that ends at a coalesce
+or row union, each successful flush must produce exactly one row for the
+enclosing member. Use a single summary, such as `batch_stats` without
+`group_by`. Move replication after the merge. A top-level collector can
+still emit multiple rows.
+
 Only a transform that creates child tokens can be a scope opener. Forks can
 nest inside expansion groups, but bound regions must have structurally valid
 closers. The default supported nesting depth is five. See the
@@ -617,16 +634,28 @@ sinks:
 | --- | --- | --- |
 | Source `options.on_validation_failure` | Input cannot satisfy the source schema | Named quarantine sink, or `discard`. |
 | Transform `on_error` | A row cannot be processed | Named sink, or `discard`; inside a bound region the appropriate closer can also be a valid structural destination. |
-| Gate `on_error` | A valid expression fails on a particular row | Named sink, `discard`, or omit to stop the run. Invalid expression syntax always fails configuration validation. |
+| Gate `on_error` | The condition fails on a row or returns no matching route | Required sink name or `discard`. Invalid syntax is refused before the run. |
 | Aggregation `on_error` | A batch flush fails | Named sink or `discard`, applied to every original batch input row. |
-| Sink `on_write_failure` | A routable per-row write failure | `discard`, or a failsink backed by `csv` or `json`. Other sink plugins are not eligible failsinks. |
+| Sink `on_write_failure` | A row does not fit the sink's schema, lacks a field it requires, or cannot be written; the other rows are written and the run goes on | `discard`, or a failsink backed by `csv` or `json`. Other sink plugins are not eligible failsinks. |
 
 Routing a failed row to a file preserves the data for inspection; it does not
 turn that row into a successful result. Failure reasons remain in Landscape,
 so do not assume an error sink adds an `error` column to the original row.
+A row that an output refused goes to its failsink with its own fields and
+`__diversion_reason`, `__diverted_from` and `__diversion_timestamp`; a CSV
+failsink puts the columns it does not have yet at the right of its header and
+leaves them empty in all other records. A row that the failsink cannot write
+either, or that lacks a field the failsink requires, is dropped with audit
+evidence, and the run goes on.
+`__diversion_reason` holds a checksum of the reason; the reason itself is in the
+audit record of the output that refused the row, which
+`elspeth explain --run <run id> --row <row id> --database <audit database> --json`
+shows under `node_states`. Without `--json` the command opens a full-screen view,
+so a script needs the flag.
 `discard` retains audit evidence but writes no recovery copy to an error sink.
-Sink contract violations and uncertain external effects can stop or refuse the
-run; `on_write_failure` is not a blanket exception handler.
+A setting that names a field by its header, a guaranteed field that got lost on
+its way and an uncertain external effect stop or refuse the run;
+`on_write_failure` is not a blanket exception handler.
 
 Configure transient retries separately:
 
@@ -664,7 +693,7 @@ transforms:
     on_error: quarantine
     options:
       provider: openrouter
-      model: openai/gpt-4.1-mini
+      model: openai/gpt-4o-mini
       api_key: ${OPENROUTER_API_KEY}
       schema: {mode: observed}
       required_input_fields: [text]
@@ -733,9 +762,10 @@ for output naming and typed response details.
 
 ### Keep secrets outside version-controlled YAML
 
-`${OPENROUTER_API_KEY}` expands from the environment. The CLI can load an
-explicit environment file with `elspeth --env-file .env validate --settings
-settings.yaml`; global options go before the subcommand. Existing exported
+`${OPENROUTER_API_KEY}` expands from the environment. The CLI loads the `.env`
+of the folder you start it in. To load another file, name it with `elspeth
+--env-file /path/to/keys.env validate --settings settings.yaml`; global options
+go before the subcommand. Existing exported
 values take precedence. Keep `.env` out of version control. `${VAR:-default}`
 is available for optional non-secret values; missing required variables fail
 configuration loading.
@@ -764,7 +794,7 @@ is installed, inspect the run and locate an engine row ID:
 ```bash
 cd "$DEMO_DIR"
 sqlite3 runs/audit.db 'SELECT run_id, status FROM runs ORDER BY started_at DESC;'
-sqlite3 runs/audit.db 'SELECT row_id, row_index FROM rows ORDER BY row_index;'
+sqlite3 runs/audit.db 'SELECT row_id, row_index FROM rows WHERE run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) ORDER BY row_index;'
 ```
 
 Use an actual `row_id` from the second query, not the input CSV's `id` value:

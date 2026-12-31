@@ -36,7 +36,7 @@ def _write_export(path: Path, *, signed: bool) -> None:
         source_completed_at=completed_at,
         export_format="json",
         exporter_version="landscape-exporter-auth-v2",
-        serialization_version="audit-export-v3",
+        serialization_version="audit-export-v4",
         chunking_algorithm_version="record-framing-v1",
         include_raw_error_rows=False,
         per_chunk_byte_limit=2048,

@@ -10,8 +10,10 @@ from sqlalchemy import event, select
 from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.blobs import StorageAccountingUnavailableError
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl, _atomic_write_blob, content_hash
+from elspeth.web.composer.tools.binding import ReceivedToolArguments
 from elspeth.web.composer.tools.blobs import admit_blob_mutation
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.sessions.models import output_storage_reservations_table, quota_policies_table
@@ -50,7 +52,9 @@ async def test_independent_admission_bounds_keep_truthful_durable_quota_evidence
     recorder, url = _durable_recorder(tmp_path)
     authority = SQLiteLocalSessionOperationAuthority(db_engine, quota_exceeded_recorder=recorder.record_quota_exceeded)
     service = BlobServiceImpl(db_engine, tmp_path, session_operation_authority=authority)
-    record = await service.create_blob(session_id, "quota.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await service.create_blob(
+        session_id, "quota.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     _policies(
         db_engine,
         cap=5 if binding in {"identity", "both"} else None if binding == "container-only" else 1000,
@@ -62,7 +66,9 @@ async def test_independent_admission_bounds_keep_truthful_durable_quota_evidence
         max_blob_storage_per_session_bytes=5 if binding == "session" else 1000,
     )
     before = admission._resources(db_engine, tmp_path / "blobs")
-    result = admit_blob_mutation("update_blob", {"blob_id": str(record.id), "content": "larger"}, admission._empty_state(), context)
+    result = admit_blob_mutation(
+        "update_blob", ReceivedToolArguments({"blob_id": str(record.id), "content": "larger"}), admission._empty_state(), context
+    )
     assert (result is None) is (binding == "none")
     assert admission._resources(db_engine, tmp_path / "blobs") == before
     rows = _durable_rows(url)
@@ -91,7 +97,9 @@ async def test_nonpositive_growth_bypasses_policy_measurement_but_never_session_
     db_engine, session_id, compose_context, tmp_path, policy, content, session_cap, success
 ):
     service = BlobServiceImpl(db_engine, tmp_path)
-    record = await service.create_blob(session_id, "quota.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await service.create_blob(
+        session_id, "quota.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     _policies(db_engine, cap=1, ceiling=1, revoked=policy == "revoked")
     context = replace(
         admission._context(service, db_engine, compose_context, tmp_path),
@@ -109,11 +117,12 @@ async def test_nonpositive_growth_bypasses_policy_measurement_but_never_session_
     if policy == "unavailable":
         event.listen(db_engine, "before_cursor_execute", unavailable)
     try:
+        received = ReceivedToolArguments({"blob_id": str(record.id), "content": content})
         if success is None:
             with pytest.raises(StorageAccountingUnavailableError):
-                admit_blob_mutation("update_blob", {"blob_id": str(record.id), "content": content}, admission._empty_state(), context)
+                admit_blob_mutation("update_blob", received, admission._empty_state(), context)
         else:
-            result = admit_blob_mutation("update_blob", {"blob_id": str(record.id), "content": content}, admission._empty_state(), context)
+            result = admit_blob_mutation("update_blob", received, admission._empty_state(), context)
             assert (result is None) is success
     finally:
         if policy == "unavailable":
@@ -121,7 +130,7 @@ async def test_nonpositive_growth_bypasses_policy_measurement_but_never_session_
     assert bool(measured) is (success is None and policy == "unavailable")
     assert admission._resources(db_engine, tmp_path) == before
     # Delete introduces no positive-growth accounting policy gate.
-    assert admit_blob_mutation("delete_blob", {"blob_id": str(record.id)}, admission._empty_state(), context) is None
+    assert admit_blob_mutation("delete_blob", ReceivedToolArguments({"blob_id": str(record.id)}), admission._empty_state(), context) is None
 
 
 @pytest.mark.asyncio
@@ -173,7 +182,9 @@ async def test_output_reservation_excess_is_charged_once_by_every_admission_boun
         max_blob_storage_per_session_bytes=6 if binding == "session" else 1000,
     )
     before = admission._resources(db_engine, tmp_path / "blobs")
-    result = admit_blob_mutation("update_blob", {"blob_id": str(record.id), "content": "larger"}, admission._empty_state(), context)
+    result = admit_blob_mutation(
+        "update_blob", ReceivedToolArguments({"blob_id": str(record.id), "content": "larger"}), admission._empty_state(), context
+    )
     assert (result is None) is (coverage == "full")
     assert admission._resources(db_engine, tmp_path / "blobs") == before
     with db_engine.connect() as connection:
@@ -196,7 +207,9 @@ async def test_admission_accounts_for_other_sessions_and_other_identities(db_eng
     recorder, url = _durable_recorder(tmp_path)
     authority = SQLiteLocalSessionOperationAuthority(db_engine, quota_exceeded_recorder=recorder.record_quota_exceeded)
     service = BlobServiceImpl(db_engine, tmp_path, session_operation_authority=authority)
-    record = await service.create_blob(session_id, "quota.csv", b"old", "text/csv", session_operation_context=compose_context)
+    record = await service.create_blob(
+        session_id, "quota.csv", b"old", "text/csv", session_operation_context=compose_context, origin=UserRequest()
+    )
     other_session = uuid4()
     owner = "other-owner" if foreign_owner else "test-user"
     with db_engine.begin() as connection:
@@ -212,12 +225,17 @@ async def test_admission_accounts_for_other_sessions_and_other_identities(db_eng
             )
         )
     other_operation = seed_live_compose_context(db_engine, other_session)
-    await service.create_blob(other_session, "elsewhere.csv", b"old", "text/csv", session_operation_context=other_operation)
+    await service.create_blob(
+        other_session, "elsewhere.csv", b"old", "text/csv", session_operation_context=other_operation, origin=UserRequest()
+    )
     _policies(db_engine, cap=1000 if foreign_owner else 8, ceiling=8 if foreign_owner else 1000)
     context = replace(admission._context(service, db_engine, compose_context, tmp_path), user_message_content="larger")
     before = admission._resources(db_engine, tmp_path / "blobs")
     assert (
-        admit_blob_mutation("update_blob", {"blob_id": str(record.id), "content": "larger"}, admission._empty_state(), context) is not None
+        admit_blob_mutation(
+            "update_blob", ReceivedToolArguments({"blob_id": str(record.id), "content": "larger"}), admission._empty_state(), context
+        )
+        is not None
     )
     assert admission._resources(db_engine, tmp_path / "blobs") == before
     (row,) = _durable_rows(url)

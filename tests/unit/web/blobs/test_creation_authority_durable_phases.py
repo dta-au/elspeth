@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 from sqlalchemy import select
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs import service as service_module
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
@@ -34,6 +35,7 @@ async def test_upload_revalidates_actual_authority_at_each_durable_phase(
         b"keep",
         "text/plain",
         session_operation_context=compose_context,
+        origin=UserRequest(),
     )
     authority = blob_service._session_operation_authority
     original_write = service_module._atomic_write_blob
@@ -59,6 +61,7 @@ async def test_upload_revalidates_actual_authority_at_each_durable_phase(
                 b"uncommitted",
                 "text/plain",
                 session_operation_context=compose_context,
+                origin=UserRequest(),
             )
     assert revoked
     with db_engine.connect() as connection:
@@ -79,6 +82,7 @@ async def test_upload_revalidates_actual_authority_at_each_durable_phase(
             b"ok",
             "text/plain",
             session_operation_context=successor,
+            origin=UserRequest(),
         )
         assert Path(created.storage_path).read_bytes() == b"ok"
         assert Path(neighbor.storage_path).read_bytes() == b"keep"

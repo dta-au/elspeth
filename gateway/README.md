@@ -98,8 +98,9 @@ wire. Two rules follow:
   notion of "the client sent this" that governs every unsupported field.
 - The configured `ELSPETH_LLM_GATEWAY_MAX_MAX_TOKENS` bound applies
   identically to either spelling; the cap is not escapable by choosing the
-  other name. Its default is **64,000 completion tokens**, matching the
-  operator's `COMPOSER_PLANNER_MAX_COMPLETION_TOKENS=64000` ceiling. This
+  other name. Its default is **64,000 completion tokens**. The separate
+  `ELSPETH_WEB__COMPOSER_PLANNER_MAX_COMPLETION_TOKENS` setting defaults
+  to **16,384**. This
   completion budget includes generated reasoning tokens as well as visible
   output. A lower configured gateway bound still rejects larger requests;
   the gateway forwards an admitted value unchanged and does not clamp it.
@@ -119,7 +120,7 @@ real agency credentials are required.
 
 ```bash
 cd gateway
-../.venv/bin/python -m mock.stack
+uv run --frozen python -m mock.stack
 ```
 
 Once it prints its ready message, it echoes a ready-to-paste `curl`
@@ -139,6 +140,8 @@ curl -s http://127.0.0.1:8787/v1/chat/completions \
 auth) are also available on the same port.
 
 ## Running the tests
+
+From the repository root:
 
 ```bash
 uv sync --project gateway --frozen --extra test --no-default-groups
@@ -226,14 +229,15 @@ validate its own targets does not qualify.
 
 ## The container image
 
-`gateway/Dockerfile` is a multi-stage, frozen build:
+`gateway/Dockerfile` is a multi-stage build with frozen Python dependencies:
 
 - **builder** — copies `gateway/pyproject.toml` and `gateway/uv.lock`, takes
   `uv` from an immutable image digest, installs the locked build group into a
   separate build venv, builds the wheel without isolation, then installs only
   the frozen runtime graph and that exact wheel into `/venv`.
 - **final** — `FROM` the same digest-pinned `python:3.14-alpine` base,
-  copies `/venv` only (no `pip install`, no `ADD`, in this stage), runs as
+  upgrades selected Alpine packages, copies `/venv` and the compiled
+  notices, removes the system `pip`, runs as
   the fixed non-root UID/GID `65532:65532`, and starts with an absolute,
   shell-free entrypoint:
 
@@ -319,21 +323,25 @@ container start:
 ```dockerfile
 # Pin the exact digest this derived image was built and conformance-tested
 # against — never a floating tag.
-FROM elspeth-llm-gateway@sha256:<digest>
+FROM <registry>/elspeth-llm-gateway@sha256:<digest>
 
 # The admitted base runs as an unprivileged user. Elevate only for the
 # build-time package installation, then restore the fixed runtime identity.
 USER root
 
-# Copy and verify the exact, pre-built adapter artifact. The build must not
-# contact an index or silently resolve transitive dependencies.
-COPY yourorg_adapter-X.Y.Z-py3-none-any.whl /build/yourorg_adapter-X.Y.Z-py3-none-any.whl
+# The gateway image contains no installer. This step borrows `uv` and the
+# pre-built adapter wheel for its own duration, checks the wheel's digest and
+# installs it. Neither `uv` nor the wheel file stays in the finished image.
+# The step has no network, so it cannot contact an index.
 ARG ADAPTER_WHEEL_SHA256
-RUN test -n "$ADAPTER_WHEEL_SHA256" \
+RUN --network=none \
+    --mount=type=tmpfs,target=/build \
+    --mount=type=bind,from=ghcr.io/astral-sh/uv@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f,source=/uv,target=/build/uv \
+    --mount=type=bind,source=yourorg_adapter-X.Y.Z-py3-none-any.whl,target=/build/yourorg_adapter-X.Y.Z-py3-none-any.whl \
+    test -n "$ADAPTER_WHEEL_SHA256" \
     && printf '%s  %s\n' "$ADAPTER_WHEEL_SHA256" /build/yourorg_adapter-X.Y.Z-py3-none-any.whl \
        | sha256sum -c - \
-    && /venv/bin/pip install --no-cache-dir --no-deps /build/yourorg_adapter-X.Y.Z-py3-none-any.whl \
-    && rm -f /build/yourorg_adapter-X.Y.Z-py3-none-any.whl
+    && /build/uv pip install --python /venv/bin/python --no-cache --no-deps /build/yourorg_adapter-X.Y.Z-py3-none-any.whl
 
 ENV ELSPETH_LLM_GATEWAY_ADAPTER=yourorg_adapter
 
@@ -352,31 +360,55 @@ LABEL org.opencontainers.image.revision="${GATEWAY_REVISION}" \
       io.elspeth.llm-gateway.adapter-fingerprint="REPLACE_WITH_64_LOWERCASE_HEX"
 ```
 
-The placeholder makes this a deliberate two-build procedure. First build a
-provisional local image, run the offline identity command below against it,
-and copy its 64-character fingerprint into the Dockerfile. Never sign or
-publish that provisional image. Build the final image from the same base digest,
-wheel, wheel digest, and install path, then re-run the offline command and
-compare its document with every final label before signing that final image
-digest. A mismatch means the build inputs were not reproducible and the image
-is ineligible.
+Build it with BuildKit, which `docker build` uses by default. Put the
+Dockerfile and the adapter wheel in one directory and work from there. The
+build host must be able to pull the gateway image and the `uv` image. If it
+cannot reach `ghcr.io`, copy the `uv` image to your own registry and change
+the name before the `@`; the digest stays the same.
 
-If the adapter has dependencies beyond the gateway SDK, install each one from
-an exact, separately hash-verified artifact before the adapter. `--no-deps` is
-intentional: it prevents `pip` from turning an apparently pinned adapter into
-an unreviewed dependency-resolution step.
+The fingerprint placeholder makes this a deliberate two-build procedure.
 
-Before signing or deploying the derived digest, inspect the installed identity
-without supplying credentials or network access. The container invocation runs
-`python -m elspeth_llm_gateway.image_identity` through its absolute venv
-interpreter:
+1. Build a provisional local image. Never sign or publish it.
 
-```bash
-docker run --rm --network none \
-  --entrypoint /venv/bin/python \
-  yourorg-gateway@sha256:<digest> \
-  -m elspeth_llm_gateway.image_identity --adapter yourorg_adapter
-```
+   ```bash
+   WHEEL_SHA256="$(sha256sum yourorg_adapter-X.Y.Z-py3-none-any.whl | cut -d' ' -f1)"
+   docker build \
+     --build-arg ADAPTER_WHEEL_SHA256="$WHEEL_SHA256" \
+     --build-arg GATEWAY_REVISION="$(git rev-parse HEAD)" \
+     -t yourorg-gateway:provisional .
+   ```
+
+   Compare `WHEEL_SHA256` with the digest recorded when the wheel was built
+   and reviewed.
+2. Read the installed identity. This needs no credentials and no network. The
+   container invocation runs `python -m elspeth_llm_gateway.image_identity`
+   through its absolute venv interpreter:
+
+   ```bash
+   docker run --rm --network none \
+     --entrypoint /venv/bin/python \
+     yourorg-gateway:provisional \
+     -m elspeth_llm_gateway.image_identity --adapter yourorg_adapter
+   ```
+
+3. Copy the 64-character `adapter_fingerprint` into the Dockerfile. Build the
+   final image with the same command and the tag `yourorg-gateway:final`,
+   from the same base digest, wheel, wheel digest, and install path.
+4. Re-run the offline command against the final image and compare its document
+   with every final label before signing that final image digest:
+
+   ```bash
+   docker image inspect yourorg-gateway:final --format '{{json .Config.Labels}}'
+   ```
+
+   A mismatch means the build inputs were not reproducible and the image is
+   ineligible.
+
+If the adapter has dependencies beyond the gateway SDK, add each one to the
+install step as an exact wheel with its own bind mount and its own digest
+check, and name every wheel in the one `uv pip install` command. `--no-deps`
+is intentional: it prevents `uv` from turning an apparently pinned adapter
+into an unreviewed dependency-resolution step.
 
 The canonical JSON is the comparison source for the derived image labels and
 the deployment's expected runtime/adapter identity. It reads neither gateway
@@ -406,13 +438,14 @@ variable:
 - **image-qualification** — set `GATEWAY_CONFORMANCE_URL` to a running
   gateway's base URL (e.g. a container under test, wired to a reachable
   instance of this repo's mock OAuth + mock upstream stack, or your own
-  staging equivalent):
+  staging equivalent). Run from the repository root:
 
   ```bash
   GATEWAY_CONFORMANCE_URL=http://127.0.0.1:8787 \
-  GATEWAY_CONFORMANCE_BEARER=<the inbound bearer that deployment expects> \
-  GATEWAY_CONFORMANCE_MODEL_ALIAS=<a model alias that deployment has mapped> \
-    ../.venv/bin/python -m pytest conformance -q
+  GATEWAY_CONFORMANCE_BEARER="<the inbound bearer that deployment expects>" \
+  GATEWAY_CONFORMANCE_MODEL_ALIAS="<a model alias that deployment has mapped>" \
+    uv run --project gateway --frozen --extra test --no-default-groups \
+      pytest gateway/conformance -q
   ```
 
   `GATEWAY_CONFORMANCE_BEARER` / `GATEWAY_CONFORMANCE_MODEL_ALIAS` default

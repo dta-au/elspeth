@@ -44,3 +44,5 @@ sinks:
         - 'category: str'
 landscape:
   url: sqlite:///examples/batch_aggregation/runs/audit.db
+payload_store:
+  base_path: examples/batch_aggregation/runs/payloads

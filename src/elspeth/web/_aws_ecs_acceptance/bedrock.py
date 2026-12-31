@@ -836,6 +836,7 @@ def run_bedrock_guardrails_live(
                         member_token=member_token,
                         work_item=work_item,
                         error_hash=error_hash,
+                        group_losses=(),
                     )
                     repositories.scheduler.mark_failed(
                         member_token=member_token,
@@ -896,6 +897,7 @@ def run_bedrock_guardrails_live(
                     member_token=member_token,
                     work_item=work_item,
                     sink_name="acceptance",
+                    group_losses=(),
                 )
                 repositories.scheduler.mark_terminal(
                     member_token=member_token,

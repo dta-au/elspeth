@@ -40,8 +40,8 @@ from __future__ import annotations
 
 import ast
 import json
-import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -1457,9 +1457,13 @@ def test_default_parameter_capture_happens_at_each_default_evaluation_point(head
     assert [site.kind for site in sites] == ["getattr"]
 
 
-@pytest.mark.skipif(sys.version_info >= (3, 14), reason="PEP 649 defers annotation evaluation; the inventory models 3.12/3.13")
 def test_definition_header_expression_order_matches_the_running_interpreter() -> None:
-    """The shared header enumerator IS the model; pin it to CPython's actual definition-time order."""
+    """The shared header enumerator IS the model; pin it to CPython's actual evaluation order.
+
+    A definition runs its decorators, defaults, bases and keywords. Its
+    signature annotations run when first read (PEP 649), in the order the
+    enumerator appends them.
+    """
     source = (
         "@m('dec1')\n"
         "@m('dec2')\n"
@@ -1496,23 +1500,27 @@ def test_definition_header_expression_order_matches_the_running_interpreter() ->
 
     # ``dont_inherit``: this test module itself imports ``annotations`` from
     # ``__future__``, and ``compile`` would otherwise stringize the oracle's.
-    exec(compile(source, "<header-order-oracle>", "exec", dont_inherit=True), {"m": m, "Meta": Meta})
+    namespace: dict[str, Any] = {"m": m, "Meta": Meta}
+    exec(compile(source, "<header-order-oracle>", "exec", dont_inherit=True), namespace)
+    at_definition = list(log)
+    log.clear()
+    assert namespace["f"].__annotations__
+    on_annotation_read = list(log)
 
-    tree = ast.parse(source)
-    modelled: list[str] = []
-    for statement in tree.body:
-        if isinstance(statement, ast.FunctionDef | ast.ClassDef):
-            expressions = definition_header_expressions(statement, annotations=True)
-        else:
-            assert isinstance(statement, ast.Assign) and isinstance(statement.value, ast.Lambda)
-            expressions = definition_header_expressions(statement.value, annotations=True)
-        for expression in expressions:
-            marker = expression.func if isinstance(expression, ast.Call) else None
-            if isinstance(marker, ast.Name) and marker.id == "m":
-                assert isinstance(expression, ast.Call)
-                modelled.append(str(ast.literal_eval(expression.args[0])))
+    def modelled(node: ast.FunctionDef | ast.ClassDef | ast.Lambda, *, annotations: bool) -> list[str]:
+        return [
+            str(ast.literal_eval(expression.args[0]))
+            for expression in definition_header_expressions(node, annotations=annotations)
+            if isinstance(expression, ast.Call) and isinstance(expression.func, ast.Name) and expression.func.id == "m"
+        ]
 
-    assert modelled == log
+    function, class_, assignment = ast.parse(source).body
+    assert isinstance(function, ast.FunctionDef) and isinstance(class_, ast.ClassDef)
+    assert isinstance(assignment, ast.Assign) and isinstance(assignment.value, ast.Lambda)
+    header = modelled(function, annotations=False)
+    assert at_definition == [*header, *modelled(class_, annotations=True), *modelled(assignment.value, annotations=True)]
+    assert on_annotation_read
+    assert modelled(function, annotations=True) == [*header, *on_annotation_read]
 
 
 # -- elspeth-f1def53d38: PEP 695/696 annotation scopes ------------------------

@@ -4,10 +4,12 @@ A crash-interrupted or FAILED flush is retried on a NEW batch linked to the
 dead original through ``batches.retry_of_batch_id`` (one-to-one, same-run,
 same-node; see ``BatchRepository.retry_batch``). The members' live BUFFERED
 ``token_outcomes`` rows deliberately keep the ORIGINAL acceptance batch_id —
-audit history is immutable, and duplicate live BUFFERED acceptances are
-corruption — so any consumer proving "this member is buffered into this
-batch" must accept the whole durable retry chain, not only the completing
-batch id.
+audit history is immutable, and a second live BUFFERED acceptance in the
+same aggregation is corruption — so any consumer proving "this member is
+buffered into this batch" must accept the whole durable retry chain, not only
+the completing batch id. A token that a passthrough aggregation released can
+carry a further acceptance row in a later aggregation; that row belongs to
+the later node's lineage, never to this one.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from sqlalchemy.sql import ColumnElement, Executable
 
 from elspeth.contracts import BatchStatus
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.core.index_use import checked_only
 from elspeth.core.landscape.schema import batch_members_table, batches_table, transform_errors_table
 
 
@@ -140,8 +143,8 @@ def recorded_failure_verdict_condition() -> ColumnElement[bool]:
         exists().where(
             batch_members_table.c.batch_id == batches_table.c.batch_id,
             batch_members_table.c.run_id == batches_table.c.run_id,
-            transform_errors_table.c.run_id == batch_members_table.c.run_id,
+            checked_only(transform_errors_table.c.run_id == batch_members_table.c.run_id),
             transform_errors_table.c.token_id == batch_members_table.c.token_id,
-            transform_errors_table.c.transform_id == batches_table.c.aggregation_node_id,
+            checked_only(transform_errors_table.c.transform_id == batches_table.c.aggregation_node_id),
         ),
     )

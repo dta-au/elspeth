@@ -18,10 +18,11 @@ It has one of two origins.
   A resolved document that is plain data -- exact ``dict`` with exact ``str``
   keys, exact ``list``, ``str``, ``int``, ``bool``, ``None`` and non-NaN
   ``float``, no container reachable twice, within the node and depth limits --
-  is kept as a frozen copy with every mapping's keys in sorted order.
-  ``yaml.dump`` renders such data without tags or anchors and the safe loader
-  reads it back equal and key-sorted, so ``load()`` returns a fresh thaw of the
-  copy: the document is never rendered and parsed back. Any other document is
+  is kept as a frozen copy with every mapping's keys in the order they are
+  declared. :func:`~elspeth.core.config.render_pipeline_yaml` renders such data
+  without tags or anchors and the safe loader reads it back equal and in that
+  order, so ``load()`` returns a fresh thaw of the copy: the document is never
+  rendered and parsed back. Any other document is
   rendered at once and parsed at load by
   :func:`~elspeth.core.config.load_rendered_pipeline_yaml`, so its refusals
   (aliases, node count, depth, unsafe tags) are the bounded loader's own.
@@ -33,8 +34,6 @@ import math
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Final
-
-import yaml
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP
@@ -135,9 +134,9 @@ class _PlainSnapshot:
         if type(value) is dict:
             self._first_visit(value)
             copied: dict[str, _FrozenNode] = {}
-            for key in sorted(value, key=_str_key):
+            for key, item in value.items():
                 self._count(depth + 1)
-                copied[key] = self.copy(value[key], depth + 1)
+                copied[_str_key(key)] = self.copy(item, depth + 1)
             return MappingProxyType(copied)
         raise _NotPlain
 
@@ -204,7 +203,7 @@ class _PlainDocument:
 
     @property
     def text(self) -> str:
-        return yaml.dump(deep_thaw(self.document), default_flow_style=False)
+        return render_pipeline_yaml(deep_thaw(self.document))
 
     def load(self) -> object:
         return deep_thaw(self.document)
@@ -246,7 +245,7 @@ class RenderedPipelineYaml:
 
     @property
     def text(self) -> str:
-        """The YAML text: as supplied, or ``yaml.dump(document, default_flow_style=False)``.
+        """The YAML text: as supplied, or what ``render_pipeline_yaml`` writes for the document.
 
         A plain resolved configuration renders it on each request; nothing in
         the preflight asks.

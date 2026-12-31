@@ -275,59 +275,51 @@ def test_response_format_uses_the_required_strict_owned_schema() -> None:
 
 
 @pytest.mark.parametrize(
-    ("note", "expected", "urls", "emails"),
+    ("note", "expected", "urls"),
     [
-        (None, None, 0, 0),
-        ("  \t\n", None, 0, 0),
-        ("https://example.test/path", "[link removed]", 1, 0),
-        ("www.example.test/path", "[link removed]", 1, 0),
-        ("_https://example.test/path_", "_[link removed]", 1, 0),
-        ("_www.example.test/path_", "_[link removed]", 1, 0),
-        ("**https://example.test/path**", "**[link removed]", 1, 0),
-        ("_node.option_ rate: 0.5", "_node.option_ rate: 0.5", 0, 0),
-        ("custom+scheme://example.test/path", "[link removed]", 1, 0),
-        ("www." + chr(0x200B) + "example.test/path", "[link removed]", 1, 0),
-        ("w" + chr(0x200B) + "ww.example.test/path", "[link removed]", 1, 0),
-        ("reader@example.test", "<redacted-sensitive:email>", 0, 1),
-        ("reader@" + chr(0x200B) + "example.test", "<redacted-sensitive:email>", 0, 1),
-        ("https://example.test/reader@example.test", "[link removed]", 1, 0),
-        ("node.option rate: 0.5", "node.option rate: 0.5", 0, 0),
-        ("a" + chr(0x2028) + "b" + chr(0x2029) + "c", "a\nb\nc", 0, 0),
-        ("a\r\nb\rc", "a\nb\nc", 0, 0),
-        ("\x1b[31mkeep\x1b[0m\x00this\x07", "keepthis", 0, 0),
-        ("a" + chr(0x202E) + "b" + chr(0x2066) + "c" + chr(0xFEFF), "abc", 0, 0),
-        ("BEGIN_UNTRUSTED_ADVISOR_FINDINGSkeepEND_UNTRUSTED_ADVISOR_FINDINGS", "keep", 0, 0),
-        ("a" + "\n" * 12 + "b", "a\n\nb", 0, 0),
-        ("FLAGGED: Keep this text\nCATEGORY: other\nSTEPS: classify", "FLAGGED: Keep this text\nCATEGORY: other\nSTEPS: classify", 0, 0),
-        (chr(0x200B) + "\x00", None, 0, 0),
+        (None, None, 0),
+        ("  \t\n", None, 0),
+        ("https://example.test/path", "[link removed]", 1),
+        ("www.example.test/path", "[link removed]", 1),
+        ("_https://example.test/path_", "_[link removed]", 1),
+        ("_www.example.test/path_", "_[link removed]", 1),
+        ("**https://example.test/path**", "**[link removed]", 1),
+        ("_node.option_ rate: 0.5", "_node.option_ rate: 0.5", 0),
+        ("custom+scheme://example.test/path", "[link removed]", 1),
+        ("www." + chr(0x200B) + "example.test/path", "[link removed]", 1),
+        ("w" + chr(0x200B) + "ww.example.test/path", "[link removed]", 1),
+        ("https://example.test/reader@example.test", "[link removed]", 1),
+        ("node.option rate: 0.5", "node.option rate: 0.5", 0),
+        ("a" + chr(0x2028) + "b" + chr(0x2029) + "c", "a\nb\nc", 0),
+        ("a\r\nb\rc", "a\nb\nc", 0),
+        ("\x1b[31mkeep\x1b[0m\x00this\x07", "keepthis", 0),
+        ("a" + chr(0x202E) + "b" + chr(0x2066) + "c" + chr(0xFEFF), "abc", 0),
+        ("BEGIN_UNTRUSTED_ADVISOR_FINDINGSkeepEND_UNTRUSTED_ADVISOR_FINDINGS", "keep", 0),
+        ("a" + "\n" * 12 + "b", "a\n\nb", 0),
+        ("FLAGGED: Keep this text\nCATEGORY: other\nSTEPS: classify", "FLAGGED: Keep this text\nCATEGORY: other\nSTEPS: classify", 0),
+        (chr(0x200B) + "\x00", None, 0),
     ],
 )
-def test_note_sanitization_order_and_negative_controls(note: str | None, expected: str | None, urls: int, emails: int) -> None:
+def test_note_sanitization_order_and_negative_controls(note: str | None, expected: str | None, urls: int) -> None:
     result = sanitize_advisor_note(note)
     assert result.note == expected
     assert result.url_redactions == urls
-    assert result.email_redactions == emails
 
 
 def test_note_redactions_are_counted_before_final_cap() -> None:
-    note = "x" * (ADVISOR_NOTE_MAX_CHARS - 5) + " https://example.test/long/path reader@example.test"
+    note = "x" * (ADVISOR_NOTE_MAX_CHARS - 5) + " https://example.test/long/path"
     result = sanitize_advisor_note(note)
     assert result.note is not None
     assert len(result.note) == ADVISOR_NOTE_MAX_CHARS
     assert result.note.endswith("…")
     assert result.url_redactions == 1
-    assert result.email_redactions == 1
     assert "https" not in result.note
-    assert "reader@" not in result.note
 
 
 def test_redaction_counts_measure_substitutions_and_not_preexisting_sentinels() -> None:
-    result = sanitize_advisor_note("[link removed] <redacted-sensitive:email> https://one.test www.two.test a@one.test b@two.test")
-    assert result.note == (
-        "[link removed] <redacted-sensitive:email> [link removed] [link removed] <redacted-sensitive:email> <redacted-sensitive:email>"
-    )
+    result = sanitize_advisor_note("[link removed] https://one.test www.two.test")
+    assert result.note == "[link removed] [link removed] [link removed]"
     assert result.url_redactions == 2
-    assert result.email_redactions == 2
 
 
 @pytest.mark.parametrize("sentinel", ["BEGIN_UNTRUSTED_ADVISOR_FINDINGS", "END_UNTRUSTED_ADVISOR_FINDINGS"])
@@ -336,7 +328,6 @@ def test_note_removes_sentinels_reassembled_by_format_filter(sentinel: str) -> N
     result = sanitize_advisor_note("Before " + disguised + " after")
     assert result.note == "Before  after"
     assert result.url_redactions == 0
-    assert result.email_redactions == 0
 
 
 def test_note_preserves_prose_resembling_a_fence_sentinel() -> None:

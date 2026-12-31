@@ -33,12 +33,13 @@ import pytest
 from sqlalchemy import select, update
 
 from elspeth.contracts import TokenInfo, TransformResult
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT
 from elspeth.contracts.coordination import mint_worker_id
 from elspeth.contracts.enums import FrameKind, TerminalOutcome, TerminalPath, TriggerType
 from elspeth.contracts.errors import OrchestrationInvariantError, RunLeadershipLostError, RunMembershipLostError
 from elspeth.contracts.identity import LineageFrame
 from elspeth.contracts.scheduler import TokenWorkStatus
-from elspeth.contracts.types import CoalesceName, NodeID
+from elspeth.contracts.types import BranchName, CoalesceName, NodeID
 from elspeth.core.config import AggregationSettings
 from elspeth.core.dag.group_bindings import CloserKind, GroupBinding
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
@@ -55,6 +56,7 @@ from elspeth.engine.orchestrator.types import ExecutionCounters, PipelineConfig
 from elspeth.engine.processor import _LiveBarrierHold
 from elspeth.testing import make_row, make_token_info
 from tests.fixtures.factories import make_context
+from tests.fixtures.group_lineage import ensure_fork_group_record
 from tests.fixtures.landscape import age_barrier_hold
 from tests.unit.engine.test_processor import (
     BarrierJournalRestoreContext,
@@ -124,19 +126,19 @@ class TestBackdatedAcceptTiming:
     """§H 476 — the trigger anchor is a pure function of durable state."""
 
     def test_timeout_anchor_is_blocked_at_even_when_adoption_is_delayed(self) -> None:
-        """A takeover leader adopting a row 5 s after it blocked inherits the original anchor.
+        """A takeover leader adopting a row 500 s after it blocked inherits the original anchor.
 
         The intake-pending row blocked at T0; the (resume-shaped) leader's
-        first intake runs at T0+5. With live-clock anchoring the timeout
-        (10 s) would fire at T0+15; the §E.2 backdated accept anchors it at
-        T0, so it fires at T0+10 — invariant under takeover (§H 476).
+        first intake runs at T0+500. With live-clock anchoring the timeout
+        (1000 s) would fire at T0+1500; the §E.2 backdated accept anchors it
+        at T0, so it fires at T0+1000 — invariant under takeover (§H 476).
         """
         clock = MockClock(start=1_700_000_000.0)
         db, factory = _make_factory()
         transform = _passthrough_flush_transform()
         processor = _agg_processor(
             factory,
-            trigger={"timeout_seconds": 10},
+            trigger={"timeout_seconds": 1000},
             transform=transform,
             clock=clock,
             barrier_restore=BarrierJournalRestoreContext(
@@ -158,23 +160,26 @@ class TestBackdatedAcceptTiming:
             factory, processor, token, node_id=AGG_NODE, barrier_key=str(AGG_NODE), adopted=False
         )
 
-        # T0+5: the new leader's first intake adopts with the backdated anchor.
+        # T0+500: the new leader's first intake adopts with the backdated anchor.
         # The hold's age is measured on the Landscape database clock (ADR-047),
-        # which the mock clock cannot move: the five seconds are written into
-        # the row's past while the mock clock paces the trigger.
-        clock.advance(5.0)
-        age_barrier_hold(db.engine, work_item_id, seconds_ago=5.0)
+        # which the mock clock cannot move: the 500 seconds are written into
+        # the row's past while the mock clock paces the trigger. Real time
+        # that passes before the intake adds to the age, hence the wide times.
+        clock.advance(500.0)
+        age_barrier_hold(db.engine, work_item_id, seconds_ago=500.0)
         intake_results = processor.run_barrier_intake(ctx)
-        assert intake_results == []
+        [arrival] = intake_results
+        assert (arrival.token.token_id, arrival.outcome, arrival.path) == (token.token_id, None, TerminalPath.BUFFERED)
+        assert processor.run_barrier_intake(ctx) == []
         assert processor.get_aggregation_buffer_count(AGG_NODE) == 1
 
-        # T0+9.5: not yet — anchored at T0, not at adoption (T0+5).
-        clock.advance(4.5)
+        # T0+900: not yet — anchored at T0, not at adoption (T0+500).
+        clock.advance(400.0)
         should_flush, _ = processor.check_aggregation_timeout(AGG_NODE)
         assert should_flush is False
 
-        # T0+10.5: fires. (Live-clock anchoring would not fire until T0+15.)
-        clock.advance(1.0)
+        # T0+1050: fires. (Live-clock anchoring would not fire until T0+1500.)
+        clock.advance(150.0)
         should_flush, trigger_type = processor.check_aggregation_timeout(AGG_NODE)
         assert should_flush is True
         assert trigger_type is TriggerType.TIMEOUT
@@ -233,6 +238,7 @@ class TestLateArrivalRelease:
             factory,
             coalesce_executor=coalesce,
             coalesce_node_ids={CoalesceName("merge"): NodeID("coalesce::merge")},
+            branch_to_coalesce={BranchName("path_a"): CoalesceName("merge"), BranchName("path_b"): CoalesceName("merge")},
             node_step_map={NodeID("coalesce::merge"): 2},
         )
         ctx = make_context(
@@ -401,6 +407,8 @@ class TestGroupLossHandOff:
         _persist_blocked_scheduler_work(
             factory, processor, held_token, node_id=NodeID("coalesce::merge"), barrier_key="merge", adopted=True
         )
+        opener = factory.data_flow.create_token(held_token.row_id, coordination_token=processor._require_coordination_token())
+        ensure_fork_group_record(factory, run_id="test-run", group_id="fg-adr030-test", opener_token_id=opener.token_id)
 
         # Branch B's claim ends in a lossy FAILURE disposition.
         losing_token = TokenInfo(
@@ -628,7 +636,7 @@ class TestGroupLossHandOff:
             member_token=bootstrap._require_member_token(),
             step_index=2,
             input_data={},
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
             resume_checkpoint_id=None,
         )
         losing_token = TokenInfo(
@@ -730,6 +738,7 @@ class TestEofGating:
                 pending_tokens={},
                 coalesce_executor=None,
                 coalesce_node_map={},
+                check_coordination_latch=None,
             )
 
     def test_in_flight_row_joins_the_single_final_batch(self) -> None:

@@ -6,8 +6,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from pydantic import SecretBytes
+from pydantic import SecretBytes, ValidationError
+from sqlalchemy.engine import URL
 
+from elspeth.contracts.database_url import parse_database_url
 from elspeth.web import deployment_contract
 from elspeth.web.aws_rds_trust import AWS_RDS_GLOBAL_BUNDLE_PATH
 from elspeth.web.config import WebSettings
@@ -16,7 +18,7 @@ from elspeth.web.deployment_contract import ContractCheck, validate_aws_ecs_sett
 _SQLITE_SESSION_URL = "sqlite+pysqlite:///session.db"
 _SQLITE_LANDSCAPE_URL = "sqlite:///landscape.db"
 _POSTGRESQL_SESSION_URL = "postgresql://session_user:session_password@db/session"  # secret-scan: allow-this-line
-_POSTGRESQL_LANDSCAPE_URL = "postgresql+future_driver://landscape_user:landscape_password@db/landscape"
+_POSTGRESQL_LANDSCAPE_URL = "postgresql+psycopg://landscape_user:landscape_password@db/landscape"
 _AWS_TLS_QUERY = f"?sslmode=verify-full&sslrootcert={AWS_RDS_GLOBAL_BUNDLE_PATH}"
 
 
@@ -308,10 +310,8 @@ def test_sqlite_single_rejects_either_postgresql_url(url_field: str) -> None:
 def test_auto_rejects_two_urls_with_unsupported_dialect(unsupported_base: str) -> None:
     session_url = f"{unsupported_base}://session_user:session_password@db/session"
     landscape_url = f"{unsupported_base}://landscape_user:landscape_password@db/landscape"
-    settings = _settings(session_db_url=session_url, landscape_url=landscape_url)
-
-    with pytest.raises(deployment_contract.DeploymentConfigurationError) as caught:
-        deployment_contract.resolve_deployment_state_mode(settings)
+    with pytest.raises(ValidationError) as caught:
+        _settings(session_db_url=session_url, landscape_url=landscape_url)
 
     detail = str(caught.value)
     assert "session_db_url" in detail
@@ -326,10 +326,8 @@ def test_auto_rejects_two_urls_with_unsupported_dialect(unsupported_base: str) -
 def test_auto_rejects_malformed_postgresql_driver_suffixes_and_redacts(malformed_driver: str) -> None:
     session_url = f"{malformed_driver}://session_user:session_password@db/session"
     landscape_url = f"{malformed_driver}://landscape_user:landscape_password@db/landscape"
-    settings = _settings(session_db_url=session_url, landscape_url=landscape_url)
-
-    with pytest.raises(deployment_contract.DeploymentConfigurationError) as caught:
-        deployment_contract.resolve_deployment_state_mode(settings)
+    with pytest.raises(ValidationError) as caught:
+        _settings(session_db_url=session_url, landscape_url=landscape_url)
 
     detail = str(caught.value)
     assert "session_db_url" in detail
@@ -411,16 +409,10 @@ def test_external_postgresql_accepts_only_supported_sync_driver_forms(tmp_path: 
         "sslmode=disable&sslrootcert=system",
         "sslmode=allow&sslrootcert=system",
         "sslmode=verify-full&sslmode=verify-full&sslrootcert=system",
-        "sslmode=&sslmode=verify-full&sslrootcert=system",
-        "sslmode=verify-full&sslmode=&sslrootcert=system",
-        "sslmode&sslmode=verify-full&sslrootcert=system",
-        "sslmode=verify-full&sslrootcert=&sslrootcert=system",
-        "sslmode=verify-full&sslrootcert=system&sslrootcert=",
         "sslmode=verify-full&sslrootcert=system&sslrootcert=system",
         "sslmode=verify-full&%73slmode=verify-full&sslrootcert=system",
         "sslmode=verify-full&sslrootcert=system&requiressl=1",
         "requiressl=0&sslmode=verify-full&sslrootcert=/private/ca.pem",
-        "sslmode=verify-full&sslrootcert=system&%72equiressl=",
         "sslmode=verify-full&sslrootcert=system&application_name=example#&requiressl=1",
         "sslmode=verify-full&sslrootcert=system&gssencmode=require",
         "sslmode=verify-full&sslrootcert=system&gssencmode=prefer",
@@ -435,6 +427,7 @@ def test_aca_rejects_unverified_or_ambiguous_tls_and_redacts(tmp_path: Path, fie
     checks = {item.name: item for item in validate_external_postgresql_settings(settings)}
 
     assert checks[field].ok is False
+    assert "must use one sslmode=verify-full and one sslrootcert=" in checks[field].detail
     for fragment in ("tls_user", "tls_password", "private-db", "private_database", "/private/ca.pem"):
         assert fragment not in checks[field].detail
 
@@ -456,6 +449,103 @@ def test_aca_accepts_explicit_authenticated_tls(tmp_path: Path, driver: str, roo
     assert all(check.ok for check in checks)
 
 
+@pytest.mark.parametrize(
+    ("userinfo", "reason"),
+    [
+        ("u@?x", "decoded userinfo disagrees with the SQLAlchemy URL"),  # secret-scan: allow-this-line
+        ("u@x", "must percent-encode delimiters in userinfo"),  # secret-scan: allow-this-line
+        ("u#x", "decoded userinfo disagrees with the SQLAlchemy URL"),
+        ("u?x", "decoded userinfo disagrees with the SQLAlchemy URL"),
+        ("u:p/x", "decoded userinfo disagrees with the SQLAlchemy URL"),  # secret-scan: allow-this-line
+        ("u:p#x", "decoded userinfo disagrees with the SQLAlchemy URL"),
+        ("u:p?x", "decoded userinfo disagrees with the SQLAlchemy URL"),  # secret-scan: allow-this-line
+    ],
+)
+def test_aca_requires_escaped_userinfo(userinfo: str, reason: str) -> None:
+    raw = f"postgresql://{userinfo}@db/session?other=one&sslmode=verify-full&sslrootcert=system"  # secret-scan: allow-this-line
+    check = deployment_contract._check_external_postgres_url("session", "SESSION", raw, deployment_target="azure-container-apps")
+    assert not check.ok
+    assert check.detail == f"SESSION {reason}"
+
+
+@pytest.mark.parametrize("driver", ["postgresql", "postgresql+psycopg2", "postgresql+psycopg"])
+@pytest.mark.parametrize(
+    "option",
+    [
+        "%20sslmode=disable",
+        "%20gssencmode=require",
+        "%20sslrootcert=/x&%20gssencmode=require",
+        "dsn=requiressl%3D1",
+        "conninfo=requiressl%3D1",
+        "dsn=gssencmode%3Drequire",
+        "conninfo=gssencmode%3Drequire",
+    ],
+)
+def test_aca_requires_direct_tls_options(driver: str, option: str) -> None:
+    raw = f"{driver}://app@db.example:5432/state?sslmode=verify-full&sslrootcert=system&{option}"
+    check = deployment_contract._check_external_postgres_url("session", "SESSION", raw, deployment_target="azure-container-apps")
+    assert not check.ok
+    if option.startswith("%20"):
+        assert check.detail == "SESSION must be a supported synchronous PostgreSQL SQLAlchemy URL (malformed)"
+    else:
+        assert check.detail.startswith("SESSION must use one sslmode=verify-full")
+
+
+@pytest.mark.parametrize("control", ["\t", "\n", "\r"])
+def test_aca_rejects_literal_query_controls(control: str) -> None:
+    raw = f"postgresql://db/session?sslmode=verify-full&sslrootcert=system&other=one{control}&extra=two"
+    check = deployment_contract._check_external_postgres_url("session", "SESSION", raw, deployment_target="azure-container-apps")
+    assert not check.ok
+    assert check.detail == "SESSION must not contain literal tabs or line breaks"
+
+
+def test_aca_accepts_blank_application_name() -> None:
+    raw = (
+        "postgresql+psycopg://user%40example.org@db:5432/session"  # secret-scan: allow-this-line
+        "?sslmode=verify-full&sslrootcert=system&application_name="
+    )
+    check = deployment_contract._check_external_postgres_url("session", "SESSION", raw, deployment_target="azure-container-apps")
+    assert check.ok is True
+
+
+@pytest.mark.parametrize("field", ["session_db_url", "landscape_url"])
+@pytest.mark.parametrize("driver", ["postgresql", "postgresql+psycopg2", "postgresql+psycopg"])
+@pytest.mark.parametrize(
+    "query",
+    [
+        "sslmode=&sslmode=verify-full&sslrootcert=system",
+        "sslmode=verify-full&sslmode=&sslrootcert=system",
+        "sslmode&sslmode=verify-full&sslrootcert=system",
+        "sslmode=verify-full&sslrootcert=&sslrootcert=system",
+        "sslmode=verify-full&sslrootcert=system&sslrootcert=",
+        "sslmode=verify-full&sslrootcert=system&%72equiressl=",
+        "sslmode=verify-full&sslrootcert=system&other=",
+        "sslmode=verify-full&sslrootcert=system&other=one&other=",
+    ],
+)
+def test_aca_accepts_blank_occurrences_with_valid_parsed_tls(tmp_path: Path, field: str, driver: str, query: str) -> None:
+    url = f"{driver}://db/session?{query}"
+    parsed = parse_database_url(url)
+    assert parsed.query["sslmode"] == "verify-full"
+    assert parsed.query["sslrootcert"] == "system"
+    settings = _external_settings(tmp_path, target="azure-container-apps").model_copy(update={field: url})
+    checks = {item.name: item for item in validate_external_postgresql_settings(settings)}
+    assert checks[field].ok is True
+
+
+def test_aca_requires_nonblank_query_agreement(monkeypatch: pytest.MonkeyPatch) -> None:
+    raw = "postgresql://db/session?sslmode=verify-full&sslrootcert=system&other=one&other=two"
+
+    # Keep userinfo and TLS identical and reverse only the non-blank values.
+    def parse_reordered_query(url: str) -> URL:
+        return parse_database_url(url).update_query_dict({"other": ["two", "one"]})
+
+    monkeypatch.setattr(deployment_contract, "parse_database_url", parse_reordered_query)
+    check = deployment_contract._check_external_postgres_url("session", "SESSION", raw, deployment_target="azure-container-apps")
+    assert check.ok is False
+    assert check.detail == "SESSION non-blank query parameters disagree with the SQLAlchemy query"
+
+
 def test_aca_retains_connection_target_override_refusal(tmp_path: Path) -> None:
     settings = _external_settings(
         tmp_path,
@@ -467,6 +557,7 @@ def test_aca_retains_connection_target_override_refusal(tmp_path: Path) -> None:
 
     assert checks["session_db_url"].ok is True
     assert checks["separate_db_targets"].ok is False
+    assert checks["separate_db_targets"].detail == "session and Landscape database targets must be statically provable as distinct"
 
 
 @pytest.mark.parametrize("option", ["gssencmode=require", "requiressl=1", "sslmode=", "sslrootcert="])
@@ -480,6 +571,7 @@ def test_aca_rejects_transport_overrides_hidden_from_standard_url_parser(tmp_pat
     check = {item.name: item for item in validate_external_postgresql_settings(settings)}["session_db_url"]
 
     assert check.ok is False
+    assert check.detail == "ELSPETH_WEB__SESSION_DB_URL decoded userinfo disagrees with the SQLAlchemy URL"
 
 
 @pytest.mark.parametrize("field", ["session_db_url", "landscape_url"])
@@ -648,6 +740,7 @@ def test_external_postgresql_missing_url_fails_closed_and_redacts_other_url(tmp_
     assert by_name["deployment_state_mode"].ok is False
     assert by_name["session_db_url"].ok is False
     assert by_name["separate_db_targets"].ok is False
+    assert settings.landscape_url is not None
     assert settings.landscape_url not in repr(checks)
 
 
@@ -741,14 +834,16 @@ def test_postgresql_psycopg_driver_accepted() -> None:
     ],
 )
 def test_malformed_postgresql_driver_rejected_and_redacted(url: str, operator_fragment: str) -> None:
-    check = _checks(session_db_url=url)["session_db_url"]
+    check = deployment_contract._check_external_postgres_url("session_db_url", "SESSION", url, deployment_target="aws-ecs")
 
     assert check.ok is False
     assert operator_fragment not in check.detail
 
 
 def test_unknown_driver_and_credentials_are_redacted() -> None:
-    check = _checks(session_db_url="x_secret_123://user:hunter2@host/db")["session_db_url"]
+    check = deployment_contract._check_external_postgres_url(
+        "session_db_url", "SESSION", "x_secret_123://user:hunter2@host/db", deployment_target="aws-ecs"
+    )
 
     assert check.ok is False
     assert "x_secret_123" not in check.detail

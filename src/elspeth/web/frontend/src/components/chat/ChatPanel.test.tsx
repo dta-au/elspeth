@@ -10,10 +10,13 @@ import {
   waitFor,
   within,
 } from "@testing-library/react";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { flushSync } from "react-dom";
+import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import * as chatInput from "./ChatInput";
 import { ChatPanel } from "./ChatPanel";
 import {
   _resetSubscriptionsForTesting,
+  initStoreSubscriptions,
 } from "@/stores/subscriptions";
 import { useSessionStore } from "@/stores/sessionStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
@@ -140,7 +143,6 @@ vi.mock("./ChatInput", async (importOriginal) => ({
     onSend,
     onCancel,
     disabled,
-    maxLength,
     value,
     onChange,
     readOnly,
@@ -158,7 +160,6 @@ vi.mock("./ChatInput", async (importOriginal) => ({
     onSend?: (content: string) => void;
     onCancel?: () => void;
     disabled?: boolean;
-    maxLength?: number;
     value?: string;
     onChange?: (value: string) => void;
     readOnly?: boolean;
@@ -186,7 +187,6 @@ vi.mock("./ChatInput", async (importOriginal) => ({
         data-placeholder={placeholder ?? ""}
         data-disabled={disabled ? "true" : "false"}
         data-has-cancel={onCancel ? "true" : "false"}
-        data-max-length={maxLength ?? ""}
         data-value={value ?? ""}
         data-read-only={readOnly ? "true" : "false"}
         onClick={() => {
@@ -368,6 +368,28 @@ describe("ChatPanel", () => {
     expect(loadOutcomes).toHaveBeenCalledTimes(2);
     act(() => useSessionStore.setState({ composerFailureHistoryError: null, composerFailureNextCursor: null }));
     expect(container.querySelector(".chat-panel-history-controls")).toBeNull();
+  });
+
+  it("disables Load earlier outcomes during a quiet refresh", () => {
+    const loadOutcomes = vi.fn().mockResolvedValue(undefined);
+    useSessionStore.setState({
+      activeSessionId: "11111111-1111-4111-8111-111111111111",
+      composerFailureNextCursor: "earlier-page",
+      composerFailureHistoryLoading: false,
+      composerFailureHistoryRefreshing: true,
+      loadComposerFailureOutcomes: loadOutcomes,
+    });
+    render(<ChatPanel />);
+    const earlier = screen.getByRole("button", { name: "Load earlier outcomes" });
+    expect(screen.queryByText("Loading saved operation outcomes…")).not.toBeInTheDocument();
+    expect(earlier).toBeDisabled();
+    fireEvent.click(earlier);
+    expect(loadOutcomes).not.toHaveBeenCalled();
+
+    act(() => useSessionStore.setState({ composerFailureHistoryRefreshing: false }));
+    expect(earlier).toBeEnabled();
+    fireEvent.click(earlier);
+    expect(loadOutcomes).toHaveBeenCalledWith(true);
   });
 
   it("does not mount run results in the freeform authoring pane", () => {
@@ -1436,6 +1458,7 @@ describe("ChatPanel inline-source projection", () => {
       filename: "old.csv",
       mimeType: "text/csv",
       contentPreview: "url\nhttps://old.gov.au",
+      previewCut: null,
       rowCount: 2,
       contentHash: twoRowInlineSourceHash,
       provenance: "llm-generated",
@@ -1952,6 +1975,7 @@ describe("ChatPanel interpretation-review inline-message dispatch", () => {
       resolved_at: null,
       actor: "user:owner:u-1",
       interpretation_source: "user_approved",
+      surface_origin: "composer_llm",
       model_identifier: "anthropic/claude-opus-4-7",
       model_version: "20260518",
       provider: "anthropic",
@@ -1979,6 +2003,23 @@ describe("ChatPanel interpretation-review inline-message dispatch", () => {
       compositionState: null,
       error: null,
     });
+  });
+
+  it("offers a retry with no cards and clears the notice when decisions load", async () => {
+    const sid = sessionFixture.id;
+    const card = makeInterpretationEvent({ session_id: sid });
+    useSessionStore.setState({ activeSessionId: sid, sessions: [sessionFixture], messages: [] });
+    const fetchCards = vi.spyOn(apiClient, "listInterpretationEvents")
+      .mockRejectedValueOnce(new Error("Offline"))
+      .mockResolvedValueOnce([card]);
+    await expect(useInterpretationEventsStore.getState().refreshAll(sid)).rejects.toThrow("Offline");
+    render(<ChatPanel />);
+    const notice = "We couldn't load your open decisions.";
+    expect(screen.getByText(notice)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Retry loading decisions" }));
+    expect(await screen.findByTestId("acknowledgement-card")).toBeInTheDocument();
+    expect(fetchCards).toHaveBeenLastCalledWith(sid, "all");
+    expect(screen.queryByText(notice)).toBeNull();
   });
 
   it("updates the persisted handoff notice when its pending review resolves", () => {
@@ -2131,6 +2172,98 @@ describe("ChatPanel interpretation-review inline-message dispatch", () => {
     expect(
       screen.queryByTestId("acknowledgement-card"),
     ).not.toBeInTheDocument();
+  });
+
+  async function confirmLastReviewOptOut() {
+    const { ChatInput } = await vi.importActual<typeof import("./ChatInput")>("./ChatInput");
+    const input = vi.spyOn(chatInput, "ChatInput").mockImplementation(ChatInput);
+    onTestFinished(() => input.mockRestore());
+    _resetSubscriptionsForTesting();
+    onTestFinished(() => {
+      _resetSubscriptionsForTesting();
+      resetStore(useExecutionStore);
+    });
+    resetStore(useExecutionStore);
+    useExecutionStore.setState({ validate: useExecutionStore.getInitialState().validate });
+    const draft = makeComposition(7, { session_id: sessionFixture.id });
+    const event = makeInterpretationEvent({ composition_state_id: draft.id });
+    const otherSession = { ...sessionFixture, id: "session-other" };
+    useSessionStore.setState({
+      activeSessionId: sessionFixture.id, sessions: [sessionFixture, otherSession], messages: [],
+      applyResolvedInterpretation: useSessionStore.getInitialState().applyResolvedInterpretation,
+    });
+    const answer = deferred<Awaited<ReturnType<typeof apiClient.optOutOfInterpretations>>>();
+    const stop = vi.spyOn(apiClient, "optOutOfInterpretations").mockReturnValueOnce(answer.promise);
+    vi.spyOn(apiClient, "fetchRuns").mockResolvedValue([]);
+    vi.spyOn(apiClient, "listInterpretationEvents").mockResolvedValueOnce([event]).mockResolvedValue([]);
+    const validate = vi.spyOn(apiClient, "validatePipeline").mockResolvedValue({
+      is_valid: true, checks: [], warnings: [], errors: [],
+      readiness: { authoring_valid: true, execution_ready: true, completion_ready: true, blockers: [] },
+    });
+
+    // Let the queue cache the version before the user stops reviewing.
+    initStoreSubscriptions();
+    useSessionStore.setState({ compositionState: draft });
+    await waitFor(() => {
+      expect(useInterpretationEventsStore.getState().pendingBySession[sessionFixture.id]?.[event.id]).toEqual(event);
+    });
+    expect(validate).toHaveBeenCalledExactlyOnceWith(sessionFixture.id, draft.id);
+    validate.mockClear();
+    render(<><ChatPanel /><button type="button">Other control</button></>);
+    expect(screen.getByTestId("acknowledgement-card")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Stop reviewing interpretations this session" }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop reviewing for this session" }));
+    expect(stop).toHaveBeenCalledExactlyOnceWith(sessionFixture.id);
+
+    async function finishOptOut() {
+      await act(async () => {
+        answer.resolve({
+          session_id: sessionFixture.id,
+          interpretation_review_disabled: true,
+          opted_out_at: "2026-05-18T12:00:00Z",
+        });
+      });
+      expect(useInterpretationEventsStore.getState().optedOutBySession[sessionFixture.id]).toBe(true);
+    }
+    const otherControl = screen.getByRole("button", { name: "Other control" });
+    return { draft, otherSession, validate, finishOptOut, otherControl };
+  }
+
+  it("rechecks the unchanged version and focuses the message box once when stopping removes the last card", async () => {
+    const { draft, validate, finishOptOut, otherControl } = await confirmLastReviewOptOut();
+    otherControl.focus();
+    const box = screen.getByRole("textbox", { name: "Message input" });
+    const focus = vi.spyOn(box, "focus");
+    // Commit the store update before the awaiting click handler resumes.
+    let panelRemoved = false;
+    onTestFinished(useInterpretationEventsStore.subscribe((state, previous) => {
+      if (state.optedOutBySession[sessionFixture.id] && !previous.optedOutBySession[sessionFixture.id]) {
+        flushSync(() => {});
+        panelRemoved = screen.queryByTestId("decision-panel") === null;
+      }
+    }));
+    await finishOptOut();
+    expect(panelRemoved).toBe(true);
+    expect(screen.queryByTestId("acknowledgement-stack")).toBeNull();
+    expect(useSessionStore.getState().compositionState?.version).toBe(draft.version);
+    expect(validate).toHaveBeenCalledExactlyOnceWith(sessionFixture.id, draft.id);
+    expect(focus).toHaveBeenCalledOnce();
+    expect(box).toHaveFocus();
+  });
+
+  it("keeps focus and validation in the new session when an earlier stop finishes", async () => {
+    const { otherSession, validate, finishOptOut, otherControl } = await confirmLastReviewOptOut();
+    const next = makeComposition(8, { id: "state-2", session_id: otherSession.id });
+    await act(async () => {
+      useSessionStore.setState({ activeSessionId: otherSession.id, compositionState: next });
+    });
+    expect(screen.queryByTestId("acknowledgement-stack")).toBeNull();
+    expect(validate).toHaveBeenCalledExactlyOnceWith(otherSession.id, next.id);
+    validate.mockClear();
+    otherControl.focus();
+    await finishOptOut();
+    expect(validate).not.toHaveBeenCalled();
+    expect(otherControl).toHaveFocus();
   });
 
   // Test 17: negative-case routing predicate. An inline_blob proposal whose
@@ -3559,6 +3692,327 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
     ).toBeNull();
   });
 
+  it("starts an empty session's transcript at the top after switching", () => {
+    const { scroll } = renderScrolledUpPanel();
+    scroll.scrollTop = 300;
+    fireEvent.scroll(scroll);
+    expect(scroll.scrollTop).toBe(300);
+
+    act(() => {
+      useSessionStore.setState({
+        activeSessionId: "session-2",
+        sessions: [session, { ...session, id: "session-2" }],
+        messages: [],
+      });
+    });
+
+    expect(scroll.scrollTop).toBe(0);
+  });
+
+  it("lands at the end of a non-empty session's transcript after switching", () => {
+    const { scroll } = renderScrolledUpPanel();
+    fireEvent.click(screen.getByRole("button", { name: "Scroll to bottom" }));
+    expect(scroll.scrollTop).toBe(1000);
+    expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+
+    // Give the next transcript a different height so following it must move the scroll offset.
+    vi.spyOn(scroll, "scrollHeight", "get").mockReturnValue(1400);
+    act(() => {
+      useSessionStore.setState({
+        activeSessionId: "session-2",
+        sessions: [session, { ...session, id: "session-2" }],
+        messages: [{ ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" }],
+      });
+    });
+
+    expect(scroll.scrollTop).toBe(scroll.scrollHeight);
+    expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+  });
+
+  it("lands at the end of a non-empty session's transcript after switching from a scrolled-up one", () => {
+    const { scroll } = renderScrolledUpPanel();
+    scroll.scrollTop = 300;
+    fireEvent.scroll(scroll);
+    expect(screen.getByRole("button", { name: "Scroll to bottom" })).toBeInTheDocument();
+
+    vi.spyOn(scroll, "scrollHeight", "get").mockReturnValue(1400);
+    act(() => {
+      useSessionStore.setState({
+        activeSessionId: "session-2",
+        sessions: [session, { ...session, id: "session-2" }],
+        messages: [{ ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" }],
+      });
+    });
+
+    expect(scroll.scrollTop).toBe(1400);
+    expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+  });
+
+  it("keeps an idle empty transcript at the top but follows a turn in progress", () => {
+    useSessionStore.setState({ activeSessionId: "session-1", sessions: [session], messages: [] });
+    const { container, rerender } = render(<ChatPanel />);
+    const scroll = container.querySelector<HTMLElement>(".chat-panel-messages");
+    expect(scroll).not.toBeNull();
+    let scrollTop = 0;
+    Object.defineProperty(scroll!, "scrollHeight", { configurable: true, get: () => 1000 });
+    Object.defineProperty(scroll!, "clientHeight", { configurable: true, get: () => 400 });
+    Object.defineProperty(scroll!, "scrollTop", {
+      configurable: true,
+      get: () => scrollTop,
+      set: (v: number) => {
+        scrollTop = v;
+      },
+    });
+
+    // A fresh empty transcript re-runs auto-scroll with the geometry in place.
+    act(() => {
+      useSessionStore.setState({ messages: [] });
+    });
+    expect(scroll!.scrollTop).toBe(0);
+
+    (useComposer as ReturnType<typeof vi.fn>).mockReturnValue({
+      sendMessage: vi.fn(),
+      retryMessage: vi.fn(),
+      isComposing: true,
+      compositionState: null,
+      error: null,
+    });
+    rerender(<ChatPanel />);
+    expect(scroll!.scrollTop).toBe(1000);
+  });
+
+  it("removes the jump pill when the active transcript is cleared and follows its reload", () => {
+    const { scroll } = renderScrolledUpPanel();
+    expect(screen.getByRole("button", { name: "Scroll to bottom" })).toBeInTheDocument();
+    const { messages } = useSessionStore.getState();
+
+    act(() => {
+      useSessionStore.setState({ messages: [] });
+    });
+
+    expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+
+    fireEvent.scroll(scroll);
+    expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+
+    act(() => {
+      useSessionStore.setState({ messages });
+    });
+
+    expect(scroll.scrollTop).toBe(scroll.scrollHeight);
+    expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+  });
+
+  it("keeps the jump pill and scroll offset when a message arrives while scrolled up", () => {
+    const { scroll } = renderScrolledUpPanel();
+    scroll.scrollTop = 300;
+    fireEvent.scroll(scroll);
+    expect(screen.getByRole("button", { name: "Scroll to bottom" })).toBeInTheDocument();
+    expect(scroll.scrollTop).toBe(300);
+
+    act(() => {
+      useSessionStore.setState(({ messages }) => ({
+        messages: [...messages, message("user-2", "user", "Check the pipeline")],
+      }));
+    });
+
+    expect(screen.getByRole("button", { name: "Scroll to bottom" })).toBeInTheDocument();
+    expect(scroll.scrollTop).toBe(300);
+  });
+
+  function renderPanelTrackingComposition() {
+    // Like the real hook, read the turn-in-progress flag from the store.
+    (useComposer as ReturnType<typeof vi.fn>).mockImplementation(() => ({
+      isComposing: useSessionStore((s) => s.isComposing),
+      sendMessage: vi.fn(),
+      retryMessage: vi.fn(),
+      compositionState: null,
+      error: null,
+    }));
+    return renderScrolledUpPanel();
+  }
+
+  it.each([
+    { change: "message", top: 560, follows: false },
+    { change: "message", top: 561, follows: true },
+    { change: "message", top: 600, follows: true },
+    { change: "composer resize", top: 300, follows: false },
+    { change: "composer resize", top: 600, follows: true },
+    { change: "viewport expansion", top: 500, follows: true },
+  ])("checks the reader's position when a $change beats the scroll event (scrollTop=$top)", ({
+    change, top, follows,
+  }) => {
+    const { scroll } = renderPanelTrackingComposition();
+    fireEvent.click(screen.getByRole("button", { name: "Scroll to bottom" }));
+    // jsdom does not clamp scrollTop to the last visible page as a browser does.
+    scroll.scrollTop = 600;
+    fireEvent.scroll(scroll);
+    expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+
+    // The browser has moved the viewport, but its scroll event is still queued.
+    scroll.scrollTop = top;
+    if (change === "message") {
+      vi.spyOn(scroll, "scrollHeight", "get").mockReturnValue(1400);
+      act(() => useSessionStore.setState(({ messages }) => ({
+        messages: [...messages, message("user-2", "user", "Check the pipeline")],
+      })));
+    } else {
+      // A taller viewport clamps the offset to the new end without user input.
+      vi.spyOn(scroll, "clientHeight", "get").mockReturnValue(change === "viewport expansion" ? 500 : 250);
+      act(() => useSessionStore.setState({ isComposing: true }));
+    }
+
+    if (follows) {
+      expect(scrollTo).toHaveBeenCalledWith({ top: scroll.scrollHeight, behavior: "smooth" });
+      expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+    } else {
+      expect(scroll.scrollTop).toBe(top);
+      expect(scrollTo).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: "Scroll to bottom" })).toBeInTheDocument();
+      fireEvent.scroll(scroll);
+      expect(scroll.scrollTop).toBe(top);
+    }
+  });
+
+  it("preserves an upward move before the first scroll event after a session jump", () => {
+    const { scroll } = renderScrolledUpPanel();
+    const firstMessage = { ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" };
+    act(() => useSessionStore.setState({
+      activeSessionId: "session-2",
+      sessions: [session, { ...session, id: "session-2" }],
+      messages: [firstMessage],
+    }));
+    expect(scroll.scrollTop).toBe(scroll.scrollHeight);
+    scroll.scrollTop = 300;
+    act(() => useSessionStore.setState({
+      messages: [firstMessage, { ...message("assistant-2", "assistant", "Done."), session_id: "session-2" }],
+    }));
+
+    expect(scroll.scrollTop).toBe(300);
+    expect(screen.getByRole("button", { name: "Scroll to bottom" })).toBeInTheDocument();
+  });
+
+  it("follows the first message even if the empty introduction moved while composing", () => {
+    const { scroll } = renderPanelTrackingComposition();
+    act(() => useSessionStore.setState({ messages: [], isComposing: true }));
+    scroll.scrollTop = 300;
+    act(() => useSessionStore.setState({ messages: [message("user-2", "user", "Check the pipeline")] }));
+
+    expect(scroll.scrollTop).toBe(scroll.scrollHeight);
+    expect(screen.queryByRole("button", { name: "Scroll to bottom" })).toBeNull();
+  });
+
+  it("follows instantly when switching from a scrolled-up transcript to a loaded one", () => {
+    const { scroll } = renderScrolledUpPanel();
+    expect(screen.getByRole("button", { name: "Scroll to bottom" })).toBeInTheDocument();
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+
+    act(() => {
+      useSessionStore.setState({
+        activeSessionId: "session-2",
+        sessions: [session, { ...session, id: "session-2" }],
+        messages: [{ ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" }],
+      });
+    });
+
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "auto" });
+  });
+
+  it("follows instantly when messages load after switching to an empty transcript", () => {
+    const { scroll } = renderScrolledUpPanel();
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+
+    act(() => {
+      useSessionStore.setState({
+        activeSessionId: "session-2",
+        sessions: [session, { ...session, id: "session-2" }],
+        messages: [],
+      });
+    });
+    expect(scrollTo).not.toHaveBeenCalled();
+
+    act(() => {
+      useSessionStore.setState({
+        messages: [{ ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" }],
+      });
+    });
+
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "auto" });
+  });
+
+  it("follows instantly when the same session's transcript is loaded again", () => {
+    const { scroll } = renderScrolledUpPanel();
+    const loaded = useSessionStore.getState().messages;
+    act(() => useSessionStore.setState({ messages: [] }));
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+
+    act(() => useSessionStore.setState({ messages: loaded }));
+
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "auto" });
+  });
+
+  it("follows a later message smoothly while at the end of the same transcript", () => {
+    const { scroll } = renderScrolledUpPanel();
+    act(() => {
+      useSessionStore.setState({
+        activeSessionId: "session-2",
+        sessions: [session, { ...session, id: "session-2" }],
+        messages: [{ ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" }],
+      });
+    });
+    expect(scroll.scrollTop).toBe(scroll.scrollHeight);
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+    vi.spyOn(scroll, "scrollHeight", "get").mockReturnValue(1400);
+
+    act(() => {
+      useSessionStore.setState(({ messages }) => ({
+        messages: [...messages, { ...message("assistant-2", "assistant", "Done."), session_id: "session-2" }],
+      }));
+    });
+
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "smooth" });
+  });
+
+  it("follows instantly when a switched-to session with a turn in progress loads its messages", () => {
+    const { scroll } = renderPanelTrackingComposition();
+    const scrollTo = vi.spyOn(scroll, "scrollTo");
+
+    // The store publishes the switch, an empty transcript and the turn in progress in one update, then the messages.
+    act(() => {
+      useSessionStore.setState({
+        activeSessionId: "session-2",
+        sessions: [session, { ...session, id: "session-2" }],
+        messages: [],
+        isComposing: true,
+      });
+    });
+    // The turn in progress is followed on the empty transcript.
+    expect(scrollTo).toHaveBeenCalled();
+    scrollTo.mockClear();
+    act(() => {
+      useSessionStore.setState({
+        messages: [{ ...message("user-2", "user", "Check the pipeline"), session_id: "session-2" }],
+      });
+    });
+
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "auto" });
+  });
+
+  it("scrolls smoothly when the jump-to-latest button is clicked", () => {
+    const { scroll } = renderScrolledUpPanel();
+    const pillShownAtCall: boolean[] = [];
+    const scrollTo = vi.spyOn(scroll, "scrollTo").mockImplementation(() => {
+      pillShownAtCall.push(screen.queryByRole("button", { name: "Scroll to bottom" }) !== null);
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "Scroll to bottom" }));
+
+    // The click scrolls while the pill is still shown; the follow after the pill clears comes later.
+    expect(scrollTo).toHaveBeenNthCalledWith(1, { top: scroll.scrollHeight, behavior: "smooth" });
+    expect(pillShownAtCall[0]).toBe(true);
+  });
+
   it("scrolls the transcript BY NAME, never by walking ancestors", () => {
     // This assertion is the whole defect, so it is worth stating plainly:
     // scrollIntoView scrolls every scrollable ancestor of its target, and
@@ -3665,6 +4119,14 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
     // The dock only settles the budget if the composer is OUTSIDE it: a
     // .chat-input that shrank with the dock would be squeezed away instead of
     // pushed away — the same operator-facing loss by a different route.
+    // A turn in progress mounts the composing indicator, so its placement is checked.
+    (useComposer as ReturnType<typeof vi.fn>).mockReturnValue({
+      sendMessage: vi.fn(),
+      retryMessage: vi.fn(),
+      isComposing: true,
+      compositionState: null,
+      error: null,
+    });
     const { container } = renderScrolledUpPanel();
 
     const panel = container.querySelector<HTMLElement>("#chat-main");
@@ -3692,7 +4154,8 @@ describe("ChatPanel jump-to-latest pill (elspeth-4ad68a3769)", () => {
     // one that grows without bound (its details default OPEN on a terminal
     // phase), so it is the load-bearing member of the group.
     const indicator = panel!.querySelector(".composing-indicator");
-    if (indicator !== null) expect(dock!.contains(indicator)).toBe(true);
+    expect(indicator).not.toBeNull();
+    expect(dock!.contains(indicator)).toBe(true);
   });
 });
 

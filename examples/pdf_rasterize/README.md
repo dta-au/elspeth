@@ -34,6 +34,8 @@ source ─(pdf_manifest)─> rasterize ─┬─(pages)──────> pages
 The launcher stages `input/report.pdf` and `input/broken.pdf` into the
 example's isolated payload store, writes `input/pdf_manifest.csv` (two rows:
 `blob_ref` plus a `document_name` label), and executes `settings.yaml`.
+The audit database shows an `empty` preparation run that registers the two
+files without processing rows, followed by the rasterization run.
 
 ## Output
 

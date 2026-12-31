@@ -44,18 +44,14 @@ class _Source:
         self.tokens = {f"t{i}": _Token(f"t{i}", "r0") for i in range(size)}
         self.rows = {"r0": _Row("r0", "run-1", 0)}
 
-    def get_token(self, token_id: str) -> _Token | None:
-        return self.tokens.get(token_id)
-
     def get_tokens_by_ids(self, token_ids: tuple[str, ...]) -> list[_Token]:
         return [self.tokens[token_id] for token_id in token_ids if token_id in self.tokens]
 
-    def get_token_parents(self, token_id: str) -> list[_Parent]:
-        index = int(token_id[1:])
-        return [] if index == 0 else [_Parent(token_id, f"t{index - 1}", index % 2)]
+    def get_token_parents_for_tokens(self, token_ids: tuple[str, ...]) -> list[_Parent]:
+        return [_Parent(token_id, f"t{int(token_id[1:]) - 1}", int(token_id[1:]) % 2) for token_id in token_ids if token_id != "t0"]
 
-    def get_row(self, row_id: str) -> _Row | None:
-        return self.rows.get(row_id)
+    def get_rows_by_ids(self, row_ids: tuple[str, ...]) -> list[_Row]:
+        return [self.rows[row_id] for row_id in row_ids if row_id in self.rows]
 
 
 @given(st.integers(min_value=1, max_value=40))

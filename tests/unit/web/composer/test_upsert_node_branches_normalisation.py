@@ -49,6 +49,7 @@ from typing import Any
 import pytest
 
 from elspeth.web import credential_scan
+from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import NodeSpec, queue_node_contract_error
 from elspeth.web.composer.tools.transforms import _UpsertNodeArgumentsModel
 from tests.unit.web.composer.test_tools import (
@@ -143,15 +144,8 @@ class TestDiscriminatorFormsAreNotInterchangeable:
 class TestBranchesSurviveTheUpsertAsNamedBranches:
     """End-to-end: a mapping carrier must never land as a tuple of keys."""
 
-    @pytest.mark.parametrize(
-        "carrier",
-        [
-            pytest.param(dict(_BRANCH_MAP), id="plain-dict"),
-            pytest.param(MappingProxyType(dict(_BRANCH_MAP)), id="mappingproxy"),
-        ],
-    )
-    def test_mapping_branches_persist_as_a_mapping_not_a_tuple_of_keys(self, carrier: Any) -> None:
-        result = execute_tool("upsert_node", _coalesce_arguments(carrier), _empty_state(), _mock_catalog())
+    def test_mapping_branches_persist_as_a_mapping_not_a_tuple_of_keys(self) -> None:
+        result = execute_tool("upsert_node", _coalesce_arguments(dict(_BRANCH_MAP)), _empty_state(), _mock_catalog())
 
         assert result.success is True
         node = next(candidate for candidate in result.updated_state.nodes if candidate.id == "joined")
@@ -160,6 +154,14 @@ class TestBranchesSurviveTheUpsertAsNamedBranches:
             "discriminator fell through to tuple(...) and silently dropped the branch names"
         )
         assert dict(node.branches) == _BRANCH_MAP
+
+    def test_public_dispatch_refuses_a_carrier_that_is_not_a_json_object(self) -> None:
+        """Every dispatch holds arguments to the declared schema, which admits only a JSON object here."""
+        with pytest.raises(ToolArgumentError) as caught:
+            execute_tool("upsert_node", _coalesce_arguments(MappingProxyType(dict(_BRANCH_MAP))), _empty_state(), _mock_catalog())
+
+        assert caught.value.code == "schema_validation"
+        assert [violation.loc for violation in caught.value.schema_violations] == [("branches",)]
 
     def test_public_dispatch_counts_a_dict_subclass_as_a_scan_skip_and_stores_owned_branches(self, monkeypatch: pytest.MonkeyPatch) -> None:
         # The credential scan cannot traverse a dict subclass: a counted skip (best effort), not a
@@ -204,7 +206,7 @@ class TestQueueNodeSeesTheNormalisedBranches:
     """
 
     def test_queue_node_carrying_mapping_branches_is_rejected_by_the_contract(self) -> None:
-        arguments = _coalesce_arguments(MappingProxyType(dict(_BRANCH_MAP)))
+        arguments = _coalesce_arguments(dict(_BRANCH_MAP))
         arguments["node_type"] = "queue"
         arguments["plugin"] = "queue_plugin"
 

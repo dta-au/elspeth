@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import sys
+import threading
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import ModuleType
@@ -336,26 +337,25 @@ class TestClearCacheThreadSafety:
         assert delegated is True
 
     def test_cached_loader_clear_cache_acquires_lock(self) -> None:
-        inner = _MissingLoader()
-        loader = CachedSecretLoader(inner)
-        import threading
+        loader = CachedSecretLoader(_CountingLoader("value"))
+        loader.get_secret("KEY")
+        attempting = threading.Event()
+        cleared = threading.Event()
 
-        lock_held = threading.Event()
-        clear_done = threading.Event()
+        def clear() -> None:
+            attempting.set()
+            loader.clear_cache()
+            cleared.set()
 
-        def hold_lock() -> None:
-            with loader._lock:
-                lock_held.set()
-                import time
-
-                time.sleep(0.1)
-
-        t = threading.Thread(target=hold_lock)
-        t.start()
-        lock_held.wait()
-        loader.clear_cache()
-        clear_done.set()
-        t.join()
+        thread = threading.Thread(target=clear)
+        with loader._lock:
+            thread.start()
+            assert attempting.wait(timeout=30)
+            assert not cleared.wait(timeout=0.5)
+            assert "KEY" in loader._cache
+        thread.join(timeout=30)
+        assert cleared.is_set()
+        assert loader._cache == {}
 
 
 def _resolve_challenge_verify_flag(client: object) -> bool:

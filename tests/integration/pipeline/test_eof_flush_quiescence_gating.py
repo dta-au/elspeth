@@ -7,13 +7,9 @@ rows and zero non-pending-sink LEASED rows — otherwise a still-in-flight work
 item (a slice-4/5 slow follower's claim) could deposit a barrier arrival
 AFTER the "final" batch flushed, silently splitting it into two batches.
 
-At N=1 the gate is a loud refusal (not a wait — the leader's own drain always
-returns quiesced, so unquiesced work at EOF means a peer): the run FAILS with
-``OrchestrationInvariantError`` and NOTHING flushes. When the simulated peer
-then completes into the barrier (its row goes LEASED→BLOCKED via the
-production ``mark_blocked``), the resume leader adopts the inherited arrival
-journal-first (§E.2 rehydration under resume provenance) and the §D step-3
-loop emits exactly ONE batch containing EVERY member, the late one included —
+The leader waits for the peer. A run that is stopped during that wait has
+flushed NOTHING; its resume recovers the peer's row and the §D step-3 loop
+emits exactly ONE batch containing EVERY member, the late one included —
 never two batches.
 
 Construction discipline: the simulated peer's rows are written by the
@@ -24,8 +20,8 @@ crafted from inside the source plugin at the exact EOF instant.
 
 from __future__ import annotations
 
+import threading
 from collections.abc import Iterator
-from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -33,7 +29,8 @@ from sqlalchemy import select
 
 from elspeth.contracts import PipelineRow, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
-from elspeth.contracts.errors import OrchestrationInvariantError, RunMembershipLostError
+from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.errors import GracefulShutdownError, RunMembershipLostError
 from elspeth.contracts.results import SourceRow
 from elspeth.contracts.schema_contract import FieldContract, SchemaContract
 from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
@@ -47,10 +44,13 @@ from elspeth.core.landscape.schema import (
     runs_table,
     token_work_items_table,
 )
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.plugin_access import PluginPayloadStore
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator
 from tests.fixtures.base_classes import _TestSourceBase
-from tests.fixtures.landscape import expire_lease, leader_coordination_token, leader_token_for, member_token_for, register_test_worker
+from tests.fixtures.landscape import expire_lease, leader_token_for
 from tests.fixtures.plugins import CollectSink, ListSource
 from tests.integration.pipeline.test_aggregation_recovery import (
     _build_eof_aggregation_pipeline,
@@ -84,7 +84,6 @@ class _PeerSimulatingSource(_TestSourceBase):
         *,
         on_success: str,
         db: LandscapeDB,
-        payload_store: FilesystemPayloadStore,
         craft_peer_row: bool,
         peer_completes_into_barrier: bool,
     ) -> None:
@@ -92,7 +91,7 @@ class _PeerSimulatingSource(_TestSourceBase):
         self._rows = rows
         self.on_success = on_success
         self._db = db
-        self._payload_store = payload_store
+        self.peer: tuple[TokenSchedulerRepository, WorkerMembershipToken] | None = None
         self._craft_peer_row = craft_peer_row
         self._peer_completes_into_barrier = peer_completes_into_barrier
         self.load_invocations = 0
@@ -109,12 +108,12 @@ class _PeerSimulatingSource(_TestSourceBase):
         # end-of-input work. This is where the slow peer's in-flight claim
         # becomes visible to the §D step-2 gate.
         if self._craft_peer_row:
-            self._write_peer_journal_rows()
+            assert isinstance(ctx.payload_store, PluginPayloadStore)
+            self._write_peer_journal_rows(ctx.payload_store.run)
 
-    def _write_peer_journal_rows(self) -> None:
-        datetime.now(UTC)
+    def _write_peer_journal_rows(self, store: RunPayloadStore) -> None:
         with self._db.connection() as conn:
-            run_id = str(conn.execute(select(runs_table.c.run_id)).scalar_one())
+            run_id, config_hash = conn.execute(select(runs_table.c.run_id, runs_table.c.config_hash)).one()
             source_node_id = str(
                 conn.execute(select(rows_table.c.source_node_id).where(rows_table.c.run_id == run_id).limit(1)).scalar_one()
             )
@@ -129,8 +128,8 @@ class _PeerSimulatingSource(_TestSourceBase):
                 .mappings()
                 .one()
             )
-        factory = RecorderFactory(self._db, payload_store=self._payload_store)
-        repo = TokenSchedulerRepository(self._db.engine)
+        factory = RecorderFactory(self._db, payload_store=store)
+        leader = leader_token_for(self._db, run_id)
         data = {"value": 99}
         row, token = factory.data_flow.create_row_with_token(
             source_node_id=source_node_id,
@@ -138,7 +137,7 @@ class _PeerSimulatingSource(_TestSourceBase):
             data=data,
             source_row_index=PEER_INGEST_SEQUENCE,
             ingest_sequence=PEER_INGEST_SEQUENCE,
-            coordination_token=leader_coordination_token(factory, run_id),
+            coordination_token=leader,
         )
         self.peer_token_id = token.token_id
         factory.execution.record_completed_node_state(
@@ -148,22 +147,27 @@ class _PeerSimulatingSource(_TestSourceBase):
             data,
             data,
             0.0,
-            coordination_token=leader_coordination_token(factory, run_id),
+            coordination_token=leader,
         )
-        repo.enqueue_ready(
+        factory.scheduler.enqueue_ready(
             token_id=token.token_id,
             row_id=row.row_id,
             node_id=str(sample["node_id"]),
             step_index=int(sample["step_index"]),
             ingest_sequence=PEER_INGEST_SEQUENCE,
             row_payload_json=TokenSchedulerRepository.serialize_row_payload(PipelineRow(data, _observed_contract(data))),
-            member_token=leader_token_for(self._db, run_id).membership,
+            member_token=leader.membership,
         )
-        register_test_worker(self._db, run_id=run_id, worker_id=PEER_OWNER)
+        member = factory.run_coordination.admit_follower(
+            run_id=run_id, worker_id=PEER_OWNER, config_hash=config_hash, window_seconds=80, payload_binding=store.binding
+        )
+        peer_store = member_payload_store(self._db, binding=store.binding, member_token=member, dependencies=store.dependencies)
+        repo = TokenSchedulerRepository(self._db.engine, payload_store=peer_store)
+        self.peer = repo, member
         claimed = repo.claim_ready(
             lease_owner=PEER_OWNER,
             lease_seconds=3600,
-            member_token=member_token_for(self._db.engine, run_id=run_id, worker_id=PEER_OWNER),
+            member_token=member,
         )
         assert claimed is not None and claimed.token_id == token.token_id
         if self._peer_completes_into_barrier:
@@ -173,7 +177,7 @@ class _PeerSimulatingSource(_TestSourceBase):
                 queue_key=None,
                 barrier_key=str(sample["barrier_key"]),
                 expected_lease_owner=PEER_OWNER,
-                member_token=member_token_for(self._db.engine, run_id=run_id, worker_id=PEER_OWNER),
+                member_token=member,
             )
 
 
@@ -197,12 +201,14 @@ def _batches(db: LandscapeDB) -> list[dict[str, Any]]:
 
 @pytest.mark.timeout(120)
 class TestEofFlushQuiescenceGating:
-    def test_in_flight_peer_lease_at_eof_refuses_the_flush_then_single_batch_on_resume(self, tmp_path: Any) -> None:
+    def test_in_flight_peer_lease_at_eof_holds_the_flush_back_then_single_batch_on_resume(
+        self, tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         """The full §D story in one run+resume:
 
-        Phase 1 (step 2, refusal): a foreign LEASED row exists at EOF — the
-        flush is REFUSED before completing any batch or emitting any
-        PENDING_SINK from the barrier; the run fails loudly.
+        Phase 1 (step 2): a foreign LEASED row exists at EOF — the leader
+        waits for it and is stopped there, before completing any batch or
+        emitting any PENDING_SINK from the barrier.
 
         Phase 2 (the finalized run has evicted the peer + resume): the stale
         peer cannot mutate its claim. Once its lease expires, the resume
@@ -215,7 +221,6 @@ class TestEofFlushQuiescenceGating:
             [{"value": 10}, {"value": 20}, {"value": 30}],
             on_success="batch_in",
             db=db,
-            payload_store=payload_store,
             craft_peer_row=True,
             peer_completes_into_barrier=False,
         )
@@ -224,8 +229,11 @@ class TestEofFlushQuiescenceGating:
         config, graph = _build_eof_aggregation_pipeline(source, transform, sink)
         orchestrator = Orchestrator(db=db, checkpoint_manager=checkpoint_mgr, checkpoint_config=checkpoint_config)
 
-        with pytest.raises(OrchestrationInvariantError, match="End-of-input barrier flush refused"):
-            orchestrator.run(config, graph=graph, payload_store=payload_store)
+        stop = threading.Event()
+        with monkeypatch.context() as patch:
+            patch.setattr("elspeth.engine.orchestrator.leader_drain.time.sleep", lambda _seconds: stop.set())
+            with pytest.raises(GracefulShutdownError):
+                orchestrator.run(config, graph=graph, payload_store=payload_store, shutdown_event=stop)
 
         # (1) The EOF flush did NOT run while the LEASED row existed: no
         # batch completed, no PENDING_SINK emitted from the barrier, the
@@ -242,7 +250,8 @@ class TestEofFlushQuiescenceGating:
         assert peer_row["token_id"] == source.peer_token_id
 
         # Finalization evicts the peer; its late completion must be refused.
-        repo = TokenSchedulerRepository(db.engine)
+        assert source.peer is not None
+        repo, member = source.peer
         with pytest.raises(RunMembershipLostError):
             repo.mark_blocked(
                 work_item_id=str(peer_row["work_item_id"]),
@@ -250,7 +259,7 @@ class TestEofFlushQuiescenceGating:
                 queue_key=None,
                 barrier_key=str(blocked[0]["barrier_key"]),
                 expected_lease_owner=PEER_OWNER,
-                member_token=member_token_for(db.engine, worker_id=PEER_OWNER),
+                member_token=member,
             )
         expire_lease(db.engine, str(peer_row["work_item_id"]))
 
@@ -280,7 +289,6 @@ class TestEofFlushQuiescenceGating:
             [{"value": 10}, {"value": 20}, {"value": 30}],
             on_success="batch_in",
             db=db,
-            payload_store=payload_store,
             craft_peer_row=False,
             peer_completes_into_barrier=False,
         )

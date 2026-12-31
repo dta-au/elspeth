@@ -55,7 +55,7 @@ def _invocation(
         error_class=error_class,
         error_message=error_message,
         version_before=1,
-        version_after=1 if status is ComposerToolStatus.SUCCESS else None,
+        version_after=1 if status in (ComposerToolStatus.SUCCESS, ComposerToolStatus.FAILED) else None,
         started_at=now,
         finished_at=now,
         latency_ms=0,
@@ -94,10 +94,10 @@ _TRAILING_DISCOVERY_FAILURES = [
     pytest.param(
         _invocation(
             _DISCOVERY_TOOL,
-            ComposerToolStatus.SUCCESS,
-            result={"success": False, "error": "unknown plugin"},
+            ComposerToolStatus.FAILED,
+            result={"success": False, "validation": {"errors": [{"message": "unknown plugin"}]}},
         ),
-        id="discovery_success_false",
+        id="discovery_refused",
     ),
 ]
 

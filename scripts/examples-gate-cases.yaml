@@ -25,13 +25,13 @@
 #   expect_exit  accepted exit codes of `command`
 #   configs      every pipeline config the case executes (offline guard input)
 #   requires     python_modules / files that must already exist (never downloaded)
-#   log_markers  strings a self-verifying launcher prints only after its own assertions pass
+#   log_markers  required log text, optionally with an expected count
 #   audit        read-only checks against the case's audit DB(s) after the run:
 #                db, mode (run_mode, default live), runs (expected count of such runs;
 #                omitted = not asserted), run_index (which run to check, default -1),
 #                status, source_rows, sinks {name: completed outcomes}, outcomes
 #                {"outcome/path": n}, conservation (every row has exactly one terminal
-#                outcome, and failures carry a transform_errors reason), sql
+#                outcome, and any failures require at least one transform_errors record), sql
 #   skip         reason string; the case is reported SKIP and never run
 
 version: 1
@@ -407,8 +407,9 @@ examples:
       settings.yaml: {class: NON-NETWORK, case: transform_pipeline}
 
 # ---------------------------------------------------------------------------
-# Cases. Statuses: exit 0 = completed, exit 1 = completed_with_failures
-# (PARTIAL), exit 2 = failed.
+# Pipeline statuses: exit 0 = completed, exit 1 = completed_with_failures
+# (PARTIAL), exit 2 = failed. expect_exit applies to the whole command.
+# In retention_purge the run completes and the separate purge refusal exits 2.
 
 cases:
   # ---- Standalone (AGENTS.md "Standalone", run pattern L58-L61) -------------
@@ -530,7 +531,7 @@ cases:
     configs: [examples/boolean_routing/settings.yaml]
     expectation_source: "AGENTS.md L33: 10 rows"
     audit:
-      - {db: examples/boolean_routing/runs/audit.db, runs: 1, status: [completed], source_rows: 10}
+      - {db: examples/boolean_routing/runs/audit.db, runs: 1, status: [completed], source_rows: 10, sinks: {gate_errors: 0}}
 
   - id: checkpoint_resume
     example: checkpoint_resume
@@ -566,7 +567,7 @@ cases:
     configs: [examples/deep_routing/settings.yaml]
     expectation_source: "AGENTS.md L37, L71: 20 rows, PARTIAL/exit 1, 2 blocked rows quarantined"
     audit:
-      - {db: examples/deep_routing/runs/audit.db, runs: 1, status: [completed_with_failures], source_rows: 20, sinks: {quarantine: 2}}
+      - {db: examples/deep_routing/runs/audit.db, runs: 1, status: [completed_with_failures], source_rows: 20, sinks: {quarantine: 2, gate_errors: 0}}
 
   - id: error_routing
     example: error_routing
@@ -584,7 +585,7 @@ cases:
     configs: [examples/explicit_routing/settings.yaml]
     expectation_source: "AGENTS.md L39: 10 rows"
     audit:
-      - {db: examples/explicit_routing/runs/audit.db, runs: 1, status: [completed], source_rows: 10}
+      - {db: examples/explicit_routing/runs/audit.db, runs: 1, status: [completed], source_rows: 10, sinks: {gate_errors: 0}}
 
   - id: fork_coalesce
     example: fork_coalesce
@@ -837,10 +838,11 @@ cases:
 
   - id: retention_purge
     example: retention_purge
-    command: elspeth run --settings examples/retention_purge/settings.yaml --execute
-    expect_exit: [0]
+    command: elspeth run --settings examples/retention_purge/settings.yaml --execute && elspeth purge --settings examples/retention_purge/settings.yaml --dry-run
+    expect_exit: [2]
     configs: [examples/retention_purge/settings.yaml]
-    expectation_source: "AGENTS.md L51: 5 rows"
+    expectation_source: "AGENTS.md and retention_purge README step 3 require a completed five-row run followed by the cleanup refusal."
+    log_markers: ["Payload cleanup is unavailable in this build, so no files were removed."]
     audit:
       - {db: examples/retention_purge/runs/audit.db, runs: 1, status: [completed], source_rows: 5}
 
@@ -860,12 +862,12 @@ cases:
       - examples/blob_transforms/settings_expand_text_blobs.yaml
       - examples/blob_transforms/settings_expand_inline_csv.yaml
       - examples/blob_transforms/settings_expand_inline_json.yaml
-    expectation_source: "AGENTS.md L52: five offline configs, all COMPLETED/exit 0, 2 -> 200 / 3 / 5 / 5 / 3"
+    expectation_source: "AGENTS.md L52: five offline configs, all COMPLETED/exit 0, 2 -> 200 / 3 / 5 / 5 / 3; a stored-file case has its preparation run first, the last run is checked"
     log_markers: [{text: "OK: ", count: 5}]
     audit:
-      - {label: csv_blobs, db: examples/blob_transforms/runs/offline_audit.db, runs: 1, status: [completed], source_rows: 2, sinks: {output: 200}}
-      - {label: json_blobs, db: examples/blob_transforms/runs/json_blob_audit.db, runs: 1, status: [completed], source_rows: 2, sinks: {output: 3}}
-      - {label: text_blobs, db: examples/blob_transforms/runs/text_blob_audit.db, runs: 1, status: [completed], source_rows: 2, sinks: {output: 5}}
+      - {label: csv_blobs, db: examples/blob_transforms/runs/offline_audit.db, runs: 2, status: [completed], source_rows: 2, sinks: {output: 200}}
+      - {label: json_blobs, db: examples/blob_transforms/runs/json_blob_audit.db, runs: 2, status: [completed], source_rows: 2, sinks: {output: 3}}
+      - {label: text_blobs, db: examples/blob_transforms/runs/text_blob_audit.db, runs: 2, status: [completed], source_rows: 2, sinks: {output: 5}}
       - {label: inline_csv, db: examples/blob_transforms/runs/inline_csv_audit.db, runs: 1, status: [completed], source_rows: 2, sinks: {output: 5}}
       - {label: inline_json, db: examples/blob_transforms/runs/inline_json_audit.db, runs: 1, status: [completed], source_rows: 2, sinks: {output: 3}}
 
@@ -878,9 +880,9 @@ cases:
         - examples/pdf_rasterize/input/pdf_manifest.csv
     expect_exit: [1]
     configs: [examples/pdf_rasterize/settings.yaml]
-    expectation_source: "AGENTS.md L53, L73: 2 documents, PARTIAL/exit 1, 1 quarantined, 3 page rows"
+    expectation_source: "AGENTS.md L53, L73: 2 documents, PARTIAL/exit 1, 1 quarantined, 3 page rows; a stored-file case has its preparation run first, the last run is checked"
     audit:
-      - {db: examples/pdf_rasterize/runs/audit.db, runs: 1, status: [completed_with_failures], source_rows: 2, sinks: {pages: 3, quarantine: 1}}
+      - {db: examples/pdf_rasterize/runs/audit.db, runs: 2, status: [completed_with_failures], source_rows: 2, sinks: {pages: 3, quarantine: 1}}
 
   - id: schema_contracts_demo
     example: schema_contracts_demo
@@ -916,7 +918,7 @@ cases:
     configs: [examples/threshold_gate/settings.yaml]
     expectation_source: "AGENTS.md L56: 8 rows"
     audit:
-      - {db: examples/threshold_gate/runs/audit.db, runs: 1, status: [completed], source_rows: 8}
+      - {db: examples/threshold_gate/runs/audit.db, runs: 1, status: [completed], source_rows: 8, sinks: {gate_errors: 0}}
 
   - id: threshold_gate_container
     example: threshold_gate_container

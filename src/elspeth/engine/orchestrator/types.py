@@ -28,9 +28,10 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 from elspeth.contracts import RunStatus
-from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.run_result import RunResult as RunResult  # re-exported
 from elspeth.contracts.sink_effects import SinkEffectRuntimeBinding
+from elspeth.contracts.source_end import SourceCutShort
 from elspeth.engine.orchestrator.plugin_types import RowPlugin
 from elspeth.engine.orchestrator.ports import TelemetryManagerProtocol
 from elspeth.engine.orchestrator.run_state import (
@@ -111,6 +112,9 @@ class PipelineConfig:
     # never a bare constant (barrier-scopes spec §6.3). leader_drain iterates
     # the EOF barrier-flush fixpoint to exactly this bound.
     escalation_fixpoint_bound: int = 1_000
+    # settings.max_expand_group_width, for every worker of the run. None = no
+    # limit (direct constructions without settings).
+    max_expand_group_width: int | None = None
 
     def __post_init__(self) -> None:
         from elspeth.contracts.errors import OrchestrationInvariantError
@@ -150,16 +154,18 @@ class AggregationFlushResult:
     rows_routed_failure: int = 0
     rows_quarantined: int = 0
     rows_coalesced: int = 0
+    rows_coalesce_failed: int = 0
     rows_forked: int = 0
     rows_expanded: int = 0
     rows_buffered: int = 0
     rows_diverted: int = 0
+    rows_sent_to_fallback: int = 0
     routed_destinations: Mapping[str, int] = field(default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         freeze_fields(self, "routed_destinations")
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> dict[str, int | dict[str, int]]:
         """Serialize to a plain dict for JSON export.
 
         Replaces ``dataclasses.asdict()`` which cannot deep-copy
@@ -172,11 +178,13 @@ class AggregationFlushResult:
             "rows_routed_failure": self.rows_routed_failure,
             "rows_quarantined": self.rows_quarantined,
             "rows_coalesced": self.rows_coalesced,
+            "rows_coalesce_failed": self.rows_coalesce_failed,
             "rows_forked": self.rows_forked,
             "rows_expanded": self.rows_expanded,
             "rows_buffered": self.rows_buffered,
             "rows_diverted": self.rows_diverted,
-            "routed_destinations": deep_thaw(self.routed_destinations),
+            "rows_sent_to_fallback": self.rows_sent_to_fallback,
+            "routed_destinations": dict(self.routed_destinations),
         }
 
     def __add__(self, other: AggregationFlushResult) -> AggregationFlushResult:
@@ -190,12 +198,17 @@ class AggregationFlushResult:
             rows_routed_failure=self.rows_routed_failure + other.rows_routed_failure,
             rows_quarantined=self.rows_quarantined + other.rows_quarantined,
             rows_coalesced=self.rows_coalesced + other.rows_coalesced,
+            rows_coalesce_failed=self.rows_coalesce_failed + other.rows_coalesce_failed,
             rows_forked=self.rows_forked + other.rows_forked,
             rows_expanded=self.rows_expanded + other.rows_expanded,
             rows_buffered=self.rows_buffered + other.rows_buffered,
             rows_diverted=self.rows_diverted + other.rows_diverted,
-            routed_destinations=MappingProxyType(dict(combined_destinations)),
+            rows_sent_to_fallback=self.rows_sent_to_fallback + other.rows_sent_to_fallback,
+            routed_destinations=dict(combined_destinations),
         )
+
+
+EMPTY_AGGREGATION_FLUSH_RESULT = AggregationFlushResult()
 
 
 @dataclass
@@ -223,7 +236,15 @@ class ExecutionCounters:
     rows_expanded: int = 0
     rows_buffered: int = 0
     rows_diverted: int = 0
+    rows_sent_to_fallback: int = 0
     routed_destinations: Counter[str] = field(default_factory=Counter)
+    # Read from the audit, never counted live.
+    sources_cut_short: tuple[SourceCutShort, ...] = ()
+
+    @property
+    def rows_split_or_combined(self) -> bool:
+        """Whether one row can have given several results, or several rows one."""
+        return (self.rows_forked + self.rows_expanded + self.rows_coalesced + self.rows_buffered) > 0
 
     def accumulate_flush_result(self, result: AggregationFlushResult) -> None:
         """Merge an AggregationFlushResult into these counters.
@@ -231,16 +252,20 @@ class ExecutionCounters:
         Replaces the manual per-counter additions that appeared after every
         check_aggregation_timeouts() and flush_remaining_aggregation_buffers() call.
         """
+        if result is EMPTY_AGGREGATION_FLUSH_RESULT:
+            return
         self.rows_succeeded += result.rows_succeeded
         self.rows_failed += result.rows_failed
         self.rows_routed_success += result.rows_routed_success
         self.rows_routed_failure += result.rows_routed_failure
         self.rows_quarantined += result.rows_quarantined
         self.rows_coalesced += result.rows_coalesced
+        self.rows_coalesce_failed += result.rows_coalesce_failed
         self.rows_forked += result.rows_forked
         self.rows_expanded += result.rows_expanded
         self.rows_buffered += result.rows_buffered
         self.rows_diverted += result.rows_diverted
+        self.rows_sent_to_fallback += result.rows_sent_to_fallback
         for dest, count in result.routed_destinations.items():
             self.routed_destinations[dest] += count
 
@@ -256,10 +281,12 @@ class ExecutionCounters:
             rows_routed_failure=self.rows_routed_failure,
             rows_quarantined=self.rows_quarantined,
             rows_coalesced=self.rows_coalesced,
+            rows_coalesce_failed=self.rows_coalesce_failed,
             rows_forked=self.rows_forked,
             rows_expanded=self.rows_expanded,
             rows_buffered=self.rows_buffered,
             rows_diverted=self.rows_diverted,
+            rows_sent_to_fallback=self.rows_sent_to_fallback,
             routed_destinations=dict(self.routed_destinations),
         )
 
@@ -286,7 +313,9 @@ class ExecutionCounters:
             rows_expanded=self.rows_expanded,
             rows_buffered=self.rows_buffered,
             rows_diverted=self.rows_diverted,
+            rows_sent_to_fallback=self.rows_sent_to_fallback,
             routed_destinations=dict(self.routed_destinations),
+            sources_cut_short=self.sources_cut_short,
         )
 
 

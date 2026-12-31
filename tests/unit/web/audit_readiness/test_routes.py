@@ -177,6 +177,42 @@ def test_snapshot_composition_state_not_found_does_not_emit_fetch_failure() -> N
     assert observed_value(app.state.sessions_telemetry.audit_fetch_failure_total) == 0
 
 
+def test_snapshot_of_an_earlier_release_session_does_not_emit_fetch_failure() -> None:
+    """The earlier-release refusal is a deliberate answer about the session, not a read-path failure.
+
+    It still reaches the caller (the app maps it to its 409); the fetch-failure
+    counter stays at zero.
+    """
+    from elspeth.web.interpretation_state import UnregisteredStoredDecisionReviewError
+
+    class _EarlierReleaseReadinessService:
+        async def compute_snapshot(self, *, session_id: UUID, user_id: str, session_operation_context: SessionOperationContext):
+            raise UnregisteredStoredDecisionReviewError(component_id="node", user_term="earlier_release_term")
+
+    app = FastAPI()
+
+    async def _mock_user() -> UserIdentity:
+        return UserIdentity(user_id="alice", username="alice")
+
+    app.dependency_overrides[get_current_user] = _mock_user
+    app.state.settings = WebSettings(
+        composer_max_composition_turns=15,
+        composer_context_max_prompt_tokens=200_000,
+        composer_max_discovery_turns=10,
+        composer_timeout_seconds=85.0,
+        composer_rate_limit_per_minute=100,
+        shareable_link_signing_key=b"\x00" * 32,
+    )
+    app.state.session_service = _SessionService()
+    app.state.readiness_service = _EarlierReleaseReadinessService()
+    app.state.audit_readiness_rate_limiter = ComposerRateLimiter(limit=100)
+    app.state.sessions_telemetry = build_sessions_telemetry()
+    app.include_router(create_audit_readiness_router())
+    with TestClient(app) as client, pytest.raises(UnregisteredStoredDecisionReviewError):
+        client.get(f"/api/sessions/{_SESSION_ID}/audit-readiness")
+    assert observed_value(app.state.sessions_telemetry.audit_fetch_failure_total) == 0
+
+
 # --------------------------------------------------------------------------- #
 # Phase 8 Sub-task 7f — explain endpoint exception-path coverage
 #

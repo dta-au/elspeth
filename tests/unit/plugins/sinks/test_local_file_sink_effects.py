@@ -10,11 +10,12 @@ import time
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
+from inspect import signature
 from pathlib import Path
 
 import pytest
 
-from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.contracts.hashing import canonical_json, canonical_json_loads, stable_hash
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effects import (
     RestrictedSinkEffectContext,
@@ -25,13 +26,14 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPipelineMembersInput,
     SinkEffectPrepareRequest,
     SinkEffectReconcileKind,
+    guard_publication_wait,
 )
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.orchestrator.preflight import validate_sink_effect_capability
 from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode
 from elspeth.plugins.sinks import _local_file_effects as local_effects
 from elspeth.plugins.sinks._diversion_attribution import build_diversion_attribution
-from elspeth.plugins.sinks.csv_sink import CSVSink
+from elspeth.plugins.sinks.csv_sink import CSVRowRejectedError, CSVSink
 from elspeth.plugins.sinks.document_sink import DocumentSink
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sinks.text_sink import TextSink
@@ -68,12 +70,17 @@ def _prepare(
     rows: list[dict[str, object]],
     predecessor=None,
     predecessor_rows: list[dict[str, object]] | None = None,
+    fallback: bool = False,
 ):
     members = tuple(_member(index, row) for index, row in enumerate(rows))
+    if fallback:
+        members = tuple(replace(member, primary_effect_id="e" * 64) for member in members)
     if predecessor_rows:
         # Mirror the coordinator's cumulative snapshot: finalized predecessor
         # members first, then the current partition, with contiguous ordinals.
         predecessor_members = tuple(_member(index, row, generation="predecessor") for index, row in enumerate(predecessor_rows))
+        if fallback:
+            predecessor_members = tuple(replace(member, primary_effect_id="e" * 64) for member in predecessor_members)
         snapshot = tuple(replace(member, ordinal=ordinal) for ordinal, member in enumerate((*predecessor_members, *members)))
     else:
         snapshot = members
@@ -112,6 +119,187 @@ def _expected_diversion_attribution(sink: CSVSink | JSONSink | TextSink) -> tupl
     )
 
 
+_FLEXIBLE = {"mode": "flexible", "fields": ["id: str", "name: str"]}
+
+
+def _custom_sink(path: Path, fmt: str, schema, **options):
+    config = {"path": str(path), "headers": {"id": "ID", "name": "NAME"}, "schema": schema, **options}
+    return inject_write_failure(CSVSink(config) if fmt == "csv" else JSONSink({**config, "format": fmt}))
+
+
+@pytest.mark.parametrize("fmt", ["csv", "json", "jsonl"])
+@pytest.mark.parametrize("schema", [_SCHEMA, _FLEXIBLE])
+@pytest.mark.parametrize("bad", [(0,), (1,), (0, 1, 2)])
+def test_custom_header_refusal_is_per_row(tmp_path: Path, fmt: str, schema, bad: tuple[int, ...]) -> None:
+    target = tmp_path / f"out.{fmt}"
+    sink = _custom_sink(target, fmt, schema)
+    rows: list[dict[str, object]] = [{"id": str(i), "name": "Ada"} for i in range(3)]
+    for i in bad:
+        rows[i]["note"] = "private"
+    plan = _prepare(sink, effect_id="a" * 64, rows=rows)
+    accepted = tuple(i for i in range(3) if i not in bad)
+    assert plan.safe_evidence["accepted_ordinals"] == accepted
+    assert plan.safe_evidence["diverted_ordinals"] == bad
+    assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(sink)
+    assert tuple(d.row_index for d in sink._get_diversions()) == bad
+    for refusal in sink._get_diversions():
+        assert refusal.kind.value == "output_schema_mismatch"
+        assert refusal.reason == "Row has fields without a custom header: note. Add them to `headers`, or remove them before this output."
+    if not accepted:
+        assert plan.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION
+        assert not target.exists()
+        return
+    sink.commit_effect(plan, _CTX)
+    lines = target.read_text().splitlines()
+    if fmt == "csv":
+        written = list(csv.DictReader(lines))
+    else:
+        written = json.loads(target.read_text()) if fmt == "json" else [json.loads(line) for line in lines]
+    assert written == [{"ID": str(i), "NAME": "Ada"} for i in accepted]
+
+
+@pytest.mark.parametrize("fmt", ["csv", "json", "jsonl"])
+@pytest.mark.parametrize(
+    ("schema", "field"),
+    [
+        (_FLEXIBLE, "name"),
+        ({"mode": "observed", "required_fields": ["name"]}, "name"),
+        ({"mode": "flexible", "fields": ["id: str", "_1st: str"]}, "_1st"),
+        ({"mode": "flexible", "fields": ["id: str", "_1st: str?"]}, "_1st"),
+    ],
+)
+def test_missing_declared_header_still_stops_preparation(tmp_path: Path, fmt: str, schema, field: str) -> None:
+    sink = _custom_sink(tmp_path / f"out.{fmt}", fmt, schema, headers={"id": "ID"})
+    with pytest.raises(ValueError, match=f"CUSTOM header mode has no mapping for field '{field}'"):
+        _prepare(sink, effect_id="a" * 64, rows=[{"id": "1", field: "Ada"}])
+    assert not sink._get_diversions()
+
+
+@pytest.mark.parametrize("fmt", ["json", "jsonl"])
+def test_optional_header_is_needed_only_when_a_row_carries_the_field(tmp_path: Path, fmt: str) -> None:
+    schema = {"mode": "flexible", "fields": ["id: str", "name: str?"]}
+    path = tmp_path / f"out.{fmt}"
+    sink = _custom_sink(path, fmt, schema, headers={"id": "ID"})
+    rows: list[dict[str, object]] = [{"id": "1"}, {"id": "2"}]
+    sink.commit_effect(_prepare(sink, effect_id="a" * 64, rows=rows), _CTX)
+    written = json.loads(path.read_text()) if fmt == "json" else [json.loads(line) for line in path.read_text().splitlines()]
+    assert written == [{"ID": "1"}, {"ID": "2"}]
+
+    sink = _custom_sink(tmp_path / f"other.{fmt}", fmt, schema, headers={"id": "ID"})
+    rows[1]["name"] = "Ada"
+    with pytest.raises(ValueError, match="CUSTOM header mode has no mapping for field 'name'"):
+        _prepare(sink, effect_id="b" * 64, rows=rows)
+    assert not sink._get_diversions()
+
+
+@pytest.mark.parametrize("schema", [_SCHEMA, _FLEXIBLE])
+def test_csv_append_keeps_existing_unmapped_column(tmp_path: Path, schema) -> None:
+    path = tmp_path / "out.csv"
+    path.write_text("ID,NAME,note\n1,Ada,old\n")
+    sink = _custom_sink(path, "csv", schema, mode="append")
+    plan = _prepare(sink, effect_id="a" * 64, rows=[{"id": "2", "name": "Bob", "note": "new"}])
+    assert sink.commit_effect(plan, _CTX).accepted_ordinals == (0,)
+    assert not sink._get_diversions()
+    assert path.read_text().splitlines() == ["ID,NAME,note", "1,Ada,old", "2,Bob,new"]
+
+
+def test_jsonl_fallback_names_survive_reordered_rebuild_and_fixed_append(tmp_path: Path) -> None:
+    path = tmp_path / "out.jsonl"
+    headers = {"customer_id": "id"}
+    schema = {"mode": "fixed", "fields": ["customer_id: str"]}
+    diversion = {"__diverted_from": "out", "__diversion_reason": "r", "__diversion_timestamp": "t"}
+    row = {"id": "original", "customer_id": "customer", **diversion}
+    expected = {"id": "customer", "id__fallback": "original", **diversion}
+    first = _custom_sink(path, "jsonl", schema, headers=headers)
+    result = first.commit_effect(_prepare(first, effect_id="a" * 64, rows=[row], fallback=True), _CTX)
+    assert result.accepted_ordinals == (0,)
+    assert json.loads(path.read_text()) == expected
+
+    # The coordinator stores canonical JSON, which puts customer_id before id.
+    stored = canonical_json(row).encode("utf-8")
+    restored = canonical_json_loads(stored)
+    assert list(restored).index("customer_id") < list(restored).index("id")
+    rebuild = _custom_sink(path, "jsonl", schema, headers=headers)
+    plan = _prepare(
+        rebuild,
+        effect_id="b" * 64,
+        rows=[{**row, "id": "second"}],
+        fallback=True,
+        predecessor=result.descriptor,
+        predecessor_rows=[restored],
+    )
+    assert rebuild.commit_effect(plan, _CTX).accepted_ordinals == (0,)
+    rebuilt = [expected, {**expected, "id__fallback": "second"}]
+    assert [json.loads(line) for line in path.read_text().splitlines()] == rebuilt
+
+    append = _custom_sink(path, "jsonl", schema, headers=headers, mode="append")
+    plan = _prepare(append, effect_id="c" * 64, rows=[{**row, "id": "third"}], fallback=True)
+    assert append.commit_effect(plan, _CTX).accepted_ordinals == (0,)
+    assert [json.loads(line) for line in path.read_text().splitlines()] == [*rebuilt, {**expected, "id__fallback": "third"}]
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_fixed_jsonl_appends_after_fallback_but_refuses_foreign_columns(tmp_path: Path, custom: bool) -> None:
+    path = tmp_path / "out.jsonl"
+    headers = {"id": "ID", "__diverted_from": "From"} if custom else "normalized"
+    schema = {"mode": "fixed", "fields": ["id: str"]}
+    expected = []
+    for i in ("1", "2"):
+        sink = _custom_sink(path, "jsonl", schema, mode="append", headers=headers)
+        row = {"id": i, "note": "extra", "__diverted_from": "out", "__diversion_reason": "r", "__diversion_timestamp": "t"}
+        plan = _prepare(sink, effect_id=i * 64, rows=[row], fallback=True)
+        assert sink.commit_effect(plan, _CTX).accepted_ordinals == (0,)
+        expected.append(
+            {
+                ("ID" if custom else "id"): i,
+                "note": "extra",
+                ("From" if custom else "__diverted_from"): "out",
+                "__diversion_reason": "r",
+                "__diversion_timestamp": "t",
+            }
+        )
+    assert [json.loads(line) for line in path.read_text().splitlines()] == expected
+
+    foreign = tmp_path / "foreign.jsonl"
+    del expected[0]["__diversion_timestamp"]
+    foreign.write_text(json.dumps(expected[0]) + "\n")
+    sink = _custom_sink(foreign, "jsonl", schema, mode="append", headers=headers)
+    with pytest.raises(ValueError, match="JSONL record fields do not match schema"):
+        _prepare(sink, effect_id="b" * 64, rows=[{"id": "3"}])
+
+
+def test_require_all_rows_stops_before_publishing_missing_header(tmp_path: Path) -> None:
+    path = tmp_path / "out.csv"
+    sink = _custom_sink(path, "csv", _SCHEMA, require_all_rows=True)
+    with pytest.raises(CSVRowRejectedError, match="Row has fields without a custom header: age, note"):
+        _prepare(sink, effect_id="a" * 64, rows=[{"id": "1"}, {"id": "2", "note": "private", "age": 2}])
+    assert not path.exists()
+
+
+@pytest.mark.parametrize(("fmt", "mode"), [("csv", "append"), ("jsonl", "append"), ("csv", "write"), ("jsonl", "write"), ("json", "write")])
+@pytest.mark.parametrize("schema", [_SCHEMA, _FLEXIBLE])
+def test_refuses_only_unmapped_row_in_second_batch(tmp_path: Path, fmt: str, mode: str, schema) -> None:
+    path = tmp_path / f"out.{fmt}"
+    first = _custom_sink(path, fmt, schema, mode=mode)
+    prior: list[dict[str, object]] = [{"id": "0", "name": "Ada"}]
+    result = first.commit_effect(_prepare(first, effect_id="a" * 64, rows=prior), _CTX)
+    sink = _custom_sink(path, fmt, schema, mode=mode)
+    plan = _prepare(
+        sink,
+        effect_id="b" * 64,
+        predecessor=result.descriptor,
+        predecessor_rows=prior,
+        rows=[{"id": "1", "name": "Bob", "note": "private"}, {"id": "2", "name": "Cam"}],
+    )
+    assert sink.commit_effect(plan, _CTX).diverted_ordinals == (0,)
+    lines = path.read_text().splitlines()
+    if fmt == "csv":
+        written = list(csv.DictReader(lines))
+    else:
+        written = json.loads(path.read_text()) if fmt == "json" else [json.loads(line) for line in lines]
+    assert written == [{"ID": "0", "NAME": "Ada"}, {"ID": "2", "NAME": "Cam"}]
+
+
 @pytest.mark.parametrize(
     ("sink", "rows"),
     [
@@ -132,6 +320,11 @@ def test_local_effect_plans_persist_exact_diversion_attribution(tmp_path: Path, 
     assert plan.safe_evidence["accepted_ordinals"] == (0,)
     assert plan.safe_evidence["diverted_ordinals"] == (1,)
     assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(configured)
+    [refused] = configured._get_diversions()
+    if isinstance(configured, TextSink):
+        assert (refused.kind.value, refused.type_fields) == ("output_type_mismatch", ("message",))
+    else:
+        assert refused.kind.value == "output_schema_mismatch"
 
     configured.commit_effect(plan, _CTX)
     recovered = configured.reconcile_effect(plan, _CTX)
@@ -165,6 +358,7 @@ def test_multiline_value_diverts_every_row_into_a_virtual_zero_byte_descriptor(t
 
     diversion = sink._get_diversions()[0]
     assert diversion.reason == "Text values cannot contain CR or LF record separators"
+    assert diversion.kind.value == "output_schema_mismatch"
     assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(sink)
 
 
@@ -190,6 +384,7 @@ def test_json_effect_plan_persists_exact_diversion_attribution(
     assert plan.safe_evidence["accepted_ordinals"] == (0,)
     assert plan.safe_evidence["diverted_ordinals"] == (1,)
     assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(sink)
+    assert sink._get_diversions()[0].kind.value == "output_encoding_failed"
 
 
 def test_json_effect_diverts_a_row_that_cannot_be_encoded(
@@ -224,6 +419,7 @@ def test_json_effect_diverts_a_row_that_cannot_be_encoded(
     assert _stage_path(plan).read_bytes() == b'{"id": 1}\n'
     # Value-free: the codec's own text quotes the character it could not encode.
     assert sink._get_diversions()[0].reason == "JSON encoding (utf-8) failed: UnicodeEncodeError"
+    assert sink._get_diversions()[0].kind.value == "output_encoding_failed"
     assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(sink)
 
 
@@ -526,6 +722,45 @@ def test_disjoint_effects_publish_predecessor_then_successor_without_loss(tmp_pa
     assert target.read_text() == "id\n1\n2\n"
 
 
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [("removed", "predecessor target is absent"), ("rewritten", "predecessor bytes do not match")],
+)
+def test_the_next_write_refuses_a_missing_or_changed_own_file(tmp_path: Path, change: str, message: str) -> None:
+    target = tmp_path / "out.csv"
+    sink = CSVSink({"path": str(target), "schema": _SCHEMA})
+    first = sink.commit_effect(_prepare(sink, effect_id="c" * 64, rows=[{"id": 1}]), _CTX)
+    if change == "removed":
+        target.unlink()
+    else:
+        target.write_text("id\n7\n", encoding="utf-8")
+
+    with pytest.raises(local_effects.LocalFilePreconditionError, match=message):
+        _prepare(sink, effect_id="d" * 64, rows=[{"id": 2}], predecessor=first.descriptor, predecessor_rows=[{"id": 1}])
+
+
+@pytest.mark.parametrize("change", ["removed", "rewritten", "exchanged"])
+def test_the_swap_refuses_a_file_that_is_no_longer_the_inspected_one(tmp_path: Path, change: str) -> None:
+    target = tmp_path / "out.csv"
+    target.write_text("id\n0\n", encoding="utf-8")
+    sink = CSVSink({"path": str(target), "schema": _SCHEMA, "mode": "append"})
+    plan = _prepare(sink, effect_id="e" * 64, rows=[{"id": 1}])
+    if change == "removed":
+        target.unlink()
+    elif change == "rewritten":
+        target.write_text("id\n7\n", encoding="utf-8")
+    else:
+        copy = tmp_path / "copy"
+        copy.write_bytes(target.read_bytes())
+        copy.replace(target)
+    found = target.read_bytes() if target.exists() else None
+
+    with pytest.raises(local_effects.LocalFilePreconditionError, match="pre-image no longer matches"):
+        sink.commit_effect(plan, _CTX)
+
+    assert (target.read_bytes() if target.exists() else None) == found
+
+
 def test_append_effect_includes_validated_initial_baseline(tmp_path: Path) -> None:
     target = tmp_path / "append.csv"
     target.write_text("id\n0\n")
@@ -659,7 +894,23 @@ def test_json_and_text_effect_adapters_publish_cumulative_snapshots(tmp_path: Pa
     assert text_target.read_bytes() == b"one\ntwo\n"
 
 
-def test_staging_enforces_streamed_byte_and_row_limits(tmp_path: Path) -> None:
+def test_large_local_output_is_admitted_in_parts_and_reconciles_as_one_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    assert "max_bytes" not in signature(local_effects.prepare_local_effect).parameters
+    target = tmp_path / "parts.txt"
+    sink = TextSink({"path": str(target), "field": "message", "schema": _SCHEMA})
+    monkeypatch.setattr(local_effects, "_COPY_CHUNK_BYTES", 4)
+    sizes: list[int] = []
+    with local_effects.local_file_storage_admission([tmp_path], lambda _path, size: sizes.append(size)):
+        plan = _prepare(sink, effect_id="3" * 64, rows=[{"message": "abcdefghij"}])
+        assert sizes[:4] == [0, 4, 8, 11]
+        result = sink.commit_effect(plan, _CTX)
+    assert target.read_bytes() == b"abcdefghij\n"
+    assert sink.reconcile_effect(plan, _CTX).descriptor == result.descriptor
+    target.write_bytes(b"abcdeXghij\n")
+    assert sink.reconcile_effect(plan, _CTX).kind is SinkEffectReconcileKind.UNKNOWN
+
+
+def test_staging_enforces_the_row_limit(tmp_path: Path) -> None:
     inspection = local_effects.inspect_local_effect(
         target_path=tmp_path / "bounded.txt",
         request=SinkEffectInspectionRequest(effect_id="3" * 64, target="{}", predecessor_descriptor=None),
@@ -678,36 +929,45 @@ def test_staging_enforces_streamed_byte_and_row_limits(tmp_path: Path) -> None:
             stream_sequence=0,
             max_rows=1,
         )
-    with pytest.raises(local_effects.LocalFileEffectLimitError, match="byte limit"):
-        byte_inspection = local_effects.inspect_local_effect(
-            target_path=tmp_path / "bounded.txt",
-            request=SinkEffectInspectionRequest(effect_id="4" * 64, target="{}", predecessor_descriptor=None),
-        )
-        local_effects.prepare_local_effect(
-            effect_id="4" * 64,
-            input_kind=SinkEffectInputKind.PIPELINE_MEMBERS,
-            inspection=byte_inspection,
-            chunks=(b"too-large",),
-            row_count=1,
-            accepted_ordinals=(0,),
-            diverted_ordinals=(),
-            encoding="utf-8",
-            format_name="text",
-            stream_sequence=0,
-            max_bytes=4,
-        )
 
 
-def test_commit_times_out_on_busy_advisory_lock(tmp_path: Path) -> None:
+@pytest.mark.parametrize("end", ["released", "cancelled", "changed", "lease_lost"])
+def test_commit_waits_for_the_lock_and_checks_the_target_again(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, end: str) -> None:
     target = tmp_path / "locked.txt"
     sink = TextSink({"path": str(target), "field": "message", "schema": _SCHEMA})
     plan = _prepare(sink, effect_id="5" * 64, rows=[{"message": "hello"}])
     lock_path = Path(str(plan.safe_evidence["lock_path"]))
-    lock_path.touch()
-    with lock_path.open("rb") as handle:
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with pytest.raises(local_effects.LocalFileLockTimeout):
-            local_effects.commit_local_effect(plan, lock_timeout_seconds=0.01)
+    now = 0.0
+    with lock_path.open("a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+
+        def wait(_seconds: float) -> None:
+            nonlocal now
+            now += 6
+            if end == "changed":
+                target.write_bytes(b"other")
+            if now >= 12:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+        def check(acquired: bool) -> None:
+            if end == "cancelled" or (end == "lease_lost" and acquired):
+                raise InterruptedError
+
+        monkeypatch.setattr(time, "monotonic", lambda: now)
+        monkeypatch.setattr(time, "sleep", wait)
+        with guard_publication_wait(check):
+            if end in {"cancelled", "lease_lost"}:
+                with pytest.raises(InterruptedError):
+                    sink.commit_effect(plan, _CTX)
+                assert now == (0 if end == "cancelled" else 12)
+                assert not target.exists()
+            elif end == "changed":
+                with pytest.raises(local_effects.LocalFilePreconditionError):
+                    sink.commit_effect(plan, _CTX)
+                assert target.read_bytes() == b"other"
+            else:
+                sink.commit_effect(plan, _CTX)
+                assert target.read_bytes() == b"hello\n"
 
 
 def test_staging_mismatch_is_unknown(tmp_path: Path) -> None:

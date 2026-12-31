@@ -5,29 +5,42 @@ Layer: L3 web application.
 The runtime LLM plugin owns ``prompt_template`` as real Jinja prompt text.
 Human-review workflow state is represented here as structured authoring
 metadata on the web composition node and stripped before engine configuration.
-Legacy ``{{interpretation:<term>}}`` prompts are still detected so older session
-states can be opened and resolved during the migration window.
+An inline ``{{interpretation:<term>}}`` token is an incomplete current draft;
+it is detected, reviewed and removed before engine configuration.
 """
 
 from __future__ import annotations
 
 import heapq
+import json
+from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
 from hashlib import sha256
-from typing import Any, Final, Literal, NotRequired, TypedDict, final
+from types import MappingProxyType
+from typing import Any, ClassVar, Final, Literal, NamedTuple, NotRequired, TypedDict, final
+
+from jinja2 import TemplateSyntaxError
+from pydantic import JsonValue, ValidationError
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.contracts.composer_state import StandingDecisionTerm
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.field_spelling import header_spelling_canonical
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.hashing import is_lower_sha256_hex, stable_hash
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.prompt_artifact import approved_prompt_artifact_hash
+from elspeth.core.templates import TemplateSourceRefusedError, extract_jinja2_field_usage, template_uses_whole_row
 from elspeth.plugins.infrastructure.manager import untrusted_content_transform_names
+from elspeth.plugins.transforms.llm import LLM_GUARANTEED_SUFFIXES
+from elspeth.plugins.transforms.llm.base import multi_query_source_row_columns
+from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig
+from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig
 from elspeth.web.composer.source_demand import (
     SOURCE_DATA_CONTRACT_USER_TERM,
     SourceDemandAnalysisLimitError,
@@ -48,11 +61,26 @@ from elspeth.web.composer.state import (
     SOURCE_AUTHORING_KEY as SOURCE_AUTHORING_KEY,
 )
 from elspeth.web.composer.state import (
+    STANDING_DECISION_TERMS,
     CompositionState,
     NodeSpec,
+    PipelineMetadata,
     SourceSpec,
-    _coalesce_branch_connections,
+    _coalesce_branch_names,
     _well_formed_query_entries,
+    llm_common_prompt_supplied,
+    llm_queries_without_prompt,
+)
+from elspeth.web.plugin_policy.coverage import (
+    InputControlGap,
+    _connection_name,
+    declared_control_scan_scopes,
+    node_has_blocking_control,
+    node_has_capability,
+    producers_into,
+    prompt_shield_input_gap,
+    sources_into,
+    transform_plugin_has_capability,
 )
 from elspeth.web.plugin_policy.coverage import (
     OutputStreamGraph as _OutputStreamGraph,
@@ -60,10 +88,10 @@ from elspeth.web.plugin_policy.coverage import (
 from elspeth.web.plugin_policy.coverage import (
     build_output_stream_graph as _output_stream_graph,
 )
-from elspeth.web.plugin_policy.coverage import node_has_blocking_control, node_has_capability
 from elspeth.web.validation import INTERPRETATION_PLACEHOLDER_RE
 
 INTERPRETATION_REQUIREMENTS_KEY = "interpretation_requirements"
+DISPLAY_TITLE_MAX_LENGTH: Final[int] = 200
 PROMPT_TEMPLATE_PARTS_KEY = "prompt_template_parts"
 SOURCE_COMPONENT_ID = "source"
 INTERPRETATION_REVIEW_PENDING_CODE = "interpretation_review_pending"
@@ -80,7 +108,6 @@ REGISTERED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
         "drop_raw_html_fields",
         "web_scrape_http_identity",
         "prompt_injection_shield_recommendation",
-        "required_control_auto_wired",
         "gate_condition_authored",
     }
 )
@@ -88,11 +115,6 @@ REGISTERED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
 RAW_HTML_CLEANUP_REVIEW_DRAFT: Final[str] = "Drop the scraped raw HTML and fingerprint fields before saving the output."
 WEB_SCRAPE_HTTP_IDENTITY_USER_TERM: Final[str] = "web_scrape_http_identity"
 PROMPT_SHIELD_USER_TERM: Final[str] = "prompt_injection_shield_recommendation"
-# Acknowledgeable disclosure for a control node the server spliced into the
-# graph because deployment policy makes that control REQUIRED (R2-F10,
-# elspeth-f99655f540). The row rides on the INSERTED node, staged pending by
-# ``web.composer.required_controls.wire_required_controls``.
-REQUIRED_CONTROL_AUTO_WIRED_USER_TERM: Final[str] = "required_control_auto_wired"
 # Planner-authored gate semantics (elspeth-c2c35e52ae). The composer prompt
 # doctrine tells the planner to escalate a gate threshold, category literal, or
 # route direction it CHOSE ITSELF rather than carrying the user's stated value
@@ -106,15 +128,34 @@ REQUIRED_CONTROL_AUTO_WIRED_USER_TERM: Final[str] = "required_control_auto_wired
 # binds on ``node_type == "gate"``.
 GATE_CONDITION_AUTHORED_USER_TERM: Final[str] = "gate_condition_authored"
 
-# The public composer may author only these pipeline-decision rows.  The full
-# registry above also contains server-staged disclosures, so teaching that set
-# to the model would invite it to forge server authority.
-COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = REGISTERED_PIPELINE_DECISION_USER_TERMS - {
-    REQUIRED_CONTROL_AUTO_WIRED_USER_TERM
-}
-SERVER_STAGED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = (
-    REGISTERED_PIPELINE_DECISION_USER_TERMS - COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS
+# Decisions that stay owed while their step stands, also when a write leaves
+# out the row (see ``_decisions_left_out``). The raw-HTML cleanup is not here:
+# its missing row is a review site of its own (``interpretation_sites``).
+STANDING_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(STANDING_DECISION_TERMS)
+# The only decisions a session that asks for no reviews settles without the
+# user (see ``prompt_file_review.review_follows_opt_out``). A decision that is
+# not named here keeps its card in every session.
+OPT_OUT_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset(
+    {
+        GATE_CONDITION_AUTHORED_USER_TERM,
+        RAW_HTML_CLEANUP_USER_TERM,
+    }
 )
+# The draft of a review row for which the LLM wrote no text.
+NO_LLM_TEXT_DRAFT: Final[str] = "(no text from the LLM)"
+
+COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = REGISTERED_PIPELINE_DECISION_USER_TERMS
+SERVER_STAGED_PIPELINE_DECISION_USER_TERMS: Final[frozenset[str]] = frozenset()
+
+
+def is_registered_decision_term(user_term: str) -> bool:
+    """Whether ``user_term`` names a reviewable pipeline decision, character for character.
+
+    Every way a decision review enters or is read back asks this one question:
+    the tools, the review request, YAML import, and each reader of a stored
+    draft, proposal or review event. No other spelling is taken or corrected.
+    """
+    return user_term in REGISTERED_PIPELINE_DECISION_USER_TERMS
 
 
 def is_server_staged_review(kind: object, user_term: object) -> bool:
@@ -126,16 +167,6 @@ def is_server_staged_review(kind: object, user_term: object) -> bool:
     )
 
 
-class ServerStagedRequiredControlUserTerm(str):
-    """Nominal in-process authority for a server-staged auto-wire disclosure.
-
-    Public composer payloads can carry only the ordinary string value. The
-    required-control finalizer uses this owned subtype while the candidate is
-    admitted; persisted canonical rows intentionally return to plain JSON
-    strings and use the existing internal-revalidation path thereafter.
-    """
-
-
 def composer_pipeline_decision_user_term_error(*, user_term: str, context: str) -> str | None:
     """Return bounded repair guidance for a model-authored decision term.
 
@@ -144,11 +175,10 @@ def composer_pipeline_decision_user_term_error(*, user_term: str, context: str) 
     repair remains actionable without leaking or teaching server-only terms.
     """
 
-    normalized = user_term.strip()
-    if normalized in COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS:
+    if is_registered_decision_term(user_term):
         return None
     allowed = sorted(COMPOSER_AUTHORED_PIPELINE_DECISION_USER_TERMS)
-    closest = get_close_matches(normalized, allowed, n=1, cutoff=0.5)
+    closest = get_close_matches(user_term.strip(), allowed, n=1, cutoff=0.5)
     closest_guidance = f"; closest registered term: {closest[0]!r}" if closest else ""
     return (
         f"{context}: pipeline_decision user_term is not registered for composer authoring. "
@@ -206,6 +236,25 @@ PROMPT_SHIELD_LOCAL_CONTENT_AVAILABLE_DRAFT: Final[str] = (
 # :func:`composition_review_contract_error` (session 4c42a794, 2026-09-01).
 VAGUE_TERM_UNWIRED_PREFIX: Final[str] = "Pending vague_term review is not wired for resolution"
 VAGUE_TERM_QUERY_OVERRIDE_PREFIX: Final[str] = "Pending vague_term review is bypassed by a query template"
+# The one repair text for ``vague_term_query_override``: the file-binding
+# refusal and the explanation catalogue both serve it, so they cannot disagree.
+VAGUE_TERM_QUERY_OVERRIDE_REPAIR: Final[str] = (
+    "Keep per-query templates off this node: remove any it has (a patch replaces queries whole, so restate every query). "
+    "Or move the reviewed term to a node whose queries all use the node-level template. Or have the user approve the "
+    "term review cards already raised. Only if a file is meant to be the prompt for every query on the node, bind it as "
+    "the node's whole prompt: that replaces the old prompt and its term reviews, and the file then needs the user's "
+    "approval on its own card before the pipeline can run."
+)
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class ReviewContractError:
+    """A state-level review-contract refusal, coded by the check that made it."""
+
+    error_code: Literal["interpretation_review_contract_unsatisfied", "vague_term_query_override", "vague_term_unwired"]
+    message: str
+
 
 # Honest-provenance sentinel prefix for interpretation event rows written by a
 # BACKEND surfacer (finalization PT auto-surface, kind-general settlement
@@ -314,19 +363,32 @@ def resolved_review_evidence_is_coherent(
     kind: InterpretationKind,
 ) -> bool:
     """Whether one resolved row carries the complete evidence for ``kind``."""
-    if requirement["status"] != "resolved":
-        return False
+    return requirement["status"] == "resolved" and _resolved_evidence_problem(requirement, kind) is None
+
+
+def _resolved_evidence_problem(requirement: InterpretationRequirement, kind: InterpretationKind) -> str | None:
+    """Name the failed check without including the accepted value or either hash."""
     event_id = requirement["event_id"]
     if type(event_id) is not str or not event_id.strip():
-        return False
-    if type(requirement["accepted_value"]) is not str:
-        return False
+        return "has no event_id"
+    accepted = requirement["accepted_value"]
+    if type(accepted) is not str:
+        return "has no accepted_value"
     evidence_field = resolved_review_evidence_field(kind)
     other_evidence_field: ResolvedReviewEvidenceField = (
         "resolved_prompt_template_hash" if evidence_field == "accepted_artifact_hash" else "accepted_artifact_hash"
     )
     evidence = requirement[evidence_field]
-    return type(evidence) is str and bool(evidence.strip()) and requirement[other_evidence_field] is None
+    if type(evidence) is not str or not evidence.strip():
+        return f"has no {evidence_field}"
+    if requirement[other_evidence_field] is not None:
+        return f"has unexpected {other_evidence_field}"
+    if kind is InterpretationKind.LLM_MODEL_CHOICE:
+        if not accepted.strip():
+            return "has no accepted model"
+        if evidence != model_choice_artifact_hash(accepted):
+            return "has a hash that does not match the accepted model"
+    return None
 
 
 class PromptTextPart(TypedDict):
@@ -428,10 +490,185 @@ class InterpretationReviewCapacityError(ValueError):
         self.kind = kind
 
 
+# The one public answer for a session an earlier release recorded: the 409
+# detail code and message every route uses, whichever stored data refused it.
+EARLIER_RELEASE_SESSION_CODE: Final = "session_conversation_earlier_release"
+EARLIER_RELEASE_SESSION_MESSAGE: Final = "This session was recorded by an earlier release. Start a new session to continue in this release."
+
+
+class EarlierReleaseStoredDataError(Exception):
+    """The current release cannot use this session's stored data.
+
+    ValueError is translated into live tool refusals, InterpretationResolveError
+    can retire a review, and AuditIntegrityError answers 500. Earlier-release
+    refusals have their own session-level response.
+    """
+
+    code: ClassVar[str] = EARLIER_RELEASE_SESSION_CODE
+    public_message: ClassVar[str] = EARLIER_RELEASE_SESSION_MESSAGE
+
+    @classmethod
+    def http_detail(cls) -> dict[str, str]:
+        """The public detail shared by routes and compose operations."""
+        return {"code": cls.code, "message": cls.public_message}
+
+
+class EarlierReleasePlannerContractError(EarlierReleaseStoredDataError):
+    """A stored planner plugin contract has the previous release's shape."""
+
+
+class UnregisteredStoredDecisionReviewError(EarlierReleaseStoredDataError):
+    """A STORED pipeline-decision review names a user term this release does not register.
+
+    An earlier release could store a ``pipeline_decision`` review (a row in a
+    component's ``interpretation_requirements``, or an ``interpretation_events``
+    row) whose user term is not in :data:`REGISTERED_PIPELINE_DECISION_USER_TERMS`.
+    This release can neither resolve, re-hash, carry forward nor retire such a
+    review honestly, so every reader that meets one in stored data raises this
+    error, and the session is refused as recorded by an earlier release. No
+    reader skips, drops or reinterprets the review.
+
+    Only stored data takes this error. A term the planner proposes now is a
+    model mistake and keeps its ordinary admission refusal.
+
+    """
+
+    def __init__(self, *, component_id: str | None, user_term: str) -> None:
+        super().__init__(
+            f"component {component_id!r} holds a stored pipeline_decision review whose user term this release does not register"
+        )
+        self.component_id = component_id
+        self.user_term = user_term
+
+
+def refuse_unregistered_stored_decision_review(*, kind: InterpretationKind, user_term: str, component_id: str | None) -> None:
+    """Refuse one stored review (an event row) whose decision term is not registered."""
+    if kind is InterpretationKind.PIPELINE_DECISION and not is_registered_decision_term(user_term):
+        raise UnregisteredStoredDecisionReviewError(component_id=component_id, user_term=user_term)
+
+
+@dataclass(frozen=True, slots=True)
+class StoredDecisionReviewRef:
+    """One stored ``pipeline_decision`` review: the component holding it and its user term.
+
+    Parsed out of stored component options by the observation boundaries
+    below; the registry decision is made on this owned value, never on the
+    raw rows.
+    """
+
+    component_id: str | None
+    user_term: str
+
+
+@observation_boundary(
+    tier=3,
+    source="interpretation_requirements rows inside stored component options: a stored NodeSpec or SourceSpec, or raw stored JSON",
+    source_param="options",
+    suppresses=("R1", "R5"),
+    invariant=(
+        "returns one StoredDecisionReviewRef per pipeline_decision row with a text user term, in row order; options "
+        "that are not a mapping, rows that are not a list, and a row that is not a mapping or has no kind and "
+        "user_term are left to their own readers; never raises"
+    ),
+)
+def stored_decision_review_refs(options: object, *, component_id: str | None) -> tuple[StoredDecisionReviewRef, ...]:
+    """Parse stored review rows into owned references to their pipeline_decision reviews."""
+    if not isinstance(options, Mapping) or INTERPRETATION_REQUIREMENTS_KEY not in options:
+        return ()
+    rows = options[INTERPRETATION_REQUIREMENTS_KEY]
+    if not isinstance(rows, (list, tuple)):
+        return ()
+    return tuple(
+        StoredDecisionReviewRef(component_id=component_id, user_term=row["user_term"])
+        for row in rows
+        if isinstance(row, Mapping)
+        and "kind" in row
+        and "user_term" in row
+        and row["kind"] == InterpretationKind.PIPELINE_DECISION.value
+        and isinstance(row["user_term"], str)
+    )
+
+
+def refuse_unregistered_stored_decision_review_refs(refs: Sequence[StoredDecisionReviewRef]) -> None:
+    """Refuse the first stored decision review whose term the registry does not hold."""
+    for ref in refs:
+        if not is_registered_decision_term(ref.user_term):
+            raise UnregisteredStoredDecisionReviewError(component_id=ref.component_id, user_term=ref.user_term)
+
+
+def refuse_unregistered_stored_decision_reviews(state: CompositionState) -> None:
+    """Refuse a stored state that holds a pipeline_decision review with an unregistered term.
+
+    Pending and resolved rows alike: neither can be resolved, re-hashed or
+    carried forward by this release. Call it where a STORED state is loaded or
+    read as the previous state, never on a state built from a planner proposal.
+    """
+    for source_name, source in state.sources.items():
+        refuse_unregistered_stored_decision_review_refs(
+            stored_decision_review_refs(source.options, component_id=source_component_id(source_name))
+        )
+    for node in state.nodes:
+        refuse_unregistered_stored_decision_review_refs(stored_decision_review_refs(node.options, component_id=node.id))
+
+
+@observation_boundary(
+    tier=3,
+    source=(
+        "stored pipeline components as raw JSON: a composition proposal's set_pipeline arguments or owned-state "
+        "projection, or the raw nodes and sources of a stored composition state record"
+    ),
+    source_param="pipeline",
+    suppresses=("R1", "R5"),
+    invariant=(
+        "returns a StoredDecisionReviewRef for every pipeline_decision row across nodes, source and sources; a "
+        "pipeline or component that is not a mapping is left to the candidate builder; never raises"
+    ),
+)
+def _stored_pipeline_decision_review_refs(pipeline: object) -> tuple[StoredDecisionReviewRef, ...]:
+    """Parse raw stored pipeline JSON into owned references to its pipeline_decision reviews."""
+    if not isinstance(pipeline, Mapping):
+        return ()
+    components: list[tuple[str | None, object]] = []
+    nodes = pipeline["nodes"] if "nodes" in pipeline else None
+    if isinstance(nodes, (list, tuple)):
+        for node in nodes:
+            node_id = node["id"] if isinstance(node, Mapping) and "id" in node and isinstance(node["id"], str) else None
+            components.append((node_id, node))
+    if "source" in pipeline:
+        components.append((SOURCE_COMPONENT_ID, pipeline["source"]))
+    sources = pipeline["sources"] if "sources" in pipeline else None
+    if isinstance(sources, Mapping):
+        for name, spec in sources.items():
+            if isinstance(name, str):
+                components.append((source_component_id(name), spec))
+    refs: list[StoredDecisionReviewRef] = []
+    for component_id, component in components:
+        if isinstance(component, Mapping) and "options" in component:
+            refs.extend(stored_decision_review_refs(component["options"], component_id=component_id))
+    return tuple(refs)
+
+
+def refuse_unregistered_stored_decision_pipeline(pipeline: object) -> None:
+    """Refuse stored pipeline JSON (a proposal, or a state record's raw nodes and sources) holding an unregistered decision term."""
+    refuse_unregistered_stored_decision_review_refs(_stored_pipeline_decision_review_refs(pipeline))
+
+
 def strip_authoring_options(options: Mapping[str, Any]) -> dict[str, Any]:
     """Return runtime options with web-only authoring metadata removed."""
 
     return {key: value for key, value in options.items() if key not in AUTHORING_METADATA_OPTION_KEYS}
+
+
+class _RawFieldsPreservedError(ValueError):
+    """A complete cleanup mapping still carries raw fields."""
+
+    def __init__(self, *, context: str, node_id: str, fields: Sequence[str]) -> None:
+        self.refusal = _listed_line(
+            f"Step {node_id!r} keeps raw HTML or fingerprint fields in the cleanup mapping. Remove ",
+            [_quoted_name(field) for field in fields],
+            omission_note="",
+        )
+        super().__init__(f"{context}: raw-html cleanup decision preserves raw HTML/fingerprint field(s). {self.refusal}")
 
 
 @trust_boundary(
@@ -472,8 +709,7 @@ def validate_pipeline_decision_semantics(
     the gate facts would silently skip the gate arm.
     """
 
-    normalized_term = user_term.strip()
-    if normalized_term not in REGISTERED_PIPELINE_DECISION_USER_TERMS:
+    if not is_registered_decision_term(user_term):
         # The resolve-side artifact-hash registry raises on unknown terms, so
         # accepting a novel term here mints an interpretation event that can
         # never be resolved — the session wedges at the run gate.
@@ -521,6 +757,14 @@ def validate_pipeline_decision_semantics(
                 raise ValueError(f"{context}: web-scrape HTTP identity decision requires non-empty http.{field_name} on node {node_id!r}")
         return
 
+    if user_term == PROMPT_SHIELD_USER_TERM:
+        if not transform_plugin_has_capability(plugin, PluginCapability.LLM):
+            raise ValueError(
+                f"{context}: prompt-shield decision must stand on the LLM step that runs without the shield; "
+                f"node {node_id!r} is no LLM step"
+            )
+        return
+
     if not _is_raw_html_cleanup_decision(user_term=user_term):
         return
     if plugin != "field_mapper":
@@ -541,10 +785,7 @@ def validate_pipeline_decision_semantics(
         }
     )
     if preserved_raw_fields:
-        raise ValueError(
-            f"{context}: raw-html cleanup decision preserves raw HTML/fingerprint field(s) "
-            f"on node {node_id!r}: {preserved_raw_fields}. Remove them from mapping when select_only=true."
-        )
+        raise _RawFieldsPreservedError(context=context, node_id=node_id, fields=preserved_raw_fields)
 
 
 def validate_pipeline_decision_node_semantics(
@@ -624,7 +865,7 @@ def raw_html_cleanup_review_contract_error(state: CompositionState) -> str | Non
     return None
 
 
-def composition_review_contract_error(state: CompositionState) -> str | None:
+def composition_review_contract_error(state: CompositionState) -> ReviewContractError | None:
     """Return the first state-level interpretation-review *contract* error.
 
     Only blocking contracts are aggregated here. The prompt-injection-shield
@@ -638,7 +879,7 @@ def composition_review_contract_error(state: CompositionState) -> str | None:
 
     error = raw_html_cleanup_review_contract_error(state)
     if error is not None:
-        return error
+        return ReviewContractError("interpretation_review_contract_unsatisfied", error)
     return unwired_vague_term_error(state)
 
 
@@ -649,11 +890,11 @@ def composition_review_contract_error(state: CompositionState) -> str | None:
     source_param="state",
     suppresses=("R5",),
     invariant="a malformed row is skipped (unconditional invariant B rejects it downstream) rather than "
-    "raised on; the only outputs are None or an error string naming a well-formed unwired row, so the "
+    "raised on; the only outputs are None or a coded error naming a well-formed unwired row, so the "
     "lenient reads can only under-report, never admit an unresolvable requirement",
     non_raising=True,
 )
-def unwired_vague_term_error(state: CompositionState) -> str | None:
+def unwired_vague_term_error(state: CompositionState) -> ReviewContractError | None:
     """Return the first pending ``vague_term`` review that nothing can resolve.
 
     ``vague_term_wiring_count`` is the single resolvability contract: a
@@ -692,17 +933,20 @@ def unwired_vague_term_error(state: CompositionState) -> str | None:
             requirement_id = requirement["id"] if "id" in requirement and isinstance(requirement["id"], str) else user_term
             query_error = vague_term_query_override_error(node.options["queries"]) if "queries" in node.options else None
             if query_error is not None:
-                return (
+                return ReviewContractError(
+                    "vague_term_query_override",
                     f"{VAGUE_TERM_QUERY_OVERRIDE_PREFIX} on node {node.id!r}: requirement {requirement_id!r} "
-                    f"(user term {user_term!r}). {query_error}"
+                    f"(user term {user_term!r}). {query_error}",
                 )
-            return (
+            return ReviewContractError(
+                "vague_term_unwired",
                 f"{VAGUE_TERM_UNWIRED_PREFIX} on node {node.id!r}: requirement {requirement_id!r} "
                 f"(user term {user_term!r}) has no resolvable prompt wiring. Wire exactly one "
                 f'prompt_template_parts entry {{"kind": "interpretation_ref", "requirement_id": '
-                f"{requirement_id!r}}} into the node's prompt, or drop the requirement row. An "
+                f"{requirement_id!r}}} into the node's prompt, or drop the requirement row and write the "
+                "term as plain prose. An "
                 "unwired requirement stages a review the operator can approve but never resolve, "
-                "and the execution gate blocks Run on it forever."
+                "and the execution gate blocks Run on it forever.",
             )
     return None
 
@@ -731,7 +975,14 @@ def server_staged_review_preservation_error(previous: CompositionState, proposed
     caller has passed canonical admission first: the dispatcher admits only
     tools with graph effects, and untouched nodes come from storage or a YAML
     import.
+
+    A stored pipeline_decision review whose term this release does not
+    register is refused first, with
+    :class:`UnregisteredStoredDecisionReviewError`: the observation below
+    would otherwise treat it as not server-staged and skip it, so an edit
+    could drop the review unseen.
     """
+    refuse_unregistered_stored_decision_reviews(previous)
     outcome = _stored_review_preservation_outcome(previous, proposed)
     if type(outcome) is _RetainedReviewRowsNotRows:
         raise AuditIntegrityError(f"Proposed interpretation requirements for node {outcome.node_id!r} are not rows")
@@ -817,7 +1068,7 @@ def prompt_shield_recommendation_warning_pairs(
     The review is now ALWAYS-ON per LLM node, decoupled from whether an
     untrusted-content producer is upstream:
 
-    - **State A** (an authorized shield is reachable upstream) — silent, no warning.
+    - **State A** (the shield covers the prompt on every input path) — silent, no warning.
     - **State B** (``shield_available is True``) — an authorized shield IS
       configured for this deployment; strong "wire it in" advisory.
     - **State C** (``shield_available`` is ``False`` or ``None``) — no shield
@@ -859,7 +1110,7 @@ def prompt_shield_recommendation_warning_groups(
     same graph yields the same bytes whatever order its nodes were inserted in.
     """
 
-    grouped: dict[tuple[tuple[str, ...], str], list[str]] = {}
+    grouped: dict[tuple[tuple[str, ...] | None, str], list[str]] = {}
     for finding in _prompt_shield_findings(state, shield_available=shield_available):
         grouped.setdefault((finding.producer_names, finding.draft), []).append(finding.node_id)
     groups = sorted(((tuple(sorted(node_ids)), key) for key, node_ids in grouped.items()), key=lambda group: group[0])
@@ -874,10 +1125,10 @@ def prompt_shield_recommendation_warning_groups(
 
 @dataclass(frozen=True, slots=True)
 class _PromptShieldFinding:
-    """One unshielded LLM node: its id, the untrusted producers found (sorted), and the draft."""
+    """Use a partial-coverage lead (None) when the draft already contains a shield."""
 
     node_id: str
-    producer_names: tuple[str, ...]
+    producer_names: tuple[str, ...] | None
     draft: str
 
 
@@ -886,20 +1137,27 @@ def _prompt_shield_findings(
     *,
     shield_available: bool | None,
 ) -> tuple[_PromptShieldFinding, ...]:
-    graph = _output_stream_graph(state.nodes)
+    graph = _output_stream_graph(state.nodes, state.sources)
     findings: list[_PromptShieldFinding] = []
     for node in state.nodes:
         if not node_has_capability(node, PluginCapability.LLM):
             continue
-        if _llm_has_authorized_shield_upstream(node, graph):
-            continue  # State A — already shielded, silent
         if _llm_has_shield_recommendation(node):
             continue  # review already staged on this node
-        # Name the producer actually found. Hardcoding "web_scrape" made the
-        # sentence assert a plugin that need not be in the pipeline at all.
-        producer_names = tuple(sorted(_llm_untrusted_content_producers(node, graph)))
+        walk = _shield_upstream(node, graph)
+        if walk.shielded:
+            continue  # State A — already shielded, silent
+        producer_names = tuple(sorted(walk.untrusted_plugins))
+        detail = _shield_scope_detail(walk)
+        if detail and not producer_names:
+            if shield_available is True:
+                detail = f"An authorized shield is available and recommended. {detail}"
+            findings.append(_PromptShieldFinding(node.id, None, detail))
+            continue
         if producer_names:
             draft = PROMPT_SHIELD_AVAILABLE_DRAFT if shield_available is True else PROMPT_SHIELD_WARNING_DRAFT
+            if detail:
+                draft = f"{detail} {draft}"
         else:
             # Provenance-honest draft: no declared untrusted producer exists in
             # this graph, so the producer-specific constants would be false —
@@ -910,7 +1168,7 @@ def _prompt_shield_findings(
     return tuple(findings)
 
 
-def _prompt_shield_warning_message(node_ids: Sequence[str], producer_names: tuple[str, ...], draft: str) -> str:
+def _prompt_shield_warning_message(node_ids: Sequence[str], producer_names: tuple[str, ...] | None, draft: str) -> str:
     """Lead naming every node in ``node_ids``, then the draft; one id keeps the per-node wording."""
 
     if len(node_ids) == 1:
@@ -919,7 +1177,9 @@ def _prompt_shield_warning_message(node_ids: Sequence[str], producer_names: tupl
     else:
         subject = "LLM nodes " + ", ".join(repr(node_id) for node_id in node_ids)
         consumes, has, it = "consume", "have", "them"
-    if producer_names:
+    if producer_names is None:
+        lead = f"{subject} {has} incomplete prompt-injection shield coverage. "
+    elif producer_names:
         lead = (
             f"{subject} {consumes} untrusted or externally controlled upstream content "
             f"produced by {' and '.join(producer_names)} without an authorized prompt-injection shield between them. "
@@ -929,122 +1189,84 @@ def _prompt_shield_warning_message(node_ids: Sequence[str], producer_names: tupl
     return f"{lead}{draft}"
 
 
-def _llm_untrusted_content_producers(
-    node: NodeSpec,
-    graph: _OutputStreamGraph,
-) -> frozenset[str]:
-    """Return the untrusted producer plugins any predecessor path reaches unshielded.
+@dataclass(slots=True)
+class _ShieldWalk:
+    """Each step and its immediate inputs, stopping at the first shield or untrusted producer."""
 
-    Empty means no such path exists, so the set is truthy exactly where the
-    former boolean was True. The asymmetry is deliberate and security-critical:
-    a single tainted predecessor of a queue fan-in taints the downstream LLM. A
-    missing producer ends that path without reaching an untrusted producer.
+    steps: dict[str, NodeSpec]
+    inputs: dict[str, tuple[NodeSpec | None, ...]]
+    shielding_steps: set[str]
+    untrusted_plugins: set[str]
+    gap: InputControlGap | None
 
-    Returning the plugin NAMES rather than a bool keeps the advisory honest: it
-    must name the producer it actually found, never assert a web_scrape that is
-    not in the pipeline.
-    """
-
-    if not node_has_capability(node, PluginCapability.LLM):
-        return frozenset()
-    return _stream_reaches_untrusted(node.input, graph, frozenset())
+    @property
+    def shielded(self) -> bool:
+        return self.gap is None
 
 
-def _stream_reaches_untrusted(stream: str | None, graph: _OutputStreamGraph, visited: frozenset[str]) -> frozenset[str]:
-    if not stream:
-        return frozenset()
-    reached: set[str] = set()
-    for producer in graph.producers_by_stream[stream] if stream in graph.producers_by_stream else ():
-        reached |= _producer_reaches_untrusted(producer, graph, visited)
-    return frozenset(reached)
+def _shield_scope_detail(walk: _ShieldWalk) -> str:
+    """Explain partial coverage without changing the steps and links a decision binds."""
+    gap = walk.gap
+    if gap is None or not walk.shielding_steps:
+        return ""
+    if gap.unchecked_fields:
+        names = ", ".join(repr(field) for field in gap.unchecked_fields)
+        reason = f"Shield {gap.step_id!r} does not check {names}. Include these fields in the check."
+    elif gap.step_id in walk.shielding_steps:
+        reason = f"Shield {gap.step_id!r} cannot be confirmed to cover this prompt. Set it to check every field."
+    elif gap.written_fields:
+        names = ", ".join(repr(field) for field in gap.written_fields)
+        reason = f"Step {gap.step_id!r} writes {names}. Check the text after that step."
+    elif walk.untrusted_plugins:
+        # The producer-specific advisory already names the source of the new text.
+        return ""
+    elif gap.step_id is not None:
+        reason = f"Composer cannot confirm that step {gap.step_id!r} preserves the checked text. Check it after that step."
+    else:
+        reason = "Composer cannot confirm a check on every input path. Check the text on each path."
+    return f"{reason} The shield is optional. You can continue without it."
 
 
-def _is_effective_prompt_shield(node: NodeSpec) -> bool:
-    """Credit only a registered transform's typed, blocking INPUT control."""
-    return node_has_blocking_control(node, PluginCapability.PROMPT_SHIELD, ControlRole.INPUT)
+def _shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> _ShieldWalk:
+    """Describe the inputs for display and decision identity. Policy alone decides coverage."""
+    untrusted = untrusted_content_transform_names()
+    walk = _ShieldWalk(steps={}, inputs={}, shielding_steps=set(), untrusted_plugins=set(), gap=prompt_shield_input_gap(node, graph))
+    stack: list[NodeSpec | None] = [node]
+    while stack:
+        step = stack.pop()
+        if step is None or step.id in walk.steps:
+            continue
+        walk.steps[step.id] = step
+        if step.id != node.id:
+            if node_has_blocking_control(step, PluginCapability.PROMPT_SHIELD, ControlRole.INPUT):
+                walk.shielding_steps.add(step.id)
+                continue
+            if step.plugin is not None and step.plugin in untrusted:
+                walk.untrusted_plugins.add(step.plugin)
+                continue
+        ways = producers_into(step, graph)
+        walk.inputs[step.id] = ways
+        stack.extend(ways)
+    return walk
 
 
-def _producer_reaches_untrusted(producer: NodeSpec, graph: _OutputStreamGraph, visited: frozenset[str]) -> frozenset[str]:
-    if producer.id in visited:
-        return frozenset()
-    # Path-LOCAL visited (passed by value), keyed on stable node id: a diamond
-    # that reconverges on a shared upstream must not truncate a sibling path.
-    visited = visited | {producer.id}
-    if _is_effective_prompt_shield(producer):
-        return frozenset()
-    plugin = producer.plugin
-    if plugin is not None and plugin in untrusted_content_transform_names():
-        return frozenset({plugin})
-    if producer.node_type == "queue":
-        reached: set[str] = set()
-        for predecessor in graph.queue_predecessors[producer.id] if producer.id in graph.queue_predecessors else ():
-            reached |= _producer_reaches_untrusted(predecessor, graph, visited)
-        return frozenset(reached)
-    if producer.node_type == "row_union":
-        reached = set()
-        for branch in _coalesce_branch_connections(producer.branches):
-            reached |= set(_stream_reaches_untrusted(branch, graph, visited))
-        return frozenset(reached)
-    return _stream_reaches_untrusted(producer.input, graph, visited)
-
-
-def _llm_has_authorized_shield_upstream(
-    node: NodeSpec,
-    graph: _OutputStreamGraph,
-) -> bool:
-    """Return True iff ALL reachable predecessor paths prove an authorized shield.
-
-    This is the always-on **State A** detector: it is judged on its own, NOT
-    coupled to first reaching an untrusted producer. A shield is only credited
-    when EVERY predecessor path proves one — an unshielded or unknown/missing
-    predecessor path is fail-safe (NOT proven safe), so the advisory still fires.
-    """
-
-    if not node_has_capability(node, PluginCapability.LLM):
-        return False
-    return _stream_proves_shield(node.input, graph, frozenset())
-
-
-def _stream_proves_shield(stream: str | None, graph: _OutputStreamGraph, visited: frozenset[str]) -> bool:
-    if not stream:
-        return False  # chain ended without a shield → not proven
-    producers = graph.producers_by_stream[stream] if stream in graph.producers_by_stream else ()
-    if not producers:
-        return False  # missing producer → unknown → fail-safe
-    return all(_producer_proves_shield(producer, graph, visited) for producer in producers)
-
-
-def _producer_proves_shield(producer: NodeSpec, graph: _OutputStreamGraph, visited: frozenset[str]) -> bool:
-    if producer.id in visited:
-        return False  # cycle without a shield → not proven
-    visited = visited | {producer.id}
-    if _is_effective_prompt_shield(producer):
-        return True
-    if producer.plugin in untrusted_content_transform_names():
-        return False
-    if producer.node_type == "queue":
-        predecessors = graph.queue_predecessors[producer.id] if producer.id in graph.queue_predecessors else ()
-        if not predecessors:
-            return False  # queue with no known predecessor → unknown → fail-safe
-        return all(_producer_proves_shield(predecessor, graph, visited) for predecessor in predecessors)
-    if producer.node_type == "row_union":
-        branches = _coalesce_branch_connections(producer.branches)
-        return bool(branches) and all(_stream_proves_shield(branch, graph, visited) for branch in branches)
-    return _stream_proves_shield(producer.input, graph, visited)
+def _llm_has_authorized_shield_upstream(node: NodeSpec, graph: _OutputStreamGraph) -> bool:
+    """State A requires an effective prompt shield on every way in."""
+    return node_has_capability(node, PluginCapability.LLM) and prompt_shield_input_gap(node, graph) is None
 
 
 def prompt_shield_state_for_node(
     node: NodeSpec,
-    all_nodes: Sequence[NodeSpec],
+    state: CompositionState,
     *,
     shield_available: bool,
 ) -> str:
     """Return the prompt-shield review state for ``node``: ``"A"`` / ``"B"`` / ``"C"``.
 
-    - ``"A"`` — an authorized shield is reachable upstream (silent; no advisory).
-    - ``"B"`` — no upstream shield, but an authorized shield IS available in this
+    - ``"A"`` — every way in passes an authorized shield (silent).
+    - ``"B"`` — incomplete coverage, but an authorized shield IS available in this
       deployment (``shield_available is True``): strong "wire it in" advisory.
-    - ``"C"`` — no upstream shield and no shield available (``shield_available is
+    - ``"C"`` — incomplete coverage and no shield available (``shield_available is
       False``): high-risk "reconsider" advisory.
 
     The caller resolves ``shield_available`` from the principal's frozen plugin
@@ -1054,7 +1276,7 @@ def prompt_shield_state_for_node(
 
     if not node_has_capability(node, PluginCapability.LLM):
         return "A"
-    graph = _output_stream_graph(all_nodes)
+    graph = _output_stream_graph(state.nodes, state.sources)
     if _llm_has_authorized_shield_upstream(node, graph):
         return "A"
     return "B" if shield_available else "C"
@@ -1340,8 +1562,12 @@ def interpretation_sites(
     model was supplied by lowering an operator-owned profile alias.  Those
     model choices are operator policy, not composer-authored decisions, so
     they do not require a user ``llm_model_choice`` review.
+
+    An approval of other content than the step holds now is unresolved too
+    (:func:`with_unfit_reviews_open`).
     """
 
+    state = open_unfit_reviews(state)
     sites: list[InterpretationReviewSite] = []
     for source_name, source in state.sources.items():
         sites.extend(_pending_source_sites(source, component_id=source_component_id(source_name)))
@@ -1459,7 +1685,7 @@ def materialize_state_for_execution(
     for node in state.nodes:
         materialized = _materialize_node_for_execution(
             node,
-            state.nodes,
+            state,
             operator_resolved_model=node.id in operator_resolved_model_node_ids,
         )
         materialized_nodes.append(materialized)
@@ -1490,11 +1716,11 @@ def _materialize_node_for_authoring(node: NodeSpec) -> NodeSpec:
 
 def _materialize_node_for_execution(
     node: NodeSpec,
-    all_nodes: Sequence[NodeSpec],
+    state: CompositionState,
     *,
     operator_resolved_model: bool = False,
 ) -> NodeSpec:
-    _validate_pipeline_decision_review(node, all_nodes)
+    _validate_pipeline_decision_review(node, state)
     if node.plugin != "llm":
         return node
     model = _node_str_option(node, "model")
@@ -1892,17 +2118,16 @@ def _missing_prompt_template_review_sites(node: NodeSpec) -> tuple[Interpretatio
     """Enumerate prompt-template review debt on an LLM node as pending sites.
 
     A node with no ``llm_prompt_template`` requirement, or with a pending one,
-    is a site. A RESOLVED review is not: a stored anchor that no longer
-    matches :func:`prompt_review_anchor_hash_from_options` is drift, refused
-    by the materializer (:func:`_validate_prompt_template_review`).
+    is a site. A RESOLVED review is not. :func:`interpretation_sites` hands
+    over a node whose unfit approvals are open already, and the materializer
+    (:func:`_validate_prompt_template_review`) refuses any that is left.
 
     A present NON-TEXT ``prompt_template`` (an ``inline_content`` blob marker)
     enumerates no site: the card surfacer, event writer and resolver all read
     the option as text, so such a site could never become a card. LLM-authored
     blobs are refused in this field at wire time and at run admission, so a
     marker with no resolved review is user-verbatim content (ADR-034). A marker
-    under a RESOLVED review is drift, refused by the materializer
-    (:func:`_refuse_resolved_review_over_non_text`).
+    under an approval of another text is open like any other unfit approval.
     """
     if node.plugin != "llm":
         return ()
@@ -2095,8 +2320,10 @@ def _coerce_requirement(value: Mapping[str, Any]) -> InterpretationRequirement:
     )
     if "display_title" in value:
         display_title = value["display_title"]
-        if not isinstance(display_title, str) or not display_title.strip() or len(display_title) > 200:
-            raise TypeError("interpretation requirement display_title must be a non-empty string of at most 200 characters")
+        if not isinstance(display_title, str) or not display_title.strip() or len(display_title) > DISPLAY_TITLE_MAX_LENGTH:
+            raise TypeError(
+                f"interpretation requirement display_title must be a non-empty string of at most {DISPLAY_TITLE_MAX_LENGTH} characters"
+            )
         requirement["display_title"] = display_title
     return requirement
 
@@ -2221,7 +2448,10 @@ def _validate_model_choice_review(node: NodeSpec, model: str) -> None:
     if resolved is None:
         return
     expected_hash = model_choice_artifact_hash(model)
-    if resolved["resolved_prompt_template_hash"] != expected_hash:
+    if (
+        not resolved_review_evidence_is_coherent(resolved, InterpretationKind.LLM_MODEL_CHOICE)
+        or resolved["resolved_prompt_template_hash"] != expected_hash
+    ):
         raise InterpretationReviewIntegrityError(
             f"llm node {node.id!r} model-choice review hash drifted",
             component_id=node.id,
@@ -2232,9 +2462,10 @@ def _validate_model_choice_review(node: NodeSpec, model: str) -> None:
 
 def pipeline_decision_artifact_hash(
     node: NodeSpec,
-    all_nodes: Sequence[NodeSpec],
+    state: CompositionState,
     *,
     user_term: str,
+    graph: _OutputStreamGraph | None = None,
 ) -> str:
     """Canonical artifact hash for a pipeline-decision review.
 
@@ -2252,17 +2483,18 @@ def pipeline_decision_artifact_hash(
     Adding a new pipeline-decision kind requires a registered helper —
     unknown user_terms raise rather than fall through to a permissive
     default.
+
+    ``graph`` is the stream graph of ``state``, for a caller that judges
+    many steps of one draft; without it the graph is built here.
     """
 
     normalized = user_term.strip()
     if normalized == PROMPT_SHIELD_USER_TERM:
-        return _prompt_shield_artifact_hash(node, all_nodes)
+        return _prompt_shield_artifact_hash(node, state, graph=graph)
     if normalized == RAW_HTML_CLEANUP_USER_TERM:
-        return _raw_html_cleanup_artifact_hash(node, all_nodes)
+        return _raw_html_cleanup_artifact_hash(node, state.nodes)
     if normalized == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
         return _web_scrape_http_identity_artifact_hash(node)
-    if normalized == REQUIRED_CONTROL_AUTO_WIRED_USER_TERM:
-        return _required_control_auto_wired_artifact_hash(node)
     if normalized == GATE_CONDITION_AUTHORED_USER_TERM:
         return _gate_condition_authored_artifact_hash(node)
     raise ValueError(f"pipeline_decision_artifact_hash: unknown pipeline_decision user_term {user_term!r}")
@@ -2271,21 +2503,9 @@ def pipeline_decision_artifact_hash(
 def _gate_condition_authored_artifact_hash(node: NodeSpec) -> str:
     """Material-scoped hash for the planner-authored gate-semantics review.
 
-    The review accepts a gate criterion the PLANNER chose rather than one the
-    user stated verbatim. The hash binds to exactly the three fabrication axes
-    the doctrine names:
-
-    - the ``condition`` expression, which carries both the threshold VALUE and
-      any category LITERAL compared against;
-    - the ``routes`` mapping, whose every destination is material — an inverted
-      route is the precise failure the "never invert stated routes" rule guards,
-      and it changes no other field;
-    - ``fork_to``, because a fork gate's route direction lives there rather than
-      in ``routes``; omitting it would leave that axis unpinned for fork gates.
-
-    ``options`` and ``on_error`` are deliberately excluded: neither changes the
-    criterion the reviewer adjudicated, so editing them should leave an accepted
-    review intact (the minimum-projection doctrine on this function).
+    The condition, route destinations and fork targets determine which rows
+    go where. The review also binds ``on_error`` because it determines whether
+    unroutable rows reach an output. Only ``options`` stays outside the review.
 
     Route insertion order is NOT material — ``stable_hash`` canonicalises the
     mapping by key, so re-ordering the routes cannot drift an accepted review.
@@ -2293,40 +2513,44 @@ def _gate_condition_authored_artifact_hash(node: NodeSpec) -> str:
 
     if node.node_type != "gate":
         raise ValueError(f"pipeline_decision_artifact_hash: gate_condition_authored requires a gate node, got {node.node_type!r}")
-    return stable_hash(
-        {
-            "review_kind": "gate_condition_authored",
-            "gate_node_id": node.id,
-            "condition": node.condition,
-            "routes": dict(node.routes) if node.routes is not None else None,
-            "fork_to": list(node.fork_to) if node.fork_to is not None else None,
-        }
-    )
+    return stable_hash(_gate_condition_authored_matter(node))
 
 
-def _required_control_auto_wired_artifact_hash(node: NodeSpec) -> str:
-    """Material-scoped hash for the auto-wired required-control disclosure.
+class _GateDecisionMatter(TypedDict):
+    review_kind: Literal["gate_condition_authored"]
+    gate_node_id: str
+    condition: str | None
+    routes: dict[str, str] | None
+    fork_to: list[str] | None
+    on_error: str | None
 
-    The review acknowledges that the server spliced this control node onto a
-    specific edge because deployment policy requires the control. The hash
-    binds to exactly that adjudication — the inserted node's identity, its
-    plugin, and the edge it occupies (input and on_success). Re-pointing the
-    node to a different edge or swapping the control implementation drifts the
-    acknowledgement; unrelated option edits (thresholds, schema mode) do not
-    change what was inserted where, so they leave the review intact.
-    """
 
-    if node.plugin is None:
-        raise ValueError("pipeline_decision_artifact_hash: required_control_auto_wired requires a plugin-bearing node")
-    return stable_hash(
-        {
-            "review_kind": "required_control_auto_wired",
-            "node_id": node.id,
-            "plugin": node.plugin,
-            "input": node.input,
-            "on_success": node.on_success,
-        }
-    )
+class _WebRequestIdentityMatter(TypedDict):
+    review_kind: Literal["web_scrape_http_identity"]
+    node_id: str
+    abuse_contact: str
+    scraping_reason: str
+    allowed_hosts: JsonValue
+
+
+class _PromptShieldMatter(TypedDict):
+    review_kind: Literal["prompt_shield_recommendation"]
+    llm_node_id: str
+    upstream_paths: list[list[tuple[str, str | None]]]
+    shielding_steps: list[str]
+    sources: list[tuple[str, str]]
+    merge_order: list[tuple[str, tuple[str, ...], list[str | None]]]
+
+
+def _gate_condition_authored_matter(node: NodeSpec) -> _GateDecisionMatter:
+    return {
+        "review_kind": "gate_condition_authored",
+        "gate_node_id": node.id,
+        "on_error": node.on_error,
+        "condition": node.condition,
+        "routes": dict(node.routes) if node.routes is not None else None,
+        "fork_to": list(node.fork_to) if node.fork_to is not None else None,
+    }
 
 
 @trust_boundary(
@@ -2340,10 +2564,10 @@ def _required_control_auto_wired_artifact_hash(node: NodeSpec) -> str:
     "abuse_contact/scraping_reason fields are missing or non-string; never substitutes a default for a "
     "present-but-malformed field",
     test_ref="tests/unit/web/test_interpretation_state.py::test_web_scrape_http_identity_artifact_hash_rejects_malformed_http_mapping",
-    test_fingerprint="57fc3b74a14f0820f42cc7735a67a824da839a868c12c6ae960772b83678d154",
+    test_fingerprint="e78273a816e376e45a84a7978a02212f6a467c3542bcc791c68c6cff17023abc",
 )
-def _web_scrape_http_identity_artifact_hash(node: NodeSpec) -> str:
-    """Material-scoped hash for the web_scrape HTTP identity review."""
+def _web_scrape_http_identity_matter(node: NodeSpec) -> _WebRequestIdentityMatter:
+    """What the web_scrape HTTP identity review is about."""
 
     if node.plugin != "web_scrape":
         raise ValueError(f"pipeline_decision_artifact_hash: web_scrape_http_identity requires a web_scrape node, got {node.plugin!r}")
@@ -2357,83 +2581,226 @@ def _web_scrape_http_identity_artifact_hash(node: NodeSpec) -> str:
         raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires http.abuse_contact")
     if not isinstance(scraping_reason, str) or not scraping_reason.strip():
         raise ValueError("pipeline_decision_artifact_hash: web_scrape_http_identity requires http.scraping_reason")
-    return stable_hash(
-        {
-            "review_kind": "web_scrape_http_identity",
-            "node_id": node.id,
-            "abuse_contact": abuse_contact,
-            "scraping_reason": scraping_reason,
-            "allowed_hosts": allowed_hosts,
-        }
-    )
+    return {
+        "review_kind": "web_scrape_http_identity",
+        "node_id": node.id,
+        "abuse_contact": abuse_contact,
+        "scraping_reason": scraping_reason,
+        "allowed_hosts": allowed_hosts,
+    }
 
 
-def _prompt_shield_artifact_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec]) -> str:
-    """Material-scoped hash for the prompt-shield recommendation review.
+def _web_scrape_http_identity_artifact_hash(node: NodeSpec) -> str:
+    """Material-scoped hash for the web_scrape HTTP identity review."""
+    return stable_hash(_web_scrape_http_identity_matter(node))
 
-    The review accepts the recommendation that an authorized prompt-injection
-    shield be inserted between an untrusted-content producer and this LLM.
-    The hash binds to exactly that adjudication:
 
-    - this LLM's node id (the review attaches to a specific node)
-    - EVERY upstream path from this LLM's input back to either an authorized
-      shield, an untrusted producer, or the end of the chain — each captured as
-      a tuple of ``(producer_id, producer_plugin)`` pairs. A declared queue
-      fans into every predecessor path, so changing either predecessor changes
-      the hash. The paths are sorted, so predecessor insertion order does not.
+def _prompt_shield_matter(node: NodeSpec, state: CompositionState, *, graph: _OutputStreamGraph | None = None) -> _PromptShieldMatter:
+    """What the prompt-shield review is about; see :func:`_prompt_shield_artifact_hash`."""
+    stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
+    return _shield_matter_from_walk(node, stream_graph, _shield_upstream(node, stream_graph))
 
-    Fields like ``model``, ``temperature``, ``prompt_template``, ``api_key``
-    and ``schema`` are intentionally NOT in scope: they don't change whether
-    a shield is needed. Swapping the model after review should leave the
-    review intact.
+
+def _shield_matter_from_walk(node: NodeSpec, stream_graph: _OutputStreamGraph, walk: _ShieldWalk) -> _PromptShieldMatter:
+    return {
+        "review_kind": "prompt_shield_recommendation",
+        "llm_node_id": node.id,
+        "upstream_paths": _prompt_shield_upstream_paths(node, walk),
+        "shielding_steps": sorted(walk.shielding_steps),
+        "sources": sorted((step_id, name) for step_id in walk.inputs for name in sources_into(walk.steps[step_id], stream_graph)),
+        # Branch identities and ordered producers are both material. Two
+        # branches may come from one fork, so repeated producers stay repeated.
+        "merge_order": [
+            (
+                step_id,
+                tuple(_connection_name(name) for name in _coalesce_branch_names(walk.steps[step_id].branches)),
+                [way.id if way is not None else None for way in walk.inputs[step_id]],
+            )
+            for step_id in sorted(walk.inputs)
+            if walk.steps[step_id].node_type == "coalesce"
+        ],
+    }
+
+
+def _prompt_shield_artifact_hash(node: NodeSpec, state: CompositionState, *, graph: _OutputStreamGraph | None = None) -> str:
+    """Bind the decision to who feeds this LLM, up to each source or shield.
+
+    Step ids, plugins, links, shield identity, source names and coalesce order
+    are material. Step options, including the fields a shield checks, are not.
+    """
+    return stable_hash(_prompt_shield_matter(node, state, graph=graph))
+
+
+DecisionFactName = Literal[
+    "condition",
+    "route",
+    "fork_to",
+    "on_error",
+    "abuse_contact",
+    "scraping_reason",
+    "allowed_hosts",
+    "llm_step",
+    "step_before",
+    "shield_before",
+    "shield_field",
+    "shield_scope",
+    "source_before",
+    "branch_order",
+    "mapping",
+    "select_only",
+    "removed_field",
+]
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class DecisionFact:
+    """One value a decision is about, as it stands in the draft."""
+
+    name: DecisionFactName
+    value: str
+    label: str | None = None
+    feeds: tuple[str, ...] = ()
+
+
+def _shield_field_facts(step: NodeSpec) -> tuple[DecisionFact, ...]:
+    fields = declared_control_scan_scopes(step)
+    if fields == "all":
+        return (DecisionFact("shield_scope", "every field", step.id),)
+    if not fields:
+        return (DecisionFact("shield_scope", "The shield needs at least one field to run.", step.id),)
+    return tuple(DecisionFact("shield_field", field, step.id) for field in fields)
+
+
+class DecisionValuesMissingError(ValueError):
+    """A step does not state the values its open decision is about.
+
+    ``missing`` names them in words for the user. Such a decision has nothing
+    to show, so it can be neither displayed as complete nor accepted.
     """
 
-    graph = _output_stream_graph(all_nodes)
-    paths = _prompt_shield_upstream_paths(node.input, graph, frozenset())
-    sorted_paths = sorted(paths, key=lambda path: tuple((pid, plugin or "") for pid, plugin in path))
-    return stable_hash(
-        {
-            "review_kind": "prompt_shield_recommendation",
-            "llm_node_id": node.id,
-            "upstream_paths": [list(path) for path in sorted_paths],
-        }
-    )
+    def __init__(self, *, component_id: str, missing: str, refusal: str | None = None) -> None:
+        super().__init__(f"step {component_id!r} has no {missing}")
+        self.component_id = component_id
+        self.missing = missing
+        self.refusal = refusal
 
 
-_ShieldPath = tuple[tuple[str, str | None], ...]
+def pipeline_decision_facts(
+    node: NodeSpec,
+    state: CompositionState,
+    *,
+    user_term: str,
+    graph: _OutputStreamGraph | None = None,
+) -> tuple[DecisionFact, ...]:
+    """The values a standing decision binds, read from the same matter its hash is made of.
+
+    The card shows them and the accept route asks for them, so a card can be
+    accepted only when it had every value to show. Raises
+    :class:`DecisionValuesMissingError` when the step does not state them.
+    """
+    if user_term == GATE_CONDITION_AUTHORED_USER_TERM:
+        gate = _gate_condition_authored_matter(node)
+        if gate["condition"] is None or not gate["condition"].strip():
+            raise DecisionValuesMissingError(component_id=node.id, missing="condition")
+        if not gate["routes"]:
+            raise DecisionValuesMissingError(component_id=node.id, missing="routes for its rows")
+        if gate["on_error"] is None or not gate["on_error"].strip():
+            raise DecisionValuesMissingError(component_id=node.id, missing="place for the rows it cannot route (on_error)")
+        return (
+            DecisionFact("condition", gate["condition"]),
+            *(DecisionFact("route", target, label) for label, target in sorted(gate["routes"].items())),
+            *(DecisionFact("fork_to", target) for target in gate["fork_to"] or ()),
+            DecisionFact("on_error", gate["on_error"]),
+        )
+    if user_term == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
+        try:
+            identity = _web_scrape_http_identity_matter(node)
+        except ValueError as exc:
+            raise DecisionValuesMissingError(component_id=node.id, missing="contact address and reason for its web requests") from exc
+        allowed_hosts = identity["allowed_hosts"]
+        if isinstance(allowed_hosts, str):
+            hosts = [allowed_hosts]
+        elif isinstance(allowed_hosts, list | tuple):
+            hosts = [str(host) for host in allowed_hosts]
+        else:
+            hosts = []
+        if not hosts:
+            raise DecisionValuesMissingError(component_id=node.id, missing="allowed hosts for its web requests")
+        return (
+            DecisionFact("abuse_contact", identity["abuse_contact"]),
+            DecisionFact("scraping_reason", identity["scraping_reason"]),
+            *(DecisionFact("allowed_hosts", host) for host in hosts),
+        )
+    if user_term == PROMPT_SHIELD_USER_TERM:
+        stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
+        walk = _shield_upstream(node, stream_graph)
+        shield = _shield_matter_from_walk(node, stream_graph, walk)
+        detail = _shield_scope_detail(walk)
+        # A fork can feed several steps, or feed one join on several branches.
+        feeds: dict[str, set[str]] = defaultdict(set)
+        for consumer, ways in walk.inputs.items():
+            for producer in ways:
+                if producer is not None:
+                    feeds[producer.id].add(consumer)
+        return (
+            DecisionFact("llm_step", shield["llm_node_id"]),
+            *(
+                DecisionFact(
+                    "shield_before" if step_id in walk.shielding_steps else "step_before",
+                    step_id,
+                    walk.steps[step_id].plugin,
+                    feeds=tuple(sorted(feeds[step_id])),
+                )
+                for step_id in sorted(feeds)
+            ),
+            *(fact for step_id in shield["shielding_steps"] for fact in _shield_field_facts(walk.steps[step_id])),
+            *((DecisionFact("shield_scope", detail, ", ".join(shield["shielding_steps"])),) if detail else ()),
+            *(DecisionFact("source_before", name, step_id) for step_id, name in shield["sources"]),
+            *(
+                DecisionFact(
+                    "branch_order",
+                    # A branch of an unfinished draft may have no producer or several, so the two lists are not paired.
+                    # Names are written as JSON text: no name can end its own quotes or start a line.
+                    f"{', then '.join(json.dumps(name, ensure_ascii=False) for name in names) or 'no branch'} (fed by "
+                    f"{', then '.join('no step' if way is None else json.dumps(way, ensure_ascii=False) for way in ways)})",
+                    step_id,
+                )
+                for step_id, names, ways in shield["merge_order"]
+            ),
+        )
+    if user_term == RAW_HTML_CLEANUP_USER_TERM:
+        try:
+            validate_pipeline_decision_node_semantics(
+                node=node, all_nodes=state.nodes, user_term=user_term, draft=None, context="cleanup review"
+            )
+        except _RawFieldsPreservedError as exc:
+            raise DecisionValuesMissingError(component_id=node.id, missing="valid cleanup mapping", refusal=exc.refusal) from exc
+        except ValueError as exc:
+            raise DecisionValuesMissingError(component_id=node.id, missing="valid cleanup mapping") from exc
+        return (
+            DecisionFact("select_only", "Yes" if node.options["select_only"] else "No"),
+            *(DecisionFact("mapping", target, source) for source, target in sorted(node.options["mapping"].items())),
+            *(DecisionFact("removed_field", field) for field in sorted(_web_scrape_raw_fields(state.nodes))),
+        )
+    raise ValueError(f"no decision has user_term {user_term!r}")
 
 
-def _prompt_shield_upstream_paths(stream: str | None, graph: _OutputStreamGraph, visited: frozenset[str]) -> list[_ShieldPath]:
-    """Enumerate every upstream producer path from ``stream`` toward a shield/untrusted/end."""
-    if not stream:
-        return [()]
-    producers = graph.producers_by_stream[stream] if stream in graph.producers_by_stream else ()
-    if not producers:
-        return [()]
-    paths: list[_ShieldPath] = []
-    for producer in producers:
-        paths.extend(_prompt_shield_producer_paths(producer, graph, visited))
-    return paths
-
-
-def _prompt_shield_producer_paths(producer: NodeSpec, graph: _OutputStreamGraph, visited: frozenset[str]) -> list[_ShieldPath]:
-    head: tuple[str, str | None] = (producer.id, producer.plugin)
-    if producer.id in visited:
-        return [(head,)]  # cycle — stop, still record this producer
-    visited = visited | {producer.id}
-    if _is_effective_prompt_shield(producer) or producer.plugin in untrusted_content_transform_names():
-        return [(head,)]  # adjudication boundary reached
-    if producer.node_type == "queue":
-        predecessors = graph.queue_predecessors[producer.id] if producer.id in graph.queue_predecessors else ()
-        if not predecessors:
-            return [(head,)]
-        return [(head, *sub) for predecessor in predecessors for sub in _prompt_shield_producer_paths(predecessor, graph, visited)]
-    if producer.node_type == "row_union":
-        branches = _coalesce_branch_connections(producer.branches)
-        if not branches:
-            return [(head,)]
-        return [(head, *sub) for branch in branches for sub in _prompt_shield_upstream_paths(branch, graph, visited)]
-    return [(head, *sub) for sub in _prompt_shield_upstream_paths(producer.input, graph, visited)]
+def _prompt_shield_upstream_paths(node: NodeSpec, walk: _ShieldWalk) -> list[list[tuple[str, str | None]]]:
+    """Describe each link once; shared chains restart at their fork or join."""
+    uses = Counter(way.id for ways in walk.inputs.values() for way in ways if way is not None)
+    cuts = {step_id for step_id, ways in walk.inputs.items() if step_id == node.id or uses[step_id] > 1 or len(ways) > 1}
+    paths: list[list[tuple[str, str | None]]] = []
+    for start in cuts:
+        for way in walk.inputs[start]:
+            path = [] if start == node.id else [(start, walk.steps[start].plugin)]
+            while way is not None:
+                path.append((way.id, way.plugin))
+                if way.id in cuts or way.id not in walk.inputs:
+                    break
+                [way] = walk.inputs[way.id]
+            paths.append(path)
+    return sorted(paths, key=lambda path: tuple((step_id, plugin or "") for step_id, plugin in path))
 
 
 @trust_boundary(
@@ -2484,7 +2851,7 @@ def _raw_html_cleanup_artifact_hash(node: NodeSpec, all_nodes: Sequence[NodeSpec
     )
 
 
-def _validate_pipeline_decision_review(node: NodeSpec, all_nodes: Sequence[NodeSpec]) -> None:
+def _validate_pipeline_decision_review(node: NodeSpec, state: CompositionState) -> None:
     requirements = _requirements(node.options)
     resolved = _resolved_requirement_for_kind(requirements, InterpretationKind.PIPELINE_DECISION)
     if resolved is None:
@@ -2497,12 +2864,12 @@ def _validate_pipeline_decision_review(node: NodeSpec, all_nodes: Sequence[NodeS
     try:
         validate_pipeline_decision_node_semantics(
             node=node,
-            all_nodes=all_nodes,
+            all_nodes=state.nodes,
             user_term=resolved["user_term"],
             draft=resolved["draft"],
             context="interpretation_state",
         )
-        expected_hash = pipeline_decision_artifact_hash(node, all_nodes, user_term=resolved["user_term"])
+        expected_hash = pipeline_decision_artifact_hash(node, state, user_term=resolved["user_term"])
     except ValueError as exc:
         raise InterpretationReviewIntegrityError(
             str(exc),
@@ -2599,7 +2966,7 @@ def prompt_structure_hash_from_options(options: Mapping[str, Any]) -> str | None
 # the anchor can never collide with a single-prompt ``stable_hash(prompt_template)``
 # or a ``prompt_structure_hash`` skeleton, and so a future widening of the
 # surface is a visible domain bump rather than a silent redefinition.
-PROMPT_SURFACE_HASH_DOMAIN: Final[str] = "llm_prompt_surface/v1"
+PROMPT_SURFACE_HASH_DOMAIN: Final[str] = "llm_prompt_surface/v2"
 # The ``llm_draft`` wire field is bounded (``sessions/schemas.py``
 # ``InterpretationEventResponse.llm_draft``: 8192 chars). Nothing on the write
 # path checks it — the pending event row is a ``Text`` column — so an
@@ -2619,6 +2986,9 @@ _PROMPT_SURFACE_TEMPLATE_DISPLAY_MIN_CHARS: Final[int] = 200
 _PROMPT_SURFACE_NODE_TEMPLATE_USERS_PREFIX: Final[str] = "Node-level prompt_template, used by queries without their own template: "
 _PROMPT_SURFACE_NODE_TEMPLATE_UNUSED_LINE: Final[str] = "Node-level prompt_template: not used (every query supplies its own template)."
 _PROMPT_SURFACE_NODE_TEMPLATE_UNUSED_WITH_INVALID_LINE: Final[str] = "Node-level prompt_template: not used (no query falls back to it)."
+_PROMPT_SURFACE_ORDERED_LINE: Final[str] = (
+    "The queries run in the order below, and a field a query reads can be the answer of an earlier query."
+)
 _PROMPT_SURFACE_INVALID_QUERY_TEMPLATE_TEXT: Final[str] = "(template value is not text; plugin validation rejects this node)"
 
 
@@ -2653,6 +3023,51 @@ class InheritedPromptFile:
     encoding: str
 
 
+class QueryRequestAnchor(TypedDict):
+    """The part of the review anchor that one query's request settings fill."""
+
+    input_fields: dict[str, str] | None
+    earlier_answers: NotRequired[list[tuple[str, str, str]]]
+
+
+@dataclass(frozen=True, slots=True)
+class QueryRequestSettings:
+    """What one query sends besides its template.
+
+    ``input_fields`` pairs each template variable with the row field behind
+    it, sorted by variable; ``None`` stands for a present value that is not
+    such a mapping. A further setting that decides what the model receives
+    gets a field here, its place in :meth:`anchor_payload` and its line in
+    :meth:`review_lines`.
+    """
+
+    input_fields: tuple[tuple[str, str], ...] | None
+    # Field read, earlier query, and the output of that query behind the field.
+    earlier_answers: tuple[tuple[str, str, str], ...] = ()
+
+    def anchor_payload(self) -> QueryRequestAnchor:
+        payload = QueryRequestAnchor(input_fields=None if self.input_fields is None else dict(self.input_fields))
+        if self.earlier_answers:
+            payload["earlier_answers"] = list(self.earlier_answers)
+        return payload
+
+    def earlier_answer_lines(self, name: str) -> list[str]:
+        return [
+            f"Query {json.dumps(name, ensure_ascii=False)} reads {json.dumps(field, ensure_ascii=False)} "
+            f"from query {json.dumps(producer, ensure_ascii=False)} ({output})."
+            for field, producer, output in self.earlier_answers
+        ]
+
+    def review_lines(self, name: str) -> list[str]:
+        if self.input_fields is None:
+            return ["Reads: (input_fields does not map names to fields; plugin validation rejects this node)"]
+        if not self.input_fields:
+            return []
+        # Names and fields are free text; JSON quoting keeps each inside its own place on the line.
+        pairs = (f"row.{variable} = {json.dumps(field, ensure_ascii=False)}" for variable, field in self.input_fields)
+        return ["Reads: " + ", ".join(pairs), *self.earlier_answer_lines(name)]
+
+
 @dataclass(frozen=True, slots=True)
 class MultiQueryPromptSurface:
     """The complete prompt surface a multi-query LLM node sends the model.
@@ -2674,6 +3089,10 @@ class MultiQueryPromptSurface:
     node_prompt_structure_hash: str | None
     system_prompt: str | None
     queries: tuple[tuple[str, str | InvalidQueryTemplate | None], ...]
+    # One entry per query, in the order of ``queries``.
+    query_settings: tuple[QueryRequestSettings, ...]
+    # ``query_input_mode: ordered``: a field may name an earlier query's answer.
+    ordered: bool
     # Set only when the node-level template is a file marker that some query
     # falls back to; ``node_prompt_template`` is then ``None``.
     node_prompt_file: InheritedPromptFile | None = None
@@ -2718,6 +3137,8 @@ class MultiQueryPromptSurface:
                 [name, {"invalid_template": override.reason} if isinstance(override, InvalidQueryTemplate) else override]
                 for name, override in self.queries
             ],
+            "query_settings": [settings.anchor_payload() for settings in self.query_settings],
+            "query_input_mode": "ordered" if self.ordered else "upstream",
         }
         if self.node_prompt_file is None:
             return stable_hash(surface)
@@ -2783,11 +3204,11 @@ class MultiQueryPromptSurface:
         lines.extend(self._tail_lines(display, omitted_count=len(omitted), listed=listed, listed_users=listed_users))
         return lines
 
-    @staticmethod
-    def _head_lines(display: list[str | None]) -> list[str]:
+    def _head_lines(self, display: list[str | None]) -> list[str]:
         system_display = display[0]
         return [
             "Multi-query LLM node: for every row the model receives one call per query below.",
+            *([_PROMPT_SURFACE_ORDERED_LINE] if self.ordered else []),
             "",
             "System prompt (sent with every query):",
             system_display if system_display is not None else "(none)",
@@ -2795,13 +3216,14 @@ class MultiQueryPromptSurface:
 
     def _query_lines(self, display: list[str | None], position: int, *, omitted: bool) -> list[str]:
         name, override = self.queries[position]
+        settings = self.query_settings[position].review_lines(name)
         if override is None:
-            return ["", f"Query '{name}': uses the node-level prompt_template (below)."]
+            return ["", f"Query '{name}': uses the node-level prompt_template (below).", *settings]
         if isinstance(override, InvalidQueryTemplate):
-            return ["", f"Query '{name}': {_PROMPT_SURFACE_INVALID_QUERY_TEMPLATE_TEXT}"]
+            return ["", f"Query '{name}': {_PROMPT_SURFACE_INVALID_QUERY_TEMPLATE_TEXT}", *settings]
         if omitted:
-            return ["", f"Query '{name}': (template of {len(override)} chars not shown; the review attests the full text)"]
-        return ["", f"Query '{name}':", display[position + 1] or ""]
+            return ["", f"Query '{name}': (template of {len(override)} chars not shown; the review attests the full text)", *settings]
+        return ["", f"Query '{name}':", *settings, display[position + 1] or ""]
 
     def _tail_lines(self, display: list[str | None], *, omitted_count: int, listed: int, listed_users: int) -> list[str]:
         """Count lines (only when something is omitted or unlisted) and the
@@ -2836,7 +3258,7 @@ class MultiQueryPromptSurface:
         if unlisted:
             lines.append(
                 f"Queries not listed in this draft: the last {unlisted} of {len(self.queries)}; "
-                "the review attests their names and templates in full."
+                "the review attests their names, fields and templates in full."
             )
         return lines
 
@@ -2916,7 +3338,11 @@ class MultiQueryPromptSurface:
         # query that falls back to the node-level template appears twice), so
         # render_for_review measures the actual draft before returning it and
         # engages whole-entry omission when it is still too long.
-        return 160 + sum(len(name) + 64 for name, _override in self.queries) + 160
+        settings_chars = sum(
+            _appended_lines_chars(settings.review_lines(name))
+            for (name, _), settings in zip(self.queries, self.query_settings, strict=True)
+        )
+        return 160 + sum(len(name) + 64 for name, _override in self.queries) + settings_chars + 160
 
     @staticmethod
     def _bounded_texts(texts: list[str | None], budget: int) -> list[str | None]:
@@ -2976,7 +3402,8 @@ def _appended_lines_chars(lines: list[str]) -> int:
         "MultiQueryPromptSurface from string values and the file marker's identity only, "
         "reading a non-string system_prompt as absent, an absent query template as a fallback to the "
         "node-level template, and a present non-string query template as an InvalidQueryTemplate that "
-        "is neither a template nor a fallback; raises only the TypeError, ValueError or KeyError that "
+        "is neither a template nor a fallback, and an input_fields value that is not a text-to-text mapping as None; "
+        "raises only the TypeError, ValueError or KeyError that "
         "prompt_structure_hash_from_options raises on malformed prompt_template_parts"
     ),
 )
@@ -3024,7 +3451,39 @@ def multi_query_prompt_surface_from_options(options: Mapping[str, Any]) -> Multi
         prompt_template = None
     raw_system_prompt = options["system_prompt"] if "system_prompt" in options else None
     queries: list[tuple[str, str | InvalidQueryTemplate | None]] = []
+    query_settings: list[QueryRequestSettings] = []
+    ordered = "query_input_mode" in options and options["query_input_mode"] == "ordered"
+    response_field = options["response_field"] if "response_field" in options else "llm_response"
+    producers: dict[str, tuple[str, str]] = {}
     for name, entry in entries:
+        raw_fields = entry["input_fields"] if "input_fields" in entry else {}
+        # Sorted, because the order means nothing and the draft must read the same after a reload.
+        input_fields = (
+            tuple(sorted(raw_fields.items()))
+            if isinstance(raw_fields, Mapping)
+            and all(type(variable) is str and type(field) is str for variable, field in raw_fields.items())
+            else None
+        )
+        earlier: tuple[tuple[str, str, str], ...] = ()
+        if ordered:
+            # Only earlier queries can supply a binding. Include the particular
+            # answer field too, since two outputs can belong to the same query.
+            reads = dict.fromkeys(field for _, field in input_fields or ())
+            earlier = tuple((field, *producers[field]) for field in reads if field in producers)
+            if type(response_field) is str:
+                for suffix in LLM_GUARANTEED_SUFFIXES:
+                    producers[f"{name}_{response_field}{suffix}"] = (name, f"response{suffix}")
+            stem = entry["structured_output_prefix"] if "structured_output_prefix" in entry else None
+            if stem is None:
+                stem = name
+            outputs = entry["output_fields"] if "output_fields" in entry else None
+            if type(stem) is str and isinstance(outputs, (list, tuple)):
+                for output in outputs:
+                    if isinstance(output, Mapping) and "suffix" in output and type(output["suffix"]) is str:
+                        suffix = output["suffix"]
+                        destination = f"{stem}_{suffix}" if stem else suffix
+                        producers[destination] = (name, f"answer field {json.dumps(suffix, ensure_ascii=False)}")
+        query_settings.append(QueryRequestSettings(input_fields=input_fields, earlier_answers=earlier))
         override = entry["template"] if "template" in entry else None
         if override is None or isinstance(override, str):
             queries.append((name, override))
@@ -3035,8 +3494,284 @@ def multi_query_prompt_surface_from_options(options: Mapping[str, Any]) -> Multi
         node_prompt_structure_hash=prompt_structure_hash_from_options(options),
         system_prompt=raw_system_prompt if isinstance(raw_system_prompt, str) else None,
         queries=tuple(queries),
+        query_settings=tuple(query_settings),
+        ordered=ordered,
         node_prompt_file=node_prompt_file,
     )
+
+
+PROMPT_REQUEST_HASH_DOMAIN: Final[str] = "elspeth.prompt-request-review.v1"
+PROMPT_REQUEST_HEADING: Final[str] = "Beside the prompt text:"
+_PROMPT_REQUEST_LINE_MAX_CHARS: Final[int] = 1000
+_PROMPT_REQUEST_NAME_MAX_CHARS: Final[int] = 80
+_PROMPT_REQUEST_VALUES_MAX_COUNT: Final[int] = 5
+
+
+class PromptRequestPayload(TypedDict):
+    """One :class:`PromptRequestItem` as a stored review snapshot holds it."""
+
+    name: str
+    content_hash: str
+    line: str
+
+
+@dataclass(frozen=True, slots=True)
+class PromptRequestItem:
+    """One option beside the prompt texts that decides what the model receives.
+
+    ``content_hash`` covers the whole value and goes into the review anchor;
+    ``line`` is what the review shows for it. A further option of this kind
+    gets a name here and its item in :func:`prompt_request_items_from_options`;
+    the anchor, the draft, the snapshot and the page take every item.
+    """
+
+    name: Literal["lookup", "image_inputs", "row_fields", "output_fields", "response_format"]
+    content_hash: str
+    line: str
+
+    def payload(self) -> PromptRequestPayload:
+        return PromptRequestPayload(name=self.name, content_hash=self.content_hash, line=self.line)
+
+
+def prompt_request_draft_section(items: Sequence[PromptRequestItem]) -> str:
+    """The items as the last section of a review draft, or ``""`` without any."""
+    return "\n".join(["", "", PROMPT_REQUEST_HEADING, *(item.line for item in items)]) if items else ""
+
+
+def _quoted_name(name: str) -> str:
+    """A name inside its own quotes, shortened when it is very long."""
+    shown = name if len(name) <= _PROMPT_REQUEST_NAME_MAX_CHARS else f"{name[:_PROMPT_REQUEST_NAME_MAX_CHARS]}…"
+    return json.dumps(shown, ensure_ascii=False)
+
+
+def _listed_line(intro: str, parts: Sequence[str], *, omission_note: str = "; the review attests all of them") -> str:
+    """``intro`` and as many ``parts`` as fit one bounded line; it says how many do not."""
+    shown: list[str] = []
+    length = len(intro)
+    for part in parts:
+        length += len(part) + (2 if shown else 0)
+        omitted = len(parts) - len(shown)
+        suffix = f", and {omitted} more not listed{omission_note}."
+        if shown and length + (len(suffix) if omitted > 1 else 1) > _PROMPT_REQUEST_LINE_MAX_CHARS:
+            return f"{intro}{', '.join(shown)}{suffix}"
+        shown.append(part)
+    return f"{intro}{', '.join(shown)}."
+
+
+def _lookup_value_text(value: object) -> str:
+    """Show short JSON values in full and identify omitted contents."""
+    marker = is_widened_blob_ref(value)
+    if marker is not None and marker.mode == "inline_content":
+        return f"file {marker.blob_id}, SHA-256 {marker.sha256} (contents not shown)"
+    rendered = json.dumps(value, ensure_ascii=False)
+    if len(rendered) <= _PROMPT_REQUEST_NAME_MAX_CHARS:
+        return rendered
+    return f"{len(value if type(value) is str else rendered)} characters (contents not shown)"
+
+
+def _lookup_line(lookup: object) -> str:
+    if type(lookup) is not dict or is_widened_blob_ref(lookup) is not None:
+        return f"Lookup data the prompt can use: {_lookup_value_text(lookup)}."
+    return _listed_line(
+        "Lookup data the prompt can use: ",
+        [f"{_quoted_name(str(name))} = {_lookup_value_text(value)}" for name, value in lookup.items()],
+    )
+
+
+def _image_input_text(entry: object) -> str:
+    try:
+        image = ImageInputConfig.model_validate(entry)
+    except ValidationError:
+        return "(an entry that plugin validation rejects)"
+    kind = image.format if image.format is not None else f"type from field {_quoted_name(image.format_field or '')}"
+    return f"{_quoted_name(image.field)} ({kind}{'' if image.required else ', left out when the row has none'})"
+
+
+def _output_field_text(entry: object) -> str:
+    try:
+        field = OutputFieldConfig.model_validate(entry)
+    except ValidationError:
+        return "(an entry that plugin validation rejects)"
+    kind = str(field.type.value)
+    if field.values:
+        shown = [_quoted_name(value) for value in field.values[:_PROMPT_REQUEST_VALUES_MAX_COUNT]]
+        more = len(field.values) - len(shown)
+        kind = f"one of {', '.join(shown)}{f' and {more} more' if more else ''}"
+    return f"{_quoted_name(field.suffix)} ({kind}{', or null' if field.nullable else ''})"
+
+
+@final
+@dataclass(frozen=True, slots=True)
+class _AskedAnswer:
+    """The answer options of one query, or of a step without queries (``query`` is ``None``), as they stand."""
+
+    query: str | None
+    output_fields: object
+    response_format: object
+
+
+def _answer_items(answers: Sequence[_AskedAnswer]) -> list[PromptRequestItem]:
+    """What the model is told about the form of its answer.
+
+    Without ``output_fields`` nothing is sent, whatever ``response_format``
+    says. The fields go to the model in their order. With several queries each
+    query states its own.
+    """
+    fields: list[tuple[str, object]] = []
+    formats: list[tuple[str, object]] = []
+    field_parts: list[str] = []
+    format_parts: list[str] = []
+    for answer in answers:
+        declared = answer.output_fields
+        if declared is None or declared == []:
+            continue
+        name = "" if answer.query is None else answer.query
+        intro = "" if answer.query is None else f"{_quoted_name(answer.query)}: "
+        fields.append((name, declared))
+        field_parts.extend(f"{intro}{_output_field_text(entry)}" for entry in (declared if type(declared) is list else [declared]))
+        formats.append((name, answer.response_format))
+        if answer.response_format == "standard":
+            told = "standard JSON"
+        else:
+            told = "enforced by the provider" if answer.response_format == "structured" else "(a value that plugin validation rejects)"
+        format_parts.append(f"{intro}{told}")
+    items: list[PromptRequestItem] = []
+    if fields:
+        items.append(
+            PromptRequestItem(
+                name="output_fields",
+                content_hash=stable_hash(fields),
+                line=_listed_line("Answer fields the model is asked for: ", field_parts),
+            )
+        )
+    if formats:
+        items.append(
+            PromptRequestItem(name="response_format", content_hash=stable_hash(formats), line=_listed_line("Answer format: ", format_parts))
+        )
+    return items
+
+
+def _template_row_fields(text: object, *, multi_query: bool) -> frozenset[str] | None:
+    """The row fields a template names, or ``None`` when its text is not known here (a file) or does not parse."""
+    if type(text) is not str:
+        return None
+    masked = INTERPRETATION_PLACEHOLDER_RE.sub(" ", text)
+    try:
+        return multi_query_source_row_columns(masked) if multi_query else extract_jinja2_field_usage(masked).fields
+    except (TemplateSyntaxError, TemplateSourceRefusedError):
+        return None
+
+
+def _template_can_read_unnamed_fields(text: object, *, multi_query: bool) -> bool:
+    """Whether a template can hand on row fields it does not name; ``True`` when that is not known here."""
+    if type(text) is not str:
+        return True
+    masked = INTERPRETATION_PLACEHOLDER_RE.sub(" ", text)
+    try:
+        return template_uses_whole_row(masked, row_attribute="source_row" if multi_query else None)
+    except (TemplateSyntaxError, TemplateSourceRefusedError):
+        return True
+
+
+def _row_fields_item(
+    declared: Sequence[object], texts: Sequence[object], columns: Sequence[object], *, multi_query: bool
+) -> PromptRequestItem | None:
+    """The row fields a template can read that neither its text nor the query's ``input_fields`` name.
+
+    ``required_input_fields`` is what a template's ``row`` holds (ADR-051), so
+    a template that hands on the whole row sends every declared field, and all
+    fields under ``[]``, without naming them. A step whose texts name each
+    field they read has no such item, whatever it declares: its text already
+    says what it reads.
+    """
+    if not any(_template_can_read_unnamed_fields(text, multi_query=multi_query) for text in texts):
+        return None
+    names = sorted({name.strip() for name in declared if type(name) is str and name.strip()})
+    named: set[str] = {column for column in columns if type(column) is str}
+    text_known = True
+    for text in dict.fromkeys(text if type(text) is str else None for text in texts):
+        fields = _template_row_fields(text, multi_query=multi_query)
+        if fields is None:
+            text_known = False
+        else:
+            named |= fields
+    covered = named | {header_spelling_canonical(name, names) for name in named}
+    unnamed = [name for name in names if not text_known or name not in covered]
+    if names and not unnamed:
+        return None
+    if not names:
+        line = "The prompt can read every field of the row."
+    else:
+        beside = " beside those it names" if text_known else ""
+        line = _listed_line(f"Row fields the prompt can read{beside}: ", [_quoted_name(name) for name in unnamed])
+    return PromptRequestItem(name="row_fields", content_hash=stable_hash(unnamed), line=line)
+
+
+@trust_boundary(
+    tier=3,
+    source="web-authored llm node options mapping (untrusted lookup, image_inputs, required_input_fields, output_fields, "
+    "response_format and templates)",
+    source_param="options",
+    suppresses=("R1", "R5"),
+    invariant=(
+        "returns owned PromptRequestItem values for the options beside the prompt texts that decide what the model "
+        "receives, and none for a node without a prompt; every present value that is not the documented shape is "
+        "hashed as it stands and named as unreadable, never dropped, except a required_input_fields value that is no "
+        "list, which declares nothing"
+    ),
+    non_raising=True,
+)
+def prompt_request_items_from_options(options: Mapping[str, Any]) -> tuple[PromptRequestItem, ...]:
+    """What the prompt review covers beside the texts of the prompt, in a fixed order.
+
+    The one list behind the review anchor, the review draft, the stored
+    snapshot and the page, so a review never covers something it does not
+    show. Values that send nothing (absent, ``null`` or empty, or a
+    ``response_format`` without ``output_fields``) have no item.
+    """
+    entries = _well_formed_query_entries(options["queries"]) if "queries" in options else ()
+    node_text = options["prompt_template"] if "prompt_template" in options else None
+    if not entries and node_text is None:
+        return ()
+    try:
+        parts = _prompt_parts(options)
+    except (KeyError, TypeError, ValueError):
+        parts = None  # the anchor refuses malformed parts; the draft shows the text that is there
+    if parts is not None:
+        # The skeleton without its slots, so that resolving a term leaves the items as they are.
+        node_text = "".join(part["text"] if part["kind"] == "text" else " " for part in parts)
+    items: list[PromptRequestItem] = []
+    lookup = deep_thaw(options["lookup"]) if "lookup" in options else None
+    if lookup is not None and lookup != {}:
+        items.append(PromptRequestItem(name="lookup", content_hash=stable_hash(lookup), line=_lookup_line(lookup)))
+    images = deep_thaw(options["image_inputs"]) if "image_inputs" in options else None
+    if images is not None and images != []:
+        line = _listed_line(
+            "Images sent with the prompt: ", [_image_input_text(entry) for entry in (images if type(images) is list else [images])]
+        )
+        items.append(PromptRequestItem(name="image_inputs", content_hash=stable_hash(images), line=line))
+    declared = deep_thaw(options["required_input_fields"]) if "required_input_fields" in options else None
+    if type(declared) is list:
+        texts: list[object] = [
+            entry["template"] if "template" in entry and entry["template"] is not None else node_text for _name, entry in entries
+        ]
+        columns: list[object] = []
+        for _name, entry in entries:
+            input_fields = entry["input_fields"] if "input_fields" in entry else None
+            if isinstance(input_fields, Mapping):
+                columns.extend(input_fields.values())
+        row_fields = _row_fields_item(declared, texts or [node_text], columns, multi_query=bool(entries))
+        if row_fields is not None:
+            items.append(row_fields)
+    answers = [
+        _AskedAnswer(
+            query=name,
+            output_fields=deep_thaw(step["output_fields"]) if "output_fields" in step else None,
+            response_format=deep_thaw(step["response_format"]) if "response_format" in step else "standard",
+        )
+        for name, step in (entries or ((None, options),))
+    ]
+    return (*items, *_answer_items(answers))
 
 
 def prompt_review_anchor_hash_from_options(options: Mapping[str, Any]) -> str | None:
@@ -3051,8 +3786,12 @@ def prompt_review_anchor_hash_from_options(options: Mapping[str, Any]) -> str | 
     * structured single-prompt node → the ``prompt_structure_hash`` skeleton;
     * unstructured single-prompt node → ``None``; callers use
       ``stable_hash(prompt_template)``.
+
+    A node of any shape with :func:`prompt_request_items_from_options` always
+    has an anchor: the one above with the content hash of every item.
     """
     base_anchor: str | None
+    prompt = options["prompt_template"] if "prompt_template" in options else None
     surface = multi_query_prompt_surface_from_options(options)
     if surface is not None:
         base_anchor = surface.anchor_hash()
@@ -3062,7 +3801,6 @@ def prompt_review_anchor_hash_from_options(options: Mapping[str, Any]) -> str | 
         if system is None:
             base_anchor = structure
         else:
-            prompt = options["prompt_template"] if "prompt_template" in options else None
             base_anchor = stable_hash(
                 {
                     "domain": "elspeth.single-prompt-review.v1",
@@ -3070,6 +3808,15 @@ def prompt_review_anchor_hash_from_options(options: Mapping[str, Any]) -> str | 
                     "system_prompt": system,
                 }
             )
+    items = prompt_request_items_from_options(options)
+    if items:
+        base_anchor = stable_hash(
+            {
+                "domain": PROMPT_REQUEST_HASH_DOMAIN,
+                "prompt": base_anchor if base_anchor is not None else stable_hash(deep_thaw(prompt)),
+                "items": [[item.name, item.content_hash] for item in items],
+            }
+        )
 
     # The existing inline domains stay intact. File-backed requirements add
     # the marker identity so a re-point to equal bytes cannot reuse a card.
@@ -3157,6 +3904,31 @@ def approved_prompt_artifact_hash_from_options(options: Mapping[str, Any]) -> st
     return approved_prompt_artifact_hash(prompt_template=prompt, system_prompt=system)
 
 
+def llm_prompt_review_refusal(options: Mapping[str, Any]) -> str | None:
+    """Why no review of this LLM step can be written now, or ``None`` when one can.
+
+    The event writer and the check that decides whether to offer a card both
+    ask here, so a card is offered exactly when it can be written. A step
+    with queries needs a prompt for every one of them, its own or the common
+    ``prompt_template``; only then is the strict artifact hash asked, which
+    refuses a prompt that is not text. Any other step needs a
+    ``prompt_template``. The text continues a sentence that names the step.
+    """
+    try:
+        if multi_query_prompt_surface_from_options(options) is not None:
+            unprompted = llm_queries_without_prompt(options)
+            if unprompted:
+                return f"has no prompt for {', '.join(repr(name) for name in unprompted)}"
+            approved_prompt_artifact_hash_from_options(options)
+            return None
+    except (KeyError, TypeError, ValueError):
+        return "has prompt options that no review can cover"
+    prompt = options["prompt_template"] if "prompt_template" in options else None
+    if type(prompt) is not str and not _is_inline_prompt_blob(prompt):
+        return "options.prompt_template is not a string"
+    return None if llm_common_prompt_supplied(options) else "must declare non-empty options.prompt_template"
+
+
 @observation_boundary(
     tier=3,
     source="web-authored llm node options mapping (untrusted prompt_template value)",
@@ -3175,6 +3947,8 @@ def prompt_review_draft_from_options(options: Mapping[str, Any]) -> str | None:
     Multi-query nodes review the rendered prompt surface; every other shape
     keeps reviewing ``prompt_template`` itself. A deferred file marker gets a
     bounded label; the full text lives in the event-bound snapshot read.
+    What the model receives beside the texts
+    (:func:`prompt_request_items_from_options`) follows as a last section.
 
     Both shapes stay within ``PROMPT_SURFACE_REVIEW_MAX_CHARS`` so the draft
     always fits the bounded ``llm_draft`` wire field. A single-prompt template
@@ -3204,21 +3978,26 @@ def prompt_review_draft_from_options(options: Mapping[str, Any]) -> str | None:
         marker = is_widened_blob_ref(deep_thaw(entry["template"]))
         if marker is not None and marker.mode == "inline_content":
             file_labels.append(f"queries.{name}.template: file {marker.blob_id} (SHA-256 {marker.sha256})")
+    beside = prompt_request_draft_section(prompt_request_items_from_options(options))
     if file_labels:
-        return "File-backed prompt pending full-content review:\n" + "\n".join(sorted(file_labels))
+        return "File-backed prompt pending full-content review:\n" + "\n".join(sorted(file_labels)) + beside
+    max_chars = PROMPT_SURFACE_REVIEW_MAX_CHARS - len(beside)
     surface = multi_query_prompt_surface_from_options(options)
     if surface is not None:
-        return surface.render_for_review()
+        return surface.render_for_review(max_chars=max_chars) + beside
     prompt_template = options["prompt_template"] if "prompt_template" in options else None
     if not isinstance(prompt_template, str):
         return None
     system_prompt = options["system_prompt"] if "system_prompt" in options else None
     if isinstance(system_prompt, str):
         frame = "System prompt:\n\n\nPrompt template:\n"
-        section_budget = (PROMPT_SURFACE_REVIEW_MAX_CHARS - len(frame)) // 2
+        section_budget = (max_chars - len(frame)) // 2
         system_display = _bounded_single_prompt_review_draft(system_prompt, max_chars=section_budget)
         prompt_display = _bounded_single_prompt_review_draft(prompt_template, max_chars=section_budget)
-        return f"System prompt:\n{system_display}\n\nPrompt template:\n{prompt_display}"
+        return f"System prompt:\n{system_display}\n\nPrompt template:\n{prompt_display}{beside}"
+    if beside:
+        frame = "Prompt template:\n"
+        return frame + _bounded_single_prompt_review_draft(prompt_template, max_chars=max_chars - len(frame)) + beside
     return _bounded_single_prompt_review_draft(prompt_template)
 
 
@@ -3395,6 +4174,22 @@ def _pending_authoring_shell(requirement: InterpretationRequirement) -> Interpre
     return shell
 
 
+def reopen_prompt_terms(options: Mapping[str, JsonValue]) -> tuple[list[InterpretationRequirement], str | None]:
+    """Return the fork's review rows and the rendered text for a structured prompt."""
+    rows = _requirements_by_id(options)
+    parts = _prompt_parts(options)
+    if parts is not None and "prompt_template" in options and _is_inline_prompt_blob(options["prompt_template"]):
+        raise AuditIntegrityError("A file template cannot also have prompt parts")
+    slots = {part["requirement_id"] for part in parts or () if part["kind"] == "interpretation_ref"}
+    for key, row in rows.items():
+        if row["kind"] == InterpretationKind.VAGUE_TERM.value and row["status"] == "resolved":
+            if key not in slots:
+                raise AuditIntegrityError("A resolved prompt term requires a matching slot")
+            rows[key] = _pending_authoring_shell(row)
+    rendered = _render_prompt_parts(parts, rows, unresolved_text=PENDING_INTERPRETATION_AUTHORING_TEXT) if parts is not None else None
+    return list(rows.values()), rendered
+
+
 def serialize_authoring_review_options(options: Mapping[str, Any]) -> dict[str, Any]:
     """Return an audit-safe composer payload with only pending review shells."""
     serialized = dict(options)
@@ -3461,25 +4256,27 @@ def _validated_review_index(options: Mapping[str, Any]) -> dict[tuple[str, Inter
     return by_identity
 
 
-def _require_resolved_review_coherence(requirement: InterpretationRequirement) -> None:
-    if requirement["status"] != "resolved":
-        return
-    event_id = requirement["event_id"]
-    if type(event_id) is not str or not event_id.strip():
-        raise ValueError(f"resolved interpretation requirement {requirement['id']!r} has no event_id")
-    if type(requirement["accepted_value"]) is not str:
-        raise ValueError(f"resolved interpretation requirement {requirement['id']!r} has no accepted_value")
+def _require_resolved_review_coherence(
+    requirement: InterpretationRequirement, *, component_id: str, component_type: Literal["source", "transform"]
+) -> None:
     kind = InterpretationKind(requirement["kind"])
-    if not resolved_review_evidence_is_coherent(requirement, kind):
-        raise ValueError(f"resolved interpretation requirement {requirement['id']!r} has incoherent evidence")
+    problem = _resolved_evidence_problem(requirement, kind)
+    if problem is not None:
+        raise InterpretationReviewIntegrityError(
+            f"resolved interpretation requirement {requirement['id']!r} on {component_type} {component_id!r} {problem}",
+            component_id=component_id,
+            component_type=component_type,
+            kind=kind,
+        )
 
 
 def _node_review_artifact(
     node: NodeSpec,
-    all_nodes: Sequence[NodeSpec],
+    state: CompositionState,
     *,
     kind: InterpretationKind,
     user_term: str,
+    graph: _OutputStreamGraph | None = None,
 ) -> str:
     if kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
         anchor_hash = prompt_review_anchor_hash_from_options(node.options)
@@ -3497,12 +4294,12 @@ def _node_review_artifact(
     if kind is InterpretationKind.PIPELINE_DECISION:
         validate_pipeline_decision_node_semantics(
             node=node,
-            all_nodes=all_nodes,
+            all_nodes=state.nodes,
             user_term=user_term,
             draft=None,
             context="reconcile_authoritative_reviews",
         )
-        return pipeline_decision_artifact_hash(node, all_nodes, user_term=user_term)
+        return pipeline_decision_artifact_hash(node, state, user_term=user_term, graph=graph)
     raise ValueError(f"review kind {kind.value!r} does not have a node artifact hash")
 
 
@@ -3518,6 +4315,7 @@ def _vague_review_is_unchanged(
     previous: NodeSpec,
     proposed: NodeSpec,
     requirement: InterpretationRequirement,
+    proposed_draft: str | None,
 ) -> bool:
     previous_parts = _prompt_parts(previous.options)
     proposed_parts = _prompt_parts(proposed.options)
@@ -3567,6 +4365,9 @@ def _vague_review_is_unchanged(
             component_type="transform",
             kind=InterpretationKind.VAGUE_TERM,
         )
+    # A round trip can repeat either the original draft or the user's amendment.
+    if proposed_draft not in (requirement["draft"], requirement["accepted_value"]):
+        return False
     return prompt_structure_hash(previous_parts) == prompt_structure_hash(proposed_parts)
 
 
@@ -3592,12 +4393,292 @@ def _wording_edit_reopens_its_prompt_review(candidate: NodeSpec) -> bool:
     return "queries" not in candidate.options or vague_term_query_override_error(candidate.options["queries"]) is None
 
 
+def _decision_applies(node: NodeSpec, *, user_term: str) -> bool:
+    """Whether ``node`` is the kind of step a standing decision is about."""
+    if user_term == GATE_CONDITION_AUTHORED_USER_TERM:
+        return node.node_type == "gate"
+    if user_term == WEB_SCRAPE_HTTP_IDENTITY_USER_TERM:
+        return node.plugin == "web_scrape"
+    if user_term == PROMPT_SHIELD_USER_TERM:
+        return node_has_capability(node, PluginCapability.LLM)
+    raise ValueError(f"no standing decision has user_term {user_term!r}")
+
+
+def _decision_matter_hash(
+    node: NodeSpec,
+    state: CompositionState,
+    *,
+    user_term: str,
+    graph: _OutputStreamGraph | None = None,
+) -> str | None:
+    """The hash of what the decision is about, or ``None`` when the step does not state it yet."""
+    try:
+        return _node_review_artifact(node, state, kind=InterpretationKind.PIPELINE_DECISION, user_term=user_term, graph=graph)
+    except ValueError:
+        return None
+
+
+def _standing_term(row: InterpretationRequirement) -> StandingDecisionTerm:
+    user_term = row["user_term"].strip()
+    for term in STANDING_DECISION_TERMS:
+        if term == user_term:
+            return term
+    raise ValueError(f"no standing decision has user_term {user_term!r}")
+
+
+def _standing_decision_rows(node: NodeSpec) -> tuple[InterpretationRequirement, ...]:
+    return tuple(
+        row
+        for row in _validated_review_index(node.options).values()
+        if row["kind"] == InterpretationKind.PIPELINE_DECISION.value and row["user_term"].strip() in STANDING_PIPELINE_DECISION_USER_TERMS
+    )
+
+
+_DECISION_STEP_WORDS: Final[Mapping[str, str]] = MappingProxyType(
+    {
+        GATE_CONDITION_AUTHORED_USER_TERM: "a gate",
+        WEB_SCRAPE_HTTP_IDENTITY_USER_TERM: "a web_scrape step",
+        PROMPT_SHIELD_USER_TERM: "an LLM step",
+    }
+)
+
+
+def _refuse_unfit_decision_rows(previous: CompositionState, proposed: CompositionState) -> None:
+    """Refuse a decision row a write brings in under another name, or on a step it is not about.
+
+    A row that stood on a step it was not about before this write is left
+    alone: it must not stop the writes that repair the draft. A row that stood
+    on its own kind of step is judged again, so the write that makes another
+    kind of step out of that one cannot take the row along.
+    """
+    decision = InterpretationKind.PIPELINE_DECISION.value
+    for source_name, source in proposed.sources.items():
+        before = previous.sources[source_name] if source_name in previous.sources else None
+        stood = _validated_review_index(before.options) if before is not None else {}
+        for identity, row in _validated_review_index(source.options).items():
+            if row["kind"] == decision and identity not in stood:
+                raise ValueError(
+                    f"a pipeline_decision is about a step, and {source_component_id(source_name)!r} is a source; remove the row"
+                )
+    previous_nodes = {node.id: node for node in previous.nodes}
+    for node in proposed.nodes:
+        earlier = previous_nodes[node.id] if node.id in previous_nodes else None
+        stood = _validated_review_index(earlier.options) if earlier is not None else {}
+        for identity, row in _validated_review_index(node.options).items():
+            if row["kind"] != decision:
+                continue
+            user_term = row["user_term"]
+            term_error = composer_pipeline_decision_user_term_error(user_term=user_term, context=f"node {node.id!r}")
+            if term_error is not None:
+                raise ValueError(term_error)
+            if user_term not in STANDING_PIPELINE_DECISION_USER_TERMS or _decision_applies(node, user_term=user_term):
+                continue
+            if earlier is not None and identity in stood and not _decision_applies(earlier, user_term=user_term):
+                continue
+            raise ValueError(
+                f"the decision {user_term!r} is about {_DECISION_STEP_WORDS[user_term]}, and node {node.id!r} is none; "
+                "move the row to that step or remove it"
+            )
+
+
+def _open_decision_row(node_id: str, user_term: str) -> InterpretationRequirement:
+    return InterpretationRequirement(
+        id=f"{user_term}:{node_id}",
+        kind=InterpretationKind.PIPELINE_DECISION.value,
+        user_term=user_term,
+        status="pending",
+        draft=NO_LLM_TEXT_DRAFT,
+        event_id=None,
+        accepted_value=None,
+        accepted_artifact_hash=None,
+        resolved_prompt_template_hash=None,
+    )
+
+
+def _kept_decision_row(
+    earlier: NodeSpec,
+    earlier_state: CompositionState,
+    earlier_graph: _OutputStreamGraph,
+    row: InterpretationRequirement,
+    node: NodeSpec,
+    state: CompositionState,
+    graph: _OutputStreamGraph,
+) -> InterpretationRequirement:
+    """The row a step keeps when a write leaves it out: as it stood for equal matter, open for changed matter."""
+    user_term = row["user_term"].strip()
+    earlier_hash = _decision_matter_hash(earlier, earlier_state, user_term=user_term, graph=earlier_graph)
+    if row["status"] == "resolved":
+        _require_resolved_review_coherence(row, component_id=earlier.id, component_type="transform")
+        if row["accepted_artifact_hash"] != earlier_hash:
+            raise InterpretationReviewIntegrityError(
+                f"resolved interpretation requirement {row['id']!r} hash drifted",
+                component_id=earlier.id,
+                component_type="transform",
+                kind=InterpretationKind.PIPELINE_DECISION,
+            )
+    if earlier_hash is None or earlier_hash != _decision_matter_hash(node, state, user_term=user_term, graph=graph):
+        return _open_decision_row(node.id, user_term)
+    return row
+
+
+def _stands_as_it_was(
+    node: NodeSpec,
+    state: CompositionState,
+    graph: _OutputStreamGraph,
+    before: NodeSpec,
+    earlier_state: CompositionState,
+    earlier_graph: _OutputStreamGraph,
+    *,
+    user_term: StandingDecisionTerm,
+) -> bool:
+    """Whether both are the kind of step the decision is about, with the same decided matter."""
+    if not _decision_applies(node, user_term=user_term) or not _decision_applies(before, user_term=user_term):
+        return False
+    if user_term == PROMPT_SHIELD_USER_TERM:
+        # Asked for every LLM step of the draft, so the graphs are built once by the caller.
+        return _prompt_shield_matter(node, state, graph=graph) == _prompt_shield_matter(before, earlier_state, graph=earlier_graph)
+    matter = _decision_matter_hash(node, state, user_term=user_term, graph=graph)
+    return matter is not None and matter == _decision_matter_hash(before, earlier_state, user_term=user_term, graph=earlier_graph)
+
+
+class _DecisionsLeftOut(NamedTuple):
+    """What a write owes: open or kept rows by node id, and the note its draft carries on."""
+
+    rows: dict[str, list[InterpretationRequirement]]
+    owed_decisions: dict[StandingDecisionTerm, tuple[str, ...]]
+
+
+def _decisions_left_out(
+    earlier_drafts: Sequence[tuple[CompositionState, _OutputStreamGraph]],
+    proposed: CompositionState,
+    proposed_graph: _OutputStreamGraph,
+) -> _DecisionsLeftOut:
+    """The decisions ``proposed`` owes and does not carry.
+
+    A write never settles a decision by leaving out its row. Against each
+    earlier state:
+
+    - a step that still stands keeps its row, open again when the decided
+      matter changed;
+    - where a decided step is gone, or is another kind of step now, every
+      step of that kind owes the decision, except those that stand as they
+      were. Nothing about ids, names or values is compared to guess a
+      successor.
+
+    The second rule outlasts the write: the draft notes the kind and the
+    steps that stood (``PipelineMetadata.owed_decisions``), and each later
+    write applies the rule to the draft before it. A step that goes or
+    changes leaves the note, so its name is no exception when it returns.
+    What the write itself says in the note is never read.
+
+    A shield decision is settled by an authorized shield on every path to its
+    LLM step, for as long as the shield stands. A row counts only under its
+    own kind and term.
+    """
+    present: set[tuple[str, str]] = {(node.id, _standing_term(row)) for node in proposed.nodes for row in _standing_decision_rows(node)}
+    owed: dict[str, list[InterpretationRequirement]] = {}
+
+    def owe(node: NodeSpec, row: InterpretationRequirement) -> None:
+        user_term = row["user_term"].strip()
+        if (node.id, user_term) in present:
+            return
+        if user_term == PROMPT_SHIELD_USER_TERM and _llm_has_authorized_shield_upstream(node, proposed_graph):
+            return
+        present.add((node.id, user_term))
+        owed.setdefault(node.id, []).append(row)
+
+    proposed_by_id = {node.id: node for node in proposed.nodes}
+    standing: dict[StandingDecisionTerm, set[str]] = {}
+    for earlier, earlier_graph in earlier_drafts:
+        # Each kind this write or an earlier one lost, with the steps that may stand without a decision.
+        excepted = {term: set(node_ids) for term, node_ids in earlier.metadata.owed_decisions.items()}
+        for earlier_node in earlier.nodes:
+            for row in _standing_decision_rows(earlier_node):
+                user_term = _standing_term(row)
+                if not _decision_applies(earlier_node, user_term=user_term):
+                    continue
+                node = proposed_by_id[earlier_node.id] if earlier_node.id in proposed_by_id else None
+                if (
+                    node is not None
+                    and _decision_applies(node, user_term=user_term)
+                    and not (user_term == PROMPT_SHIELD_USER_TERM and _llm_has_authorized_shield_upstream(node, proposed_graph))
+                ):
+                    if (node.id, user_term) not in present:
+                        owe(node, _kept_decision_row(earlier_node, earlier, earlier_graph, row, node, proposed, proposed_graph))
+                    continue
+                if user_term not in excepted:
+                    excepted[user_term] = {candidate.id for candidate in earlier.nodes}
+                # Gone, or settled by a shield: without that shield the step owes the decision again.
+                excepted[user_term].discard(earlier_node.id)
+        if not excepted:
+            continue
+        for user_term, node_ids in excepted.items():
+            still = {
+                before.id
+                for before in earlier.nodes
+                if before.id in node_ids
+                and before.id in proposed_by_id
+                and _stands_as_it_was(
+                    proposed_by_id[before.id], proposed, proposed_graph, before, earlier, earlier_graph, user_term=user_term
+                )
+            }
+            standing[user_term] = standing[user_term] & still if user_term in standing else still
+    for user_term, node_ids in standing.items():
+        for node in proposed.nodes:
+            if node.id not in node_ids and _decision_applies(node, user_term=user_term):
+                owe(node, _open_decision_row(node.id, user_term))
+    return _DecisionsLeftOut(owed, {term: tuple(sorted(standing[term])) for term in STANDING_DECISION_TERMS if term in standing})
+
+
+def _steps_of_the_kind(state: CompositionState, *, user_term: StandingDecisionTerm) -> tuple[str, ...]:
+    return tuple(sorted(node.id for node in state.nodes if _decision_applies(node, user_term=user_term)))
+
+
+def owed_decisions_after_choice(left: PipelineMetadata, chosen: CompositionState) -> CompositionState:
+    """The draft the user picks (an import, a restore), with the note of the draft it replaces.
+
+    Its steps stand as the user picked them; a later step of a noted kind
+    still owes the decision. The chosen draft's own note is joined to it. A
+    note lists the steps that may stand WITHOUT a decision, so the shorter list
+    asks for more: where both name a kind, the chosen draft's own list, a part
+    of its steps, takes the place of all its steps. A step that went after the
+    chosen draft was written stands in it again and is listed like the others.
+    """
+    noted = {term: _steps_of_the_kind(chosen, user_term=term) for term in left.owed_decisions}
+    owed_decisions = {**noted, **chosen.metadata.owed_decisions}
+    return replace(chosen, metadata=replace(chosen.metadata, owed_decisions=owed_decisions))
+
+
+def metadata_after_decision(state: CompositionState, *, node_id: str, user_term: str) -> PipelineMetadata:
+    """The note after the user decided on ``node_id``: a decision on a step that is not excepted ends it.
+
+    It stays while a shield alone settles the decision on another such step:
+    the user has not been asked about that one.
+    """
+    owed_decisions = dict(state.metadata.owed_decisions)
+    for term, node_ids in state.metadata.owed_decisions.items():
+        if term != user_term.strip() or node_id in node_ids:
+            continue
+        asked = {node.id for node in state.nodes for row in _standing_decision_rows(node) if _standing_term(row) == term}
+        if set(_steps_of_the_kind(state, user_term=term)) <= asked.union(node_ids):
+            del owed_decisions[term]
+    return replace(state.metadata, owed_decisions=owed_decisions)
+
+
+def _profile_supplies_the_model(node: NodeSpec) -> bool:
+    """Whether the operator's profile names the model and the step names none, so no model review is due."""
+    model = node.options["model"] if "model" in node.options else None
+    return node.plugin == "llm" and model is None and _node_str_option(node, "profile") is not None
+
+
 def _reconcile_node_options(
     previous: NodeSpec | None,
     proposed: NodeSpec,
     *,
-    previous_nodes: Sequence[NodeSpec],
-    proposed_nodes: Sequence[NodeSpec],
+    left_out_decisions: Sequence[InterpretationRequirement],
+    previous_state: CompositionState,
+    previous_graph: _OutputStreamGraph,
+    proposed_state: CompositionState,
     proposed_graph: _OutputStreamGraph,
 ) -> Mapping[str, Any]:
     proposed_index = _validated_review_index(proposed.options)
@@ -3624,14 +4705,26 @@ def _reconcile_node_options(
             and _llm_has_authorized_shield_upstream(proposed, proposed_graph)
         ):
             continue
+        if kind is InterpretationKind.LLM_MODEL_CHOICE and _profile_supplies_the_model(proposed):
+            continue
         previous_requirement = previous_index[identity] if identity in previous_index else None
+        if (
+            kind is InterpretationKind.PIPELINE_DECISION
+            and user_term == RAW_HTML_CLEANUP_USER_TERM
+            and previous is not None
+            and previous_requirement is not None
+            and shell["draft"] == previous_requirement["draft"]
+            and _decision_matter_hash(previous, previous_state, user_term=user_term, graph=previous_graph)
+            != _decision_matter_hash(proposed, proposed_state, user_term=user_term, graph=proposed_graph)
+        ):
+            shell["draft"] = NO_LLM_TEXT_DRAFT
         if previous is None or previous_requirement is None or previous_requirement["status"] != "resolved":
             reconciled.append(shell)
             continue
 
-        _require_resolved_review_coherence(previous_requirement)
+        _require_resolved_review_coherence(previous_requirement, component_id=previous.id, component_type="transform")
         if kind is InterpretationKind.VAGUE_TERM:
-            unchanged = _vague_review_is_unchanged(previous, proposed, previous_requirement)
+            unchanged = _vague_review_is_unchanged(previous, proposed, previous_requirement, proposed_requirement["draft"])
             if not unchanged and proposed_requirement["draft"] == previous_requirement["draft"]:
                 # Carry unless the term itself changed. The checks above hold:
                 # the slot is still referenced, the stored evidence is intact,
@@ -3649,7 +4742,13 @@ def _reconcile_node_options(
             # pipeline-decision guard types the same failure). The PROPOSED
             # node's derivation below stays a plain edit refusal.
             try:
-                previous_artifact = _node_review_artifact(previous, previous_nodes, kind=kind, user_term=user_term)
+                previous_artifact = _node_review_artifact(
+                    previous,
+                    previous_state,
+                    kind=kind,
+                    user_term=user_term,
+                    graph=previous_graph,
+                )
             except ValueError as exc:
                 raise InterpretationReviewIntegrityError(
                     str(exc),
@@ -3665,7 +4764,13 @@ def _reconcile_node_options(
                     component_type="transform",
                     kind=kind,
                 )
-            proposed_artifact = _node_review_artifact(proposed, proposed_nodes, kind=kind, user_term=user_term)
+            proposed_artifact = _node_review_artifact(
+                proposed,
+                proposed_state,
+                kind=kind,
+                user_term=user_term,
+                graph=proposed_graph,
+            )
             unchanged = proposed_artifact == previous_artifact
             if unchanged and is_server_staged_review(proposed_requirement["kind"], proposed_requirement["user_term"]):
                 unchanged = _authored_options_hash(previous) == _authored_options_hash(proposed)
@@ -3689,6 +4794,8 @@ def _reconcile_node_options(
             for row in reconciled
         )
 
+    # Decision rows stand beside the prompt reviews and take no part in them.
+    reconciled.extend(dict(row) for row in left_out_decisions)
     if reconciled:
         options[INTERPRETATION_REQUIREMENTS_KEY] = reconciled
     elif INTERPRETATION_REQUIREMENTS_KEY in options:
@@ -3798,7 +4905,7 @@ def _reconcile_source_options(
             if previous is None or previous_requirement is None or previous_requirement["status"] != "resolved":
                 reconciled.append(shell)
                 continue
-            _require_resolved_review_coherence(previous_requirement)
+            _require_resolved_review_coherence(previous_requirement, component_id=component_id, component_type="source")
             acknowledged_fields = resolved_source_data_contract_fields(previous_requirement)
             if acknowledged_fields is None:
                 raise InterpretationReviewIntegrityError(
@@ -3828,7 +4935,7 @@ def _reconcile_source_options(
             reconciled.append(shell)
             continue
 
-        _require_resolved_review_coherence(previous_requirement)
+        _require_resolved_review_coherence(previous_requirement, component_id=component_id, component_type="source")
         if previous_authoring is None or proposed_authoring is None:
             raise ValueError("invented_source review requires reconstructible source_authoring metadata")
         stored_artifact = _resolved_review_hash(previous_requirement, kind)
@@ -3891,18 +4998,188 @@ def _kept_unless_reconciled_differently[SpecT: (NodeSpec, SourceSpec)](spec: Spe
     return replace(spec, options=reconciled)
 
 
+# The approvals that say "this is what the step holds": each stores the hash of what the user was shown.
+_CONTENT_BOUND_NODE_REVIEWS: Final[frozenset[InterpretationKind]] = frozenset(
+    {
+        InterpretationKind.LLM_PROMPT_TEMPLATE,
+        InterpretationKind.LLM_MODEL_CHOICE,
+        InterpretationKind.PIPELINE_DECISION,
+    }
+)
+
+_ReviewIdentity = tuple[str, InterpretationKind, str]
+
+
+def _open_row_for_present_content(
+    node: NodeSpec, row: InterpretationRequirement, kind: InterpretationKind
+) -> InterpretationRequirement | None:
+    """The pending form of ``row`` with what the step holds now, or ``None`` when there is nothing to show."""
+    pending = _pending_authoring_shell(row)
+    if kind is InterpretationKind.LLM_PROMPT_TEMPLATE:
+        draft = prompt_review_draft_from_options(node.options)
+    elif kind is InterpretationKind.LLM_MODEL_CHOICE:
+        draft = _node_str_option(node, "model")
+    elif kind is InterpretationKind.PIPELINE_DECISION:
+        # The card reads the values from the step. What the LLM wrote was about other values.
+        draft = NO_LLM_TEXT_DRAFT
+    else:
+        return pending
+    if not draft:
+        return None
+    pending["draft"] = draft
+    return pending
+
+
+def _unfit_review_rows(
+    node: NodeSpec, state: CompositionState, *, graph: _OutputStreamGraph | None = None
+) -> dict[_ReviewIdentity, InterpretationRequirement]:
+    """The approvals on ``node`` that are not about what it holds now, each in its open form.
+
+    Only a well-formed approval is judged. A damaged row, and a row whose
+    present content cannot be named, are left to the readers that refuse them.
+    ``graph`` is the stream graph of ``state``, for a caller that judges every step.
+    """
+    if INTERPRETATION_REQUIREMENTS_KEY not in node.options:
+        return {}
+    try:
+        rows = _requirements(node.options) or ()
+    except (KeyError, TypeError, ValueError):
+        return {}
+    unfit: dict[_ReviewIdentity, InterpretationRequirement] = {}
+    for row in rows:
+        kind = InterpretationKind(row["kind"])
+        if kind not in _CONTENT_BOUND_NODE_REVIEWS or not resolved_review_evidence_is_coherent(row, kind):
+            continue
+        if kind is not InterpretationKind.PIPELINE_DECISION and node.plugin != "llm":
+            continue
+        if kind is InterpretationKind.LLM_MODEL_CHOICE and _node_str_option(node, "profile") is not None:
+            continue  # the operator's profile chose the model
+        approved = row[resolved_review_evidence_field(kind)]
+        if not is_lower_sha256_hex(approved):
+            continue
+        try:
+            present = _node_review_artifact(node, state, kind=kind, user_term=row["user_term"], graph=graph)
+            pending = None if approved == present else _open_row_for_present_content(node, row, kind)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if pending is not None:
+            unfit[_review_identity(row)] = pending
+    return unfit
+
+
+def _with_rows(node: NodeSpec, replacements: Mapping[_ReviewIdentity, InterpretationRequirement]) -> NodeSpec:
+    if not replacements:
+        return node
+    stored = node.options[INTERPRETATION_REQUIREMENTS_KEY]
+    rows = [
+        replacements[identity] if (identity := _review_identity(row)) in replacements else kept
+        for kept, row in zip(stored, _requirements(node.options) or (), strict=True)
+    ]
+    return replace(node, options={**node.options, INTERPRETATION_REQUIREMENTS_KEY: rows})
+
+
+def with_unfit_reviews_open(node: NodeSpec, state: CompositionState) -> NodeSpec:
+    """``node`` of ``state`` as its reviews stand: an approval of other content counts as not given.
+
+    The user approved what the card showed. When the step holds something
+    else, the approval is not about it, so the decision is open again with the
+    present content as its draft. Nothing is approved here and nothing is
+    stored: the answer follows from the draft each time it is read. The same
+    object comes back when every approval fits.
+    """
+    return _with_rows(node, _unfit_review_rows(node, state))
+
+
+_UnfitReviews = dict[str, dict[_ReviewIdentity, InterpretationRequirement]]
+
+
+def _unfit_reviews_by_step(
+    state: CompositionState,
+    *,
+    graph: _OutputStreamGraph | None = None,
+) -> _UnfitReviews:
+    """:func:`_unfit_review_rows` of every step that has any."""
+    if not any(INTERPRETATION_REQUIREMENTS_KEY in node.options for node in state.nodes):
+        return {}
+    stream_graph = _output_stream_graph(state.nodes, state.sources) if graph is None else graph
+    found = {node.id: _unfit_review_rows(node, state, graph=stream_graph) for node in state.nodes}
+    return {node_id: rows for node_id, rows in found.items() if rows}
+
+
+def _with_reviews_open(state: CompositionState, unfit: _UnfitReviews) -> CompositionState:
+    if not unfit:
+        return state
+    return replace(state, nodes=tuple(_with_rows(node, unfit[node.id]) if node.id in unfit else node for node in state.nodes))
+
+
+def open_unfit_reviews(state: CompositionState, *, graph: _OutputStreamGraph | None = None) -> CompositionState:
+    """``state`` with :func:`with_unfit_reviews_open` applied to every step; the same object when nothing changes."""
+    return _with_reviews_open(state, _unfit_reviews_by_step(state, graph=graph))
+
+
+def _with_earlier_unfit_reviews_open(
+    proposed: CompositionState,
+    earlier: _UnfitReviews,
+    *,
+    graph: _OutputStreamGraph,
+) -> CompositionState:
+    """Open in ``proposed`` the approvals that already did not fit before this write, and no others.
+
+    An approval that stops fitting with this write is judged by the
+    reconciliation itself.
+    """
+    if not earlier:
+        return proposed
+    still_unfit: _UnfitReviews = {}
+    for node in proposed.nodes:
+        if node.id in earlier:
+            rows = _unfit_review_rows(node, proposed, graph=graph)
+            still_unfit[node.id] = {identity: row for identity, row in rows.items() if identity in earlier[node.id]}
+    return _with_reviews_open(proposed, {node_id: rows for node_id, rows in still_unfit.items() if rows})
+
+
 def reconcile_authoritative_reviews(
     previous: CompositionState,
     proposed: CompositionState,
+    *,
+    turn_start: CompositionState | None,
 ) -> CompositionState:
     """Rehydrate only coherent, still-applicable server-owned review evidence.
+
+    A decision the write leaves out stays owed (:func:`_decisions_left_out`),
+    measured against ``previous`` and against ``turn_start``, the draft the
+    user last saw: between two writes of one turn the user has decided
+    nothing. ``turn_start`` is ``None`` only for a caller that has no turn.
+    The note of owed decisions in ``proposed`` comes from here alone.
 
     Every source and node is reconciled (and so validated) exactly as before.
     A component whose reconciled options reproduce its own options exactly is
     kept as the same object, and when every component is kept the result is
     ``proposed`` itself, so instance identity — and the content-hash memo on
     it — survives a no-op reconciliation.
+
+    ``previous`` is the stored state. A pipeline_decision review in it whose
+    term this release does not register cannot be carried forward or
+    re-hashed, so it is refused with
+    :class:`UnregisteredStoredDecisionReviewError` before any component is
+    reconciled, never left behind.
+
+    An approval that already did not fit in ``previous`` is an open decision
+    (:func:`open_unfit_reviews`): the write goes through and carries it open.
     """
+    refuse_unregistered_stored_decision_reviews(previous)
+    previous_graph = _output_stream_graph(previous.nodes, previous.sources)
+    proposed_graph = _output_stream_graph(proposed.nodes, proposed.sources)
+    unfit = _unfit_reviews_by_step(previous, graph=previous_graph)
+    proposed = _with_earlier_unfit_reviews_open(proposed, unfit, graph=proposed_graph)
+    opened_previous = _with_reviews_open(previous, unfit)
+    earlier_drafts = [(opened_previous, previous_graph)]
+    if turn_start is not None and turn_start is not previous:
+        refuse_unregistered_stored_decision_reviews(turn_start)
+        turn_start_graph = _output_stream_graph(turn_start.nodes, turn_start.sources)
+        earlier_drafts.append((open_unfit_reviews(turn_start, graph=turn_start_graph), turn_start_graph))
+    previous = opened_previous
+    _refuse_unfit_decision_rows(previous, proposed)
     previous_sources = previous.sources
     reconciled_sources: dict[str, SourceSpec] = {}
     for source_name, source in proposed.sources.items():
@@ -3913,25 +5190,33 @@ def reconcile_authoritative_reviews(
         )
         reconciled_sources[source_name] = _kept_unless_reconciled_differently(source, source_options)
     previous_nodes = {node.id: node for node in previous.nodes}
-    proposed_graph = _output_stream_graph(proposed.nodes)
+    left_out = _decisions_left_out(earlier_drafts, proposed, proposed_graph)
     reconciled_nodes: list[NodeSpec] = []
     for node in proposed.nodes:
         node_options = _reconcile_node_options(
             previous_nodes[node.id] if node.id in previous_nodes else None,
             node,
-            previous_nodes=previous.nodes,
-            proposed_nodes=proposed.nodes,
+            left_out_decisions=left_out.rows[node.id] if node.id in left_out.rows else (),
+            previous_state=previous,
+            previous_graph=previous_graph,
+            proposed_state=proposed,
             proposed_graph=proposed_graph,
         )
         reconciled_nodes.append(_kept_unless_reconciled_differently(node, node_options))
-    if all(reconciled_sources[name] is source for name, source in proposed.sources.items()) and all(
-        reconciled is node for reconciled, node in zip(reconciled_nodes, proposed.nodes, strict=True)
+    metadata = proposed.metadata
+    if metadata.owed_decisions != left_out.owed_decisions:
+        metadata = replace(metadata, owed_decisions=left_out.owed_decisions)
+    if (
+        metadata is proposed.metadata
+        and all(reconciled_sources[name] is source for name, source in proposed.sources.items())
+        and all(reconciled is node for reconciled, node in zip(reconciled_nodes, proposed.nodes, strict=True))
     ):
         return proposed
     return replace(
         proposed,
         sources=reconciled_sources,
         nodes=tuple(reconciled_nodes),
+        metadata=metadata,
     )
 
 

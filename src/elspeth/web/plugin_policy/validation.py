@@ -14,10 +14,13 @@ from elspeth.contracts.aws_s3 import S3ProfiledAuditIdentities, S3ProfiledAuditI
 from elspeth.contracts.aws_textract import TextractProfiledAuditIdentities, TextractProfiledAuditIdentity
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.plugin_capabilities import ControlMode, WebConfigAuthority
+from elspeth.contracts.plugin_capabilities import ControlMode, ControlRole, WebConfigAuthority
+from elspeth.contracts.secrets import OptionSecretReference
 from elspeth.contracts.trust_boundary import observation_boundary
+from elspeth.core.secrets import collect_option_secret_references
 from elspeth.plugins.infrastructure.power_automate import PowerAutomateProtocolError, normalize_allowed_origin
 from elspeth.web.catalog.schemas import PluginKind, PluginSchemaInfo
+from elspeth.web.composer.error_codes import REQUIRED_CONTROL_MODE_FACT
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, SourceSpec, ValidationEntry, ValidationSummary
 from elspeth.web.interpretation_state import AUTHORING_METADATA_OPTION_KEYS
 from elspeth.web.plugin_policy.coverage import (
@@ -25,6 +28,7 @@ from elspeth.web.plugin_policy.coverage import (
     _source_component_id,
     _stable_source_items,
     control_coverage_findings,
+    direct_queue_sources_text,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import LoweredPluginConfig
@@ -104,9 +108,26 @@ class PluginPolicyFinding:
 
 
 @dataclass(frozen=True, slots=True)
+class OperatorProfileSecretReference:
+    """A secret reference that operator-profile lowering placed in a component's executable options.
+
+    Reported by the lowering seam itself: it is a reference in the lowered
+    options that the author's own options did not hold at that path. It is
+    server-authored, so it needs no wiring authorization, and it is admitted
+    at exactly this one position. ``component_name`` is the source name, the
+    node id, or the sink name.
+    """
+
+    component_type: Literal["source", "transform", "sink"]
+    component_name: str
+    reference: OptionSecretReference
+
+
+@dataclass(frozen=True, slots=True)
 class PluginPolicyValidationResult:
     executable_state: CompositionState = field(repr=False)
     findings: tuple[PluginPolicyFinding, ...]
+    operator_profile_secret_references: tuple[OperatorProfileSecretReference, ...]
     profiled_s3_audit_identities: S3ProfiledAuditIdentities = ()
     profiled_textract_audit_identities: TextractProfiledAuditIdentities = ()
 
@@ -229,16 +250,21 @@ def validate_plugin_policy(
         )
 
     executable_state = state
+    operator_profile_secret_references: tuple[OperatorProfileSecretReference, ...] = ()
     profiled_s3_audit_identities: S3ProfiledAuditIdentities = ()
     profiled_textract_audit_identities: TextractProfiledAuditIdentities = ()
     if not findings and not snapshot.is_trained_operator:
-        executable_state, profile_findings, profiled_s3_audit_identities, profiled_textract_audit_identities = _lower_profiled_components(
+        lowering = _lower_profiled_components(
             state,
             snapshot=snapshot,
             profile_registry=profile_registry,
             catalog=catalog,
         )
-        findings.extend(profile_findings)
+        executable_state = lowering.state
+        operator_profile_secret_references = lowering.operator_profile_secret_references
+        profiled_s3_audit_identities = lowering.profiled_s3_audit_identities
+        profiled_textract_audit_identities = lowering.profiled_textract_audit_identities
+        findings.extend(lowering.findings)
 
     selected = dict(snapshot.selected)
     required = tuple(capability for capability, mode in snapshot.control_modes if mode is ControlMode.REQUIRED)
@@ -263,6 +289,7 @@ def validate_plugin_policy(
     return PluginPolicyValidationResult(
         executable_state=executable_state,
         findings=tuple(findings),
+        operator_profile_secret_references=operator_profile_secret_references if not findings else (),
         profiled_s3_audit_identities=profiled_s3_audit_identities,
         profiled_textract_audit_identities=profiled_textract_audit_identities,
     )
@@ -285,15 +312,26 @@ def _power_automate_origin_finding(component: _Component, approved_origins: tupl
             normalized_origin = normalize_allowed_origin(authored_origin)
         except PowerAutomateProtocolError:
             normalized_origin = None
-    if normalized_origin in approved_origins:
+    message = "Power Automate requires an operator-approved HTTPS443 destination origin."
+    suggestion = "Set allowed_origin to an operator-approved origin and authorize credential wiring separately."
+    auth = component.options["auth"] if "auth" in component.options else None
+    identity_method = auth["method"] if type(auth) is type(component.options) and "method" in auth else None
+    host = normalized_origin.removeprefix("https://").removesuffix(".") if normalized_origin is not None else None
+    current_address_required = identity_method in ("managed_identity", "service_principal") and (
+        host == "logic.azure.com" or (host is not None and host.endswith(".logic.azure.com"))
+    )
+    if current_address_required:
+        message = "This address is the old form; copy the current address of the flow from its trigger in Power Automate and have its host permitted."
+        suggestion = message
+    elif normalized_origin in approved_origins:
         return None
     return PluginPolicyFinding(
         stage="operator_profile_options",
         component_id=component.component_id,
         component_type=component.component_type,
         error_code="power_automate_origin_not_allowed",
-        message="Power Automate requires an operator-approved HTTPS443 destination origin.",
-        suggestion="Set allowed_origin to an operator-approved origin and authorize credential wiring separately.",
+        message=message,
+        suggestion=suggestion,
     )
 
 
@@ -310,11 +348,10 @@ _CONTROL_COVERAGE_SUGGESTIONS: dict[str, str] = {
         "Interpose the required control transform upstream of the named node so every "
         "path carrying data into it passes the control first: route the producer (or "
         "source) through the control, then connect the control's output to this node. "
-        "Then validate again. If that layout is not possible, ask the operator to relax "
-        "the control mode to 'recommend' — it is not an authoring change."
+        "Then validate again. If that layout is not possible, say so; " + REQUIRED_CONTROL_MODE_FACT
     ),
     "input_fields_unprovable": (
-        "Do not auto-wire a field-scoped control from a guessed field list. Place a "
+        "Do not scope a control to a guessed field list. Place a "
         "blocking control after any downstream rewrites and set fields: 'all', or give the "
         "node an explicit options.required_input_fields list naming every field its prompt "
         "reads (the template sees exactly those fields) and then protect those exact fields. "
@@ -323,22 +360,19 @@ _CONTROL_COVERAGE_SUGGESTIONS: dict[str, str] = {
     "output_not_post_dominated": (
         "Wire the required control transform so it sits on every path that carries the "
         "named node's output before any sink, then validate again. If a conforming "
-        "layout is not possible, ask the operator to relax the control mode to "
-        "'recommend' — it is not an authoring change."
+        "layout is not possible, say so; " + REQUIRED_CONTROL_MODE_FACT
     ),
     "output_error_route_not_post_dominated": (
         "Set the named node's on_error to 'discard' — an on_error route is a separate "
         "write path and no control can sit on it (on_error may only name a sink or "
         "'discard'). Then validate again. If failed rows must be kept in a quarantine "
-        "sink, ask the operator to relax the control mode to 'recommend' — it is not an "
-        "authoring change."
+        "sink, say so; " + REQUIRED_CONTROL_MODE_FACT
     ),
     "output_validation_failure_route_not_post_dominated": (
         "Set the named source's on_validation_failure to 'discard'. The current graph "
         "cannot interpose a required output control on a source validation-failure "
         "route. Then validate again. If failed rows must be kept in a quarantine sink, "
-        "ask the operator to relax the control mode to 'recommend' — it is not an "
-        "authoring change."
+        "say so; " + REQUIRED_CONTROL_MODE_FACT
     ),
 }
 
@@ -359,9 +393,10 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
     on_error edge writes rows to a sink without passing the control, so it is
     an independent output path.
 
-    There is exactly ONE authoring repair. A transform's ``on_error`` may only
-    name a sink or the literal ``discard`` (``core/dag/builder.py:1108``,
-    mirrored at ``web/composer/state.py:1060``), and ``on_error`` is mandatory
+    The repair to name is ``discard``. A transform's ``on_error`` may name a
+    sink, the literal ``discard`` or, on a branch, the ``coalesce`` or
+    ``row_union`` that closes it, where the row ends as with ``discard``
+    (rule 9 in ``core/dag/builder.py``). ``on_error`` is mandatory
     (``transform_missing_on_error``) — so no control transform can sit on an
     error branch. Do NOT offer interposing the control on the error branch: the
     graph rejects that edge (``transform_on_error_unknown_sink`` at the composer
@@ -385,10 +420,8 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
             "may only name a sink or 'discard', so no control can be interposed on an error "
             "branch — set this node's on_error to 'discard'. That drops the failed row's content "
             "(nothing reaches a sink to inspect later) while the audit trail still records its "
-            "terminal outcome and content hash. Preserving failed rows in a quarantine sink is an "
-            f"operator decision, not an authoring workaround: it needs the "
-            f"'{coverage.capability.value}' control mode relaxed to 'recommend', or the pipeline "
-            "run under the CLI/batch runtime where web plugin policy does not apply."
+            "terminal outcome and content hash. Failed rows cannot be kept in a quarantine sink "
+            f"while the '{coverage.capability.value}' control is required; {REQUIRED_CONTROL_MODE_FACT}"
         )
     elif coverage.reason == "output_validation_failure_route_not_post_dominated" and coverage.uncovered_stream is not None:
         message = (
@@ -398,11 +431,10 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
             f"so the source is not covered by the required '{coverage.capability.value}' "
             "output control. Set on_validation_failure to 'discard'. That drops the failed "
             "row's content while the audit trail still records its terminal outcome and "
-            "content hash. Preserving failed rows in a quarantine sink is an operator "
-            "decision: it requires the control mode relaxed to 'recommend', or the pipeline "
-            "run under the CLI/batch runtime where web plugin policy does not apply."
+            "content hash. Failed rows cannot be kept in a quarantine sink while this control "
+            f"is required; {REQUIRED_CONTROL_MODE_FACT}"
         )
-    elif coverage.reason == "input_fields_unprovable":
+    elif coverage.reason == "input_fields_unprovable" and not coverage.open_way:
         if coverage.scanned_fields:
             message = (
                 f"Node '{coverage.component_id}' has a required '{coverage.capability.value}' "
@@ -418,7 +450,7 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
                 f"{coverage.role.value} control, but its protected field set is not an explicit declaration "
                 f"(known fields: {_field_set(coverage.protected_fields)}). The prompt template sees exactly "
                 "options.required_input_fields; with that list empty ([], the whole row) or not declared, "
-                "Composer cannot safely auto-wire a field-scoped control. Place a blocking control after any "
+                "a control scoped to specific fields cannot cover it. Place a blocking control after any "
                 "downstream rewrites with fields: 'all', or declare required_input_fields as the fields the "
                 "prompt reads."
             )
@@ -433,7 +465,20 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
                 f" It reads row fields {_field_set(coverage.protected_fields)}, while the nearest "
                 f"upstream control scans {_field_set(coverage.scanned_fields)}."
             )
-    suggestion = _CONTROL_COVERAGE_SUGGESTIONS[coverage.reason]
+        elif coverage.role is ControlRole.OUTPUT and coverage.protected_fields:
+            plain = tuple(field for field in coverage.protected_fields if field not in coverage.copied_fields)
+            copies = coverage.copied_fields
+            plain_text = f" The control does not scan {_field_set(plain)}." if plain else ""
+            copy_text = f" Copies of a protected field count too; scan {_field_set(copies)} as well." if copies else ""
+            alternative = "" if plain else ", or write a changed value into a new field"
+            message += (
+                plain_text
+                + copy_text
+                + f" Use fields: 'all' there, or add the named fields if they still exist at the control{alternative}."
+            )
+    message += direct_queue_sources_text(coverage.direct_queue_sources)
+    # A way past the control is a matter of wiring, whatever the fields say.
+    suggestion = _CONTROL_COVERAGE_SUGGESTIONS["input_not_dominated" if coverage.open_way else coverage.reason]
     if coverage.reason == "input_not_dominated" and coverage.protected_fields and coverage.scanned_fields:
         # Both field sets are populated only when a control provably dominates
         # the input (coverage.py decides that with the credit walk itself), so
@@ -446,8 +491,7 @@ def _control_coverage_finding(coverage: ControlCoverageFinding) -> PluginPolicyF
             f"{_field_set(coverage.scanned_fields)} while the node reads row fields "
             f"{_field_set(coverage.protected_fields)}. Extend the control's 'fields' to include every "
             "field the node reads (or set it to 'all'), or change the node so it only reads fields the "
-            "control already scans. Then validate again. If neither is possible, ask the operator to "
-            "relax the control mode to 'recommend' — it is not an authoring change."
+            "control already scans. Then validate again. If neither is possible, say so; " + REQUIRED_CONTROL_MODE_FACT
         )
     return PluginPolicyFinding(
         stage="required_control_coverage",
@@ -501,16 +545,44 @@ def _components(state: CompositionState) -> tuple[_Component, ...]:
     return tuple(result)
 
 
+@dataclass(frozen=True, slots=True)
+class _ProfileLowering:
+    state: CompositionState = field(repr=False)
+    findings: tuple[PluginPolicyFinding, ...]
+    operator_profile_secret_references: tuple[OperatorProfileSecretReference, ...]
+    profiled_s3_audit_identities: S3ProfiledAuditIdentities
+    profiled_textract_audit_identities: TextractProfiledAuditIdentities
+
+
+def _profile_injected_secret_references(
+    authored_references: tuple[OptionSecretReference, ...], executable_references: tuple[OptionSecretReference, ...]
+) -> tuple[OptionSecretReference, ...]:
+    """References the lowering placed: in the executable options, but not in the author's options at that path.
+
+    Both arguments are the ``{secret_ref}`` references collected from one
+    component's options (no inventory names): an operator profile binds
+    credentials as markers, and an exact ``${NAME}`` is judged against the
+    principal's inventory, which this seam does not hold.
+    """
+    authored = {(reference.option_path, reference.secret_name, reference.requested_scope) for reference in authored_references}
+    return tuple(
+        reference
+        for reference in executable_references
+        if (reference.option_path, reference.secret_name, reference.requested_scope) not in authored
+    )
+
+
 def _lower_profiled_components(
     state: CompositionState,
     *,
     snapshot: PluginAvailabilitySnapshot,
     profile_registry: ProfileValidationRegistry | None,
     catalog: ProfileValidationCatalog,
-) -> tuple[CompositionState, tuple[PluginPolicyFinding, ...], S3ProfiledAuditIdentities, TextractProfiledAuditIdentities]:
+) -> _ProfileLowering:
     aliases_by_plugin = dict(snapshot.usable_profile_aliases)
     components = _components(state)
     lowered_options: dict[tuple[str, str], dict[str, object]] = {}
+    injected_references: dict[tuple[Literal["source", "transform", "sink"], str], tuple[OptionSecretReference, ...]] = {}
     s3_audit_identities_by_component: dict[str, S3ProfiledAuditIdentity] = {}
     textract_audit_identities_by_component: dict[str, TextractProfiledAuditIdentity] = {}
     findings: list[PluginPolicyFinding] = []
@@ -671,9 +743,13 @@ def _lower_profiled_components(
             **executable_options,
             **authoring_metadata,
         }
+        injected_references[(component.component_type, component.component_id)] = _profile_injected_secret_references(
+            tuple(collect_option_secret_references(authored_options)),
+            tuple(collect_option_secret_references(executable_options)),
+        )
 
     if findings:
-        return state, _normalized_profile_findings(findings), (), ()
+        return _ProfileLowering(state, _normalized_profile_findings(findings), (), (), ())
 
     sources: dict[str, SourceSpec] = {}
     for source_name, source in state.sources.items():
@@ -697,9 +773,20 @@ def _lower_profiled_components(
         for node in state.nodes
         if node.id in textract_audit_identities_by_component
     )
-    return (
+    source_names_by_component_id = {_source_component_id(source_name): source_name for source_name in state.sources}
+    operator_profile_secret_references = tuple(
+        OperatorProfileSecretReference(
+            component_type,
+            source_names_by_component_id[component_id] if component_type == "source" else component_id,
+            reference,
+        )
+        for (component_type, component_id), references in injected_references.items()
+        for reference in references
+    )
+    return _ProfileLowering(
         replace(state, sources=sources, nodes=tuple(nodes), outputs=tuple(outputs)),
         (),
+        operator_profile_secret_references,
         profiled_s3_audit_identities,
         profiled_textract_audit_identities,
     )

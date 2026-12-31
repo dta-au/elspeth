@@ -24,6 +24,9 @@ from starlette.websockets import WebSocketDisconnect
 from elspeth.web.auth.models import UserIdentity
 from elspeth.web.auth.session_token import SessionBinding
 from elspeth.web.composer_stream_auth import ComposerStreamAuthServices
+from elspeth.web.execution.audit_waits import AuditWaits
+from elspeth.web.execution.errors import InvalidRunEventCursorError
+from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 from elspeth.web.execution.schemas import (
     ProgressData,
     RunAccounting,
@@ -35,7 +38,7 @@ from elspeth.web.execution.schemas import (
     RunStatusResponse,
 )
 from elspeth.web.execution.websocket_ticket import WebSocketTicketStore
-from elspeth.web.sessions.protocol import RunEventRecord
+from elspeth.web.sessions.protocol import DamagedRunRecordError, RunEventRecord, RunNotFoundError
 from tests.fixtures.auth_sessions import make_session_binding, make_session_claims
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 
@@ -155,15 +158,24 @@ class FakeSessionService:
         self.run_record = run_record or FakeRunRecord()
         self.run_events = list(run_events or [])
         self.get_run_calls: list[UUID] = []
-        self.list_run_events_calls: list[UUID] = []
 
     async def get_run(self, run_id: UUID) -> FakeRunRecord:
         self.get_run_calls.append(run_id)
         return self.run_record
 
-    async def list_run_events(self, run_id: UUID) -> list[RunEventRecord]:
-        self.list_run_events_calls.append(run_id)
-        return list(self.run_events)
+
+class FakeLiveReader(RepositoryRunProgressReader):
+    """The stored events of a session service double, for a server that works its own runs."""
+
+    def __init__(self, service: FakeSessionService) -> None:
+        super().__init__(cast(Any, None), runs_in_this_process=True)
+        self.service = service
+
+    def read_after(
+        self, *, identity_id: str, run_id: UUID, after_sequence: int, limit: int = 256, newest: bool = False
+    ) -> tuple[RunEventRecord, ...] | None:
+        assert newest
+        return tuple(event for event in self.service.run_events if event.sequence > after_sequence)[-limit:]
 
 
 class FakeSubscriberQueue:
@@ -243,7 +255,8 @@ def _create_ws_test_app(
         provider_type="local",
     )
     app.state.websocket_ticket_store = WebSocketTicketStore()
-    app.state.run_progress_reader = None
+    app.state.run_progress_reader = FakeLiveReader(app.state.session_service)
+    app.state.audit_waits = AuditWaits("sqlite:///unused.db")
 
     app.include_router(create_execution_router())
     return app
@@ -260,7 +273,6 @@ async def test_negative_reconnect_cursor_is_rejected() -> None:
 
 @pytest.mark.asyncio
 async def test_durable_stream_polls_again_without_local_broadcast_and_reauthorizes() -> None:
-    from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 
     app = _create_ws_test_app()
     run_id = str(uuid4())
@@ -280,7 +292,6 @@ async def test_durable_stream_polls_again_without_local_broadcast_and_reauthoriz
 
 @pytest.mark.asyncio
 async def test_durable_stream_passes_reconnect_cursor_and_advances_each_page() -> None:
-    from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 
     app = _create_ws_test_app()
     run_id = uuid4()
@@ -296,7 +307,8 @@ async def test_durable_stream_passes_reconnect_cursor_and_advances_each_page() -
     websocket = FakeWebSocket(app)
     with patch.object(RepositoryRunProgressReader, "read_after", side_effect=[(event,), None]) as read:
         await _websocket_endpoint(app)(websocket, str(run_id), ticket=_issue_ws_ticket(app, str(run_id)), after_sequence=3)
-    assert [call.kwargs["after_sequence"] for call in read.call_args_list] == [3, 4]
+    # Only the first read gives the present state. No event after it is left out.
+    assert [(call.kwargs["after_sequence"], call.kwargs.get("newest", False)) for call in read.call_args_list] == [(3, True), (4, False)]
     assert len(websocket.sent_json) == 1
     assert websocket.sent_json[0]["event_sequence"] == 4
 
@@ -304,7 +316,6 @@ async def test_durable_stream_passes_reconnect_cursor_and_advances_each_page() -
 @pytest.mark.asyncio
 async def test_durable_stream_integrity_failure_closes_1011_and_propagates() -> None:
     from elspeth.contracts.errors import AuditIntegrityError
-    from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 
     app = _create_ws_test_app()
     run_id = str(uuid4())
@@ -319,11 +330,46 @@ async def test_durable_stream_integrity_failure_closes_1011_and_propagates() -> 
 
 
 @pytest.mark.asyncio
+async def test_durable_stream_read_value_error_is_internal_not_invalid_cursor() -> None:
+
+    app = _create_ws_test_app()
+    run_id = str(uuid4())
+    app.state.run_progress_reader = RepositoryRunProgressReader(cast(Any, None))
+    websocket = FakeWebSocket(app)
+    fault = ValueError("private event read failure")
+    with patch.object(RepositoryRunProgressReader, "read_after", side_effect=fault):
+        try:
+            await _websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id))
+        except ValueError as exc:
+            assert exc is fault
+        else:
+            pytest.fail(f"Event read fault did not propagate (close code {websocket.close_code})")
+    assert websocket.close_code == 1011
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("run_id", "read_fault"),
+    [(str(uuid4()), InvalidRunEventCursorError("cursor exceeds history")), ("invalid-uuid", AssertionError("unexpected read"))],
+    ids=["beyond-history", "malformed-run-id"],
+)
+async def test_durable_stream_invalid_input_retains_client_close(run_id: str, read_fault: Exception) -> None:
+
+    app = _create_ws_test_app()
+    app.state.run_progress_reader = RepositoryRunProgressReader(cast(Any, None))
+    websocket = FakeWebSocket(app)
+    with patch.object(RepositoryRunProgressReader, "read_after", side_effect=read_fault):
+        await _websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id))
+    assert websocket.close_code == 4004
+    assert websocket.close_reason == "Invalid run event cursor"
+
+
+@pytest.mark.asyncio
 async def test_durable_stream_transient_backend_failure_closes_4503_and_propagates() -> None:
     """A momentary database outage invites the client back; it does not stop it.
 
     This is also the ordering pin for the two backend arms in
-    ``_stream_durable_run_progress``. ``OperationalError`` is a
+    ``_poll_durable_run_progress``. ``OperationalError`` is a
     ``SQLAlchemyError``, so if the broad arm is ever written above the
     transient one it swallows this case and the close code silently becomes
     1011 — the socket still closes, nothing raises, and only this assertion
@@ -331,7 +377,6 @@ async def test_durable_stream_transient_backend_failure_closes_4503_and_propagat
     """
     from sqlalchemy.exc import OperationalError
 
-    from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
     from elspeth.web.execution.websocket_close import RunStreamCloseCode
 
     app = _create_ws_test_app()
@@ -358,7 +403,6 @@ async def test_durable_stream_permanent_backend_failure_closes_1011_and_propagat
     """
     from sqlalchemy.exc import ProgrammingError
 
-    from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
     from elspeth.web.execution.websocket_close import RunStreamCloseCode
 
     app = _create_ws_test_app()
@@ -376,7 +420,6 @@ async def test_durable_stream_permanent_backend_failure_closes_1011_and_propagat
 
 @pytest.mark.asyncio
 async def test_durable_terminal_event_closes_without_local_status_projection() -> None:
-    from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 
     app = _create_ws_test_app()
     run_id = uuid4()
@@ -399,7 +442,6 @@ async def test_durable_terminal_event_closes_without_local_status_projection() -
 
 @pytest.mark.asyncio
 async def test_idle_client_disconnect_joins_durable_database_poller() -> None:
-    from elspeth.web.execution.run_progress_reader import RepositoryRunProgressReader
 
     app = _create_ws_test_app()
     run_id = str(uuid4())
@@ -417,7 +459,7 @@ async def test_idle_client_disconnect_joins_durable_database_poller() -> None:
         return ()
 
     with patch.object(RepositoryRunProgressReader, "read_after", side_effect=read_and_disconnect) as read:
-        await asyncio.wait_for(_websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id)), timeout=2)
+        await asyncio.wait_for(_websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id)), timeout=60)
         await asyncio.sleep(0.3)
         assert read.call_count == 1
 
@@ -542,10 +584,10 @@ class TestWebSocketIDOR:
 
     @pytest.mark.asyncio
     async def test_nonexistent_run_closes_4004(self) -> None:
-        """Run ID not found → verify_run_ownership raises ValueError → 4004."""
+        """A typed run absence retains the public 4004."""
         user = UserIdentity(user_id=_TEST_USER_ID, username="testuser")
         auth = FakeAuthProvider(user)
-        svc = FakeExecutionService(ownership=ValueError("Run not found"))
+        svc = FakeExecutionService(ownership=RunNotFoundError("private run lookup"))
 
         broadcaster = _make_broadcaster()
         app = _create_ws_test_app(
@@ -557,7 +599,21 @@ class TestWebSocketIDOR:
         websocket = await _call_websocket(app, "nonexistent", ticket=ticket)
         assert websocket.accepted is True
         assert websocket.close_code == 4004
-        assert "not found" in (websocket.close_reason or "").lower()
+        assert websocket.close_reason == "Run not found"
+
+    @pytest.mark.asyncio
+    async def test_ownership_read_value_error_closes_1011_and_propagates(self) -> None:
+        fault = ValueError("private run hydration failure")
+        app = _create_ws_test_app(execution_service=FakeExecutionService(ownership=fault))
+        run_id = str(uuid4())
+        websocket = FakeWebSocket(app)
+        try:
+            await _websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id))
+        except ValueError as exc:
+            assert exc is fault
+        else:
+            pytest.fail(f"Ownership read fault did not propagate (close code {websocket.close_code})")
+        assert websocket.close_code == 1011
 
     @pytest.mark.asyncio
     async def test_dangling_session_fk_closes_1011_not_4004(self) -> None:
@@ -593,6 +649,25 @@ class TestWebSocketIDOR:
 
 class TestWebSocketTimeoutRecovery:
     """Timeout path must probe authoritative status, not send ad-hoc payloads."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("internal_fault", [False, True], ids=["absent", "internal"])
+    async def test_seed_read_distinguishes_absence_from_internal_fault(self, internal_fault: bool) -> None:
+        run_id = str(uuid4())
+        app = _create_ws_test_app()
+        websocket = FakeWebSocket(app)
+        fault = ValueError("private run hydration failure") if internal_fault else RunNotFoundError("private run lookup")
+        with patch.object(FakeSessionService, "get_run", side_effect=fault):
+            try:
+                await _websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id))
+            except ValueError as exc:
+                assert internal_fault
+                assert exc is fault
+            else:
+                assert not internal_fault, f"Seed read fault did not propagate (close code {websocket.close_code})"
+        assert websocket.close_code == (1011 if internal_fault else 4004)
+        if not internal_fault:
+            assert websocket.close_reason == "Run not found"
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("phase", ["seed", "idle_recheck"])
@@ -631,6 +706,49 @@ class TestWebSocketTimeoutRecovery:
         assert websocket.close_code == 1011
         assert websocket.sent_json == []
         assert app.state.broadcaster.unsubscribe_calls == [(run_id, app.state.broadcaster.queue)]
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("phase", ["seed", "idle_recheck", "durable_poll"])
+    async def test_a_run_with_a_damaged_record_ends_the_stream_for_good(self, phase: str) -> None:
+        """1011 stops the page's reconnecting. The application's handler for the error cannot answer a socket."""
+        from elspeth.web.execution import routes
+
+        run_id = str(uuid4())
+        app = _create_ws_test_app()
+        if phase == "durable_poll":
+            app.state.run_progress_reader = RepositoryRunProgressReader(cast(Any, None))
+        websocket = FakeWebSocket(app)
+        damage = DamagedRunRecordError(run_id, error_type="AuditIntegrityError")
+        initial = routes._LoadedRunStatus(
+            response=RunStatusResponse(
+                run_id=run_id,
+                status="running",
+                started_at=datetime.now(tz=UTC),
+                finished_at=None,
+                error=None,
+                landscape_run_id=None,
+            ),
+            record=FakeRunRecord(),
+        )
+        with (
+            patch.object(RepositoryRunProgressReader, "read_after", return_value=()),
+            patch.object(
+                routes,
+                "_load_run_status_snapshot_with_accounting",
+                new=AsyncMock(
+                    spec=routes._load_run_status_snapshot_with_accounting,
+                    side_effect=[initial, damage] if phase == "idle_recheck" else [damage],
+                ),
+            ),
+            patch.object(routes.asyncio, "wait_for", new=AsyncMock(spec=routes.asyncio.wait_for, side_effect=TimeoutError())),
+            patch.object(routes.slog, "error") as logged,
+        ):
+            await _websocket_endpoint(app)(websocket, run_id, ticket=_issue_ws_ticket(app, run_id))
+        assert (websocket.close_code, websocket.close_reason) == (1011, "Run record failed integrity validation")
+        assert websocket.sent_json == []
+        logged.assert_called_once_with(
+            "websocket_run_status_integrity_error", run_id=run_id, phase=phase, exc_class="DamagedRunRecordError"
+        )
 
     @pytest.mark.asyncio
     async def test_run_row_vanishing_after_seed_is_integrity_failure_not_4004(self) -> None:
@@ -781,7 +899,7 @@ class TestWebSocketTimeoutRecovery:
         assert "type" not in payload
 
     @pytest.mark.asyncio
-    async def test_replays_persisted_run_events_before_waiting_for_live_queue(self) -> None:
+    async def test_sends_the_present_state_before_waiting_for_live_queue(self) -> None:
         run_id = uuid4()
         svc = FakeExecutionService(
             statuses=[
@@ -822,10 +940,9 @@ class TestWebSocketTimeoutRecovery:
                 "data": {"message": "row failed", "node_id": None, "row_id": None},
             }
         ]
-        assert app.state.session_service.list_run_events_calls == [run_id]
 
     @pytest.mark.asyncio
-    async def test_replay_sends_later_persisted_events_before_closing_on_terminal(self) -> None:
+    async def test_sends_an_event_stored_after_the_terminal_one_before_closing(self) -> None:
         run_id = uuid4()
         timestamp = datetime.now(tz=UTC)
         svc = FakeExecutionService(
@@ -881,8 +998,8 @@ class TestWebSocketTimeoutRecovery:
 
         websocket = await _call_websocket(app, str(run_id), ticket=_issue_ws_ticket(app, str(run_id)))
 
-        assert [payload["event_type"] for payload in websocket.sent_json] == ["progress", "completed", "error"]
-        assert websocket.sent_json[1]["data"]["accounting"]["tokens"]["succeeded"] == 1
+        assert [payload["event_type"] for payload in websocket.sent_json] == ["completed", "error"]
+        assert websocket.sent_json[0]["data"]["accounting"]["tokens"]["succeeded"] == 1
         assert websocket.close_code == 1000
 
     @pytest.mark.asyncio

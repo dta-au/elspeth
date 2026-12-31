@@ -90,7 +90,8 @@ three consequences worth understanding before you register anything.
    server-side and discarded. What the browser receives is a single-use handoff
    code delivered in the URL *fragment* — which browsers do not transmit, so it
    does not appear in load-balancer or web-server access logs — and it exchanges
-   that for ELSPETH's own session token.
+   that for ELSPETH's own session token. The exchange also needs a cookie that
+   the callback set, so a sign-in completes in the browser that started it.
 3. **A public client would leave the deployment unable to authenticate
    anyone.** `sso_client_secret` is required by every profile, so a client
    registered without a secret cannot be configured here at all.
@@ -188,20 +189,12 @@ Two optional settings are worth knowing about from the start:
 
 | Setting | What it is for |
 | ------- | -------------- |
-| `sso_admin_subjects` | Bootstrap only. A JSON array of provider subject identifiers seeded as the first `admin` at first login, and *only* while the deployment has no active human administrator. **Remove the list once that administrator is activated** — see the warning below. |
+| `sso_admin_subjects` | Bootstrap only. A JSON array of provider subject identifiers. The first listed subject to sign in can become `admin` only if this Sessions store has never recorded a deployment-wide human administrator grant. **Remove the list once that administrator is activated** — see the warning below. |
 | `sso_endpoint_origins` | Generic OIDC only. Extra HTTPS origins the discovered endpoints may use, beyond the issuer's own origin. |
 
 > **Remove `sso_admin_subjects` once the first administrator is activated.**
-> The seed is gated on a *live* count of active human administrators,
-> re-evaluated at every login — not on whether a bootstrap has ever happened.
-> While at least one active human administrator exists the list does nothing.
-> But if the deployment ever returns to zero — the sole administrator is
-> disabled, deleted, or removed during offboarding — every subject still
-> listed self-grants `admin` at their next login, bypassing the
-> pending-by-default admission entirely. Someone who has since left the
-> organisation is still on that list. Treat it as a one-shot seed you delete,
-> not a standing configuration entry — `elspeth composer users bootstrap-admin`
-> does the same job without leaving anything behind, and
+> The first deployment-wide human administrator grant consumes the seed
+> for this Sessions store, even if that grant later expires or is revoked.
 > [Admitting the first person](#admitting-the-first-person) covers both paths
 > and what neither of them recovers.
 
@@ -431,38 +424,39 @@ most likely to be missed, because nothing fails: the container starts, health
 and readiness pass, the login page appears, and the provider authenticates
 people correctly. They simply cannot get in.
 
-The reason is that a first SSO login lands **pending** by design. The provider
+By default a first SSO login lands **pending**. The provider
 established who someone is; it did not decide that this deployment admits them.
-An administrator activates them. On a new deployment there is no administrator
-to do it, and no amount of successful authentication creates one.
+An administrator activates them.
 
-Two ways to make the first administrator. Both are refused once an active human
-administrator exists, so neither is a way to escalate later.
+The operator command requires zero active human administrators. The seed
+requires no previous deployment-wide human administrator grant in this store.
 
-**The operator command, and the one to prefer.** With access to the deployment's
-sessions store, run:
+**The operator command, and the one to prefer.** Set `SUBJECT` to the person's
+`sub` claim at your provider — the same value the identity is keyed on, not
+their email address. With access to the deployment's Sessions and Landscape
+stores, run:
 
 ```bash
-elspeth composer users bootstrap-admin <provider> <subject> \
+elspeth composer users bootstrap-admin "$ELSPETH_WEB__AUTH_PROVIDER" "$SUBJECT" \
+  --quota-tokens-per-day "$ELSPETH_WEB__QUOTA_DEFAULT_TOKENS_PER_DAY" \
+  --quota-storage-bytes "$ELSPETH_WEB__QUOTA_DEFAULT_STORAGE_BYTES" \
   --note "why this bootstrap is happening"
 ```
 
-`<subject>` is the person's `sub` claim at your provider — the same value the
-identity is keyed on, not their email address. The command creates or binds the
-identity row, activates it, grants a deployment-wide `admin`, writes its quota
-row, and records an audit row, all in one transaction. Prefer this: it leaves
+The command creates or binds the identity row, activates it, grants a
+deployment-wide `admin` and records the
+activation in Landscape. Supply both quota flags to set the initial allowance.
+The command does not read the web quota defaults itself. Prefer this: it leaves
 nothing behind in your configuration.
 
 **The seed list.** Set `sso_admin_subjects` to a JSON array containing that same
-subject, deploy, and have that person log in. They are activated as `admin` on
-that login. **Then remove the setting and redeploy** — see the warning under
-[Settings every non-local provider needs](#settings-every-non-local-provider-needs)
-for why leaving it in place is not safe.
+subject, deploy, and have that person log in. An unused seed activates them as
+`admin`. **Then remove the setting and redeploy** — see the warning under
+[Settings every non-local provider needs](#settings-every-non-local-provider-needs).
 
 Neither path recovers a deployment whose administrator row is still active but
 whose administrator can no longer authenticate — a person who has lost their
-account at the provider, say. Both are gated on there being *zero* active human
-administrators. Keep more than one administrator activated once you can.
+account at the provider, say. Keep more than one administrator activated once you can.
 
 If your provider is a Cognito user pool created by this repository's Terraform,
 note that the pool is created with administrator-creation only and ships with no
@@ -482,7 +476,7 @@ worth stating plainly.
 ### Quotas
 
 `quota_default_tokens_per_day` and `quota_default_storage_bytes` are the
-allowances written into a quota row whenever an identity is activated. They are
+initial allowances used for activation through the web service. They are
 required rather than defaulted because a deployment authenticates people
 against a **shared LLM credential that the deployment pays for**. Without a
 quota row an activated identity would hold unbounded spend on it. There is no
@@ -493,8 +487,8 @@ Both must be greater than zero.
 
 The optional `quota_container_tokens_per_day` setting is enforced as a
 container-wide ceiling for every chargeable LLM operation. The optional
-`quota_container_storage_bytes` setting is accepted and validated but is not
-yet enforced. The per-identity defaults above remain the normal identity-level
+`quota_container_storage_bytes` setting limits storage growth across the
+container, counting blobs and outstanding output reservations. The per-identity defaults above remain the normal identity-level
 control.
 
 ### The compartment marking
@@ -556,7 +550,8 @@ sso endpoint overrides are all-or-none; missing: sso_jwks_uri, sso_token_endpoin
 
 `sso_userinfo_endpoint` is not an override on its own — with no endpoints to
 pair it with there is nothing for discovery to be bypassed *for* — so setting
-it alone is refused too.
+it alone is refused too. For VANguard, supply it alongside the other three
+because the profile requires userinfo.
 
 **Still origin-checked.** An override lets you name a *different URL* on an
 origin the provider is expected to serve from. It is not a way to leave those
@@ -615,9 +610,9 @@ operations require a live deployment-wide `user` grant on an active human
 identity from the configured browser provider. The check is repeated at each
 route and again at durable execution and WebSocket-consumption boundaries.
 `auditor` and `oversight` remain reserved role values and authorize no Web API
-route in 0.8.1.
+route in 0.8.21.
 
-Machine-to-Web-API authentication is reserved and unavailable in 0.8.1.
+Machine-to-Web-API authentication is reserved and unavailable in 0.8.21.
 `service` remains a storage discriminator for the future organisation-console
 contract; there is no service credential issuer or service-authenticated Web
 router in this release. A human browser bearer token must never be stored,
@@ -667,12 +662,12 @@ These are settings-load refusals. The message names the setting.
 | ------- | ----- |
 | `/api/auth/sso/start` returns 404, and no sign-in button appears | `auth_provider=local`. The single sign-on routes do not exist on a local deployment. |
 | The sign-in page shows `Single sign-on is not configured on this deployment` instead of a sign-in button | No start URL was published for the selected provider. A provider whose single sign-on runtime cannot be built refuses to start — the log names `<provider> is not wired for single sign-on: missing <settings>` — so this banner should not appear on a deployment that is serving at all. |
-| The provider refuses before ELSPETH is reached, citing the redirect URI | The registered URI is not exactly `https://<public_base_url>/api/auth/sso/callback`. |
+| The provider refuses before ELSPETH is reached, citing the redirect URI | The registered URI must match `public_base_url` without a trailing slash plus `/api/auth/sso/callback`. |
 | `discovery document failed the exact issuer check` | `sso_issuer` does not exactly match the `issuer` in the provider's discovery document. Trailing slashes matter. |
-| `This account is awaiting approval` | Expected on a first login. The identity is pending until an administrator **activates** it, through the admin API. That is the design, not a fault. If this is the first person on a new deployment and there is no administrator yet to activate them, see [Admitting the first person](#admitting-the-first-person) — that is the step, and it is the one most often missed. |
+| `Your access is awaiting approval by an administrator.` | Expected on a first login without prior admission or an applicable seed. The identity is pending until an administrator **activates** it, through the admin API. That is the design, not a fault. If this is the first person on a new deployment and there is no administrator yet to activate them, see [Admitting the first person](#admitting-the-first-person) — that is the step, and it is the one most often missed. |
 | `This account has been disabled` | The person authenticated; the identity is disabled here. Either an administrator disabled it, or ELSPETH did over a rebound — see the `This account needs an administrator's attention` row, whose later sign-in attempts arrive as this message. |
 | `This account needs an administrator's attention before you can sign in` | The email address behind this provider subject is not the one first seen for it. ELSPETH refuses the login and disables the identity itself, recording the reason as `rebound` and no disabling administrator; the refusal deliberately names neither address. An administrator re-enabling a rebound-disabled identity rebases the baseline to the new address. The last active human administrator is the one exception: that identity is refused the login but is *not* disabled, so the deployment is not locked out. |
-| `This sign-in link has already been used or has expired` | The handoff code is single-use and short-lived. Start the login again. |
+| `This sign-in link has already been used or has expired` | The handoff code is single-use and short-lived, and it completes in the browser that started the sign-in, which must accept cookies from ELSPETH. Start the login again. |
 | `Entra ID token was issued by a different tenant`, or `is missing the required claim 'tid'` | The sign-in came from a directory other than `entra_tenant_id`. |
 | `Google ID token is missing the required claim 'hd'` | A personal Google account, which carries no hosted domain. Only Workspace accounts in the configured domain can sign in. |
 | `Google ID token is from a different hosted domain` | A Workspace account in a domain other than `google_hosted_domain`. |

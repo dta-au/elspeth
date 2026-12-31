@@ -24,6 +24,7 @@ from elspeth.contracts import (
     Run,
     RunStatus,
 )
+from elspeth.contracts.rate_limit import NO_RATE_LIMIT_REGISTRY
 
 
 class TestRunDataclass:
@@ -36,6 +37,7 @@ class TestRunDataclass:
             started_at=datetime.now(UTC),
             config_hash="abc123",
             settings_json="{}",
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version="sha256-rfc8785-v1",
             status=RunStatus.RUNNING,
         )
@@ -50,6 +52,7 @@ class TestRunDataclass:
             started_at=now,
             config_hash="abc123",
             settings_json="{}",
+            rate_limit_policy_json=NO_RATE_LIMIT_REGISTRY.to_json(),
             canonical_version="sha256-rfc8785-v1",
             status=RunStatus.COMPLETED,
             completed_at=now,

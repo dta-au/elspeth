@@ -20,7 +20,9 @@ from pathlib import Path
 from typing import Any
 
 from sqlalchemy import create_engine, select
+from typer.testing import CliRunner
 
+from elspeth.cli import app
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts.enums import RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose, SinkEffectInputKind
@@ -203,3 +205,20 @@ def test_bound_scope_opener_over_ceiling_refuses_without_hanging_the_collector(t
     # One stats row: the narrow document's group of 2 (sum 12).
     assert [(row["count"], row["sum"]) for row in output_rows] == [(2, 12)]
     assert _quarantined_token_count(db_path) == 1
+
+
+def test_elspeth_run_applies_the_ceiling(tmp_path: Path) -> None:
+    (tmp_path / "docs.jsonl").write_text("\n".join(json.dumps(doc) for doc in _DOCUMENTS) + "\n")
+    output_path = tmp_path / "output.jsonl"
+    settings_path = tmp_path / "settings.yaml"
+    settings_path.write_text(
+        _UNBOUND_YAML.format(input_path=tmp_path / "docs.jsonl", output_path=output_path)
+        + f"landscape:\n  url: sqlite:///{tmp_path / 'audit.db'}\n"
+        + f"payload_store:\n  backend: filesystem\n  base_path: {tmp_path / 'payloads'}\n"
+    )
+
+    result = CliRunner().invoke(app, ["run", "--settings", str(settings_path), "--execute"])
+
+    assert output_path.exists(), result.output
+    assert sorted(json.loads(line)["item"] for line in output_path.read_text().splitlines()) == [5, 7]
+    assert _quarantined_token_count(tmp_path / "audit.db") == 1

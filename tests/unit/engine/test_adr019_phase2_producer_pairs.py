@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.processor import RowProcessor
 from elspeth.testing import make_token_info
 from tests.unit.engine.test_processor import _make_factory, _make_processor
@@ -11,6 +12,7 @@ from tests.unit.engine.test_processor import _make_factory, _make_processor
 
 def test_processor_token_completed_telemetry_carries_two_axis_pair() -> None:
     processor = object.__new__(RowProcessor)
+    processor._group_bindings = GroupBindingRegistry(bindings=())
     processor._telemetry_manager = object()
     processor._run_id = "run-adr019-phase2"
     events: list[object] = []

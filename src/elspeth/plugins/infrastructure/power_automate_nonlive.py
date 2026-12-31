@@ -23,13 +23,16 @@ from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.security import secret_fingerprint
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape.factory import LandscapeReadRepositories
+from elspeth.core.landscape.schema import SOURCE_DELIVERS_NO_MORE_STATES
 from elspeth.plugins.infrastructure.power_automate import (
+    SAMPLE_CONNECTION_VALUES,
     PowerAutomateManagedIdentityAuth,
     PowerAutomateSinkOptions,
     PowerAutomateSourceOptions,
     _bounded_identifier,
     validate_trigger_url,
 )
+from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _LOCATOR = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}\Z")
@@ -79,6 +82,10 @@ class ArchivedPowerAutomateSourceConfig(PowerAutomateSourceOptions[ArchivedPower
     def _endpoint_auth(self) -> Self:
         _admit_archived_endpoint(self.auth, self.trigger_url, self.allowed_origin)
         return self
+
+    def require_deployment_options(self) -> None:
+        if self.trigger_url is not None:
+            require_deployment_connection_value(self.trigger_url, field_name="trigger_url", samples=SAMPLE_CONNECTION_VALUES)
 
 
 class ArchivedPowerAutomateSinkConfig(PowerAutomateSinkOptions[ArchivedPowerAutomateAuth]):
@@ -158,6 +165,8 @@ class PowerAutomateNonliveConstruction:
                     raise TypeError("archived component must be nominal and kind-bound")
                 if options.component_name != name or options.source_run_id != self.source_run_id:
                     raise ValueError("archived component identity differs")
+                if self.mode is RunMode.VERIFY and isinstance(options.runtime_spec, ArchivedPowerAutomateSourceConfig):
+                    options.runtime_spec.require_deployment_options()
         if self.mode is RunMode.REPLAY and self.source_credentials:
             raise ValueError("replay cannot own credentials")
         if not set(self.source_credentials) <= set(self.sources):
@@ -283,7 +292,7 @@ def admit_power_automate_archive(factory: LandscapeReadRepositories, source_run_
             if kind == "source" and (
                 expected_id not in lifecycle
                 or lifecycle[expected_id].source_name != name
-                or lifecycle[expected_id].lifecycle_state not in ("loaded", "exhausted")
+                or lifecycle[expected_id].lifecycle_state not in SOURCE_DELIVERS_NO_MORE_STATES
                 or expected_id not in source_hashes
                 or source_hashes[expected_id] != stable_hash(options)
             ):

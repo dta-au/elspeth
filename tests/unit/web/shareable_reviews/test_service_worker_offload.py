@@ -22,7 +22,8 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.session_operation import SessionOperationContext
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.landscape.schema import payload_grants_table
+from elspeth.core.payload_ledger.grants import HeldShare
 from elspeth.web import async_workers
 from elspeth.web.coordination.repository import SessionDerivedCustodyError
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
@@ -30,13 +31,16 @@ from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.models import composer_completion_events_table
 from elspeth.web.sessions.telemetry import observed_value
 from elspeth.web.shareable_reviews.service import CompositionNotRunnableError, ShareableReviewService
+from elspeth.web.shareable_reviews.signer import InvalidToken
 from tests.helpers.worker_probe import WorkerProbe, run_with_probe
 from tests.unit.web.shareable_reviews.test_service import (
     _OWNER_USERNAME,
+    ReviewStore,
     _build_service,
     _ok_validation,
     _readiness_snapshot,
     _SessionRecord,
+    _track_store,
 )
 from tests.unit.web.shareable_reviews.test_service import engine as engine
 from tests.unit.web.shareable_reviews.test_service import payload_store as payload_store
@@ -55,7 +59,7 @@ class _Harness:
 
     service: ShareableReviewService
     db: Any
-    store: FilesystemPayloadStore
+    store: ReviewStore
     session: _SessionRecord
     context: SessionOperationContext
 
@@ -156,8 +160,7 @@ async def test_cancelled_mark_ready_raises_cancelled_error_and_the_worker_write_
     """
     service = harness.service
     probe = WorkerProbe()
-    stored: list[bytes] = []
-    monkeypatch.setattr(harness.store, "store", lambda content: stored.append(content))
+    stored = _track_store(harness.store, monkeypatch)
 
     with patch.object(SQLiteLocalSessionOperationAuthority, "mutate", probe.wrap(SQLiteLocalSessionOperationAuthority.mutate)):
         call = asyncio.ensure_future(
@@ -273,3 +276,87 @@ async def test_shareable_link_event_read_is_refused_while_the_instance_drains(ha
 
     with pytest.raises(RequiredGenerationUnavailable):
         await service.get_shareable_link(session_id=harness.session.id, user_id=harness.session.user_id)
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancellation_waits_for_the_actual_read_before_returning(harness: _Harness) -> None:
+    marked = await harness.service.mark_ready_for_review(
+        session_id=harness.session.id,
+        user_id=harness.session.user_id,
+        username=_OWNER_USERNAME,
+        session_operation_context=harness.context,
+    )
+    probe = WorkerProbe()
+    with patch.object(HeldShare, "retrieve", probe.wrap(HeldShare.retrieve)):
+        call = asyncio.create_task(harness.service.resolve_token(token=marked.token))
+        try:
+            await probe.wait_entered()
+            for _ in range(2):
+                call.cancel()
+                await asyncio.sleep(0)
+                assert not call.done()
+            with harness.store.db.read_only_connection() as conn:
+                assert conn.execute(select(payload_grants_table.c.closed_at)).scalar_one() is None
+        finally:
+            probe.released.set()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+    assert probe.finished.is_set()
+    assert probe.outcomes == [True]
+    assert threading.get_ident() not in probe.threads
+    with harness.store.db.read_only_connection() as conn:
+        assert conn.execute(select(payload_grants_table.c.closed_at)).scalar_one() is None
+
+
+@pytest.mark.asyncio
+async def test_mark_ready_settles_expired_grants_on_the_dedicated_root(harness: _Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    from datetime import UTC, datetime, timedelta
+    from uuid import uuid4
+
+    from elspeth.core.payload_ledger import grants
+
+    cutoff = datetime.now(UTC) + timedelta(minutes=10)
+    expired = harness.service.grants.create(grant_id=str(uuid4()), scope="inspect", expires_at=cutoff, snapshot=b"prior", files=())
+    monkeypatch.setattr(grants, "read_landscape_decision_time", lambda _: cutoff)
+
+    response = await harness.service.mark_ready_for_review(
+        session_id=harness.session.id, user_id=harness.session.user_id, username=_OWNER_USERNAME, session_operation_context=harness.context
+    )
+    issued = harness.service._signer.verify(response.token).grant
+    with harness.store.db.read_only_connection() as conn:
+        closed = dict(conn.execute(select(payload_grants_table.c.grant_id, payload_grants_table.c.closed_at)).tuples().all())
+    assert closed[expired.grant_id] is not None
+    assert closed[issued.grant_id] is None
+    assert harness.store.read(expired.grant_hash) == b"prior"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("close", [True, False])
+async def test_inspect_rechecks_issue_after_projection(harness: _Harness, close: bool) -> None:
+    from elspeth.web.shareable_reviews import service
+
+    marked = await harness.service.mark_ready_for_review(
+        session_id=harness.session.id,
+        user_id=harness.session.user_id,
+        username=_OWNER_USERNAME,
+        session_operation_context=harness.context,
+    )
+    failure = ValueError("projection stopped")
+    caller = threading.get_ident()
+
+    grant = harness.service._signer.verify(marked.token).grant
+    from elspeth.web.composer.yaml_generator import generate_public_yaml
+
+    def stop_projection(state: Any) -> str:
+        assert threading.get_ident() != caller
+        if close:
+            harness.service.grants.close(grant)
+            return generate_public_yaml(state)
+        raise failure
+
+    with patch.object(service, "generate_public_yaml", stop_projection), pytest.raises(InvalidToken if close else ValueError) as exc:
+        await harness.service.resolve_token(token=marked.token)
+    if not close:
+        assert exc.value is failure
+    with harness.store.db.read_only_connection() as conn:
+        assert (conn.execute(select(payload_grants_table.c.closed_at)).scalar_one() is not None) is close

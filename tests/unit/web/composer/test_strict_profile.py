@@ -80,10 +80,12 @@ _OPTION_TOOLS: frozenset[str] = frozenset(
     }
 )
 
-# The 15 strict candidates that are NOT strict-clean as sent (optional
-# properties, or keywords outside the wire allowlist). The other 20 are.
+# The 17 strict candidates with optional properties or keywords outside
+# the wire allowlist in their native schemas.
 _NOT_CLEAN_AS_SENT: frozenset[str] = frozenset(
     {
+        "list_blobs",
+        "list_composer_blobs",
         "create_blob",
         "wire_blob_inline_ref",
         "report_composer_bug",
@@ -360,9 +362,13 @@ def test_inventory_partition_over_flat_s_is_pinned_by_name() -> None:
 
     clean = {name for name in _STRICT_CANDIDATES if check_openai_strict(definitions[name], tool=name) == ()}
     assert clean == _STRICT_CANDIDATES - _NOT_CLEAN_AS_SENT
-    assert len(clean) == 20
+    assert len(clean) == 18
     # Native continuation defaults remain optional. The strict-wire projection
     # has its own controls; native inventory must not pretend it was projected.
+    for name in ("list_blobs", "list_composer_blobs"):
+        assert {(row.kind, row.path) for row in check_openai_strict(definitions[name], tool=name)} == {
+            (K.OPTIONAL_PROPERTY, "/properties/offset"),
+        }
     assert {(row.kind, row.path) for row in check_openai_strict(definitions["get_blob_content"], tool="get_blob_content")} == {
         (K.OPTIONAL_PROPERTY, "/properties/offset_chars"),
         (K.OPTIONAL_PROPERTY, "/properties/expected_content_hash"),

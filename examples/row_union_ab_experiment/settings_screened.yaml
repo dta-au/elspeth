@@ -5,8 +5,8 @@
 # success path (screened rows to a sink) and the row_union's own release path
 # with a clean, unconditional roster.
 #
-#   source ─(routed)─> [quality_screen] ─(pass)─> [variant_fork] ─┬─ control_branch ──> tag_control ───────┐
-#                                        └─(fail)─> screened_out   └─ treatment_branch ─> tag_treatment ────┤
+#   source ─(routed)─> [quality_screen] ─(to_fork)─> [variant_fork] ─┬─ control_branch ──> tag_control ───────┐
+#                                        └─(false)─> screened_out   └─ treatment_branch ─> tag_treatment ────┤
 #                                                                                                ├─ [variant_union]
 #                                                        ─(experiment_in)─> [prompt_experiment] ─> output
 #
@@ -22,7 +22,7 @@
 # flat at build time — screening ahead of the fork is the correct shape for
 # this decision, and the settled-mid-branch variant that pairs with this one,
 # `settings_screened_at_settlement.yaml`, demonstrates the alternative when
-# the screening predicate is only knowable AFTER the fork).
+# the screen uses a field produced AFTER the fork).
 #
 # With this input, 3 of 8 tickets are screened out (quality 45, 53, 58), so:
 #   - 5 tickets fork, complete both arms, and release as complete pairs
@@ -32,7 +32,7 @@
 # The comparison is therefore computed over the 5 surviving tickets only —
 # which is the correct answer, not a silently biased one. Unlike the
 # pre-ruling-23 in-branch screen, no group is ever partially formed and lost,
-# so the run completes SUCCESS (exit 0) with no failure-adjudication records.
+# so the run ends COMPLETED (exit 0) with no failure-adjudication records.
 
 sources:
   primary:
@@ -55,6 +55,8 @@ gates:
   routes:
     'true': to_fork
     'false': screened_out
+  # The source requires an integer baseline_quality.
+  on_error: discard
 
 - name: variant_fork
   input: to_fork
@@ -65,6 +67,7 @@ gates:
   fork_to:
     - control_branch
     - treatment_branch
+  on_error: discard
 
 transforms:
 - name: tag_control
@@ -138,3 +141,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/row_union_ab_experiment/runs/screened.db
+
+payload_store:
+  base_path: examples/row_union_ab_experiment/runs/payloads/screened

@@ -31,7 +31,6 @@ import pytest
 from scripts.staging import composer_edit_battery as battery
 from scripts.staging import edit_plan
 from scripts.staging.edit_plan import (
-    DEFAULT_PLAN,
     FILE_BINDINGS_PLAN,
     MIXED_PLAN,
     PLAN_DIR,
@@ -891,7 +890,7 @@ def test_plan_validation_refuses_malformed_prompt_plan_fields(tmp_path: Path) ->
 # ── the other plans are unaffected ─────────────────────────────────────────
 
 
-@pytest.mark.parametrize("plan_path", [DEFAULT_PLAN, MIXED_PLAN, FILE_BINDINGS_PLAN])
+@pytest.mark.parametrize("plan_path", [MIXED_PLAN, FILE_BINDINGS_PLAN])
 def test_the_other_shipped_plans_use_none_of_the_prompt_plan_extensions(plan_path: Path) -> None:
     plan = load_plan(plan_path)
     assert not any(spec["kind"] == "named_llm_step" for spec in plan.targets.values())

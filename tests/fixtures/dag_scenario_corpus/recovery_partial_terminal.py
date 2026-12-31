@@ -112,8 +112,10 @@ def _capture_interrupted_state(
 
     if context.source_names_exhausted != ("primary",):
         raise AssertionError(f"partial-terminal recovery source was not exhausted: {context.source_names_exhausted!r}")
-    if context.checkpoint_sequence != 3:
-        raise AssertionError(f"partial-terminal recovery requires the sequence-3 checkpoint, got {context.checkpoint_sequence}")
+    # The start of the run makes checkpoint 0. The write of the three failing
+    # rows makes one more; the survivor's write is interrupted before its own.
+    if context.checkpoint_sequence != 1:
+        raise AssertionError(f"partial-terminal recovery requires the sequence-1 checkpoint, got {context.checkpoint_sequence}")
     if context.checkpoint_topology_hash != context.built.graph_evidence.topology_hash:
         raise AssertionError("partial-terminal recovery checkpoint does not bind the interrupted topology")
     if context.rendered.output_paths["failing"].exists() or context.rendered.output_paths["survivor"].exists():

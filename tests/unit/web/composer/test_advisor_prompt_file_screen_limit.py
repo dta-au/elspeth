@@ -34,7 +34,7 @@ from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_MAX_TEXT_CHARACTERS
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
-from elspeth.web.composer.advisor_context import advisor_user_content_parts, build_advisor_user_message
+from elspeth.web.composer.advisor_context import AdvisorContextRequest, advisor_user_content_parts, build_advisor_user_message
 from elspeth.web.composer.advisor_prompt_files import AdvisorPromptFile, AdvisorPromptFiles, prompt_file_key
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
@@ -104,7 +104,7 @@ def _store_file(store: _PromptFileStore, author: str, text: str) -> Any:
     )
 
 
-def _guard_request(arguments: dict[str, Any]) -> tuple[str, bool, list[tuple[str, str]]]:
+def _guard_request(arguments: AdvisorContextRequest) -> tuple[str, bool, list[tuple[str, str]]]:
     """The advisor user message and whether the guard can screen it with its character limits enforced."""
     message = build_advisor_user_message(arguments)
     parts = advisor_user_content_parts(arguments)
@@ -282,7 +282,7 @@ async def test_where_limits_are_enforced_a_long_file_is_stated_not_sent(
     arguments, message = await _checkpoint(service, advisor, _state(node), context=_context())
     line = _node_line(message)
 
-    assert arguments["schema_excerpt"]
+    assert arguments.schema_excerpt
     assert f'{key}=(prompt held in a file: file="composer.md" bytes=12000 author=composer text={_TOO_LONG})' in line
     assert _CANARY not in message
     assert "not analysed (text in file): 1 prompt(s)" in line

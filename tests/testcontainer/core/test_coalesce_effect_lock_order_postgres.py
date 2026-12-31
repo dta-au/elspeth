@@ -4,33 +4,29 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Sequence
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 import pytest
 from sqlalchemy import event, func, select
 from sqlalchemy.engine import Connection
-from tests.fixtures.landscape import leader_coordination_token, register_test_node
-from tests.helpers.postgres_target import postgres_test_target
+from tests.fixtures import payload_postgres
+from tests.unit.core.landscape.test_token_payload_publication import _READER, _factory, _site, _sites
 
-from elspeth.contracts import NodeType
 from elspeth.contracts.audit import Token, TokenRef
-from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import coalesce_effects_table, token_parents_table, tokens_table
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.runtime import RunPayloadStore
 
+postgres_url = payload_postgres.postgres_url
 pytestmark = pytest.mark.testcontainer
 
 _CONTRACT = SchemaContract(mode="OBSERVED", fields=(), locked=True)
-
-
-@pytest.fixture(scope="module")
-def postgres_url() -> Iterator[str]:
-    with postgres_test_target(driver="psycopg") as postgres_url:
-        yield postgres_url
 
 
 def _wait_for_blocker(db: LandscapeDB, *, waiter: int, blocker: int) -> None:
@@ -53,26 +49,20 @@ def test_identical_coalesce_writers_serialize_on_parents_and_reuse_one_effect(
     """The loser blocks on the first leader fence, then reuses the winner's receipt."""
     first_db = LandscapeDB.from_url(postgres_url)
     second_db = LandscapeDB.from_url(postgres_url)
-    payload_root = tmp_path / "payloads"
-    first = RecorderFactory(first_db, payload_store=FilesystemPayloadStore(payload_root))
-    second = RecorderFactory(second_db, payload_store=FilesystemPayloadStore(payload_root))
-    run = first.run_lifecycle.begin_run(config={}, canonical_version="v1")
-    leader = leader_coordination_token(first, run.run_id)
-    source_id = register_test_node(first.data_flow, run.run_id, "source", node_type=NodeType.SOURCE, plugin_name="source")
-    coalesce_id = register_test_node(
-        first.data_flow,
-        run.run_id,
-        "coalesce",
-        node_type=NodeType.COALESCE,
-        plugin_name="coalesce",
+    first, active, leader = _factory(first_db, tmp_path)
+    second = RecorderFactory(
+        second_db, payload_store=RunPayloadStore.resume(second_db, binding=active.binding, token=leader, dependencies=active.dependencies)
     )
+    coalesce_id = "coalesce"
+    source = {"source": True, "blob_ref": active.store(b"coalesce input")}
+    payload = PipelineRow(source, _CONTRACT)
     row, root = first.data_flow.create_row_with_token(
         coordination_token=leader,
-        source_node_id=source_id,
+        source_node_id="source",
         row_index=0,
         source_row_index=0,
         ingest_sequence=0,
-        data={"source": True},
+        data=source,
     )
     # The parents must share one innermost FORK lineage frame: a coalesce
     # closes exactly its own fork frame (spec rulings 24/28; the META-38 guard
@@ -82,22 +72,24 @@ def test_identical_coalesce_writers_serialize_on_parents_and_reuse_one_effect(
         member_token=leader.membership,
         token_id=root.token_id,
         row_id=row.row_id,
-        node_id=None,
+        node_id="gate",
         step_index=3,
         ingest_sequence=0,
-        row_payload_json="{}",
+        row_payload_json=first.scheduler.serialize_row_payload(payload),
         lease_owner=leader.worker_id,
         lease_seconds=300,
     )
     parents, _fork_group_id = first.data_flow.fork_token(
-        TokenRef(token_id=root.token_id, run_id=run.run_id),
+        TokenRef(token_id=root.token_id, run_id=leader.run_id),
         row.row_id,
         ["left", "right"],
+        node_id="gate",
+        row_data=payload,
         step_in_pipeline=3,
         member_token=leader.membership,
         work_item=claimed_root,
     )
-    refs = tuple(TokenRef(token_id=token.token_id, run_id=run.run_id) for token in parents)
+    refs = tuple(TokenRef(token_id=token.token_id, run_id=leader.run_id) for token in parents)
     state_ids = tuple(
         first.execution.begin_node_state(
             token_id=ref.token_id,
@@ -151,7 +143,9 @@ def test_identical_coalesce_writers_serialize_on_parents_and_reuse_one_effect(
 
     def observe_loser_fence(conn: Connection, _cursor: Any, statement: str, _parameters: Any, _context: Any, _executemany: bool) -> None:
         if threading.current_thread().name == "coalesce-loser" and statement.lstrip().upper().startswith("UPDATE RUN_COORDINATION"):
-            backend_pids["loser"] = int(conn.connection.driver_connection.info.backend_pid)
+            driver = conn.connection.driver_connection
+            assert driver is not None
+            backend_pids["loser"] = int(driver.info.backend_pid)
             loser_attempting_authority.set()
 
     event.listen(second_db.engine, "before_cursor_execute", observe_loser_fence)
@@ -166,7 +160,7 @@ def test_identical_coalesce_writers_serialize_on_parents_and_reuse_one_effect(
                 row_id=row.row_id,
                 coalesce_node_id=coalesce_id,
                 parent_state_ids=state_ids,
-                merged_payload={"merged": True},
+                merged_payload={"merged": True, "blob_ref": source["blob_ref"]},
                 merged_contract=_CONTRACT,
                 step_in_pipeline=4,
                 coordination_token=leader,
@@ -201,6 +195,18 @@ def test_identical_coalesce_writers_serialize_on_parents_and_reuse_one_effect(
 
         with first_db.connection() as conn:
             assert conn.execute(select(func.count()).select_from(coalesce_effects_table)).scalar_one() == 1
+            digest = sha256(
+                checkpoint_dumps(
+                    {"data": {"merged": True, "blob_ref": source["blob_ref"]}, "contract": _CONTRACT.to_checkpoint_format()}
+                ).encode()
+            ).hexdigest()
+            effect = conn.execute(select(coalesce_effects_table)).one()
+            assert (effect.result_token_id, effect.expected_token_data_ref) == (winner.token_id, digest)
+            assert _sites(active, "tokens", [*(r.token_id for r in refs), winner.token_id]) == {
+                (_site(active, "tokens", refs[0].token_id, _READER), source["blob_ref"]),
+                (_site(active, "tokens", winner.token_id, _READER), source["blob_ref"]),
+                (_site(active, "tokens", winner.token_id, "token_data_ref"), digest),
+            }
             # root + two fork children + ONE merged token: the loser reused
             # the winner's effect instead of minting a second merged token.
             assert conn.execute(select(func.count()).select_from(tokens_table)).scalar_one() == 4

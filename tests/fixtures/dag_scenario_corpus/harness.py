@@ -492,6 +492,9 @@ def _semantic_run_settings(raw_settings: object) -> dict[str, object]:
     for post_pin_section, empty_default in _post_pin_empty_defaults.items():
         if settings.get(post_pin_section) == empty_default:
             settings.pop(post_pin_section, None)
+    payload_store = settings.get("payload_store")
+    if isinstance(payload_store, dict) and payload_store.get("shared") is False:
+        payload_store.pop("shared")
     landscape = settings.get("landscape")
     if isinstance(landscape, dict):
         export = landscape.get("export")
@@ -626,7 +629,7 @@ def _stable_audit_records(
             node_keys, record["sink_node_id"], source=source, record_type="sink_effect_stream", field="sink_node_id"
         )
         assert stream_node_key is not None
-        key = f"{stream_node_key}|{record['role']}"
+        key = f"{stream_node_key}|stream"
         stream_keys[str(record["stream_id"])] = key
 
     effect_keys: dict[str, str] = {}
@@ -769,7 +772,6 @@ def _stable_audit_records(
                 "head_descriptor_witness": head_key,
                 "next_sequence": record["next_sequence"],
                 "requested_target": "$CORPUS_RUNTIME_PATH",
-                "role": record["role"],
             },
             stream_node_key,
             head_key,
@@ -1887,7 +1889,7 @@ _DURABLE_EXPORT_PARITY_SCHEMA: tuple[tuple[str, tuple[str, ...], tuple[str, ...]
     (
         "run",
         ("run_id",),
-        ("status", "canonical_version", "config_hash", "settings", "reproducibility_grade"),
+        ("status", "canonical_version", "config_hash", "settings", "rate_limit_policy", "reproducibility_grade"),
     ),
     (
         "node",
@@ -1930,6 +1932,9 @@ _DURABLE_EXPORT_PARITY_SCHEMA: tuple[tuple[str, tuple[str, ...], tuple[str, ...]
             "call_index",
             "call_type",
             "status",
+            # Compare measured values for this run only. Wall time varies across runs.
+            "latency_ms",
+            "limiter_wait_ms",
             "request_hash",
             "response_hash",
             "approved_prompt_artifact_hash",
@@ -1960,7 +1965,6 @@ _DURABLE_EXPORT_PARITY_SCHEMA: tuple[tuple[str, tuple[str, ...], tuple[str, ...]
         ("stream_id",),
         (
             "sink_node_id",
-            "role",
             "requested_target_hash",
             "next_sequence",
             "tail_effect_id",
@@ -2261,7 +2265,15 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
     }
     records: list[dict[str, Any]] = [dict(export_config), dict(auth_coverage)]
     with db.connection() as connection:
-        run_fields = ("run_id", "status", "canonical_version", "config_hash", "settings_json", "reproducibility_grade")
+        run_fields = (
+            "run_id",
+            "status",
+            "canonical_version",
+            "config_hash",
+            "settings_json",
+            "rate_limit_policy_json",
+            "reproducibility_grade",
+        )
         run_rows = fetch(runs_table, run_fields)
         if len(run_rows) != 1:
             raise AssertionError(f"DAG corpus durable run integrity: expected one run, got {len(run_rows)}")
@@ -2274,6 +2286,7 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
                 "canonical_version": run_row["canonical_version"],
                 "config_hash": run_row["config_hash"],
                 "settings": decode_json(run_row["settings_json"], label="run.settings_json"),
+                "rate_limit_policy": decode_json(run_row["rate_limit_policy_json"], label="run.rate_limit_policy_json"),
                 "reproducibility_grade": run_row["reproducibility_grade"],
             }
         )
@@ -2356,6 +2369,8 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
             "call_index",
             "call_type",
             "status",
+            "latency_ms",
+            "limiter_wait_ms",
             "request_hash",
             "response_hash",
             "approved_prompt_artifact_hash",
@@ -2377,7 +2392,6 @@ def _public_durable_records(db: LandscapeDB, *, run_id: str, payload_store: File
             "run_id",
             "stream_id",
             "sink_node_id",
-            "role",
             "requested_target_hash",
             "next_sequence",
             "tail_effect_id",

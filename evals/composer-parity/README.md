@@ -42,9 +42,9 @@ fixtures through the real freeform production path (web plugin
 policy, operator-profile lowering, audited `set_pipeline`), which imposes two
 authoring-form requirements beyond structural argument validation:
 
-- **Imperative intents.** Every `intent` is phrased as a build request so the
-  freeform empty-pipeline gate (`_user_request_expects_pipeline_mutation`)
-  routes it through `plan_pipeline` rather than the ordinary compose loop.
+- **Fresh-session planning.** Each fixture expresses the desired outcome as a
+  build request. The freeform service selects the planner when the persisted
+  session has a structurally empty graph and the current message has an ID.
 - **`structured_llm` uses the web operator-profile form.** Its `llm` node is
   authored with `profile: "task-role"` plus public safe options (`queries`,
   `prompt_template`, `schema`, `required_input_fields`) — the
@@ -63,6 +63,25 @@ authoring-form requirements beyond structural argument validation:
 
 Queue fan-in, require-all coalesce, correlated require-all row union, and
 cross-sink write-failure fallback remain explicit real-path regressions.
+
+## Verify an exported colour run
+
+Collect evidence for one deployed revision separately. From the repository
+root, verify the exported files offline with the revision name used in the
+manifest and as the evidence subdirectory.
+
+```bash
+python evals/composer-parity/live_acceptance.py verify \
+  --evidence-dir "$ELSPETH_EVAL_EVIDENCE_DIR" --revision "$ELSPETH_EVAL_REVISION"
+```
+
+The revision directory must contain `manifest.json`, `graph.json`,
+`run_llm_calls.json`, `run_accounting.json`, `business_output.json`, and
+`input_identities.json`. The verifier checks evidence hygiene, recorded
+provider calls, graph structure, terminal accounting, and the colour output.
+It exits successfully only when all checks pass. Harnesses with an in-memory
+bundle can call `export_evidence(evidence_dir, revision, document)` to redact
+and write the files in a fresh revision directory.
 
 ## Byte canonicalization
 

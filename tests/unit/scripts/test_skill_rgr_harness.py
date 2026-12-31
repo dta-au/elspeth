@@ -11,13 +11,16 @@ import pytest
 from litellm.types.utils import Message
 from scripts.skill_rgr import harness
 
+from elspeth.contracts.composer_state import CompositionMetadataPayload
 from elspeth.web.composer import tool_result_envelope as env
+from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.composer.tools._common import (
     _FULL_STATE_COMPONENT_ALIASES,
     _FullPipelineStateInspectionPayload,
-    _FullPipelineStateMetadataPayload,
     _FullPipelineStatePayload,
+    _serialize_full_pipeline_state,
 )
+from elspeth.web.composer.tools.state_responses import PIPELINE_STATE_RESPONSE_CONTRACT
 
 
 class _FakeMessage:
@@ -248,7 +251,16 @@ def test_run_scenario_does_not_admit_a_mapping_without_model_dump(
         )
 
 
-def test_state_read_stub_carries_the_tool_payload_shape() -> None:
+@pytest.mark.parametrize(
+    ("overrides", "metadata"),
+    [
+        ({}, PipelineMetadata()),
+        ({"name": "Audit example é"}, PipelineMetadata(name="Audit example é")),
+        ({"name": "", "description": "  exact purpose  "}, PipelineMetadata(name="", description="  exact purpose  ")),
+    ],
+    ids=["default", "named", "explicit-empty-name"],
+)
+def test_state_read_stub_carries_the_tool_payload_shape(overrides: dict[str, str], metadata: PipelineMetadata) -> None:
     """``get_pipeline_state_result`` is derived from the tool's own payload types.
 
     The harness loads the LIVE ``pipeline_composer`` skill, so a stub whose
@@ -261,13 +273,19 @@ def test_state_read_stub_carries_the_tool_payload_shape() -> None:
     ``_FullPipelineStatePayload`` rather than restating it means a key added to
     the tool reds this test instead of silently ageing the stub.
     """
-    result = harness.get_pipeline_state_result()
+    result = harness.get_pipeline_state_result(**overrides)
     assert set(result) >= set(env.TOOL_RESULT_REQUIRED_KEYS)
     data = result["data"]
     assert set(data) == set(get_type_hints(_FullPipelineStatePayload))
-    assert set(data["metadata"]) == set(get_type_hints(_FullPipelineStateMetadataPayload))
+    assert get_type_hints(_FullPipelineStatePayload)["metadata"] is CompositionMetadataPayload
+    assert set(data["metadata"]) == set(get_type_hints(CompositionMetadataPayload))
     assert set(data["inspection"]) == set(get_type_hints(_FullPipelineStateInspectionPayload))
     assert data["inspection"]["accepted_full_state_aliases"] == list(_FULL_STATE_COMPONENT_ALIASES)
+
+    state = CompositionState(nodes=(), edges=(), outputs=(), metadata=metadata, version=1)
+    projected = _serialize_full_pipeline_state(state, requested_component=None)
+    assert data == projected
+    assert PIPELINE_STATE_RESPONSE_CONTRACT.admit(data).to_wire() == projected
 
 
 def test_default_state_stub_answers_the_source_slice_with_the_slice_shape() -> None:
@@ -282,3 +300,27 @@ def test_default_state_stub_answers_the_source_slice_with_the_slice_shape() -> N
     assert set(stub({"component": "source"})["data"]) == {"sources"}
     assert set(stub({})["data"]) == set(get_type_hints(_FullPipelineStatePayload))
     assert stub({"component": "full"})["data"]["inspection"]["requested_component"] == "full"
+
+
+def test_contract_loop_reads_current_state_through_break_repair_and_break() -> None:
+    from scripts.skill_rgr.scenarios.batch3_contract_loop import ContractLoopStub
+
+    stub = ContractLoopStub()
+    for version, node_options, valid in (
+        (1, {}, False),
+        (2, {"schema": {"mode": "fixed", "fields": ["text: str"]}}, True),
+        (3, {"schema": {"mode": "observed"}}, False),
+    ):
+        if node_options:
+            stub.patch_node_options({"node_id": "clean", "patch": node_options})
+        result = stub.get_pipeline_state({})
+        assert result["version"] == version
+        data = result["data"]
+        assert PIPELINE_STATE_RESPONSE_CONTRACT.admit(data).to_wire() == data
+        assert data["nodes"][0]["options"] == node_options
+        assert data["outputs"][0]["options"]["required_input_fields"] == ["text"]
+        preview = stub.preview_pipeline({})
+        assert preview["validation"]["is_valid"] is valid
+        sink_edge = next(edge for edge in preview["data"]["edge_contracts"] if edge["to"] == "output:main")
+        assert sink_edge["satisfied"] is valid
+        assert sink_edge["missing_fields"] == ([] if valid else ["text"])

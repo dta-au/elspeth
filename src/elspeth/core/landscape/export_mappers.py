@@ -5,16 +5,46 @@ from __future__ import annotations
 from typing import Literal
 
 from elspeth.contracts import Artifact, NodeStateCompleted, NodeStateFailed, NodeStateOpen, NodeStatePending
-from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, SinkEffectStream
+from elspeth.contracts.audit import Call, SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, SinkEffectStream
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.export_records import (
     ArtifactExportRecord,
+    CallExportRecord,
     NodeStateExportRecord,
     SinkEffectAttemptExportRecord,
     SinkEffectExportRecord,
     SinkEffectMemberExportRecord,
     SinkEffectStreamExportRecord,
 )
+from elspeth.core.landscape.data_flow import serialization
+
+
+def call_to_export_record(run_id: str, call: Call) -> CallExportRecord:
+    """Project operation and state calls with independent timing evidence."""
+    return {
+        "record_type": "call",
+        "run_id": run_id,
+        "call_id": call.call_id,
+        "state_id": call.state_id,
+        "operation_id": call.operation_id,
+        "call_index": call.call_index,
+        "call_type": call.call_type.value,
+        "status": call.status.value,
+        "request_hash": call.request_hash,
+        "response_hash": call.response_hash,
+        "approved_prompt_artifact_hash": call.approved_prompt_artifact_hash,
+        "prompt_tokens": call.prompt_tokens,
+        "completion_tokens": call.completion_tokens,
+        "cached_prompt_tokens": call.cached_prompt_tokens,
+        "reasoning_tokens": call.reasoning_tokens,
+        "returned_model": call.returned_model,
+        "latency_ms": call.latency_ms,
+        "limiter_wait_ms": call.limiter_wait_ms,
+        "request_ref": call.request_ref,
+        "response_ref": call.response_ref,
+        "error_json": call.error_json,
+        "created_at": call.created_at.isoformat(),
+    }
 
 
 def artifact_producer_kind(
@@ -76,7 +106,6 @@ def sink_effect_stream_to_export_record(stream: SinkEffectStream) -> SinkEffectS
         "run_id": stream.run_id,
         "stream_id": stream.stream_id,
         "sink_node_id": stream.sink_node_id,
-        "role": stream.role.value,
         "requested_target_hash": stream.requested_target_hash,
         "next_sequence": stream.next_sequence,
         "tail_effect_id": stream.tail_effect_id,
@@ -188,6 +217,7 @@ def node_state_to_export_record(run_id: str, state: object) -> NodeStateExportRe
             "node_id": state.node_id,
             "step_index": state.step_index,
             "attempt": state.attempt,
+            "claim_first_attempt": state.claim_first_attempt,
             "status": state.status.value,
             "input_hash": state.input_hash,
             "output_hash": None,
@@ -208,6 +238,7 @@ def node_state_to_export_record(run_id: str, state: object) -> NodeStateExportRe
             "node_id": state.node_id,
             "step_index": state.step_index,
             "attempt": state.attempt,
+            "claim_first_attempt": state.claim_first_attempt,
             "status": state.status.value,
             "input_hash": state.input_hash,
             "output_hash": None,
@@ -228,6 +259,7 @@ def node_state_to_export_record(run_id: str, state: object) -> NodeStateExportRe
             "node_id": state.node_id,
             "step_index": state.step_index,
             "attempt": state.attempt,
+            "claim_first_attempt": state.claim_first_attempt,
             "status": state.status.value,
             "input_hash": state.input_hash,
             "output_hash": state.output_hash,
@@ -240,6 +272,8 @@ def node_state_to_export_record(run_id: str, state: object) -> NodeStateExportRe
             "success_reason_json": state.success_reason_json,
         }
     if isinstance(state, NodeStateFailed):
+        error_json = state.error_json
+        serialization.read_node_error(error_json)
         return {
             "record_type": "node_state",
             "run_id": run_id,
@@ -248,6 +282,7 @@ def node_state_to_export_record(run_id: str, state: object) -> NodeStateExportRe
             "node_id": state.node_id,
             "step_index": state.step_index,
             "attempt": state.attempt,
+            "claim_first_attempt": state.claim_first_attempt,
             "status": state.status.value,
             "input_hash": state.input_hash,
             "output_hash": state.output_hash,
@@ -256,7 +291,7 @@ def node_state_to_export_record(run_id: str, state: object) -> NodeStateExportRe
             "completed_at": state.completed_at.isoformat(),
             "context_before_json": state.context_before_json,
             "context_after_json": state.context_after_json,
-            "error_json": state.error_json,
+            "error_json": error_json,
             "success_reason_json": None,
         }
 

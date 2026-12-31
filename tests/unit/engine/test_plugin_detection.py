@@ -15,6 +15,7 @@ from typing import Any
 from elspeth.contracts import NodeType, SourceRow
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.types import NodeID
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.processor import DAGTraversalContext
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.results import TransformResult
@@ -124,9 +125,12 @@ class TestNegativeNominalDispatch:
             run_id=run_id,
             source_node_id=NodeID(source_node_id),
             source_on_success="default",
+            group_bindings=GroupBindingRegistry(bindings=()),
             traversal=_single_node_traversal(NodeID(source_node_id), transform_node_id, transform),
             scheduler=setup.factory.scheduler,
             coordination_token=leader_coordination_token(factory, run_id),
+            check_coordination_latch=None,
+            stop_cause=None,
         )
 
         ctx = make_context(

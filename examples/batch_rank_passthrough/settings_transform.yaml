@@ -51,6 +51,8 @@ gates:
   routes:
     'true': shortlist
     'false': remaining
+  # The rank is an integer or null, and the gate checks for null first.
+  on_error: discard
 
 sinks:
   shortlist:
@@ -70,3 +72,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/batch_rank_passthrough/runs/audit_transform.db
+
+payload_store:
+  base_path: examples/batch_rank_passthrough/runs/payloads/audit_transform

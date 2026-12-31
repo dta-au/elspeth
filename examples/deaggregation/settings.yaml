@@ -48,3 +48,5 @@ sinks:
         - 'copy_index: int'
 landscape:
   url: sqlite:///examples/deaggregation/runs/audit.db
+payload_store:
+  base_path: examples/deaggregation/runs/payloads

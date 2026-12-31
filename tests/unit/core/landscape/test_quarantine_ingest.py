@@ -11,22 +11,26 @@ Landscape through the production composition (``engine.tokens.ingest_source_quar
 
 from __future__ import annotations
 
+import hashlib
 import json
 from collections.abc import Iterator
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 
 import pytest
+from sqlalchemy import Table, delete, insert, select, update
 from sqlalchemy import event as sqlalchemy_event
-from sqlalchemy import select, update
 
 from elspeth.contracts import NodeType, RoutingMode
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import NodeStateStatus, TerminalOutcome, TerminalPath
-from elspeth.contracts.errors import ExecutionError, RunLeadershipLostError, SourceQuarantineReason
+from elspeth.contracts.errors import AuditIntegrityError, ExecutionError, RunLeadershipLostError, SourceQuarantineReason
+from elspeth.contracts.hashing import is_lower_sha256_hex
+from elspeth.contracts.pending_decision import PendingDecisionKind, PendingDecisionRef
 from elspeth.contracts.scheduler import BarrierEmission, SchedulerEventType, SourceIngestSpec, TokenWorkStatus
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.types import NodeID
-from elspeth.core.canonical import sanitize_for_canonical
+from elspeth.core.canonical import canonical_json
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import (
@@ -36,9 +40,11 @@ from elspeth.core.landscape.schema import (
     rows_table,
     scheduler_events_table,
     token_outcomes_table,
+    token_parents_table,
     token_work_items_table,
     tokens_table,
 )
+from elspeth.core.quarantine_storable import storable_quarantine_row
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.tokens import ingest_source_quarantine, quarantine_pipeline_row
 from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
@@ -72,6 +78,7 @@ def harness() -> Iterator[_Harness]:
 
 
 def _ingest(h: _Harness, row: object, *, leader: CoordinationToken | None = None, error: str = _ERROR):
+    prepared = storable_quarantine_row(row)
     return ingest_source_quarantine(
         scheduler=h.factory.scheduler,
         data_flow=h.factory.data_flow,
@@ -81,7 +88,8 @@ def _ingest(h: _Harness, row: object, *, leader: CoordinationToken | None = None
         row_index=0,
         source_row_index=0,
         ingest_sequence=0,
-        row=row,
+        row=prepared.value,
+        substitutions=prepared.substitutions,
         validation_error_id=None,
         quarantine_sink="bad",
         quarantine_error=error,
@@ -114,6 +122,16 @@ def test_one_transaction_records_row_token_failed_state_divert_and_parked_handof
     assert (state["node_id"], state["step_index"], state["status"]) == ("source", 0, NodeStateStatus.FAILED.value)
     assert json.loads(state["error_json"]) == {"exception": _ERROR, "type": "ValidationError"}
     assert (route["edge_id"], route["mode"]) == (harness.edge_id, RoutingMode.DIVERT.value)
+    assert (item["pending_decision_kind"], item["pending_decision_ref"], item["pending_decision_state_id"]) == (
+        PendingDecisionKind.SOURCE_QUARANTINE.value,
+        route["event_id"],
+        None,
+    )
+    context = json.loads(event["context_json"])
+    assert context["reason"] == "source_quarantine_ingest"
+    assert is_lower_sha256_hex(context["pending_decision_sha256"])
+    assert is_lower_sha256_hex(route["reason_hash"])
+    assert context["source_reason_hash"] == route["reason_hash"]
     # Born parked on the node_id-NULL terminal lane, owner-attributed to the leader.
     assert item["status"] == TokenWorkStatus.PENDING_SINK.value
     assert item["node_id"] is None
@@ -135,11 +153,11 @@ def test_one_transaction_records_row_token_failed_state_divert_and_parked_handof
 
 
 @pytest.mark.parametrize(
-    "row",
-    [sanitize_for_canonical({"x": float("nan")}), ["not", "an", "object"], 42],
+    ("row", "expected"),
+    [({"x": float("nan")}, {"x": None}), (["not", "an", "object"], {"_raw": ["not", "an", "object"]}), (42, {"_raw": 42})],
     ids=["sanitised_non_finite_value", "list_row", "scalar_row"],
 )
-def test_parked_payload_round_trips_to_the_exact_live_audit_row(harness: _Harness, row: object) -> None:
+def test_parked_payload_round_trips_to_the_exact_live_audit_row(harness: _Harness, row: object, expected: dict[str, object]) -> None:
     """The resumed sink write rebuilds the SAME member row the live write would (effect reuse, M1).
 
     The router sanitises non-finite values before the ingest, so the parked
@@ -152,21 +170,19 @@ def test_parked_payload_round_trips_to_the_exact_live_audit_row(harness: _Harnes
             select(token_work_items_table.c.row_payload_json).where(token_work_items_table.c.token_id == result.token.token_id)
         ).scalar_one()
     restored = harness.factory.scheduler.deserialize_row_payload(payload)
-    live = quarantine_pipeline_row(row)
-    assert restored.to_dict() == live.to_dict() == result.final_data.to_dict()
-    assert restored.contract == live.contract
+    assert restored.to_dict() == expected == result.final_data.to_dict()
+    assert restored.contract == result.final_data.contract
 
 
 def test_non_canonical_rejected_data_is_recorded_through_the_quarantined_hash_fallback(harness: _Harness) -> None:
     """Kill mutant: ``quarantined=True`` -> ``False`` on the row insert.
 
-    An integer outside the canonical-JSON domain survives sanitisation (a JSON
-    source parses it) and fails canonical hashing; only the quarantined
-    ``repr_hash`` fallback records it.
+    Supply a noncanonical integer directly to the fenced repository verb.
+    The router replaces this value before calling the repository.
     """
-    result = _ingest(harness, {"bad_data": 2**64})
+    _ingest_through_the_repository_verb(harness, {"bad_data": 2**64}, leader=harness.leader)
 
-    row = harness.factory.query.get_row(result.token.row_id)
+    row = harness.factory.query.get_row("row-direct")
     assert row is not None
     assert row.source_data_hash is not None
 
@@ -178,18 +194,27 @@ def test_stale_leader_epoch_refuses_the_whole_ingest_with_no_mutation(harness: _
     assert _snapshot(harness) == before
 
 
-def _ingest_through_the_repository_verb(h: _Harness, *, leader: CoordinationToken) -> None:
+def _ingest_through_the_repository_verb(h: _Harness, raw_row: object, *, leader: CoordinationToken, fault: str | None = None) -> None:
     """Call the fenced repository verb itself with the arguments the composition builds."""
-    row = quarantine_pipeline_row({"id": "abc"})
+    row = quarantine_pipeline_row(raw_row)
     state_id = "state-direct"
     divert_event = h.factory.execution.node_states.prepare_routing_event_for_new_state(
         state_id,
         h.edge_id,
         RoutingMode.DIVERT,
         SourceQuarantineReason(quarantine_error=_ERROR),
-        run_id=leader.run_id,
+        coordination_token=leader,
         owner="test_quarantine_ingest",
     )
+    reference_id = divert_event.event.event_id
+    if fault == "other_event":
+        reference_id = "another-divert"
+    elif fault == "wrong_mode":
+        divert_event = replace(divert_event, event=replace(divert_event.event, mode=RoutingMode.MOVE))
+    elif fault == "missing_hash":
+        divert_event = replace(divert_event, event=replace(divert_event.event, reason_hash=None))
+    elif fault == "invalid_hash":
+        divert_event = replace(divert_event, event=replace(divert_event.event, reason_hash="X" * 64))
     h.factory.scheduler.ingest_quarantine_row_with_pending_sink(
         coordination_token=leader,
         source=SourceIngestSpec(
@@ -215,6 +240,7 @@ def _ingest_through_the_repository_verb(h: _Harness, *, leader: CoordinationToke
             path=TerminalPath.QUARANTINED_AT_SOURCE.value,
             error_hash=compute_error_hash(_ERROR),
             error_message=_ERROR,
+            pending_decision=PendingDecisionRef(PendingDecisionKind.SOURCE_QUARANTINE, reference_id),
             row_id="row-direct",
             node_id=None,
             step_index=2,
@@ -223,15 +249,25 @@ def _ingest_through_the_repository_verb(h: _Harness, *, leader: CoordinationToke
     )
 
 
+@pytest.mark.parametrize("fault", ["other_event", "wrong_mode", "missing_hash", "invalid_hash"])
+def test_quarantine_ingest_requires_the_original_divert_and_reason(harness: _Harness, fault: str) -> None:
+    before = _snapshot(harness)
+    with pytest.raises(AuditIntegrityError, match=r"source DIVERT event|DIVERT event requires a valid reason hash"):
+        _ingest_through_the_repository_verb(harness, {"id": "abc"}, leader=harness.leader, fault=fault)
+    assert _snapshot(harness) == before
+
+
 def test_stale_leader_epoch_refuses_the_repository_verb_with_no_mutation(harness: _Harness) -> None:
     """F-10 retained evidence for ``ingest_quarantine_row_with_pending_sink``: the verb itself is fenced."""
     before = _snapshot(harness)
     with pytest.raises(RunLeadershipLostError):
-        _ingest_through_the_repository_verb(harness, leader=replace(harness.leader, leader_epoch=harness.leader.leader_epoch + 1))
+        _ingest_through_the_repository_verb(
+            harness, {"id": "abc"}, leader=replace(harness.leader, leader_epoch=harness.leader.leader_epoch + 1)
+        )
     assert _snapshot(harness) == before
     # Control: the same arguments under the current leader ingest the row, so
     # the refusal above is the fence and not a malformed call.
-    _ingest_through_the_repository_verb(harness, leader=harness.leader)
+    _ingest_through_the_repository_verb(harness, {"id": "abc"}, leader=harness.leader)
     with harness.db.read_only_connection() as conn:
         assert conn.execute(select(tokens_table.c.token_id)).scalars().all() == ["token-direct"]
 
@@ -261,7 +297,11 @@ def test_a_resuming_leader_claims_the_parked_quarantine_handoff(harness: _Harnes
     result = _ingest(harness, {"id": "abc"})
 
     claimed = harness.factory.scheduler.claim_pending_sink(
-        coordination_token=harness.leader, lease_owner=harness.leader.worker_id, lease_seconds=60
+        coordination_token=harness.leader,
+        lease_owner=harness.leader.worker_id,
+        lease_seconds=60,
+        sink_ids={"bad": "sink_bad"},
+        edge_ids={("source", "__quarantine__"): harness.edge_id},
     )
 
     assert claimed is not None
@@ -288,3 +328,237 @@ def test_bundle_predicate_refuses_an_incomplete_source_quarantine_bundle(harness
             select(pending_sink_bundle_clause()).where(token_work_items_table.c.token_id == result.token.token_id)
         ).scalar_one()
     assert not complete
+
+
+def _hold_rejected_row(h: _Harness) -> str:
+    """The image a resume leaves when it dies after claiming a rejected row for its sink write."""
+    token_id = _ingest(h, {"id": "abc"}).token.token_id
+    claimed = h.factory.scheduler.claim_pending_sink(
+        coordination_token=h.leader,
+        lease_owner=h.leader.worker_id,
+        lease_seconds=60,
+        sink_ids={"bad": "sink_bad"},
+        edge_ids={("source", "__quarantine__"): h.edge_id},
+    )
+    assert claimed is not None and (claimed.token_id, claimed.status) == (token_id, TokenWorkStatus.LEASED)
+    return token_id
+
+
+def _hold_accepted_row(h: _Harness) -> str:
+    """The image of a worker that died while it processed a row its source accepted."""
+    data = {"id": 1}
+    h.factory.scheduler.ingest_row_with_initial_claim(
+        coordination_token=h.leader,
+        source=SourceIngestSpec(
+            source_node_id="source",
+            row_index=1,
+            data=data,
+            source_row_index=1,
+            ingest_sequence=1,
+            row_id="row-accepted",
+            token_id="token-accepted",
+        ),
+        data_flow=h.factory.data_flow,
+        execution=h.factory.execution,
+        node_id=None,
+        step_index=1,
+        row_payload_json=h.factory.scheduler.serialize_row_payload(quarantine_pipeline_row(data)),
+        lease_owner=h.leader.worker_id,
+        lease_seconds=60,
+    )
+    return "token-accepted"
+
+
+def _reconcile(h: _Harness) -> int:
+    return h.factory.execution.reconcile_source_completions_from_scheduler(coordination_token=h.leader)
+
+
+def test_reconciliation_accepts_a_held_rejected_row_beside_an_accepted_one(harness: _Harness) -> None:
+    _hold_rejected_row(harness)
+    _hold_accepted_row(harness)
+    before = _snapshot(harness)
+    assert _reconcile(harness) == 0
+    assert _snapshot(harness) == before
+
+
+_REJECTION_ERROR_JSON = canonical_json(ExecutionError(exception=_ERROR, exception_type="ValidationError").to_dict())
+_OTHER_ERROR = "id: another message"
+
+
+@pytest.mark.parametrize(
+    ("table", "values", "match"),
+    [
+        # The item's own record of the rejection contradicts itself or the source state.
+        (token_work_items_table, {"pending_error_hash": "0" * 16}, "contradicts itself"),
+        (token_work_items_table, {"pending_error_message": _OTHER_ERROR}, "contradicts itself"),
+        (token_work_items_table, {"node_id": "source"}, "contradicts itself"),
+        (token_work_items_table, {"join_group_id": "join-1"}, "contradicts itself"),
+        (tokens_table, {"step_in_pipeline": 3}, "contradicts itself"),
+        (
+            token_work_items_table,
+            {"pending_error_message": _OTHER_ERROR, "pending_error_hash": compute_error_hash(_OTHER_ERROR)},
+            "error_json",
+        ),
+        (token_work_items_table, {"pending_decision_ref": "another-divert"}, "routing_events"),
+        # Another decision never explains a source that rejected the row.
+        (
+            token_work_items_table,
+            {"pending_path": TerminalPath.ON_ERROR_ROUTED.value, "pending_decision_kind": PendingDecisionKind.GATE_DIVERT.value},
+            "'status': \\('failed', 'completed'\\)",
+        ),
+        # The source state or its event contradicts the item.
+        (node_states_table, {"error_json": _REJECTION_ERROR_JSON.replace("ValidationError", "OtherError")}, "error_json"),
+        (node_states_table, {"input_hash": "0" * 64}, "input_hash"),
+        (node_states_table, {"attempt": 1}, "attempt"),
+        (node_states_table, {"duration_ms": 5.0}, "duration_ms"),
+        (node_states_table, {"output_hash": "0" * 64}, "output_hash"),
+        (node_states_table, {"step_index": 1}, "step_index"),
+        (node_states_table, {"context_before_json": "{}"}, "context_before_json"),
+        (node_states_table, {"context_after_json": "{}"}, "context_after_json"),
+        (node_states_table, {"resume_checkpoint_id": "checkpoint-1"}, "resume_checkpoint_id"),
+        (node_states_table, {"completed_at": datetime(2030, 1, 1, tzinfo=UTC)}, "completed_at"),
+        (rows_table, {"source_data_hash": "0" * 64}, "input_hash"),
+        (routing_events_table, {"mode": RoutingMode.MOVE.value}, "routing_events"),
+    ],
+    ids=[
+        "item_hash",
+        "item_message",
+        "item_node",
+        "item_join_group",
+        "token_step",
+        "item_message_and_hash",
+        "item_decision",
+        "item_gate_decision",
+        "state_error",
+        "state_input",
+        "state_attempt",
+        "state_duration",
+        "state_output",
+        "state_step",
+        "state_context_before",
+        "state_context_after",
+        "state_checkpoint",
+        "state_completed_at",
+        "row_hash",
+        "event_mode",
+    ],
+)
+def test_reconciliation_refuses_a_rejected_row_whose_records_disagree(
+    harness: _Harness, table: Table, values: dict[str, object], match: str
+) -> None:
+    _hold_rejected_row(harness)
+    with harness.db.engine.begin() as conn:
+        assert conn.execute(update(table).values(values)).rowcount == 1
+    before = _snapshot(harness)
+    with pytest.raises(AuditIntegrityError, match=match):
+        _reconcile(harness)
+    assert _snapshot(harness) == before
+
+
+_MARKER = "marker-7f3a"
+_MARKED_ERROR_JSON = canonical_json(ExecutionError(exception=f"id: {_MARKER}", exception_type="ValidationError").to_dict())
+
+
+def _reported(text: str) -> str:
+    encoded = text.encode()
+    return f"<redacted bytes={len(encoded)} sha256={hashlib.sha256(encoded).hexdigest()}>"
+
+
+def test_reconciliation_reports_the_size_and_digest_of_a_rejected_rows_error_text(harness: _Harness) -> None:
+    _hold_rejected_row(harness)
+    with harness.db.engine.begin() as conn:
+        conn.execute(update(node_states_table).values(error_json=_MARKED_ERROR_JSON, attempt=1))
+    with pytest.raises(AuditIntegrityError) as raised:
+        _reconcile(harness)
+    message = str(raised.value)
+    assert f"'error_json': ('{_reported(_MARKED_ERROR_JSON)}', '{_reported(_REJECTION_ERROR_JSON)}')" in message
+    assert "'attempt': (1, 0)" in message
+    assert _MARKER not in message
+    assert _ERROR not in message
+
+
+def test_reconciliation_reports_the_size_and_digest_of_an_accepted_rows_free_text(harness: _Harness) -> None:
+    state = node_states_table.c.token_id == _hold_accepted_row(harness)
+    stored = {name: canonical_json({name: _MARKER}) for name in ("context_before_json", "context_after_json", "success_reason_json")}
+    with harness.db.engine.begin() as conn:
+        conn.execute(update(node_states_table).where(state).values(**stored))
+    with pytest.raises(AuditIntegrityError) as raised:
+        _reconcile(harness)
+    message = str(raised.value)
+    for name, text in stored.items():
+        assert f"'{name}': ('{_reported(text)}', '<redacted none>')" in message
+    assert _MARKER not in message
+
+    failed = {"status": NodeStateStatus.FAILED.value, "output_hash": None, "error_json": _MARKED_ERROR_JSON, "success_reason_json": None}
+    with harness.db.engine.begin() as conn:
+        conn.execute(update(node_states_table).where(state).values(**failed))
+    with pytest.raises(AuditIntegrityError) as raised:
+        _reconcile(harness)
+    message = str(raised.value)
+    assert f"'error_json': ('{_reported(_MARKED_ERROR_JSON)}', '<redacted none>')" in message
+    assert "'status': ('failed', 'completed')" in message
+    assert _MARKER not in message
+
+
+def test_reconciliation_refuses_a_rejected_row_its_source_state_calls_completed(harness: _Harness) -> None:
+    _hold_rejected_row(harness)
+    with harness.db.engine.begin() as conn:
+        conn.execute(
+            update(node_states_table).values(
+                status=NodeStateStatus.COMPLETED.value, output_hash=node_states_table.c.input_hash, error_json=None
+            )
+        )
+    with pytest.raises(AuditIntegrityError, match=r"'status': \('completed', 'failed'\)"):
+        _reconcile(harness)
+
+
+def test_reconciliation_never_recreates_the_source_state_of_a_rejected_row(harness: _Harness) -> None:
+    _hold_rejected_row(harness)
+    with harness.db.engine.begin() as conn:
+        conn.execute(delete(routing_events_table))
+        conn.execute(delete(node_states_table))
+    with pytest.raises(AuditIntegrityError, match="found 0 step-0/source-node states"):
+        _reconcile(harness)
+
+
+def test_reconciliation_refuses_a_rejected_row_whose_token_has_a_parent(harness: _Harness) -> None:
+    child, parent = _hold_rejected_row(harness), _hold_accepted_row(harness)
+    with harness.db.engine.begin() as conn:
+        run_id = conn.execute(select(tokens_table.c.run_id).where(tokens_table.c.token_id == child)).scalar_one()
+        conn.execute(insert(token_parents_table).values(token_id=child, parent_token_id=parent, run_id=run_id, ordinal=0))
+    with pytest.raises(AuditIntegrityError, match="contradicts itself"):
+        _reconcile(harness)
+
+
+def test_reconciliation_refuses_a_second_divert_event_of_a_rejected_row(harness: _Harness) -> None:
+    _hold_rejected_row(harness)
+    with harness.db.engine.begin() as conn:
+        event = dict(conn.execute(select(routing_events_table)).mappings().one())
+        conn.execute(insert(routing_events_table).values(**(event | {"event_id": "second", "ordinal": 1})))
+    with pytest.raises(AuditIntegrityError, match="routing_events"):
+        _reconcile(harness)
+
+
+@pytest.mark.parametrize("place", [{}, {"node_id": "sink_bad"}, {"step_index": 1}], ids=["same", "other_node", "other_step"])
+def test_reconciliation_refuses_a_second_source_state_of_a_rejected_row(harness: _Harness, place: dict[str, object]) -> None:
+    _hold_rejected_row(harness)
+    with harness.db.engine.begin() as conn:
+        state = dict(conn.execute(select(node_states_table)).mappings().one())
+        conn.execute(insert(node_states_table).values(**(state | {"state_id": "second", "attempt": 1} | place)))
+    with pytest.raises(AuditIntegrityError, match="found 2 step-0/source-node states"):
+        _reconcile(harness)
+
+
+def test_reconciliation_refuses_a_failed_source_state_under_an_item_held_for_processing(harness: _Harness) -> None:
+    """A rejected row is never processed: an item without a record of the rejection cannot explain the state."""
+    token_id = _hold_accepted_row(harness)
+    with harness.db.engine.begin() as conn:
+        conn.execute(
+            update(node_states_table)
+            .where(node_states_table.c.token_id == token_id)
+            .values(status=NodeStateStatus.FAILED.value, output_hash=None, error_json=_REJECTION_ERROR_JSON)
+        )
+    before = _snapshot(harness)
+    with pytest.raises(AuditIntegrityError, match=r"'status': \('failed', 'completed'\)"):
+        _reconcile(harness)
+    assert _snapshot(harness) == before

@@ -1,6 +1,7 @@
 # ELSPETH PDF Pipeline
 
-Builds two document sets as professional PDFs, sharing one visual system:
+The repository supplies the PDF builders but neither set of Markdown sources.
+Run the commands from `tools/pdf/` after supplying the relevant pack.
 
 | Set | Driver | Output |
 |-----|--------|--------|
@@ -38,6 +39,9 @@ TeX Gyre Heros, Liberation Mono); no system font installation is needed.
 
 ## Build
 
+Set `ELSPETH_ARCH_PACK_DIR` to the directory containing the chapters listed
+in `build-arch-pack.sh` unless the pack is already in a discovery path above.
+
 ```bash
 ./build-arch-pack.sh         # Generate .typ intermediate only
 ./build-arch-pack.sh --pdf   # Generate .typ and compile to PDF
@@ -50,6 +54,10 @@ Outputs:
 
 ## Project control set
 
+Supply the dated sources listed in `build-control-pack.sh` under
+`docs/project-control/` or set `ELSPETH_CONTROL_PACK_DIR` to their directory.
+The builder selects the latest `YYYY-MM-DD-` file for each requested stem.
+
 ```bash
 ./build-control-pack.sh --list             # show the document keys
 ./build-control-pack.sh --pdf              # build every document
@@ -58,7 +66,7 @@ Outputs:
 
 One PDF per document rather than a bound volume: each document carries its own
 review cycle and is reissued independently of the others.
-Finished PDFs are written beside their source markdown in
+By default, finished PDFs are written beside their source markdown in
 `docs/project-control/`, which is gitignored in full except its README, so they
 are never staged and never meet the pre-commit large-file threshold. The `.typ`
 intermediates stay in `out/`.

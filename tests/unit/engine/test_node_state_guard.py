@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Mapping
 from typing import Any
 
 import pytest
 
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.enums import (
     NodeStateStatus,
 )
@@ -60,7 +62,7 @@ class TestNodeStateGuard:
             input_data={"value": 1},
             auto_fail_phase="transform_execution",
         )
-        refused: list[Exception] = []
+        refused: Exception | None = None
         expected = RunLeadershipLostError if authority == "leader" else RunMembershipLostError
         with pytest.raises(expected) as propagated, guard:
             setup.factory.run_coordination.release_seat(token=setup.coordination_token)
@@ -72,12 +74,13 @@ class TestNodeStateGuard:
                         operation_type="source_load",
                     )
                 else:
-                    guard.complete(NodeStateStatus.COMPLETED, output_data={"value": 1})
+                    # Completion fields are validated before the membership fence.
+                    guard.complete(NodeStateStatus.COMPLETED, output_data={"value": 1}, duration_ms=1.0)
             except expected as exc:
-                refused.append(exc)
+                refused = exc
                 raise
 
-        assert propagated.value is refused[0]
+        assert propagated.value is refused
         assert setup.execution.get_node_state(guard.state_id).status is NodeStateStatus.OPEN
 
     def test_auto_fail_phase_is_required_at_construction(self) -> None:
@@ -184,7 +187,7 @@ class TestNodeStateGuard:
         assert kwargs["error"].phase == "transform_execution"
         assert kwargs["duration_ms"] >= 0
 
-    def test_explicit_ownership_abandonment_preserves_open_state(self) -> None:
+    def test_ownership_refusal_preserves_open_state(self) -> None:
         """Ownership loss leaves the stale attempt OPEN and propagates."""
         from elspeth.contracts.errors import SchedulerLeaseLostError
         from elspeth.engine.executors.state_guard import NodeStateGuard
@@ -200,14 +203,21 @@ class TestNodeStateGuard:
             auto_fail_phase="transform_execution",
         )
         with pytest.raises(SchedulerLeaseLostError), guard:
-            guard.abandon_open_state()
             raise SchedulerLeaseLostError(work_item_id="work-old", lease_owner="worker-old", run_id="run_1")
 
         factory.execution.begin_node_state.assert_called_once()
         factory.execution.complete_node_state.assert_not_called()
 
-    def test_abandonment_rejects_non_ownership_exception(self) -> None:
-        """Only scheduler ownership loss may preserve an OPEN attempt."""
+    @pytest.mark.parametrize(
+        "refusal",
+        ["none", "lock still held", "disk full", "disk full inside the write", "another record error"],
+        ids=lambda refusal: refusal.replace(" ", "-"),
+    )
+    def test_a_stopped_lock_wait_ends_the_attempt_unless_that_cannot_be_written(self, refusal: str) -> None:
+        from sqlalchemy.exc import OperationalError
+
+        from elspeth.core.landscape.errors import LandscapeRecordError
+        from elspeth.core.landscape.held_locks import LockStillHeld, LockWaitStopped
         from elspeth.engine.executors.state_guard import NodeStateGuard
 
         factory = _make_factory()
@@ -220,12 +230,23 @@ class TestNodeStateGuard:
             input_data={"v": 1},
             auto_fail_phase="transform_execution",
         )
-        with pytest.raises(OrchestrationInvariantError, match="nominal ownership-loss exception"), guard:
-            guard.abandon_open_state()
-            raise ValueError("not an ownership verdict")
-
-        factory.execution.begin_node_state.assert_called_once()
-        factory.execution.complete_node_state.assert_not_called()
+        full = OperationalError("UPDATE", {}, sqlite3.OperationalError("database or disk is full"))
+        record = LandscapeRecordError("refused")
+        if refusal == "disk full inside the write":
+            record.__cause__ = full
+        faults: dict[str, Exception | None] = {"none": None, "lock still held": LockStillHeld("held"), "disk full": full}
+        factory.execution.complete_node_state.side_effect = faults.get(refusal, record)
+        stopped = LockWaitStopped("Stopped.")
+        with pytest.raises(LandscapeRecordError if refusal == "another record error" else LockWaitStopped), guard:
+            raise stopped
+        factory.execution.complete_node_state.assert_called_once()
+        request = factory.execution.complete_node_state.call_args.kwargs
+        assert (request["status"], request["one_try"]) == (NodeStateStatus.FAILED, True)
+        assert (request["error"].exception_type, request["error"].phase) == ("StartedWorkHandedBack", "transform_execution")
+        # Only a lock that is still held is called one. Any other fault of the database keeps its name.
+        assert stopped.lock_still_held is (refusal == "lock still held")
+        notes = " ".join(vars(stopped).get("__notes__", []))
+        assert ("stays open" in notes and "OperationalError" in notes) is refusal.startswith("disk full")
 
     def test_empty_exception_message_still_records_failed(self) -> None:
         """A bare `raise ValueError()` must not abort terminal persistence.
@@ -541,12 +562,12 @@ class TestNodeStateGuard:
             step_index=2,
             input_data={"v": 1},
             auto_fail_phase="transform_execution",
-            attempt=3,
+            attempt=NodeAttempt(number=3, claim_first=0),
         ) as guard:
             guard.complete(NodeStateStatus.COMPLETED, duration_ms=1.0)
 
         kwargs = factory.execution.begin_node_state.call_args[1]
-        assert kwargs["attempt"] == 3
+        assert kwargs["attempt"] == NodeAttempt(number=3, claim_first=0)
         assert kwargs["step_index"] == 2
 
     # -- Re-raise guard tests: clean-exit path (missing complete()) ----------

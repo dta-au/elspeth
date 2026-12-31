@@ -16,7 +16,7 @@ validator; do not copy its rules into a dated package or another document.
 4. Execute exact command vectors and retain honest limitations.
 5. Have independent architecture, evidence, and future-agent readers review
    the package.
-6. Run all five validator operations below. Update the hub only after material
+6. Run the catalog, selector, package, evidence, and link checks below. Update the hub only after material
    review findings are resolved.
 
 ## 1. Choose mode and initialize
@@ -145,6 +145,9 @@ contract and record its digest:
 ```bash
 PYTHONPATH="$PWD/src" .venv/bin/python scripts/state_engine_assessment.py \
   validate-catalog docs/architecture/state_engine/proof-catalog/v3/catalog.json
+PYTHONPATH="$PWD/src" .venv/bin/python scripts/state_engine_assessment.py \
+  validate-selectors docs/architecture/state_engine/proof-catalog/v3/evidence_selectors.json \
+  --catalog docs/architecture/state_engine/proof-catalog/v3/catalog.json
 sha256sum docs/architecture/state_engine/proof-catalog/v3/catalog.json
 ```
 
@@ -183,7 +186,7 @@ STATE_EVIDENCE_ARTIFACTS="${STATE_ASSESSMENT_DIR}/artifacts"
 STATE_EVIDENCE_NODES="${STATE_ASSESSMENT_DIR}/nodes"
 STATE_PYTHON="$(.venv/bin/python -c 'import sys; print(sys.executable)')"
 mkdir -p "${STATE_EVIDENCE_ARTIFACTS}" "${STATE_EVIDENCE_NODES}"
-"${STATE_PYTHON}" -m pytest -q \
+"${STATE_PYTHON}" -m pytest -n 0 -q \
   -p scripts.state_engine_profile_reporter \
   --state-engine-profile-report="${STATE_EVIDENCE_ARTIFACTS}/EV-001.profile.json" \
   --junitxml="${STATE_EVIDENCE_ARTIFACTS}/EV-001.junit.xml" \
@@ -379,10 +382,11 @@ this path only when an assessment has a v1 manifest and recorded hashes:
    reproduction preconditions the package declares (for example, a quiet-host
    load bar for contention-sensitive process probes).
 
-The current v3 catalog intentionally fails live-inventory validation against an
-older checkout, and the frozen v1/v2 catalogs may fail live-inventory validation
-against current source. Validate historical identity in the package-bearing checkout;
-execute historical behavior in the detached baseline worktree.
+The maintained v3 catalog checks the checkout's current plugin inventory and
+runtime vocabulary. Frozen v1/v2 catalogs retain their historical contracts and
+do not consult current live inventory; v2 also retains its historical vocabulary
+and execution-profile pin. Validate historical identity in the package-bearing
+checkout; execute historical behavior in the detached baseline worktree.
 
 ### Legacy best-effort reconstruction
 

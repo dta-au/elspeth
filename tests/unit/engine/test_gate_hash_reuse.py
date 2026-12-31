@@ -111,13 +111,17 @@ def test_gate_handled_error_uses_recorded_input_hash() -> None:
     assert factory.execution.complete_node_state.call_args.kwargs["status"] == NodeStateStatus.FAILED
 
 
-def test_gate_uncaught_error_records_failed_and_noncanonical_input_opens_no_state() -> None:
+def test_gate_discards_failed_row_and_noncanonical_input_opens_no_state() -> None:
     factory = _make_factory()
     executor = GateExecutor(factory.execution, _make_span_factory(), make_test_step_resolver())
-    config = GateSettings(name="gate", input="in", condition="row['missing'] > 0", routes={"true": "next", "false": "other"})
+    config = GateSettings(
+        name="gate", input="in", condition="row['missing'] > 0", on_error="discard", routes={"true": "next", "false": "other"}
+    )
 
-    with pytest.raises(ExpressionEvaluationError):
-        executor.execute_config_gate(config, "cg_1", _make_token(), make_context(), attempt_offset=0)
+    outcome = executor.execute_config_gate(config, "cg_1", _make_token(), make_context(), attempt_offset=0)
+    assert outcome.discarded
+    assert outcome.error is not None
+    assert outcome.error.exception_type == ExpressionEvaluationError.__name__
     assert factory.execution.complete_node_state.call_args.kwargs["status"] == NodeStateStatus.FAILED
 
     bad_factory = _make_factory()
@@ -135,7 +139,7 @@ def test_gate_success_returns_recorded_input_hash_for_both_fields() -> None:
         make_test_step_resolver(),
         route_resolution_map={(NodeID("cg_1"), "true"): RouteDestination.discard()},
     )
-    config = GateSettings(name="gate", input="in", condition="True", routes={"true": "discard", "false": "discard"})
+    config = GateSettings(name="gate", input="in", condition="True", on_error="discard", routes={"true": "discard", "false": "discard"})
     token = _make_token()
 
     outcome = executor.execute_config_gate(config, "cg_1", token, make_context(), attempt_offset=0)

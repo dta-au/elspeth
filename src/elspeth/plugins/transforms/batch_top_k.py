@@ -12,14 +12,14 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.evidence_excerpt import evidence_type
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, require_scalar_group_key
+from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, batch_key_error, require_scalar_group_key
 from elspeth.plugins.transforms._scalar_buckets import same_scalar_bucket_value
 
 type TopKValue = str | int | float | bool | Decimal | datetime | None
@@ -87,7 +87,7 @@ class BatchTopK(BaseTransform):
     name = "batch_top_k"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1d3cfb23e9f4708c"
+    source_file_hash: str | None = "sha256:d598daad9a4978b0"
     config_model = BatchTopKConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -127,11 +127,24 @@ class BatchTopK(BaseTransform):
                 issue_code=None,
                 summary="Reports the most frequent scalar values in a batch.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_top_k under aggregations with a trigger; it summarizes a flushed batch.",
-                    "field must be scalar data such as str, int, float, bool, or None; arrays and objects are invalid.",
-                    "Set include_missing=True only when missing values should appear in top_values.",
-                    "Output is top-value summary row(s), not the original rows; group_by partitions the summary.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_top_k under aggregations with a trigger; it summarizes a flushed batch.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "field must be scalar data such as str, int, float, bool, or None; arrays and objects are invalid.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Set include_missing=True only when missing values should appear in top_values.", requires_tools=frozenset()
+                    ),
+                    ComposerHint(
+                        "Output is top-value summary row(s), not the original rows; group_by partitions the summary.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None
@@ -151,6 +164,7 @@ class BatchTopK(BaseTransform):
         self._field = cfg.field
         self._k = cfg.k
         self._group_by = cfg.group_by
+        self.flush_may_emit_multiple_rows = cfg.group_by is not None
         self._include_missing = cfg.include_missing
         self.declared_output_fields = _TOP_K_OUTPUT_FIELDS
 
@@ -213,19 +227,12 @@ class BatchTopK(BaseTransform):
         """Return an error if any row carries a non-finite group_by key (B4.5-d)."""
         if self._group_by is None:
             return None
-        row_errors: list[RowErrorEntry] = []
-        for row_index, row in enumerate(rows):
-            if self._is_non_finite_group_key(row[self._group_by]):
-                row_errors.append({"row_index": row_index, "reason": "non_finite_group_key"})
-        if not row_errors:
-            return None
-        reason: TransformErrorReason = {
-            "reason": "validation_failed",
-            "cause": "non_finite_group_key",
-            "field": self._group_by,
-            "row_errors": row_errors,
-        }
-        return TransformResult.error(reason, retryable=False)
+        field = self._group_by
+        return batch_key_error(
+            field=field,
+            cause="non_finite_group_key",
+            indices=(i for i, row in enumerate(rows) if self._is_non_finite_group_key(row[field])),
+        )
 
     def _group_rows(self, rows: list[PipelineRow]) -> list[tuple[object | None, list[tuple[int, PipelineRow]]]]:
         """Partition rows by group_by value while preserving first-seen order."""
@@ -251,7 +258,7 @@ class BatchTopK(BaseTransform):
 
         # The same scalar set require_scalar_group_key admits for group_by:
         # a value this plugin partitions by is a value it can count.
-        if type(value) not in (str, int, float, bool, Decimal, datetime):
+        if not any(type(value) is scalar for scalar in (str, int, float, bool, Decimal, datetime)):
             # BATCH-level failure, not a skip. A missing value (None, above) and a
             # non-finite float (in `_top_k_row_for`) skip-and-report; a non-scalar
             # (a JSON array or object, deep-frozen to tuple / mappingproxy) has no
@@ -264,7 +271,7 @@ class BatchTopK(BaseTransform):
                 field=field_name,
                 row_index=row_index,
                 expected="a scalar top-k value (str, int, float, bool, Decimal, datetime, or None)",
-                found=type(value).__name__,
+                found=evidence_type(value),
             )
 
         return cast(TopKValue, value)

@@ -53,7 +53,9 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectPrepareRequest,
     SinkEffectReconcileResult,
+    SinkEffectTargetUnavailableError,
 )
+from elspeth.core.descriptor import close_on_error
 from elspeth.core.landscape.formatters import CSVFormatter
 from elspeth.plugins.sinks._local_file_effects import _admit_local_file_storage, local_file_storage_bytes
 
@@ -566,7 +568,8 @@ def _write_csv_file_at(
     storage: _BundleStorageAdmission,
 ) -> BundleFileEntry:
     descriptor = _open_owned_output(directory_fd, name, owned_names)
-    identity = os.fstat(descriptor)
+    with close_on_error(descriptor):
+        identity = os.fstat(descriptor)
     with os.fdopen(descriptor, "w", encoding="utf-8", newline="") as text:
         writer = csv.DictWriter(_AdmittedCSVOutput(text, storage), fieldnames=sorted(spool.fieldnames), lineterminator="\r\n")
         writer.writeheader()
@@ -590,7 +593,8 @@ def _write_exact_file_at(
     storage: _BundleStorageAdmission,
 ) -> BundleFileEntry:
     descriptor = _open_owned_output(directory_fd, name, owned_names)
-    identity = os.fstat(descriptor)
+    with close_on_error(descriptor):
+        identity = os.fstat(descriptor)
     with os.fdopen(descriptor, "wb") as stream:
         storage.admit(len(content))
         written = stream.write(content)
@@ -610,8 +614,9 @@ def _write_spooled_file_at(
     storage: _BundleStorageAdmission,
 ) -> BundleFileEntry:
     descriptor = _open_owned_output(directory_fd, name, owned_names)
-    identity = os.fstat(descriptor)
-    source.seek(0)
+    with close_on_error(descriptor):
+        identity = os.fstat(descriptor)
+        source.seek(0)
     with os.fdopen(descriptor, "wb") as stream:
         while content := source.read(_COPY_CHUNK_BYTES):
             storage.admit(len(content))
@@ -657,7 +662,9 @@ class _PinnedBundleParent:
     def is_still_bound(self) -> bool:
         try:
             observed = os.stat(self.entry_name, dir_fd=self.anchor_descriptor, follow_symlinks=False)
-        except OSError:
+        except OSError as exc:
+            if not _names_another_entry(exc):
+                raise
             return False
         return stat.S_ISDIR(observed.st_mode) and observed.st_dev == self.identity.st_dev and observed.st_ino == self.identity.st_ino
 
@@ -696,11 +703,13 @@ def _open_pinned_bundle_parent(target: Path) -> _PinnedBundleParent:
             os.close(current)
 
 
+def _names_another_entry(error: OSError) -> bool:
+    """The name was looked up and is absent or something else; any other error is no answer."""
+    return error.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP)
+
+
 def _directory_fd_matches(directory_fd: int, files: Sequence[BundleFileEntry]) -> bool:
-    try:
-        names = os.listdir(directory_fd)
-    except OSError:
-        return False
+    names = os.listdir(directory_fd)
     expected_names = {entry.relative_path for entry in files}
     if set(names) != expected_names or len(names) != len(expected_names):
         return False
@@ -710,7 +719,9 @@ def _directory_fd_matches(directory_fd: int, files: Sequence[BundleFileEntry]) -
         file_flags = _regular_file_read_flags()
         try:
             descriptor = os.open(entry.relative_path, file_flags, dir_fd=directory_fd)
-        except OSError:
+        except OSError as exc:
+            if not _names_another_entry(exc):
+                raise
             return False
         try:
             before = os.fstat(descriptor)
@@ -737,7 +748,9 @@ def _tree_matches_at(parent_fd: int, name: str, files: Sequence[BundleFileEntry]
     flags = _directory_read_flags()
     try:
         directory_fd = os.open(name, flags, dir_fd=parent_fd)
-    except OSError:
+    except OSError as exc:
+        if not _names_another_entry(exc):
+            raise
         return False
     try:
         return _directory_fd_matches(directory_fd, files)
@@ -1115,8 +1128,12 @@ def commit_audit_export_bundle(plan: SinkEffectPlan) -> SinkEffectCommitResult:
         _admit_local_file_storage(target)
 
 
-def reconcile_audit_export_bundle(plan: SinkEffectPlan) -> SinkEffectReconcileResult:
-    """Classify the target using the closed exact/not-applied/unknown set."""
+def reconcile_audit_export_bundle(plan: SinkEffectPlan, *, plugin_name: str) -> SinkEffectReconcileResult:
+    """Classify the target using the closed exact/not-applied/unknown set.
+
+    A folder that is missing or cannot be read says nothing about the write, so
+    it raises ``SinkEffectTargetUnavailableError``.
+    """
     evidence, target, staging, descriptor = _parse_plan(plan)
     try:
         parent = _open_pinned_bundle_parent(target)
@@ -1140,7 +1157,9 @@ def reconcile_audit_export_bundle(plan: SinkEffectPlan) -> SinkEffectReconcileRe
         finally:
             parent.close()
     except OSError as exc:
-        return SinkEffectReconcileResult.unknown(evidence={"reason": type(exc).__name__})
+        if exc.errno in (errno.ENOTDIR, errno.ELOOP):
+            return SinkEffectReconcileResult.unknown(evidence={"reason": type(exc).__name__})
+        raise SinkEffectTargetUnavailableError(plugin_name, exc) from exc
 
 
 _LIBC = ctypes.CDLL(None, use_errno=True)

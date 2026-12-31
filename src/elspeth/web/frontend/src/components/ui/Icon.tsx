@@ -17,11 +17,14 @@ export type IconName =
   | "assistant"
   | "check"
   | "chevron-down"
+  | "chevron-right"
   | "chevron-up"
   | "chevrons-left"
   | "chevrons-right"
+  | "copy"
   | "cross"
   | "download"
+  | "edit"
   | "eye"
   | "folder"
   | "key"
@@ -29,10 +32,13 @@ export type IconName =
   | "more"
   | "pipeline"
   | "play"
+  | "status-empty"
   | "status-error"
+  | "status-opted-out"
   | "status-pending"
   | "status-ready"
   | "status-unknown"
+  | "status-warning"
   | "trash"
   | "upload"
   | "user";
@@ -81,6 +87,8 @@ function renderIcon(name: IconName) {
       return <path d="m5 13 4.5 4.5 9.5-10" />;
     case "chevron-down":
       return <path d="m6 9.5 6 6 6-6" />;
+    case "chevron-right":
+      return <path d="m9.5 6 6 6-6 6" />;
     // Four corner brackets: the conventional "maximise / enter full screen"
     // mark. Open corners, so it cannot be read as a checkbox or a stop square.
     case "maximise":
@@ -111,6 +119,13 @@ function renderIcon(name: IconName) {
           <path d="m13 17.5 5.5-5.5-5.5-5.5" />
         </>
       );
+    case "copy":
+      return (
+        <>
+          <rect x="8" y="8" width="12" height="13" rx="2" />
+          <path d="M5 16a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2" />
+        </>
+      );
     case "cross":
       return (
         <>
@@ -126,6 +141,8 @@ function renderIcon(name: IconName) {
           <path d="M5 20h14" />
         </>
       );
+    case "edit":
+      return <path d="m4 20 1-5L16 4a2.83 2.83 0 0 1 4 4L9 19l-5 1Zm10-14 4 4" />;
     case "eye":
       return (
         <>
@@ -167,12 +184,25 @@ function renderIcon(name: IconName) {
       );
     case "play":
       return <path d="m8 5 11 7-11 7Z" />;
+    case "status-empty":
+      return (
+        <>
+          <circle cx="12" cy="12" r="8" />
+          <path d="M5 19 19 5" />
+        </>
+      );
     case "status-error":
       return (
         <>
-          <path d="M12 4 3 20h18L12 4Z" />
-          <path d="M12 9v4" />
-          <path d="M12 17h.01" />
+          <circle cx="12" cy="12" r="8" />
+          <path d="M9 9 15 15M15 9 9 15" />
+        </>
+      );
+    case "status-opted-out":
+      return (
+        <>
+          <circle cx="12" cy="12" r="8" />
+          <circle cx="12" cy="12" r="3" />
         </>
       );
     case "status-pending":
@@ -195,6 +225,13 @@ function renderIcon(name: IconName) {
           <circle cx="12" cy="12" r="8" />
           <path d="M9.75 9.75a2.5 2.5 0 1 1 3.6 2.25c-.8.42-1.35 1.05-1.35 2" />
           <path d="M12 17h.01" />
+        </>
+      );
+    case "status-warning":
+      return (
+        <>
+          <path d="M10.3 4.9a2 2 0 0 1 3.4 0l8 13A2 2 0 0 1 20 21H4a2 2 0 0 1-1.7-3.1Z" />
+          <path d="M12 9v4.5M12 17h.01" />
         </>
       );
     case "trash":

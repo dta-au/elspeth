@@ -4,6 +4,7 @@ from typing import Annotated, Literal
 
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.sessions.http_group_reduction import http_route_template, route_session_operation
 from elspeth.web.sessions.prompt_file_approval import PromptFileApprovalStale
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 
@@ -14,6 +15,7 @@ from ._helpers import (
     Depends,
     HTTPException,
     InterpretationChoice,
+    InterpretationDecisionValuesMissingError,
     InterpretationEventAlreadyResolvedError,
     InterpretationEventNotFoundError,
     InterpretationNodeMissingError,
@@ -37,6 +39,7 @@ from ._helpers import (
     _extract_runtime_model_snapshot,
     _get_session_compose_lock_registry,
     _interpretation_event_response,
+    _open_decision_matters,
     _state_response,
     _verify_session_ownership,
     require_pipeline_user,
@@ -140,12 +143,16 @@ def register_interpretation_routes(router: APIRouter) -> None:
             compose_lock = await _get_session_compose_lock_registry(raw_request).get_lock(str(session_id))
             async with (
                 compose_lock,
-                await SessionOperationLease.acquire(
-                    service.session_operation_authority,
-                    session_id=session_id,
-                    operation_kind=SessionOperationKind.COMPOSE,
-                    owner_instance_id=service.session_operation_owner_instance_id,
-                    lease_seconds=service.session_operation_lease_seconds,
+                route_session_operation(
+                    await SessionOperationLease.acquire(
+                        service.session_operation_authority,
+                        session_id=session_id,
+                        operation_kind=SessionOperationKind.COMPOSE,
+                        owner_instance_id=service.session_operation_owner_instance_id,
+                        lease_seconds=service.session_operation_lease_seconds,
+                    ),
+                    method=raw_request.method,
+                    route=http_route_template(raw_request),
                 ) as compose_operation_lease,
             ):
                 event, new_state = await service.resolve_interpretation_event(
@@ -160,6 +167,15 @@ def register_interpretation_routes(router: APIRouter) -> None:
                     session_operation_context=compose_operation_lease.context,
                 )
         except InterpretationEventAlreadyResolvedError as exc:
+            closed = next((e for e in await service.list_interpretation_events(session_id, status="all") if e.id == event_id), None)
+            if closed is not None and closed.choice is InterpretationChoice.SUPERSEDED:
+                raise HTTPException(
+                    status_code=409,
+                    detail={
+                        "code": "interpretation_superseded",
+                        "message": "The pipeline changed since this card was made. A decision that is still needed has a card of its own.",
+                    },
+                ) from exc
             raise HTTPException(
                 status_code=409,
                 detail={
@@ -198,6 +214,11 @@ def register_interpretation_routes(router: APIRouter) -> None:
                     "code": "interpretation_source_data_contract_drift",
                     "message": str(exc),
                 },
+            ) from exc
+        except InterpretationDecisionValuesMissingError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "interpretation_decision_values_missing", "message": str(exc)},
             ) from exc
         except InterpretationPlaceholderConsumedError as exc:
             raise HTTPException(
@@ -250,7 +271,7 @@ def register_interpretation_routes(router: APIRouter) -> None:
         except (PromptFileApprovalStale, PromptFileReviewStale) as exc:
             raise HTTPException(
                 status_code=409,
-                detail={"code": "prompt_file_review_stale", "message": str(exc)},
+                detail={"code": PromptFileReviewStale.error_code, "message": str(exc)},
             ) from exc
         except AuditIntegrityError as exc:
             raise HTTPException(
@@ -304,8 +325,9 @@ def register_interpretation_routes(router: APIRouter) -> None:
         await _verify_session_ownership(session_id, user, raw_request)  # 404 on IDOR
         service: SessionServiceProtocol = raw_request.app.state.session_service
         events = await service.list_interpretation_events(session_id, status=status)
+        matters = await _open_decision_matters(service, session_id, events)
         return ListInterpretationEventsResponse(
-            events=[_interpretation_event_response(e) for e in events],
+            events=[_interpretation_event_response(e, matters[e.id] if e.id in matters else None) for e in events],
         )
 
     @router.post(
@@ -336,12 +358,16 @@ def register_interpretation_routes(router: APIRouter) -> None:
         compose_lock = await _get_session_compose_lock_registry(raw_request).get_lock(str(session_id))
         async with (
             compose_lock,
-            await SessionOperationLease.acquire(
-                service.session_operation_authority,
-                session_id=session_id,
-                operation_kind=SessionOperationKind.COMPOSE,
-                owner_instance_id=service.session_operation_owner_instance_id,
-                lease_seconds=service.session_operation_lease_seconds,
+            route_session_operation(
+                await SessionOperationLease.acquire(
+                    service.session_operation_authority,
+                    session_id=session_id,
+                    operation_kind=SessionOperationKind.COMPOSE,
+                    owner_instance_id=service.session_operation_owner_instance_id,
+                    lease_seconds=service.session_operation_lease_seconds,
+                ),
+                method=raw_request.method,
+                route=http_route_template(raw_request),
             ) as compose_operation_lease,
         ):
             record = await service.record_session_interpretation_opt_out(

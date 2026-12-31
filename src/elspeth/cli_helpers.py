@@ -26,7 +26,7 @@ __all__ = [
 
 if TYPE_CHECKING:
     from elspeth.core.config import ElspethSettings, LandscapeSettings
-    from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
 
 
 def resolve_database_url(
@@ -88,7 +88,7 @@ def resolve_database_url(
     raise ValueError("No database specified. Provide --database or ensure settings.yaml exists with landscape.url configured.")
 
 
-def resolve_latest_run_id(factory: "RecorderFactory") -> str | None:
+def resolve_latest_run_id(factory: "RecorderFactory | LandscapeReadRepositories") -> str | None:
     """Get the most recently started run ID.
 
     Args:
@@ -104,7 +104,7 @@ def resolve_latest_run_id(factory: "RecorderFactory") -> str | None:
     return runs[0].run_id
 
 
-def resolve_run_id(run_id: str, factory: "RecorderFactory") -> str | None:
+def resolve_run_id(run_id: str, factory: "RecorderFactory | LandscapeReadRepositories") -> str | None:
     """Resolve run_id, handling 'latest' keyword.
 
     Args:

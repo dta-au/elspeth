@@ -351,7 +351,7 @@ async def test_tutorial_run_executes_the_exact_state_revision_readiness_approved
         return None
 
     monkeypatch.setattr(tutorial_service_module, "verify_session_ownership", fake_verify_session_ownership)
-    monkeypatch.setattr(tutorial_service_module, "state_from_record", lambda _record: SimpleNamespace())
+    monkeypatch.setattr(tutorial_service_module, "state_from_committed_record", lambda _record: SimpleNamespace())
     monkeypatch.setattr(tutorial_service_module, "_tutorial_launch_blocker", lambda **_kwargs: None)
 
     settings = _make_tutorial_settings(tmp_path)
@@ -677,7 +677,7 @@ async def test_readiness_refuses_pending_interpretations_before_run(tmp_path: Pa
             assert composition_state_id == state_id
             return [SimpleNamespace(id=uuid4())]
 
-    monkeypatch.setattr(tutorial_service_module, "state_from_record", lambda _record: SimpleNamespace())
+    monkeypatch.setattr(tutorial_service_module, "state_from_committed_record", lambda _record: SimpleNamespace())
     monkeypatch.setattr(tutorial_service_module, "_tutorial_launch_blocker", lambda **_kwargs: None)
     request = SimpleNamespace(
         app=SimpleNamespace(
@@ -1143,14 +1143,14 @@ def test_rows_from_artifacts_skips_auxiliary_before_reading_bytes(monkeypatch: p
         _fake_artifact("aux-1", str(aux)),
         _fake_artifact("rows-1", str(rows_file)),
     ]
-    original_read_bytes = Path.read_bytes
+    original_open = Path.open
 
-    def guarded_read_bytes(path: Path) -> bytes:
+    def guarded_open(path: Path, *args: Any, **kwargs: Any):
         if path == aux:
             raise AssertionError("auxiliary artifact should be skipped before byte reads")
-        return original_read_bytes(path)
+        return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+    monkeypatch.setattr(Path, "open", guarded_open)
 
     rows = _rows_from_artifacts(artifacts, data_dir=tmp_path, run_id="run-aux-skip", session_id="sess-t")
 
@@ -1173,14 +1173,14 @@ def test_rows_from_artifacts_skips_legacy_percent_encoded_suffix_auxiliary_befor
         _fake_artifact("aux-legacy", f"file://{outputs}/debug%2Ecsv"),
         _fake_artifact("rows-1", str(rows_file)),
     ]
-    original_read_bytes = Path.read_bytes
+    original_open = Path.open
 
-    def guarded_read_bytes(path: Path) -> bytes:
+    def guarded_open(path: Path, *args: Any, **kwargs: Any):
         if path in {legacy_aux, decoded_decoy}:
             raise AssertionError("legacy percent-suffix auxiliary artifact should be skipped before byte reads")
-        return original_read_bytes(path)
+        return original_open(path, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
+    monkeypatch.setattr(Path, "open", guarded_open)
 
     rows = _rows_from_artifacts(artifacts, data_dir=tmp_path, run_id="run-percent-aux-skip", session_id="sess-t")
 

@@ -1,8 +1,8 @@
 # 11 — AI / LLM risk assessment
 
 **Status:** reusable product assessment complete; deployment record open ·
-**Product source reviewed against:** `release/0.8.1` @
-`487ac85a377f135e012bb206e3769cd65f6fadb8` (2026-10-01) ·
+**Product source compared with:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
 **Owner:** DTA Cloud Engineering
 
 ELSPETH uses language models in the Web Composer and in pipeline plugins. It
@@ -184,7 +184,7 @@ Defaults measured from the Web settings model at the review baseline
 | Limit | Setting | Product default |
 |---|---|---|
 | Planner calls per composition | `composer_planner_max_provider_calls` | 75 |
-| Planner request size | `composer_planner_max_request_bytes` | 960 KiB (983,040 bytes; was 2 MiB) |
+| Planner request size | `composer_planner_max_request_bytes` | Explicit, or derived as 8 × required `composer_context_max_prompt_tokens` |
 | Planner completion tokens per call | `composer_planner_max_completion_tokens` | 16,384 |
 | Planner cumulative provider cost | `composer_planner_max_cumulative_provider_cost` | USD 5.00 |
 | Planner repair attempts | `composer_planner_repair_budget` | 2 |
@@ -309,9 +309,9 @@ can be physically deleted [EV-519]. See
 
 | Store or copy | Product behaviour | Deployment decision |
 |---|---|---|
-| Payload-store prompts, responses and retrieved content | Default purge eligibility is 90 days. `elspeth purge` is explicit, removes expired blobs and preserves Landscape hashes and metadata; missing payloads are reported as unavailable | Schedule, operator, exceptions and records authority |
+| Payload-store prompts, responses and retrieved content | [Stored payload files](../runbooks/database-maintenance.md#payload-retention) cannot currently be removed | Payload storage capacity, exceptions and records authority |
 | Composer session and transcript | Rows are immutable while the session exists. Durable-history sessions are soft-archived; sessions without durable history can be physically deleted | Session/archive schedule, authorised readers and request handling |
-| Landscape metadata and hashes | Audit metadata and hashes remain after payload purge | Retention, export and disposal authority |
+| Landscape metadata and hashes | Audit metadata and hashes remain if a file is missing | Retention, export and disposal authority |
 | Application logs and telemetry | Content depends on configured logging and telemetry granularity | Retention, access and redaction |
 | Provider, search, safety and tracing copies | Governed by the selected external service and contract | Provider retention, deletion, training/reuse and legal decision |
 | Backups and exports | Deployment-managed copies can outlive the live store | Backup/export retention and deletion propagation |

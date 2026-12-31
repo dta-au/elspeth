@@ -95,6 +95,7 @@ trap 'exit 143' TERM
 rm -f examples/multi_worker_showcase/runs/audit.db \
       examples/multi_worker_showcase/runs/audit.db-wal \
       examples/multi_worker_showcase/runs/audit.db-shm
+rm -rf examples/multi_worker_showcase/runs/payloads  # belongs to the database
 rm -f examples/multi_worker_showcase/output/results.json \
       examples/multi_worker_showcase/output/quarantined.json
 mkdir -p examples/multi_worker_showcase/runs examples/multi_worker_showcase/output
@@ -107,7 +108,7 @@ echo "=== multi_worker_showcase — self-verifying 4-worker swarm (200 outcomes)
 echo "    leader + $WORKERS follower(s) = $((WORKERS+1))-way pack"
 echo ""
 
-# --- Start ChaosLLM (errorworks bug: must use --workers 1) ---
+# --- Start ChaosLLM (single process for this example) ---
 if { true >"/dev/tcp/127.0.0.1/$CHAOS_PORT"; } 2>/dev/null; then
     echo "ERROR: port $CHAOS_PORT is already in use; refusing to attach to an unowned service." >&2
     exit 1

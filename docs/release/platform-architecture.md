@@ -1,7 +1,7 @@
 # ELSPETH Platform Architecture
 
 **Document date:** 29 November 2026
-**Release covered:** 0.8.20 candidate
+**Release covered:** 0.8.21
 **Audience:** Evaluators, technical leaders, architects, and assurance reviewers
 **Register:** Public-facing / technical
 **Status:** Current architecture overview
@@ -138,17 +138,22 @@ until the operator accepts them. Forks, stale responses, cancellation, and
 retries converge on one stored result instead of silently applying a proposal
 twice.
 
+**Not yet met in 0.8.21:** with Auto-apply on, a change is committed without
+waiting for the operator.
+
 ## Security-Relevant Design Choices
 
 - Secrets are referenced by name and resolved at runtime.
 - Secret-resolution events record fingerprints, not raw secret values.
 - Payload hashes use canonical JSON so records can be compared deterministically.
-- Invalid external rows are quarantined rather than silently dropped.
+  The payload store hashes file bytes with SHA-256.
+- Invalid external rows are quarantined rather than silently dropped. Sources
+  record every validation failure, also where `discard` is configured.
 - Authentication supports local accounts, OpenID Connect (including AWS
   Cognito), Microsoft Entra ID, Google Workspace (restricted to one hosted
   domain), and VANguard (the Australian Government's identity exchange).
-- Shareable review links use signed capability tokens and read-only inspect
-  views.
+- Version 3 review links use signed grants for inspection or import. The
+  inspection view is read-only.
 
 These choices do not remove the need for agency-specific assessment. They make
 the system's behaviour inspectable enough for that assessment to begin.
@@ -166,12 +171,12 @@ The platform still requires deployment choices by the adopting team:
 - incident response ownership.
 
 The supported AWS profile runs one web task on Fargate with Aurora PostgreSQL,
-EFS, task-role S3 access, Cognito, Bedrock, CloudWatch, and X-Ray. ELSPETH is
-still pre-1.0, and there is no backwards compatibility before 1.0. The current
-candidate qualifies explicitly new compatible stores;
-unsupported existing stores are preserved and refused before incompatible
+EFS, task-role S3 access, local accounts, Bedrock, CloudWatch, and X-Ray. ELSPETH is
+still pre-1.0, and there is no backwards compatibility before 1.0. This release
+requires new Sessions and Landscape stores and an empty payload folder.
+Unsupported existing stores are preserved and refused before incompatible
 writes. Historical recreation procedures for the 0.8.0 boundary do not authorize
-a reset, migration or restamp for this candidate. See the current deployment
+a reset, migration or restamp for this release. See the current deployment
 runbooks for exact admission requirements.
 
 ELSPETH provides the engine and evidence model. It does not decide the agency's

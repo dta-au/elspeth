@@ -3,7 +3,7 @@
 # A/B Experiment — fork one case study to two LLM arms, union the pair
 #
 # Starts a ChaosLLM server whose responses are model- and prompt-aware, then
-# runs BOTH configs against it in turn:
+# runs all three configs against it in turn:
 #
 #   settings.yaml         one model, TWO PROMPTS   (control vs treatment)
 #   settings_models.yaml  one prompt, TWO MODELS   (analyst-v1 vs analyst-v2)
@@ -40,10 +40,12 @@ cleanup() {
 trap cleanup EXIT
 
 # Clean previous run artifacts. Each config owns its own audit trail so the
-# two experiments never share a Landscape database.
+# two experiments never share a Landscape database, and its own payload folder,
+# which is deleted together with the database it belongs to.
 rm -f examples/ab_llm_experiment/runs/audit.db examples/ab_llm_experiment/runs/audit.db-wal examples/ab_llm_experiment/runs/audit.db-shm
 rm -f examples/ab_llm_experiment/runs/audit_models.db examples/ab_llm_experiment/runs/audit_models.db-wal examples/ab_llm_experiment/runs/audit_models.db-shm
 rm -f examples/ab_llm_experiment/runs/audit_arm_loss.db examples/ab_llm_experiment/runs/audit_arm_loss.db-wal examples/ab_llm_experiment/runs/audit_arm_loss.db-shm
+rm -rf examples/ab_llm_experiment/runs/payloads/audit examples/ab_llm_experiment/runs/payloads/audit_models examples/ab_llm_experiment/runs/payloads/audit_arm_loss
 rm -f examples/ab_llm_experiment/output/prompt_experiment.json
 rm -f examples/ab_llm_experiment/output/model_experiment.json
 rm -f examples/ab_llm_experiment/output/arm_loss_experiment.json
@@ -160,7 +162,7 @@ run_experiment examples/ab_llm_experiment/settings_models.yaml \
     model_variant 0 8 16 2
 
 # The fail-closed fixture. 24 cases, 3 of them missing the field arm B needs.
-# Expected exit is 1, and 21 pairs from 45 llm calls: three arm-A assessments
+# Expected exit is 1, and 21 pairs from 45 row-level llm calls: three arm-A assessments
 # completed successfully and were invalidated anyway, because their arm-B
 # siblings never arrived.
 run_experiment examples/ab_llm_experiment/settings_arm_loss.yaml \

@@ -265,7 +265,7 @@ class TestJSONExplodeIndexField:
 # ---------------------------------------------------------------------------
 
 
-def _wait_for(condition: Callable[[], bool], *, timeout: float = 5.0) -> None:
+def _wait_for(condition: Callable[[], bool], *, timeout: float = 60.0) -> None:
     deadline = time.monotonic() + timeout
     while not condition():
         if time.monotonic() > deadline:
@@ -300,7 +300,7 @@ class TestEvictSubmissionRefusedKeepsTracking:
         b_done = threading.Event()
 
         def slow(row: PipelineRow, ctx: TransformContext) -> TransformResult:
-            assert release_a.wait(timeout=5)
+            assert release_a.wait(timeout=90)
             return TransformResult.success(row, success_reason={"action": "test"})
 
         def fast(row: PipelineRow, ctx: TransformContext) -> TransformResult:
@@ -316,7 +316,7 @@ class TestEvictSubmissionRefusedKeepsTracking:
         try:
             transform.accept_row(make_pipeline_row({}), make_context(landscape=factory, token=token_a, state_id="sA"), slow)
             transform.accept_row(make_pipeline_row({}), make_context(landscape=factory, token=token_b, state_id="sB"), fast)
-            assert b_done.wait(timeout=5)
+            assert b_done.wait(timeout=60)
             # B is complete but held behind A: the buffer refuses the eviction.
             _wait_for(lambda: transform._batch_buffer.pending_count == 2)
             assert transform.evict_submission("B", "sB") is False

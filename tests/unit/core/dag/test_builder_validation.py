@@ -54,6 +54,9 @@ class _BuilderValidationMockSink:
         # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
         return frozenset(self.declared_required_fields)
 
+    def write_target(self) -> None:
+        return None
+
     input_schema = None
     config: ClassVar[dict[str, Any]] = {}
     _on_write_failure = "discard"
@@ -270,6 +273,7 @@ class TestCoalesceBranchPlanning:
                     name="splitter",
                     input="source_out",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "output"},
                     fork_to=["fast_branch", "slow_branch"],
                 )
@@ -351,6 +355,7 @@ class TestCoalesceUnionMergeMixedObservedExplicit:
                     name="splitter",
                     input="source_out",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "output"},
                     fork_to=list(branch_order),
                 )
@@ -415,6 +420,7 @@ class TestAmbiguousContinueFallthrough:
                     name="router",
                     input="source_out",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "conn_a", "false": "conn_b"},
                 ),
             ],
@@ -490,6 +496,7 @@ class TestAmbiguousContinueFallthrough:
                     name="drop_nonmatches",
                     input="source_out",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "output", "false": "discard"},
                 ),
             ],
@@ -547,6 +554,7 @@ class TestAmbiguousContinueFallthrough:
                     name="router",
                     input="source_out",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "discard", "false": "output"},
                 ),
             ],
@@ -609,6 +617,7 @@ class TestAmbiguousContinueFallthrough:
                     name="router",
                     input="source_out",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "discard", "false": "output"},
                 ),
             ],
@@ -689,6 +698,7 @@ class TestCoalesceOnSuccessRejectsConnection:
                     name="forker",
                     input="source_out",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "output"},
                     fork_to=["path_a", "path_b"],
                 ),
@@ -842,6 +852,7 @@ def _build_gate_fork_graph(
                 name="splitter",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=fork_to,
             )
@@ -934,6 +945,7 @@ class TestUnboundConsumerFedForkBranch:
                     name="splitter",
                     input="source_out",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["explode_path", "control"],
                 )
@@ -958,6 +970,7 @@ class TestUnboundConsumerFedForkBranch:
                     name="outer",
                     input="source_out",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["left"],
                 ),
@@ -965,6 +978,7 @@ class TestUnboundConsumerFedForkBranch:
                     name="inner",
                     input="left",
                     condition="True",
+                    on_error="discard",
                     routes={"true": "fork", "false": "fork"},
                     fork_to=["left_a", "left_b"],
                 ),
@@ -1006,6 +1020,7 @@ class TestUnboundConsumerFedForkBranch:
                         name="splitter",
                         input="source_out",
                         condition="True",
+                        on_error="discard",
                         routes={"true": "fork", "false": "fork"},
                         fork_to=["shared", "other"],
                     )
@@ -1044,6 +1059,7 @@ class TestUnboundConsumerFedForkBranch:
                         name="splitter",
                         input="source_out",
                         condition="True",
+                        on_error="discard",
                         routes={"true": "fork", "false": "fork"},
                         fork_to=["free_path", "bound_path"],
                     )
@@ -1086,6 +1102,7 @@ def _build_fork_coalesce_with_branch_on_error_to_closer() -> ExecutionGraph:
                 name="splitter",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["branch_a", "branch_b"],
             )
@@ -1127,6 +1144,7 @@ def _build_out_of_region_on_error_to_closer() -> ExecutionGraph:
                 name="gate_a",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["a1", "a2"],
             ),
@@ -1134,6 +1152,7 @@ def _build_out_of_region_on_error_to_closer() -> ExecutionGraph:
                 name="gate_b",
                 input="merge_a",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["b1", "b2"],
             ),
@@ -1209,6 +1228,7 @@ def _build_nested_regions_with_inner_transform_on_error_to_outer_closer() -> Exe
                 name="outer_gate",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["outer_a", "outer_b"],
             ),
@@ -1216,6 +1236,7 @@ def _build_nested_regions_with_inner_transform_on_error_to_outer_closer() -> Exe
                 name="inner_gate",
                 input="outer_a",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["inner_a", "inner_b"],
             ),
@@ -1244,6 +1265,7 @@ def _build_fork_coalesce_with_gate_on_error_to_closer() -> ExecutionGraph:
                 name="splitter",
                 input="source_out",
                 condition="'all'",
+                on_error="discard",
                 routes={"all": "fork"},
                 fork_to=["branch_a", "branch_b"],
             ),

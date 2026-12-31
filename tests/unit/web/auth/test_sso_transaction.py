@@ -16,6 +16,7 @@ import json
 import time
 
 import pytest
+from starlette.responses import Response
 
 from elspeth.web.auth.sso import (
     COOKIE_MAX_AGE_SECONDS,
@@ -30,6 +31,7 @@ from elspeth.web.auth.sso import (
     open_transaction,
     pkce_challenge,
     seal_transaction,
+    sent_cookies,
 )
 
 _SECRET = "an-operator-transaction-secret-of-adequate-length-0123456789"
@@ -228,6 +230,16 @@ def test_clearing_repeats_every_matching_attribute() -> None:
     assert clearing["value"] == ""
     for attribute in ("key", "path", "secure", "httponly", "samesite"):
         assert clearing[attribute] == setting[attribute], attribute
+
+
+def test_sent_cookies_give_back_what_was_set() -> None:
+    """The response quotes a value that holds ``=``; the browser returns the quotes."""
+    response = Response()
+    response.set_cookie("padded", "YQ==")
+    response.set_cookie("plain", "1700000000.a_b-c")
+    pairs = [header.partition(";")[0] for header in response.headers.getlist("set-cookie")]
+    assert pairs == ['padded="YQ=="', "plain=1700000000.a_b-c"]
+    assert sent_cookies(["; ".join(pairs)]) == {"padded": "YQ==", "plain": "1700000000.a_b-c"}
 
 
 # --------------------------------------------------------------------------

@@ -18,10 +18,12 @@ import {
   humaniseValidationWarning,
   type HumanisedFinding,
   makePhraseFor,
+  missingPromptMessage,
   stepPrefixPhrase,
 } from "@/lib/validationHumaniser";
 import {
   characterisePendingControls,
+  isPendingAcknowledgement,
   pendingControlsInstruction,
 } from "@/components/chat/acknowledgementLabels";
 import { useInterpretationEventsStore } from "./interpretationEventsStore";
@@ -74,6 +76,7 @@ let previousValidationFingerprint: string | null = null;
 // ordinary mid-compose valid results.
 let previousWasPendingReview = false;
 let unsubscribeExecution: (() => void) | null = null;
+let unsubscribeReviews: (() => void) | null = null;
 
 const lastValidatedVersionBySession = new Map<string, number>();
 // Versions whose verdict came from a /validate POST that LANDED (applied, not
@@ -145,9 +148,9 @@ function isPendingInterpretationReviewResult(result: ValidationResult): boolean 
   );
 }
 
-function validationFingerprint(result: ValidationResult | null): string | null {
-  if (!result) return null;
+function validationFingerprint(result: ValidationResult, pendingKinds: readonly (string | null)[] | null): string {
   return JSON.stringify({
+    pendingKinds,
     is_valid: result.is_valid,
     readiness: result.readiness,
     errors: result.errors.map((err) => ({
@@ -348,8 +351,8 @@ export function initStoreSubscriptions(): void {
 
   const VALIDATION_MSG_ID = "system-validation-current";
 
-  unsubscribeExecution = useExecutionStore.subscribe((state) => {
-    const result = state.validationResult;
+  function publishValidation(): void {
+    const result = useExecutionStore.getState().validationResult;
     if (!result) {
       previousValidationFingerprint = null;
       return;
@@ -362,7 +365,13 @@ export function initStoreSubscriptions(): void {
       return;
     }
 
-    const fingerprint = validationFingerprint(result);
+    const sessionStore = useSessionStore.getState();
+    const pendingReview = isPendingInterpretationReviewResult(result);
+    const pendingMap = useInterpretationEventsStore.getState().pendingBySession[sessionStore.activeSessionId ?? ""];
+    const pendingKinds = pendingReview
+      ? Object.values(pendingMap ?? {}).filter(isPendingAcknowledgement).map((event) => event.kind)
+      : [];
+    const fingerprint = validationFingerprint(result, pendingReview && pendingMap === undefined ? null : pendingKinds);
     // Content guard: fire only when the validation outcome changes, not when
     // the same result is re-created as a fresh object during hydration or
     // auto-validation refreshes.
@@ -379,26 +388,19 @@ export function initStoreSubscriptions(): void {
     // surfaces.
     if (isEmptyPipelineResult(result) || isIncompletePipelineResult(result)) return;
 
-    const sessionStore = useSessionStore.getState();
-
-    if (isPendingInterpretationReviewResult(result)) {
+    if (pendingReview) {
       previousWasPendingReview = true;
-      // Human-centric, not a dump of the raw validation blockers: the review
-      // cards above already describe each item in plain language, so this
-      // message just orients the user toward them. The per-blocker detail
-      // strings (validation.py) are machine-facing and would read as error
-      // extracts here.
-      const count = result.readiness.blockers.filter(
-        (blocker) => blocker.code === "interpretation_review_pending",
-      ).length;
-      const pendingMap =
-        useInterpretationEventsStore.getState().pendingBySession[
-          sessionStore.activeSessionId ?? ""
-        ];
-      const pendingKinds =
-        pendingMap === undefined
-          ? []
-          : Object.values(pendingMap).map((event) => event.kind);
+      const draft = sessionStore.compositionState;
+      const missing = draft?.validation_errors?.map((error) => missingPromptMessage(error, draft.nodes))
+        .filter(Boolean).join("\n\n") ?? "";
+      const count = pendingKinds.length;
+      if (count === 0) {
+        const unlisted = pendingMap === undefined
+          ? "This pipeline needs your sign-off before it can run."
+          : "Ask in chat what needs your sign-off before running.";
+        sessionStore.injectSystemMessage(missing || unlisted, VALIDATION_MSG_ID);
+        return;
+      }
       const instruction = pendingControlsInstruction(
         characterisePendingControls(pendingKinds),
         (label) => `**${label}**`,
@@ -414,15 +416,13 @@ export function initStoreSubscriptions(): void {
         instruction === null
           ? "use the buttons on each card to resolve them"
           : `${instruction} for each`;
-      const message =
-        count === 1
-          ? "I made one choice while building this that needs your sign-off. " +
-            `Check the card above and ${pickSingular} — then your pipeline's ` +
-            "ready to run."
-          : `I made ${count} choices while building this that need your sign-off. ` +
-            `Check the cards above and ${pickPlural} — once every card is ` +
-            "acknowledged, your pipeline's ready to run.";
-      sessionStore.injectSystemMessage(message, VALIDATION_MSG_ID);
+      const message = count === 1
+        ? `You have one choice that needs your sign-off. Check the card and ${pickSingular}.`
+        : `You have ${count} choices that need your sign-off. Check the cards and ${pickPlural}.`;
+      sessionStore.injectSystemMessage(
+        missing ? `${missing}\n\n${message}` : `${message} Then check whether your pipeline is ready to run.`,
+        VALIDATION_MSG_ID,
+      );
       return;
     }
 
@@ -432,7 +432,7 @@ export function initStoreSubscriptions(): void {
       const lines = ["**Validation failed** — fix the following errors before running:"];
       for (const err of result.errors) {
         lines.push(
-          humanisedValidationBullet(humaniseExecutionError(err, phraseFor), err.component_id ?? null, err.component_type ?? null, phraseFor),
+          humanisedValidationBullet(humaniseExecutionError(err, phraseFor, sessionStore.compositionState), err.component_id ?? null, err.component_type ?? null, phraseFor),
         );
       }
       sessionStore.injectSystemMessage(lines.join("\n"), VALIDATION_MSG_ID);
@@ -466,6 +466,15 @@ export function initStoreSubscriptions(): void {
         VALIDATION_MSG_ID,
       );
     }
+  }
+  unsubscribeExecution = useExecutionStore.subscribe(publishValidation);
+  // Review events load independently of validation, including on session reload.
+  unsubscribeReviews = useInterpretationEventsStore.subscribe((state, previous) => {
+    const id = useSessionStore.getState().activeSessionId;
+    if (!id || !previousWasPendingReview || state.pendingBySession[id] === previous.pendingBySession[id]) return;
+    const hasCard = (reviews: typeof state) => Object.values(reviews.pendingBySession[id] ?? {}).some(isPendingAcknowledgement);
+    // After the last sign-off only the next validation knows what is still open.
+    if (hasCard(state) || !hasCard(previous)) publishValidation();
   });
 
   unsubscribeAutoValidate = useSessionStore.subscribe((state) => {
@@ -699,6 +708,8 @@ export function _resetSubscriptionsForTesting(): void {
   unsubscribe = null;
   unsubscribeExecution?.();
   unsubscribeExecution = null;
+  unsubscribeReviews?.();
+  unsubscribeReviews = null;
   unsubscribeAutoValidate?.();
   unsubscribeAutoValidate = null;
   unsubscribeAuth?.();

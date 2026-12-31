@@ -64,15 +64,15 @@ def _live_leader_calls(source: str) -> int:
 
 
 def test_web_liveness_reads_are_the_reviewed_live_leader_calls() -> None:
-    # Known positive, pinned per file: the two recovery observations (RUNNING;
-    # FAILED/INTERRUPTED) and the recovery-refusal handler. A new web liveness
+    # Known positive, pinned per file: the recovery observation (one read for
+    # RUNNING, FAILED and INTERRUPTED) and the recovery-refusal handler. A new web liveness
     # read is a reviewed addition here.
     calls: dict[str, int] = {}
     for path in iter_gate_files(_WEB):
         count = _live_leader_calls(path.read_text(encoding="utf-8"))
         if count:
             calls[str(path.relative_to(_ROOT))] = count
-    assert calls == {"src/elspeth/web/execution/recovery.py": 2, "src/elspeth/web/execution/service.py": 1}
+    assert calls == {"src/elspeth/web/execution/recovery.py": 1, "src/elspeth/web/execution/service.py": 1}
 
 
 def test_call_count_ignores_a_live_leader_field() -> None:

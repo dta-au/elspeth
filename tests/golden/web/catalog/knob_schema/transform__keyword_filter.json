@@ -23,7 +23,7 @@
         "tier": "common"
       },
       {
-        "description": "Field name(s) to scan, or 'all' for all string fields",
+        "description": "Field name(s) to scan, or 'all' for all text in the row, also inside objects and lists, including the keys inside them. The names of the fields themselves are not searched. Numbers, true, false and null are not searched.",
         "kind": "json-value",
         "label": "Fields",
         "name": "fields",

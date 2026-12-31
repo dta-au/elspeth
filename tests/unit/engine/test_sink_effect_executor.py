@@ -13,6 +13,7 @@ import pytest
 from sqlalchemy import update
 
 from elspeth.contracts import CallType, NodeStateStatus, NodeType, TerminalOutcome, TerminalPath
+from elspeth.contracts.audit import SinkEffect
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.results import ArtifactDescriptor
@@ -22,6 +23,7 @@ from elspeth.contracts.sink_effects import (
     RestagingSinkEffectCapability,
     RestrictedSinkEffectContext,
     SinkEffectAttemptAction,
+    SinkEffectAttemptState,
     SinkEffectCommitResult,
     SinkEffectDescriptorMode,
     SinkEffectInspection,
@@ -33,15 +35,16 @@ from elspeth.contracts.sink_effects import (
     SinkEffectPlan,
     SinkEffectPrepareRequest,
     SinkEffectReconcileResult,
+    SinkEffectState,
 )
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution import sink_effect_lifecycle
 from elspeth.core.landscape.execution.sink_effect_attempt_results import encode_sink_effect_returned_result
 from elspeth.core.landscape.execution.sink_effect_finalization import SinkEffectFinalizationMember
 from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_effect_identity, resolve_sink_effect_members
-from elspeth.core.landscape.execution.sink_effect_lifecycle import SinkEffectAttemptRequest, SinkEffectAttemptResult
+from elspeth.core.landscape.execution.sink_effect_lifecycle import SinkEffectAttemptRequest, SinkEffectAttemptResult, _plan_json
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import node_states_table, sink_effect_attempts_table
+from elspeth.core.landscape.schema import artifacts_table, node_states_table, sink_effect_attempts_table, sink_effects_table
 from elspeth.engine.clock import MockClock
 from elspeth.engine.executors.sink_effects import (
     SinkEffectCoordinator,
@@ -49,6 +52,7 @@ from elspeth.engine.executors.sink_effects import (
     SinkEffectExecutionSeam,
     SinkEffectInjectedFault,
     SinkEffectLeaseHeld,
+    SinkEffectPredecessorPending,
 )
 from elspeth.plugins.sinks import _local_file_effects as local_effects
 from elspeth.plugins.sinks.csv_sink import CSVSink
@@ -791,6 +795,43 @@ def _is_precise_non_sink_write(
     return module_write or label_write
 
 
+def _activation_record_write(tree: ast.Module) -> ast.Call | None:
+    """Resolve the restore owner's one record write with a keyword-only successor."""
+    controls = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "_Control"]
+    owners = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "RestoreOperation"]
+    if len(controls) != 1 or len(owners) != 1:
+        return None
+    control, owner = controls[0], owners[0]
+    if any(
+        node.bases or node.keywords or [ast.unparse(d) for d in node.decorator_list] != ["dataclass(slots=True)"]
+        for node in (control, owner)
+    ):
+        return None
+    if any(
+        (isinstance(node, ast.Attribute) and node.attr in {"_control", "write"} and isinstance(node.ctx, ast.Store))
+        or (isinstance(node, ast.Name) and node.id == "setattr")
+        for node in ast.walk(tree)
+    ):
+        return None
+    writes = [node for node in control.body if isinstance(node, ast.FunctionDef) and node.name == "write"]
+    if len(writes) != 1 or writes[0].decorator_list:
+        return None
+    if ast.unparse(writes[0].args) != "self, record: _Record, *, successor: ActivationTarget | None=None":
+        return None
+    if not any(isinstance(node, ast.AnnAssign) and ast.unparse(node) == "_control: _Control" for node in owner.body):
+        return None
+    calls = [
+        statement.value
+        for method in owner.body
+        if isinstance(method, ast.FunctionDef) and method.name == "activate" and not method.decorator_list
+        for statement in method.body
+        if isinstance(statement, ast.Expr)
+        and isinstance(statement.value, ast.Call)
+        and ast.unparse(statement.value) == "self._control.write(active, successor=successor)"
+    ]
+    return calls[0] if len(calls) == 1 else None
+
+
 class _LegacySinkPublicationVisitor(ast.NodeVisitor):
     def __init__(
         self,
@@ -798,6 +839,7 @@ class _LegacySinkPublicationVisitor(ast.NodeVisitor):
         os_module_names: frozenset[str],
         class_sink_attributes: dict[str, frozenset[str]],
         label_writer_names: frozenset[str],
+        activation_write: ast.Call | None,
     ) -> None:
         self.violations: list[tuple[int, int, str]] = []
         self._sink_binding_scopes: list[frozenset[str]] = [frozenset()]
@@ -807,6 +849,7 @@ class _LegacySinkPublicationVisitor(ast.NodeVisitor):
         self._os_module_names = os_module_names
         self._class_sink_attributes = class_sink_attributes
         self._label_writer_names = label_writer_names
+        self._activation_write = activation_write
 
     def _visit_function(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         bindings = _ScopeSinkBindings(node, self._label_writer_names)
@@ -838,12 +881,13 @@ class _LegacySinkPublicationVisitor(ast.NodeVisitor):
             )
             # SinkProtocol.write has exactly the rows/context argument pair. Treat
             # that call shape as publication regardless of receiver spelling or
-            # expression shape; only exact module functions that cannot dispatch
-            # a sink are excluded. A typed sink receiver is also forbidden even
+            # expression shape except for resolved non-sink APIs.
+            # A typed sink receiver is also forbidden even
             # if a caller spells the arguments incorrectly or calls flush alone.
             legacy_write_shape = (
                 node.func.attr == "write"
                 and len(node.args) + len(node.keywords) == 2
+                and node is not self._activation_write
                 and not _is_precise_non_sink_write(
                     node,
                     os_module_names=self._os_module_names,
@@ -879,6 +923,7 @@ def _legacy_sink_publication_calls(source_path: Path) -> list[tuple[int, int, st
         os_module_names=os_module_names,
         class_sink_attributes=class_sink_attributes,
         label_writer_names=_label_writer_names(source_path, tree),
+        activation_write=_activation_record_write(tree),
     )
     visitor.visit(tree)
     return visitor.violations
@@ -1018,6 +1063,27 @@ def test_legacy_publication_guard_keeps_outer_os_shadow(tmp_path: Path) -> None:
     assert _legacy_sink_publication_calls(source_path) == [(4, 8, "write")]
 
 
+@pytest.mark.parametrize(
+    ("original", "replacement"),
+    [
+        ("active, successor=successor", "rows, context"),
+        ("active, successor=successor", "rows=rows, ctx=context"),
+        ("self._control.write(active,", "destination.write(active,"),
+        ("_control: _Control\n", "_control: SinkProtocol\n"),
+        ("record: _Record, *, successor:", "rows: list, *, successor:"),
+        ("self._control.write(active,", "self._control = destination\n        self._control.write(active,"),
+    ],
+)
+def test_legacy_publication_guard_requires_the_restore_record_api(tmp_path: Path, original: str, replacement: str) -> None:
+    source = (_ROOT / "src/elspeth/core/payload_ledger/activation.py").read_text(encoding="utf-8")
+    assert source.count(original) == 1
+    path = tmp_path / "activation.py"
+    path.write_text(source, encoding="utf-8")
+    assert _legacy_sink_publication_calls(path) == []
+    path.write_text(source.replace(original, replacement), encoding="utf-8")
+    assert [operation for _, _, operation in _legacy_sink_publication_calls(path)] == ["write"]
+
+
 def test_production_tree_has_no_legacy_write_or_flush_publication_boundary() -> None:
     violations = {
         str(source_path.relative_to(_ROOT)): calls
@@ -1067,6 +1133,112 @@ def test_replacing_successor_prepares_cumulative_predecessor_and_current_members
 
         assert successor.effect.stream_sequence == 1
         assert target.published_rows == [[{"ordinal": 0}], [{"ordinal": 0}, {"ordinal": 1}]]
+    finally:
+        db.close()
+
+
+def test_a_stream_longer_than_256_effects_keeps_publishing() -> None:
+    """A stream's length is not a fault: every resume and every late drain legally adds an effect.
+
+    The predecessor walk used to refuse a chain of more than 256 effects, which
+    stopped a valid run at its 258th write to one output.
+    """
+    count = 259
+    db = make_landscape_db()
+    try:
+        payload_store = MockPayloadStore()
+        factory = make_factory(db, payload_store=payload_store)
+        run_id, sink_id, members = _pipeline_members(factory, count)
+        target = _CumulativeTarget()
+        sink = _CumulativeObservableSink(target)
+        coordinator = SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id))
+
+        results = [coordinator.execute(_execution_request(run_id, sink_id, members[index : index + 1]), sink) for index in range(count)]
+
+        assert [result.effect.stream_sequence for result in results] == list(range(count))
+        assert all(result.effect.state is SinkEffectState.FINALIZED for result in results)
+        assert sink.commit_calls == count
+        assert target.published_rows[-1] == [{"ordinal": ordinal} for ordinal in range(count)]
+    finally:
+        db.close()
+
+
+def test_a_cyclic_predecessor_chain_is_refused_before_sink_io() -> None:
+    """The walk refuses a real cycle; it does not count effects."""
+    db = make_landscape_db()
+    try:
+        payload_store = MockPayloadStore()
+        factory = make_factory(db, payload_store=payload_store)
+        run_id, sink_id, members = _pipeline_members(factory, 4)
+        target = _CumulativeTarget()
+        sink = _CumulativeObservableSink(target)
+        coordinator = SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id))
+        finalized = [coordinator.execute(_execution_request(run_id, sink_id, members[index : index + 1]), sink) for index in range(3)]
+        # Corrupt the stored chain: the second effect now names the third as
+        # its predecessor, so a walk back from the stream's tail never ends.
+        with db.engine.begin() as connection:
+            connection.execute(
+                update(sink_effects_table)
+                .where(sink_effects_table.c.effect_id == finalized[1].effect.effect_id)
+                .values(predecessor_effect_id=finalized[2].effect.effect_id)
+            )
+
+        with pytest.raises(LandscapeRecordError, match="predecessor chain is cyclic"):
+            coordinator.execute(_execution_request(run_id, sink_id, members[3:]), sink)
+
+        assert sink.commit_calls == 3
+        assert len(target.published_rows) == 3
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("walk", ["wait", "snapshot", "descriptor"])
+def test_every_predecessor_walk_ends_at_a_repeated_effect(monkeypatch: pytest.MonkeyPatch, walk: str) -> None:
+    db = make_landscape_db()
+    try:
+        factory = make_factory(db, payload_store=MockPayloadStore())
+        run_id, sink_id, members = _pipeline_members(factory, 3)
+        sink = _CumulativeObservableSink(_CumulativeTarget())
+        coordinator = SinkEffectCoordinator(factory=factory, worker_id="worker-a", coordination_token=leader_token_for(db, run_id))
+        finalized = [coordinator.execute(_execution_request(run_id, sink_id, members[index : index + 1]), sink) for index in range(3)]
+        with db.engine.begin() as connection:
+            connection.execute(
+                update(sink_effects_table)
+                .where(sink_effects_table.c.effect_id == finalized[1].effect.effect_id)
+                .values(predecessor_effect_id=finalized[2].effect.effect_id)
+            )
+        effects = coordinator._effects
+        read = effects.get_effect
+        reads = 0
+
+        def counted(effect_id: str) -> SinkEffect | None:
+            nonlocal reads
+            reads += 1
+            assert reads < 20, "the walk does not end"
+            return read(effect_id)
+
+        monkeypatch.setattr(effects, "get_effect", counted)
+        last = read(finalized[2].effect.effect_id)
+        assert last is not None
+
+        with pytest.raises(LandscapeRecordError, match="predecessor chain is cyclic"):
+            if walk == "wait":
+                coordinator._wait_until_predecessor_finalized(
+                    effect_id=last.effect_id, deadline=None, original_error=SinkEffectPredecessorPending("not the cause")
+                )
+            elif walk == "snapshot":
+                coordinator._target_snapshot_members(last, (), known_members={})
+            else:
+                # This walk ends at the last effect that wrote to its target, so none of them did.
+                plan = replace(
+                    coordinator._load_plan(last),
+                    descriptor_mode=SinkEffectDescriptorMode.NO_PUBLICATION,
+                    safe_evidence={"publication_kind": "virtual"},
+                )
+                with db.engine.begin() as connection:
+                    connection.execute(update(artifacts_table).values(publication_performed=False, publication_evidence_kind="virtual"))
+                    connection.execute(update(sink_effects_table).values(plan_json=_plan_json(plan)))
+                coordinator._predecessor_descriptor(last)
     finally:
         db.close()
 
@@ -1779,7 +1951,7 @@ def test_retry_consumes_returned_commit_without_another_reconcile(
 
 
 @pytest.mark.parametrize("takeover", (False, True))
-def test_retry_consumes_returned_reconcile_before_commit(takeover: bool) -> None:
+def test_a_retry_looks_again_when_the_earlier_look_found_nothing_applied(takeover: bool) -> None:
     db = make_landscape_db()
     try:
         factory = make_factory(db)
@@ -1859,7 +2031,19 @@ def test_retry_consumes_returned_reconcile_before_commit(takeover: bool) -> None
             coordination_token=leader_token_for(db, run_id),
         ).execute(request, sink)
 
-        assert sink.reconcile_calls == 0
+        # Only "applied" stays true. The target can have changed since any other answer.
+        assert sink.reconcile_calls == 1
+        attempts = [
+            row
+            for row in factory.execution.sink_effects.get_attempts(reserved.effect_id)
+            if row.action in (SinkEffectAttemptAction.RECONCILE, SinkEffectAttemptAction.COMMIT)
+        ]
+        assert [(row.action, row.state) for row in attempts] == [
+            (SinkEffectAttemptAction.RECONCILE, SinkEffectAttemptState.RETURNED),
+            (SinkEffectAttemptAction.RECONCILE, SinkEffectAttemptState.RETURNED),
+            (SinkEffectAttemptAction.COMMIT, SinkEffectAttemptState.RETURNED),
+        ]
+        assert attempts[0].attempt_id == attempt.attempt_id
         assert sink.commit_calls == 1
         assert target.published_rows == [[{"ordinal": 0}]]
     finally:

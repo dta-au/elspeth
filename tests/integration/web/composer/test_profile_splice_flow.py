@@ -17,12 +17,11 @@ from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
-from elspeth.web.composer.audit import begin_dispatch, finish_success
+from elspeth.web.composer.audit import finish_success
 from elspeth.web.composer.proposals import build_tool_proposal_summary
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.config import WebSettings
 from elspeth.web.dependencies import create_catalog_service
@@ -37,6 +36,8 @@ from elspeth.web.plugin_policy.availability import build_plugin_snapshot
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
+from tests.helpers.composer_graphs import state_of
+from tests.helpers.tool_calls import begin_dispatch, execute_tool
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _fake_llm_response,
     _harness,
@@ -197,14 +198,14 @@ def _reviewed_state() -> CompositionState:
         kind=InterpretationKind.PIPELINE_DECISION,
         user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
         draft="Approve the web scrape HTTP identity.",
-        accepted_hash=pipeline_decision_artifact_hash(scrape, (scrape, llm), user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM),
+        accepted_hash=pipeline_decision_artifact_hash(scrape, state_of(scrape, llm), user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM),
     )
     shield_review = _resolved_requirement(
         requirement_id="prompt-shield:llm",
         kind=InterpretationKind.PIPELINE_DECISION,
         user_term=PROMPT_SHIELD_USER_TERM,
         draft="Insert a prompt shield.",
-        accepted_hash=pipeline_decision_artifact_hash(llm, (scrape, llm), user_term=PROMPT_SHIELD_USER_TERM),
+        accepted_hash=pipeline_decision_artifact_hash(llm, state_of(scrape, llm), user_term=PROMPT_SHIELD_USER_TERM),
     )
     # A node carrying both prompt roles anchors its review on the pair, not on
     # prompt_template alone.

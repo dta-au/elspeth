@@ -1,8 +1,8 @@
 """PayloadStore protocol for content-addressable blob storage.
 
 This protocol defines the interface for payload storage backends used by:
-- core/payload_store.py (FilesystemPayloadStore implementation)
-- core/retention/purge.py (PurgeManager for retention policy)
+- core/payload_store.py (standalone filesystem implementation)
+- core/payload_ledger/runtime.py (run-bound access)
 
 Consolidated here to avoid circular imports and provide single source of truth.
 
@@ -22,21 +22,19 @@ class IntegrityError(Exception):
     investigated - we never silently return corrupted data.
     """
 
-    pass
+    def __init__(self, *args: object, file_failure: str | None = None) -> None:
+        self.file_failure = file_failure
+        super().__init__(*args)
 
 
 class PayloadNotFoundError(Exception):
-    """Raised when a payload blob is not found (purged, stale reference).
+    """Raised when the requested content cannot be found."""
 
-    This is a normal operational condition — retention policies purge old
-    payloads. Callers decide whether to degrade gracefully or propagate.
-    """
-
-    def __init__(self, content_hash: str) -> None:
+    def __init__(self, content_hash: str, *, detail: str = "") -> None:
         if not content_hash:
             raise ValueError("PayloadNotFoundError requires a non-empty content_hash")
         self.content_hash = content_hash
-        super().__init__(f"Payload not found: {content_hash}")
+        super().__init__(f"Payload not found: {content_hash}" + (f". {detail}" if detail else ""))
 
 
 @runtime_checkable
@@ -93,13 +91,10 @@ class PayloadStore(Protocol):
         """
         ...
 
-    def delete(self, content_hash: str) -> bool:
-        """Delete content by hash.
 
-        Args:
-            content_hash: SHA-256 hex digest
+class EphemeralPayloadStore:
+    """Nominal marker for deliberately transient, namespace-free stores.
 
-        Returns:
-            True if content was deleted, False if not found
-        """
-        ...
+    A provider using this marker must implement PayloadStore entirely
+    in memory. The marker grants no authority to access a persistent root.
+    """

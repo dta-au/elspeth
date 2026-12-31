@@ -76,5 +76,5 @@ def test_fresh_sqlite_reflects_run_scoped_per_member_primary_linkage() -> None:
 def test_effect_indexes_are_startup_required() -> None:
     required = set(_REQUIRED_INDEXES)
     assert ("operations", "uq_operations_sink_effect_id") in required
-    assert ("sink_effect_streams", "uq_sink_effect_stream_identity") in required
+    assert ("sink_effect_streams", "uq_sink_effect_stream_output") in required
     assert ("sink_effect_members", "uq_sink_effect_member_binding") in required

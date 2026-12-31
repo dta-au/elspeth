@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from functools import partial
+from pathlib import Path
 from unittest.mock import Mock
 from uuid import uuid4
 
@@ -16,12 +18,14 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.run_prompt_input import RunPromptInputEvidence
 from elspeth.contracts.run_start import RunStartPermitBinding
 from elspeth.core.landscape.schema import run_prompt_inputs_table, runs_table
+from elspeth.core.payload_ledger.permit import stage_for_permit
 from elspeth.engine.orchestrator.core import Orchestrator
 from elspeth.engine.orchestrator.types import PipelineConfig
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
 from tests.fixtures.landscape import make_factory, make_landscape_db
 from tests.fixtures.pipeline import build_production_graph
 from tests.fixtures.plugins import CollectSink, ListSource
+from tests.fixtures.run_payload_admission import WEB_POLICY
 
 
 def _evidence() -> RunPromptInputEvidence:
@@ -104,18 +108,27 @@ def test_prompt_input_insert_failure_stops_before_provider_and_rolls_back(payloa
             assert conn.execute(select(runs_table)).all() == []
 
 
-def test_permit_retry_requires_identical_prompt_input_set() -> None:
+def test_permit_retry_requires_identical_prompt_input_set(tmp_path: Path) -> None:
     with make_landscape_db() as db:
         repo = make_factory(db).run_lifecycle
         binding = RunStartPermitBinding("prompt-run", "permit", 1, "c" * 64)
-        evidence = _evidence()
-        first = repo.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, run_prompt_inputs=(evidence,))
-        assert (
-            repo.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding, run_prompt_inputs=(evidence,)).run_id == first.run_id
+        payload = stage_for_permit(db, root=tmp_path / "payload", permit=binding, policy=WEB_POLICY).admission
+        begin = partial(
+            repo.begin_run,
+            {},
+            "v1",
+            run_id=binding.run_id,
+            run_start_permit=binding,
+            payload_admission=payload,
+            initiated_by_user_id=WEB_POLICY.read_user_id,
+            auth_provider_type=WEB_POLICY.read_auth_provider_type,
+            payload_policy=WEB_POLICY,
         )
+        evidence = _evidence()
+        first = begin(run_prompt_inputs=(evidence,))
+        retry = begin(run_prompt_inputs=(evidence,))
+        assert retry.run_id == first.run_id
         with pytest.raises(AuditIntegrityError, match="prompt input evidence"):
-            repo.begin_run(
-                {}, "v1", run_id=binding.run_id, run_start_permit=binding, run_prompt_inputs=(replace(evidence, content_sha256="d" * 64),)
-            )
+            begin(run_prompt_inputs=(replace(evidence, content_sha256="d" * 64),))
         with pytest.raises(AuditIntegrityError, match="prompt input evidence"):
-            repo.begin_run({}, "v1", run_id=binding.run_id, run_start_permit=binding)
+            begin()

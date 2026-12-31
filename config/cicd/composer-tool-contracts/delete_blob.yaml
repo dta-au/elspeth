@@ -1,0 +1,6 @@
+schema_version: 1
+namespace: delete_blob
+claims:
+  - id: qualification.complete
+    kind: inventory
+    ruling: Initial reviewed inventory obligation.

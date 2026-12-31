@@ -5,9 +5,10 @@ from dataclasses import replace
 from hashlib import sha256
 
 from elspeth.web.composer.discovery_response import admit_discovery_result
-from elspeth.web.composer.pipeline_planner import _ParsedToolCall, _resolved_discovery_information_keys
+from elspeth.web.composer.pipeline_planner import _resolved_discovery_information_keys
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
+from tests.unit.web.composer.test_admitted_arguments import _bind
 from tests.unit.web.composer.test_tools import TestGetPipelineState as _StateFixture
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
@@ -65,8 +66,10 @@ def test_structure_and_partial_page_do_not_claim_full_coverage() -> None:
             payload = arg_error_payload(exc, "get_pipeline_state")
             assert "success" in payload, payload
             raise AssertionError("unreachable argument-error payload") from exc
-        call = _ParsedToolCall("inspection", "get_pipeline_state", json.dumps(args), args)
-        assert _resolved_discovery_information_keys(call, admit_discovery_result("get_pipeline_state", result)) == expected
+        projection = _bind("get_pipeline_state", args).admitted_arguments
+        assert projection is not None
+        admitted = admit_discovery_result("get_pipeline_state", result)
+        assert _resolved_discovery_information_keys("get_pipeline_state", projection, admitted) == expected
 
 
 def test_invalid_pointer_and_offset_refuse_without_disclosing_content() -> None:

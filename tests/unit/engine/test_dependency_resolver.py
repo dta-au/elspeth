@@ -191,7 +191,7 @@ class TestCycleDetection:
             f"depends_on:\n  - name: a\n    settings: {a.name}\nsource:\n  plugin: null_source\nsinks:\n  out:\n    plugin: json_sink\n"
         )
 
-        with pytest.raises(ValueError, match=r"[Cc]ircular|[Cc]ycle"):
+        with pytest.raises(ValueError, match=r"^Circular dependency detected:"):
             detect_cycles(a)
 
     def test_depth_limit_exceeded(self, tmp_path: Path) -> None:
@@ -252,6 +252,19 @@ class TestCycleDetection:
 
         # Should not raise — diamond is not a cycle
         detect_cycles(a)
+
+    def test_shared_dependency_reached_again_with_less_depth_remaining(self, tmp_path: Path) -> None:
+        root = tmp_path / "root.yaml"
+        root.write_text(
+            "depends_on:\n  - {name: shared, settings: shared.yaml}\n  - {name: detour, settings: detour.yaml}\n", encoding="utf-8"
+        )
+        (tmp_path / "detour.yaml").write_text("depends_on:\n  - {name: shared, settings: shared.yaml}\n", encoding="utf-8")
+        (tmp_path / "shared.yaml").write_text("depends_on:\n  - {name: leaf, settings: leaf.yaml}\n", encoding="utf-8")
+        (tmp_path / "leaf.yaml").write_text("depends_on: []\n", encoding="utf-8")
+
+        detect_cycles(root, max_depth=4)
+        with pytest.raises(ValueError, match=r"^Dependency depth limit exceeded \(3\).*detour\.yaml.*shared\.yaml.*leaf\.yaml"):
+            detect_cycles(root, max_depth=3)
 
 
 class TestResolveDependencies:
@@ -484,7 +497,7 @@ class TestHashSettingsFile:
 
     def test_hash_binds_to_canonical_yaml_payload(self, tmp_path: Path) -> None:
         settings = tmp_path / "pipeline.yaml"
-        settings.write_text("plugins:\n  source:\n    path: data.csv\n")
+        settings.write_text("plugins:\n  source:\n    path: données.csv\n", encoding="utf-8")
         result = _hash_settings_file(settings)
         # _hash_settings_file is a byte-integrity hash over the canonical JSON of
         # the dependency file AS WRITTEN — it does NOT load/normalise the config
@@ -495,7 +508,7 @@ class TestHashSettingsFile:
         expected_payload = {
             "plugins": {
                 "source": {
-                    "path": "data.csv",
+                    "path": "données.csv",
                 },
             },
         }

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from datetime import UTC, datetime
 from unittest.mock import Mock
 
@@ -11,7 +12,7 @@ from sqlalchemy import select
 
 from elspeth.contracts import NodeType
 from elspeth.contracts.call_governance import LLMCallGovernance
-from elspeth.contracts.chargeable_admission import ChargeableAdmissionPolicy, ChargeableAdmissionRefused
+from elspeth.contracts.chargeable_admission import ChargeableAdmissionPolicy
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.schema import SchemaConfig
@@ -27,6 +28,8 @@ from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperatio
 from elspeth.web.execution.provider_clock import RunProviderAttemptClock
 from elspeth.web.execution.recovery import RunRecoveryCoordinator, observe_run
 from elspeth.web.execution.service import ExecutionServiceImpl
+from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
+from elspeth.web.process_recovery import ProcessRecovery
 from elspeth.web.secrets.wiring_policy import EMPTY_SECRET_WIRING_POLICY
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import quota_provider_attempts_table, token_usage_ledger_table
@@ -155,9 +158,12 @@ async def test_restart_settles_orphan_from_explicit_call_identity(
     engine.dispose()
     engine = create_session_engine(sessions_url)
     sessions = sessions_service(engine)
+    execution = Mock(spec=ExecutionServiceImpl)
+    execution.execution_lease_release_registry = Mock(spec=ExecutionLeaseReleaseRegistry)
+    execution.execution_lease_release_registry.recovery = Mock(spec=ProcessRecovery, instance_draining=threading.Event())
     coordinator = RunRecoveryCoordinator(
         sessions,
-        Mock(spec=ExecutionServiceImpl),
+        execution,
         BlobServiceImpl(engine, tmp_path / "blobs"),
         landscape_url=landscape_url,
         create_tables=False,
@@ -184,11 +190,6 @@ async def test_restart_settles_orphan_from_explicit_call_identity(
         assert ledger.model == "provider/actual"
         assert ledger.recorded_at == observation.token_usage_entries[0].recorded_at.replace(tzinfo=None)
         assert (ledger.prompt_tokens, ledger.completion_tokens) == ((10, 5) if known_usage else (None, None))
-        if known_usage:
-            await run_sync_in_worker(sessions.begin_run_provider_attempt_sync, session_operation_context=recovered.context, run_id=run.id)
-        else:
-            with pytest.raises(ChargeableAdmissionRefused):
-                await run_sync_in_worker(
-                    sessions.begin_run_provider_attempt_sync, session_operation_context=recovered.context, run_id=run.id
-                )
+        # The run goes on after the takeover, also when the lost call had no figures.
+        await run_sync_in_worker(sessions.begin_run_provider_attempt_sync, session_operation_context=recovered.context, run_id=run.id)
     engine.dispose()

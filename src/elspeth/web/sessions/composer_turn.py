@@ -57,8 +57,9 @@ from fastapi import HTTPException
 from sqlalchemy.exc import SQLAlchemyError
 
 from elspeth.contracts.chargeable_admission import ChargeableAdmissionRefused
-from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolInvocation
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
+from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -71,9 +72,10 @@ from elspeth.web.composer.advisor_transcript import AdvisorTranscriptHistory
 from elspeth.web.composer.audit import ComposerToolCancellation, ComposerToolFailure
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
+from elspeth.web.composer.held_draft import HeldDraft
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.no_tool_policy import compose_graph_recovery_refusal_message
-from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding
+from elspeth.web.composer.pipeline_commit import PipelineDispatchAuditBinding, persisted_dispatch_binding
 from elspeth.web.composer.pipeline_planner import PipelinePlannerError
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.progress import context_budget_refusal_progress_event
@@ -86,9 +88,9 @@ from elspeth.web.composer.protocol import (
     ComposerResult,
     ComposerRuntimePreflightError,
     ComposerServiceError,
-    GraphRecoveryResponse,
     RetainedOperationContext,
 )
+from elspeth.web.composer.provider_errors import PROVIDER_REQUEST_FAILURES
 from elspeth.web.composer.provider_gateway import _BadRequestLLMError
 from elspeth.web.composer.provider_quota import ProviderInvocationFamily, ProviderInvocationOwner
 from elspeth.web.composer.state import ValidationSummary
@@ -106,6 +108,7 @@ from elspeth.web.execution.completion_gates import (
     project_committed_graph_review,
     resolve_completion_gate_facts,
 )
+from elspeth.web.interpretation_state import EarlierReleaseStoredDataError
 from elspeth.web.required_sql_outcomes import RequiredSQLRaised
 from elspeth.web.required_work import (
     RequiredAuthorityKind,
@@ -137,8 +140,10 @@ from elspeth.web.sessions.protocol import (
     ChatMessageRecord,
     CompositionProposalRecord,
     CompositionStateRecord,
+    ExpectedStateHead,
     MessageIngressFresh,
     SessionNotFoundError,
+    StaleComposeStateError,
 )
 from elspeth.web.sessions.routes._helpers import (
     _COMPOSER_PERSIST_FAILED_DURING_UNWIND_COUNTER,
@@ -312,7 +317,7 @@ class ComposerTurnObservation:
       persist stamps LLM sidecars with it, as every other writer of those rows does.
     """
 
-    compose_result: ComposerResult | GraphRecoveryResponse | None = None
+    compose_result: ComposerResult | None = None
     pending_exception_llm_calls: tuple[ComposerLLMCall, ...] = ()
     pending_exception_tool_invocations: tuple[ComposerToolInvocation, ...] = ()
     audit_cohort_durable: bool = False
@@ -596,6 +601,7 @@ async def _required_audit[T](observation: ComposerTurnObservation, work: Corouti
         raise
     except (
         AuditIntegrityError,
+        EarlierReleaseStoredDataError,
         SQLAlchemyError,
         HTTPException,
         ComposerOperationCancelledDuringTurn,
@@ -729,8 +735,9 @@ def _turn_audit_cohort_drafts(
                 composition_state_id=str(tool_composition_state_id) if tool_composition_state_id is not None else None,
             )
         )
-        if invocation.tool_name == "set_pipeline" and invocation.status is ComposerToolStatus.SUCCESS:
-            bindings.append(PipelineDispatchAuditBinding.from_persisted_envelope(envelope))
+        binding = persisted_dispatch_binding(invocation, envelope)
+        if binding is not None:
+            bindings.append(binding)
     for call in llm_calls:
         from elspeth.web.composer.audit_storage import private_diagnostic_drafts
 
@@ -783,13 +790,11 @@ async def persist_cancelled_turn_audit(
     if observation.audit_cohort_durable:
         return
     result = observation.compose_result
-    recovery_drafts = result.recovery_audit_drafts if isinstance(result, ComposerResult) else ()
+    recovery_drafts = result.recovery_audit_drafts if result is not None else ()
     tool_invocations: tuple[ComposerToolInvocation, ...]
     llm_calls: tuple[ComposerLLMCall, ...]
     if result is not None:
-        tool_invocations = (
-            result.tool_invocations if isinstance(result, GraphRecoveryResponse) or not result.persisted_tool_call_turn else ()
-        )
+        tool_invocations = () if result.persisted_tool_call_turn else result.tool_invocations
         llm_calls = result.llm_calls
     elif observation.pending_exception_llm_calls or observation.pending_exception_tool_invocations:
         tool_invocations = observation.pending_exception_tool_invocations
@@ -915,15 +920,8 @@ async def _run_composer_turn(
             f"composer operation {turn.operation_id}: the head under its adopted COMPOSE lease is not the "
             "bound base the start composite verified"
         )
-    # An unavailable head is distinct from a genuinely empty session. Only the
-    # scalar recovery context reaches the recovery provider path below.
-    state = (
-        None
-        if recovery_context.malformed_head
-        else _initial_composition_state()
-        if state_record is None
-        else _state_from_record(state_record)
-    )
+    # Admission has already refused unreadable graphs. Only an empty session lacks a record.
+    state = _initial_composition_state() if state_record is None else _state_from_record(state_record)
     prior_completion_gates_facts = (
         recovery_admission.effective_completion_gates
         if recovery_admission.effective_completion_gates is not None
@@ -998,6 +996,26 @@ async def _run_composer_turn(
             raise AuditIntegrityError("Recompose saved proposal appeared under its exact COMPOSE lease")
         message_text = latest_user.content
         turn_user_message_id = latest_user.id
+
+    # What the user no longer wants to be asked about is decided before the
+    # turn takes its starting point, so the turn, its answer and every proposal
+    # it makes stand on the decided draft.
+    if compose_base_state_id is not None:
+        held = await services.interpretation_surfacing.settle_automatic_decisions(
+            HeldDraft(state, str(compose_base_state_id)), session_id=str(session.id), session_operation_context=lease.context
+        )
+        if held.written is not None:
+            state_record = held.written
+            compose_base_state_id = held.written.id
+            state = replace(held.state, version=held.written.version)
+            prior_completion_gates_facts = parse_completion_gates(held.written.composer_meta)
+            recovery_context = replace(
+                recovery_context,
+                turn_start_state_id=held.state_id,
+                turn_start_version=held.written.version,
+                current_state_id=held.state_id,
+                current_version=held.written.version,
+            )
     chat_ingress = compartment_ingress_record(message_text, own_compartment_id=settings.compartment_id)
     chat_ingress_inputs = _chat_ingress_inputs(records, own_compartment_id=settings.compartment_id)
     # E20: the progress request id is the persisted user-message id.
@@ -1042,24 +1060,19 @@ async def _run_composer_turn(
             records if has_partial_turn else [record for record in records if record.id != turn_user_message_id]
         )
 
-        should_auto_title = (
-            not recovery_context.malformed_head
-            and isinstance(request, SendMessageRequest)
-            and len(records) == 1
-            and is_default_session_title(session.title)
-        )
+        should_auto_title = isinstance(request, SendMessageRequest) and len(records) == 1 and is_default_session_title(session.title)
 
         from openai import OpenAIError
 
-        async def settle_post_provider(result: ComposerResult | GraphRecoveryResponse) -> ComposerOperationRecord:
-            recovery_intent = result.intent if isinstance(result, GraphRecoveryResponse) else result.graph_recovery_intent
+        async def settle_post_provider(result: ComposerResult) -> ComposerOperationRecord:
+            recovery_intent = result.graph_recovery_intent
             if recovery_intent is not None:
                 recovery = await service.prepare_graph_recovery(
                     session.id,
                     context=recovery_context,
                     intent=recovery_intent,
                     session_operation_context=lease.context,
-                    candidate_state=result.state if isinstance(result, ComposerResult) and recovery_intent.action == "park" else None,
+                    candidate_state=result.state if recovery_intent.action == "park" else None,
                 )
                 parent_id = uuid4()
                 # A refused action cannot publish prospective success wording.
@@ -1072,9 +1085,7 @@ async def _run_composer_turn(
                     raw_content=None if recovery.failure_reason is None else "",
                     composition_state_id=compose_base_state_id,
                 )
-                recovery_tools = (
-                    result.tool_invocations if isinstance(result, GraphRecoveryResponse) or not result.persisted_tool_call_turn else ()
-                )
+                recovery_tools = () if result.persisted_tool_call_turn else result.tool_invocations
                 audit_cohort, _bindings = _turn_audit_cohort_drafts(
                     recovery_tools,
                     result.llm_calls,
@@ -1083,8 +1094,7 @@ async def _run_composer_turn(
                     parent_assistant_id=parent_id,
                     session_operation_context=lease.context,
                 )
-                if isinstance(result, ComposerResult):
-                    audit_cohort = result.recovery_audit_drafts + audit_cohort
+                audit_cohort = result.recovery_audit_drafts + audit_cohort
                 record = await _join_shielded_task_after_cancellation(
                     asyncio.create_task(
                         service.complete_composer_async_operation(
@@ -1112,8 +1122,6 @@ async def _run_composer_turn(
                     ),
                 )
                 return record
-            if isinstance(result, GraphRecoveryResponse) or state is None:
-                raise AuditIntegrityError("Recovery-only provider returned without a recovery intent")
             # messages.py:361-570 / compose.py:200-385, ending in the R2 composite.
             _post_compose_updates: ComposerPostComposeUpdates = {
                 "repair_turns_used": result.repair_turns_used,
@@ -1262,6 +1270,9 @@ async def _run_composer_turn(
                         provenance="post_compose",
                         session_operation_context=lease.context,
                         required_work=checkpoint_sql,
+                        expected_head=ExpectedStateHead(
+                            result.final_persisted_state_id if result.final_persisted_state_id is not None else compose_base_state_id
+                        ),
                     )
                 except BaseException:
                     checkpoint_projection.complete_owned()
@@ -1473,44 +1484,31 @@ async def _run_composer_turn(
                     )
             # Awaited inline in the turn task: attach_llm_calls rides on the
             # CancelledError instance and a task boundary would drop it.
-            result: ComposerResult | GraphRecoveryResponse
-            if recovery_context.malformed_head:
-                result = await composer.compose_recovery(
-                    message=message_text,
-                    recovery_context=recovery_context,
-                    session_operation_context=lease.context,
-                    budget_seconds=compose_budget_seconds,
-                    required_work=provider_binding,
-                    provider_owner=provider_owner,
-                )
-            else:
-                if state is None:
-                    raise AuditIntegrityError("Ordinary Composer admission lacks its graph")
-                result = await composer.compose(
-                    message_text,
-                    chat_messages,
-                    state,
+            result = await composer.compose(
+                message_text,
+                chat_messages,
+                state,
+                session_id=str(turn.session_id),
+                current_state_id=str(compose_base_state_id) if compose_base_state_id is not None else None,
+                user_id=turn.actor_user_id,
+                progress=progress_sink,
+                session_operation_context=lease.context,
+                user_message_id=str(turn_user_message_id),
+                completion_gates=prior_completion_gates_facts,
+                budget_seconds=compose_budget_seconds,
+                required_work=provider_binding,
+                provider_owner=provider_owner,
+                recovery_context=recovery_context,
+                retained_operation_context=retained_operation_context,
+                context_budget_history=ContextBudgetHistory.from_records(records),
+                advisor_history=AdvisorTranscriptHistory.from_records(
                     session_id=str(turn.session_id),
-                    current_state_id=str(compose_base_state_id) if compose_base_state_id is not None else None,
-                    user_id=turn.actor_user_id,
-                    progress=progress_sink,
-                    session_operation_context=lease.context,
-                    user_message_id=str(turn_user_message_id),
-                    completion_gates=prior_completion_gates_facts,
-                    budget_seconds=compose_budget_seconds,
-                    required_work=provider_binding,
-                    provider_owner=provider_owner,
-                    recovery_context=recovery_context,
-                    retained_operation_context=retained_operation_context,
-                    context_budget_history=ContextBudgetHistory.from_records(records),
-                    advisor_history=AdvisorTranscriptHistory.from_records(
-                        session_id=str(turn.session_id),
-                        actor_user_id=turn.actor_user_id,
-                        current_request_id=str(turn_user_message_id),
-                        request=message_text,
-                        records=records,
-                    ),
-                )
+                    actor_user_id=turn.actor_user_id,
+                    current_request_id=str(turn_user_message_id),
+                    request=message_text,
+                    records=records,
+                ),
+            )
             # F-B2/C2: first statement after compose() returns.
             observation.compose_result = result
             continuation = lease.create_task(
@@ -1524,6 +1522,7 @@ async def _run_composer_turn(
                 receipt = _freeform_child_result(outcome)
             except (
                 AuditIntegrityError,
+                EarlierReleaseStoredDataError,
                 SQLAlchemyError,
                 HTTPException,
                 InvariantError,
@@ -1535,12 +1534,14 @@ async def _run_composer_turn(
                 ChargeableAdmissionRefused,
                 ComposerAdmissionRefused,
                 OpenAIError,
+                *PROVIDER_REQUEST_FAILURES,
                 _BadRequestLLMError,
                 ComposerOperationCancelledDuringTurn,
                 ComposerOperationFenceLost,
                 SessionOperationFenceLost,
                 AsyncWorkerAdmissionTimeoutError,
                 ComposerTurnDeadlineExpired,
+                StaleComposeStateError,
                 asyncio.CancelledError,
             ) as exc:
                 post_provider_error = exc
@@ -1611,7 +1612,7 @@ async def _run_composer_turn(
             )
             observation.audit_cohort_durable = True
             raise HTTPException(status_code=422, detail=response_body) from exc
-        except OpenAIError as exc:
+        except (OpenAIError, *PROVIDER_REQUEST_FAILURES) as exc:
             observation.pending_exception_llm_calls = _llm_calls_from_exception(exc)
             provider_failure = await _required_audit(
                 observation,
@@ -1673,32 +1674,41 @@ async def _run_composer_turn(
                 bad_request_detail["sent_over_estimate"] = True
                 bad_request_detail["guidance"] = size_guidance
             raise HTTPException(status_code=502, detail=bad_request_detail) from exc
-        except ComposerPluginCrashError as crash:
+        except (ComposerPluginCrashError, BaseExceptionGroup) as crash_failure:
             # MUST precede the generic ComposerServiceError arm (messages.py:697-721).
+            crash = ComposerPluginCrashError.for_recovery(crash_failure)
+            if crash is None:
+                raise
             observation.pending_exception_llm_calls = _llm_calls_from_exception(crash)
-            observation.pending_exception_tool_invocations = crash.tool_invocations if crash.failed_turn is None else ()
-            response_body = await _required_audit(
-                observation,
-                _handle_plugin_crash(
-                    crash,
-                    service,
-                    session.id,
-                    turn.actor_user_id,
-                    labels.handler_log_prefix,
-                    compose_base_state_id,
-                    settings=settings,
-                    secret_service=services.scoped_secret_resolver,
-                    plugin_snapshot=plugin_snapshot,
-                    profile_registry=profile_registry,
-                    catalog=services.catalog_service,
-                    session_operation_context=lease.context,
-                    ingress=chat_ingress,
-                    chat_ingress_inputs=chat_ingress_inputs,
-                    required_audit=True,
-                    required_work=required_work,
-                ),
-            )
-            observation.audit_cohort_durable = True
+            observation.pending_exception_tool_invocations = crash.pending_tool_invocations
+            try:
+                response_body = await _required_audit(
+                    observation,
+                    _handle_plugin_crash(
+                        crash,
+                        service,
+                        session.id,
+                        turn.actor_user_id,
+                        labels.handler_log_prefix,
+                        compose_base_state_id,
+                        settings=settings,
+                        secret_service=services.scoped_secret_resolver,
+                        plugin_snapshot=plugin_snapshot,
+                        profile_registry=profile_registry,
+                        catalog=services.catalog_service,
+                        session_operation_context=lease.context,
+                        ingress=chat_ingress,
+                        chat_ingress_inputs=chat_ingress_inputs,
+                        required_audit=True,
+                        required_work=required_work,
+                    ),
+                )
+            except BaseException as recovery_failure:
+                if isinstance(crash_failure, BaseExceptionGroup):
+                    raise BaseExceptionGroup("Checkpoint and crash recovery failed", [crash_failure, recovery_failure]) from None
+                raise
+            if isinstance(crash_failure, BaseExceptionGroup):
+                raise
             await _publish_progress(
                 progress_sink,
                 event=ComposerProgressEvent(
@@ -1769,12 +1779,12 @@ async def _run_composer_turn(
                     headline=f"The composer could not build a pipeline for this {labels.noun}.",
                     evidence=(
                         "Cost accounting could not admit the model response."
-                        if exc.code == "COST_UNAVAILABLE"
+                        if exc.code == ComposerPlannerCode.COST_UNAVAILABLE.value
                         else "The composer model did not return a usable pipeline plan.",
                     ),
                     likely_next=(
                         "Ask an administrator to configure or correct model pricing before trying again."
-                        if exc.code == "COST_UNAVAILABLE"
+                        if exc.code == ComposerPlannerCode.COST_UNAVAILABLE.value
                         else "Retry the request; if it keeps failing, simplify it or check the composer provider."
                     ),
                     reason=planner_progress_reason,

@@ -8,7 +8,8 @@ import pytest
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.state import CompositionState, NodeType
-from elspeth.web.composer.tools import ToolResult, execute_tool, get_tool_definitions
+from elspeth.web.composer.tools import ToolResult, get_tool_definitions
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_authoring_reconciliation import _exact_arguments, _trained_context
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_tools import _empty_state
@@ -185,15 +186,21 @@ def test_plugin_kind_change_still_requires_explicit_replacement_configuration() 
     assert result.updated_state is state
 
 
-def test_explicit_conversion_to_structural_kind_keeps_its_omission_rules() -> None:
+def test_conversion_to_gate_requires_its_own_failure_choice() -> None:
     state = _approved_state()
     arguments = {
         "id": "code_themes",
         "node_type": "gate",
+        "on_error": "discard",
         "input": "source_out",
         "condition": "True",
         "routes": {"true": "main", "false": "main"},
     }
+
+    refused = _public_upsert({key: value for key, value in arguments.items() if key != "on_error"}, state)
+    assert not refused.success
+    assert refused.updated_state == state
+    assert refused.validation.errors[0].error_code == "failure_route_required"
 
     result = _public_upsert(arguments, state)
 
@@ -205,7 +212,14 @@ def test_explicit_conversion_to_structural_kind_keeps_its_omission_rules() -> No
 @pytest.mark.parametrize(
     "arguments",
     [
-        {"id": "route_step", "node_type": "gate", "input": "rows", "condition": "True", "routes": {"true": "left", "false": "right"}},
+        {
+            "id": "route_step",
+            "node_type": "gate",
+            "on_error": "discard",
+            "input": "rows",
+            "condition": "True",
+            "routes": {"true": "left", "false": "right"},
+        },
         {"id": "merge_step", "node_type": "coalesce", "input": "left", "branches": ["left", "right"]},
         {"id": "union_step", "node_type": "row_union", "input": "left", "branches": ["left", "right"], "on_success": "merged_rows"},
         {"id": "rows", "node_type": "queue", "input": "rows"},

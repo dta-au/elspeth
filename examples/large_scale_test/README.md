@@ -75,7 +75,7 @@ Explore lineage for any row:
 ```bash
 # Landscape row IDs are UUIDs, not the CSV's integer `id` values.
 DB=examples/large_scale_test/runs/audit.db
-ROW_ID="$(sqlite3 "$DB" 'SELECT row_id FROM rows ORDER BY source_row_index LIMIT 1')"
+ROW_ID="$(sqlite3 "$DB" 'SELECT row_id FROM rows WHERE run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) ORDER BY source_row_index LIMIT 1')"
 elspeth explain --run latest --row "$ROW_ID" --no-tui --database "$DB"
 ```
 
@@ -84,13 +84,13 @@ Query the audit database directly:
 ```bash
 sqlite3 examples/large_scale_test/runs/audit.db
 
-# Check completed terminal outcomes
+-- Check completed terminal outcomes
 SELECT outcome, COUNT(*)
 FROM token_outcomes
 WHERE completed = 1
 GROUP BY outcome;
 
-# View gate routing decisions
+-- View gate routing decisions
 SELECT * FROM routing_events LIMIT 10;
 ```
 
@@ -105,10 +105,10 @@ checkpoint:
   checkpoint_interval: 100
 ```
 
-That setting is the intended durability/performance balance for this high-cardinality
-local benchmark. When comparing `every_row`, `every_n`, `aggregation_only`, or
-disabled checkpointing, record the checkpoint policy with the timing results; do
-not rely on runtime defaults.
+An output write makes at most one checkpoint, whatever the frequency, and the
+frequency does not change which rows a resume repeats. When comparing
+`every_row`, `every_n`, `aggregation_only`, or disabled checkpointing, record the
+checkpoint policy with the timing results; do not rely on runtime defaults.
 
 ## Performance Expectations
 
@@ -153,34 +153,41 @@ This example is useful for:
 
 ### Add Transforms
 
+Set `value_threshold.input` to `transformed` and insert this step before the gate.
+
 ```yaml
 transforms:
-  - name: your_transform_0
-    plugin: your_transform
+  - name: pass_values
+    plugin: passthrough
     input: gate_in
-    on_success: output
-    on_error: output
+    on_success: transformed
+    on_error: discard
     options:
       schema:
         mode: observed
-      # transform-specific options
 ```
 
 ### Multiple Gates
 
+Starting from the shipped settings, replace `gates` and define sinks for `priority_categories` and `other` in place of `output`.
+
 ```yaml
 gates:
   - name: value_threshold
+    input: gate_in
     condition: "row['value'] >= 5000"
     routes:
       "true": high_value
-      "false": continue
+      "false": remaining
+    on_error: discard
 
   - name: category_filter
+    input: remaining
     condition: "row['category'] in ['A', 'B']"
     routes:
       "true": priority_categories
-      "false": continue
+      "false": other
+    on_error: discard
 ```
 
 ### Add Aggregation
@@ -189,10 +196,11 @@ See the `batch_aggregation` example for batch processing at scale.
 
 ## Cleanup
 
-Remove generated outputs and audit databases while preserving the committed
+Remove generated outputs, audit databases and their payload folder while preserving the committed
 10,000-row input fixture:
 
 ```bash
 rm -rf examples/large_scale_test/output/*.csv
 rm -rf examples/large_scale_test/runs/*.db
+rm -rf examples/large_scale_test/runs/payloads
 ```

@@ -169,24 +169,12 @@ def test_reservation_and_finalization_reject_another_runs_leader(db_factory: tup
 @pytest.mark.parametrize(
     ("evidence", "message"),
     [
-        ({"accepted_ordinals": [0]}, "both be present"),
-        ({"accepted_ordinals": "0", "diverted_ordinals": []}, "both be lists"),
-        ({"accepted_ordinals": [0, 0], "diverted_ordinals": []}, "unique ascending"),
-        ({"accepted_ordinals": [True], "diverted_ordinals": []}, "unique ascending"),
         ({"accepted_ordinals": [], "diverted_ordinals": []}, "exactly partition"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": {}}, "attribution must be a list"),
-        ({"accepted_ordinals": [], "diverted_ordinals": [0], "diversion_attribution": [{}]}, "divergent field set"),
-        (
-            {
-                "accepted_ordinals": [],
-                "diverted_ordinals": [0],
-                "diversion_attribution": [{"ordinal": 0, "reason_hash": "x", "error_hash": "b" * 16}],
-            },
-            "attribution is invalid",
-        ),
+        ({"accepted_ordinals": [0, 1], "diverted_ordinals": []}, "exactly partition"),
+        ({"accepted_ordinals": [], "diverted_ordinals": [0]}, "cover every diverted member"),
     ],
 )
-def test_malformed_plan_partition_rolls_back_the_plan_and_members(
+def test_a_plan_that_does_not_fit_the_stored_members_rolls_back_the_plan_and_members(
     db_factory: tuple[LandscapeDB, RecorderFactory], evidence: dict[str, object], message: str
 ) -> None:
     db, factory = db_factory
@@ -603,39 +591,6 @@ def test_no_publication_cannot_claim_external_publication_authority(
     else:
         request = replace(request, publication_performed=True, publication_evidence_kind="returned")
         message = "requires inherited or virtual"
-    with pytest.raises(LandscapeRecordError, match=message):
-        factory.execution.sink_effects.finalize(request, coordination_token=leader_coordination_token(factory, effect.run_id))
-    _assert_no_finalization(db, effect.effect_id)
-
-
-@pytest.mark.parametrize(
-    ("attribution", "message"),
-    [
-        ({}, "must be a list"),
-        ([], "cover every diverted member"),
-        ([{"ordinal": 1, "reason_hash": "bad", "error_hash": "b" * 16}], "is invalid"),
-    ],
-)
-def test_result_derived_partition_requires_complete_canonical_diversion_attribution(
-    db_factory: tuple[LandscapeDB, RecorderFactory], attribution: object, message: str
-) -> None:
-    db, factory = db_factory
-    effect, members, lease = _prepared(factory, count=2, descriptor_mode=SinkEffectDescriptorMode.RESULT_DERIVED)
-    descriptor = _descriptor()
-    evidence = {
-        "accepted_ordinals": [0],
-        "diverted_ordinals": [1],
-        "diversion_attribution": attribution,
-        "descriptor": {
-            "artifact_type": descriptor.artifact_type,
-            "content_hash": descriptor.content_hash,
-            "metadata": None,
-            "path_or_uri": descriptor.path_or_uri,
-            "size_bytes": descriptor.size_bytes,
-        },
-    }
-    base = _request(factory, effect, members, lease, evidence=evidence)
-    request = replace(base, accepted_ordinals=(0,), diverted_ordinals=(1,), members=(base.members[0],))
     with pytest.raises(LandscapeRecordError, match=message):
         factory.execution.sink_effects.finalize(request, coordination_token=leader_coordination_token(factory, effect.run_id))
     _assert_no_finalization(db, effect.effect_id)

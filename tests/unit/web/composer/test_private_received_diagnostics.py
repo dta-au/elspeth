@@ -7,9 +7,12 @@ from uuid import UUID
 
 import pytest
 
+from elspeth.contracts.composer_planner_audit import ComposerPlannerAttemptLedTo, ComposerPlannerAttemptOutcome, ComposerPlannerCode
 from elspeth.contracts.errors import AuditIntegrityError
-from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, finish_plugin_crash
+from elspeth.web.composer.audit import BufferingRecorder, finish_plugin_crash
+from elspeth.web.composer.pipeline_planner import _RESPONSE_REREQUEST_BUDGET, PipelinePlannerError, _malformed_response_notice
 from elspeth.web.composer.private_diagnostic_facts import capture_failure_facts, capture_received_response
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.composer.test_pipeline_planner import _pipeline, _plan, _response, _ScriptedCompletion
 from tests.unit.web.composer.test_pipeline_planner_protocol_rejections import _cut_off_response
 
@@ -89,19 +92,21 @@ def test_nonnull_private_facts_preserve_exact_public_serialization_and_repr():
     from dataclasses import replace
 
     from elspeth.contracts.composer_audit import PrivateFailureFacts, PrivateReceivedDiagnostic
-    from elspeth.web.composer.audit import audit_envelope, llm_call_audit_envelope
+    from elspeth.web.composer.audit import llm_call_audit_envelope
+    from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
+    from tests.helpers.proposal_admission import admitted
     from tests.unit.contracts.test_composer_audit import _make_invocation
     from tests.unit.contracts.test_composer_llm_audit import _make_call
 
     facts = PrivateFailureFacts('{"text":"PRIVATE FACT CANARY"}')
     receipt = PrivateReceivedDiagnostic("evidence", "call", "unknown_tool", '{"text":"PRIVATE FACT CANARY"}', "{}", "PRIVATE FACT CANARY")
-    original_call, original_invocation = _make_call(), _make_invocation()
+    original_call, original_invocation = _make_call(), admitted(_make_invocation(tool_name="unknown_tool"))
     call = replace(original_call, private_failure=facts, private_diagnostics=(receipt,))
     invocation = replace(original_invocation, private_failure=facts)
     assert call.to_dict() == original_call.to_dict()
     assert invocation.to_dict() == original_invocation.to_dict()
     assert llm_call_audit_envelope(call) == llm_call_audit_envelope(original_call)
-    assert audit_envelope(invocation) == audit_envelope(original_invocation)
+    assert redacted_tool_invocation_content_and_envelope(invocation) == redacted_tool_invocation_content_and_envelope(original_invocation)
     assert "PRIVATE FACT CANARY" not in repr((facts, receipt, call, invocation))
 
 
@@ -115,6 +120,7 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
     from openai import APIConnectionError
     from pydantic import SecretStr
 
+    from elspeth.contracts.composer_messages import UserMessage
     from elspeth.contracts.errors import AuditIntegrityError
     from elspeth.contracts.freeze import deep_thaw
     from elspeth.contracts.session_operation import SessionOperationKind
@@ -171,6 +177,7 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
     original_failure = APIConnectionError(
         message="ordinary endpoint temporarily unavailable", request=httpx.Request("POST", "https://provider.invalid")
     )
+    injected = AuditIntegrityError("injected physical private insert failure")
 
     async def completion(**kwargs):
         if mode == "success_in_except":
@@ -182,8 +189,8 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
         raise original_failure
 
     def insert(conn, **kwargs):
-        if mode == "rollback" and kwargs["tool_calls"][0].get("_kind") == "composer_diagnostic_evidence":
-            raise AuditIntegrityError("injected physical private insert failure")
+        if mode == "rollback" and kwargs.get("private_evidence") is not None:
+            raise injected
         return original_insert(conn, **kwargs)
 
     monkeypatch.setattr(litellm, "acompletion", completion)
@@ -193,7 +200,7 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
         async def invoke():
             with prompt_guard_user_scope("ordinary request"):
                 await gateway._call_llm_with_audit(
-                    [{"role": "user", "content": "ordinary request"}],
+                    [UserMessage("ordinary request")],
                     [],
                     timeout=5,
                     recorder=None,
@@ -206,10 +213,11 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
             except ValueError:
                 await invoke()
         elif mode == "rollback":
-            with pytest.raises(ExceptionGroup) as caught:
+            with pytest.RaisesGroup(
+                APIConnectionError, pytest.RaisesExc(AuditIntegrityError, match="injected physical private insert failure")
+            ) as caught:
                 await invoke()
-            assert caught.value.exceptions[0] is original_failure
-            assert isinstance(caught.value.exceptions[1], AuditIntegrityError)
+            assert caught.value.exceptions == (original_failure, injected)
         else:
             with pytest.raises(APIConnectionError) as caught:
                 await invoke()
@@ -262,8 +270,11 @@ async def test_no_recorder_owned_provider_failure_private_checkpoint_is_atomic(t
         engine.dispose()
 
 
+_MALFORMED_ARGUMENTS = {"malformed": '{"pipeline":', "same-name": '{"pipeline": {}, "pipeline": {}}'}
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("refusal", ["length", "duplicate", "malformed"])
+@pytest.mark.parametrize("refusal", ["length", "duplicate", "malformed", "same-name"])
 async def test_received_arguments_survive_pre_admission_refusal(tmp_path, tool_context, refusal):
     authored = {"pipeline": _pipeline(tmp_path)}
     if refusal == "length":
@@ -274,29 +285,76 @@ async def test_received_arguments_survive_pre_admission_refusal(tmp_path, tool_c
         if refusal == "duplicate":
             first.choices[0].message.tool_calls[1].id = "call-1"
         else:
-            first.choices[0].message.tool_calls[0].function.arguments = '{"pipeline":'
+            first.choices[0].message.tool_calls[0].function.arguments = _MALFORMED_ARGUMENTS[refusal]
     recorder = BufferingRecorder()
     completion = _ScriptedCompletion(first, _response(("emit_pipeline_proposal", authored)))
     if refusal == "length":
         await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
         assert json.loads(recorder.llm_calls[-1].private_diagnostics[0].result_canonical)["disposition"] == "admitted_receipt"
     else:
-        from elspeth.web.composer.pipeline_planner import PipelinePlannerError
-
-        with pytest.raises(PipelinePlannerError):
+        try:
             await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+        except PipelinePlannerError:
+            assert len(completion.requests) == 2, "Planner stopped before re-requesting"
+            raise
+        assert len(completion.requests) == 2
+        assert completion.requests[1]["messages"][-1] == {"role": "user", "content": _malformed_response_notice()}
+        first_attempt, second_attempt = recorder.planner_attempts
+        assert first_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+        assert first_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+        assert second_attempt.outcome is ComposerPlannerAttemptOutcome.ACCEPTED
+        assert second_attempt.led_to is ComposerPlannerAttemptLedTo.DONE
     received = recorder.llm_calls[0].private_diagnostics
     assert len(received) == (1 if refusal == "length" else 2)
     assert len({item.evidence_id for item in received}) == len(received)
     assert all(json.loads(item.result_canonical)["disposition"] == "received_not_admitted" for item in received)
-    if refusal == "malformed":
+    if refusal in _MALFORMED_ARGUMENTS:
         assert received[0].arguments_canonical is None
     else:
         assert json.loads(received[0].arguments_canonical) == authored
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["duplicate", "malformed", "same-name"])
+async def test_received_arguments_survive_response_rerequest_exhaustion(tmp_path, tool_context, refusal):
+    authored = {"pipeline": _pipeline(tmp_path)}
+    bad_reply = _response(("emit_pipeline_proposal", authored), ("list_sources", {}))
+    calls = bad_reply.choices[0].message.tool_calls
+    if refusal == "duplicate":
+        calls[1].id = calls[0].id
+    else:
+        calls[0].function.arguments = _MALFORMED_ARGUMENTS[refusal]
+    request_count = 1 + _RESPONSE_REREQUEST_BUDGET
+    completion = _ScriptedCompletion(*([bad_reply] * (request_count + 1)))
+    recorder = BufferingRecorder()
+
+    with pytest.raises(PipelinePlannerError) as caught:
+        await _plan(tmp_path=tmp_path, tool_context=tool_context, completion=completion, recorder=recorder)
+
+    assert caught.value.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    assert len(completion.requests) == request_count
+    received = recorder.llm_calls[0].private_diagnostics
+    assert len(received) == 2
+    assert len({item.evidence_id for item in received}) == 2
+    assert all(json.loads(item.result_canonical)["disposition"] == "received_not_admitted" for item in received)
+    if refusal in _MALFORMED_ARGUMENTS:
+        assert received[0].arguments_canonical is None
+    else:
+        assert json.loads(received[0].arguments_canonical) == authored
+    assert received[1].arguments_canonical == "{}"
+
+    attempts = recorder.planner_attempts
+    assert len(attempts) == request_count
+    assert all(attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE for attempt in attempts)
+    assert all(attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE for attempt in attempts[:-1])
+    assert attempts[-1].led_to is ComposerPlannerAttemptLedTo.TERMINAL
+
+    notice = {"role": "user", "content": _malformed_response_notice()}
+    assert [request["messages"].count(notice) for request in completion.requests] == list(range(request_count))
+
+
 def test_benign_failure_causes_remain_distinguishable_without_public_expansion():
-    audit = begin_dispatch("call-failure", "get_pipeline_state", {}, version_before=0, actor="composer-web:user:alice")
+    audit = begin_dispatch("call-failure", "get_pipeline_state", {}, version_before=1, actor="composer-web:user:alice")
     left = finish_plugin_crash(audit, exc=ValueError("missing column category"))
     right = finish_plugin_crash(audit, exc=ValueError("missing column amount"))
     assert left.private_failure is not None
@@ -377,7 +435,7 @@ def test_shared_retention_budget_includes_credential_projection_expansion():
 def test_failure_facts_filter_credentials_and_preserve_errno_topology():
     import errno
 
-    failure = ValueError("password=private-canary")
+    failure = ValueError("sk-private-canary-" + "a" * 24)
     failure.__cause__ = OSError(errno.ENOENT, "ordinary missing reference")
     facts = capture_failure_facts(failure)
     value = json.loads(facts.canonical)
@@ -427,7 +485,7 @@ def test_failure_graph_distinguishes_group_shared_nodes_from_cycles():
 
 @pytest.mark.parametrize("message", ["\x01" * 2048, "a" * 2048, "😀" * 512], ids=["escaped", "ascii", "nonbmp"])
 def test_failure_graph_survives_argument_serialization_bounds(message):
-    failure = ValueError(message, message, message, "password=graph-private-canary")
+    failure = ValueError(message, message, message, "sk-graph-private-canary-" + "a" * 24)
     failure.__cause__ = LookupError(message, message, message, "essential root cause")
     captured = capture_failure_facts(failure)
     facts = json.loads(captured.canonical)
@@ -740,7 +798,7 @@ async def test_owned_physical_receipt_reaches_private_sql_read_without_reaccount
     if mode == "duplicate":
         response.choices[0].message.tool_calls[1].id = "call-1"
     if mode == "credential_metadata":
-        response.model = "password=metadata-private-canary"
+        response.model = "sk-metadata-private-canary-" + "a" * 24
     if mode == "malformed":
         response.choices[0].message.tool_calls[0].function.arguments = '{"pipeline":'
     if mode == "unsent_known":
@@ -795,7 +853,7 @@ async def test_owned_physical_receipt_reaches_private_sql_read_without_reaccount
                 ),
                 lifecycle=_lifecycle(),
                 recorder=recorder,
-                candidate_finalizer=lambda value: value,
+                candidate_finalizer=lambda _before, _candidate: None,
                 provider_service=service,
                 provider_owner=owner,
             )
@@ -853,3 +911,38 @@ async def test_owned_physical_receipt_reaches_private_sql_read_without_reaccount
     finally:
         authority.release(context)
         engine.dispose()
+
+
+def test_diagnostic_evidence_identity_keeps_domain_and_raw_utf8_correlation() -> None:
+    from elspeth.web.composer.diagnostic_evidence import diagnostic_evidence_identity
+
+    correlation = " provider:雪/row \n"
+    digest = "9a2423fba1f3fc65652dc79bf8aa288f015850e025382be2ecb0c94f336360ff"
+    identities = {
+        "tool-authoring": diagnostic_evidence_identity("tool-authoring", correlation),
+        "tool-failure": diagnostic_evidence_identity("tool-failure", correlation),
+        "provider-failure": diagnostic_evidence_identity("provider-failure", correlation),
+        "provider-request": diagnostic_evidence_identity("provider-request", correlation),
+        "planner-candidate": diagnostic_evidence_identity("planner-candidate", correlation),
+        "operation-failure": diagnostic_evidence_identity("operation-failure", correlation),
+    }
+    assert identities == {domain: f"{domain}:{digest}" for domain in identities}
+    assert diagnostic_evidence_identity("tool-authoring", correlation + " ") != identities["tool-authoring"]
+    bad_domain = json.loads('"planner-candiate"')
+    with pytest.raises(AuditIntegrityError, match="Unknown private evidence identity domain"):
+        diagnostic_evidence_identity(bad_domain, correlation)
+
+
+def test_each_declared_private_evidence_domain_is_accepted_by_the_runtime_guard() -> None:
+    from elspeth.contracts.literal_values import literal_values
+    from elspeth.web.composer.diagnostic_evidence import DiagnosticEvidenceDomain, diagnostic_evidence_identity
+
+    domains = literal_values(DiagnosticEvidenceDomain)
+    admitted: list[str] = []
+    for domain in domains:
+        try:
+            identity = diagnostic_evidence_identity(domain, "")
+        except AuditIntegrityError:
+            continue
+        admitted.append(identity.split(":", maxsplit=1)[0])
+    assert tuple(admitted) == domains

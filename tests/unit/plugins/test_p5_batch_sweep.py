@@ -127,7 +127,7 @@ class TestFinding102ChiSquareCountsNewCategories:
         assert "omits categories absent from the baseline" not in cls.usage_when_not_to_use
         assistance = cls.get_agent_assistance()
         assert assistance is not None
-        assert not [hint for hint in assistance.composer_hints if "absent from the baseline" in hint]
+        assert not [hint for hint in assistance.composer_hints if "absent from the baseline" in hint.text]
 
     def test_planner_scaffold_allowance_for_the_disclosure_is_gone(self) -> None:
         planner_tests = importlib.import_module("tests.unit.web.composer.test_pipeline_planner")

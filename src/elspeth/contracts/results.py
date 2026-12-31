@@ -13,10 +13,10 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import InitVar, dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal
-from urllib.parse import parse_qs, quote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 from elspeth.contracts.freeze import freeze_fields, require_int
 from elspeth.contracts.url import SanitizedDatabaseUrl, SanitizedWebhookUrl, _extract_known_webhook_path_secret
@@ -24,19 +24,26 @@ from elspeth.contracts.url import SanitizedDatabaseUrl, SanitizedWebhookUrl, _ex
 if TYPE_CHECKING:
     from elspeth.contracts.errors import MaxRetriesExceeded
     from elspeth.contracts.node_state_context import NodeStateContext
-    from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
+    from elspeth.contracts.schema_contract import PipelineRow
 
 from elspeth.contracts.enums import _LEGAL_TERMINAL_PAIRS, TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import (
+    AuditIntegrityError,
     FrameworkBugError,
     OrchestrationInvariantError,
     PluginContractViolation,
+    QuarantineSubstitution,
+    RecordedReason,
     TransformErrorReason,
     TransformSuccessReason,
 )
+from elspeth.contracts.evidence_fields_complete import CompleteFields, require_complete_error_fields
 from elspeth.contracts.identity import TokenInfo
+from elspeth.contracts.pending_decision import PendingDecisionRef
+from elspeth.contracts.recorded_error import checked_verdict
 from elspeth.contracts.routing import RoutingAction
-from elspeth.contracts.secret_scrub import scrub_text_for_audit
+from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.secret_scrub import render_exception_for_audit, scrub_text_for_audit
 
 
 def _require_pipeline_row(value: object, *, location: str) -> PipelineRow:
@@ -49,6 +56,29 @@ def _require_pipeline_row(value: object, *, location: str) -> PipelineRow:
             "Build transform output with PipelineRow(data, contract) before returning it."
         )
     return value
+
+
+def _require_quarantine_headers(row: object, headers: SchemaContract) -> None:
+    """Rejected rows may retain display spellings for their own keys."""
+    if not isinstance(row, dict):
+        raise ValueError("Quarantine header metadata requires a rejected dict row")
+    if not isinstance(headers, SchemaContract):
+        raise TypeError("Quarantine header metadata must be a SchemaContract")
+    if not headers.fields:
+        raise ValueError("Quarantine header metadata is empty; omit it when no original spellings were recorded")
+    if (
+        headers.mode != "OBSERVED"
+        or headers.locked
+        or any(
+            field.normalized_name not in row
+            or field.python_type is not object
+            or field.required
+            or not field.nullable
+            or field.source != "inferred"
+            for field in headers.fields
+        )
+    ):
+        raise ValueError("Quarantine header metadata must describe only spellings of rejected row keys")
 
 
 def _require_shared_contract_identity(rows: Sequence[PipelineRow], *, location: str) -> None:
@@ -71,6 +101,7 @@ def _require_shared_contract_identity(rows: Sequence[PipelineRow], *, location: 
 
 
 _ARTIFACT_TYPES = frozenset({"file", "database", "webhook"})
+_DATABASE_ARTIFACT_PREFIXES = ("db://", "db+quoted://")
 _ARTIFACT_HASH_RE = re.compile(r"[0-9a-fA-F]+")
 _SENSITIVE_ARTIFACT_URI_PARAMS = frozenset(
     {
@@ -117,14 +148,32 @@ def _artifact_uri_candidates(path_or_uri: str) -> tuple[str, ...]:
     candidates = [path_or_uri]
     if path_or_uri.startswith("webhook://"):
         candidates.append(path_or_uri.removeprefix("webhook://"))
-    if path_or_uri.startswith("db://"):
-        _, separator, nested_uri = path_or_uri.removeprefix("db://").partition("@")
-        if separator:
-            candidates.append(nested_uri)
     return tuple(candidates)
 
 
-def _require_no_artifact_uri_credentials(path_or_uri: str) -> None:
+def _database_table_reference(table: str) -> str:
+    """Keep plain names stable and distinguish encoded names from literal percent sequences."""
+    encoded = quote(_require_non_empty_str(table, "table"), safe="")
+    return f"db://{table}" if encoded == table else f"db+quoted://{encoded}"
+
+
+def _require_no_artifact_uri_credentials(path_or_uri: str, *, artifact_type: str | None = None) -> None:
+    if path_or_uri.startswith(_DATABASE_ARTIFACT_PREFIXES):
+        reference, separator, nested_uri = path_or_uri.partition("@")
+        if not separator:
+            raise ValueError("path_or_uri must name a database target")
+        table = unquote(reference.partition("://")[2], errors="strict")
+        if _database_table_reference(table) != reference:
+            raise ValueError("path_or_uri must name a canonical database table")
+        try:
+            SanitizedDatabaseUrl(nested_uri, fingerprint=None)
+        except ValueError as error:
+            raise ValueError("path_or_uri must not contain raw URL credentials or an invalid database target") from error
+        # Apply the ordinary artifact rules to the outer table reference only.
+        path_or_uri = f"{reference}@"
+    elif artifact_type == "database" and "://" in path_or_uri:
+        SanitizedDatabaseUrl(path_or_uri, fingerprint=None)
+        return
     for candidate in _artifact_uri_candidates(path_or_uri):
         parsed = urlparse(candidate)
         if parsed.password is not None:
@@ -144,9 +193,18 @@ def _require_no_artifact_uri_credentials(path_or_uri: str) -> None:
             raise ValueError("path_or_uri must not contain known webhook path secrets")
 
 
-def require_no_artifact_uri_credentials(path_or_uri: str) -> None:
+def require_no_artifact_uri_credentials(path_or_uri: str, *, artifact_type: str | None = None) -> None:
     """Reject artifact paths/URIs that would persist raw credential material."""
-    _require_no_artifact_uri_credentials(path_or_uri)
+    _require_no_artifact_uri_credentials(path_or_uri, artifact_type=artifact_type)
+
+
+def require_recorded_database_location(artifact_type: str, path_or_uri: str) -> None:
+    """Check a stored database artifact before projecting it."""
+    if artifact_type == "database" or path_or_uri.startswith(_DATABASE_ARTIFACT_PREFIXES):
+        try:
+            _require_no_artifact_uri_credentials(path_or_uri, artifact_type=artifact_type)
+        except ValueError as error:
+            raise AuditIntegrityError("Invalid recorded database artifact location") from error
 
 
 def _require_artifact_hash(content_hash: object) -> None:
@@ -214,12 +272,36 @@ class FailureInfo:
     message: str
     attempts: int | None = None
     last_error: str | None = None
+    _recorded: InitVar[RecordedReason | None] = None
 
-    def __post_init__(self) -> None:
+    def __post_init__(self, _recorded: RecordedReason | None) -> None:
         """Scrub freeform failure text before it reaches durable audit fields."""
-        object.__setattr__(self, "message", scrub_text_for_audit(self.message))
+        if _recorded is None:
+            object.__setattr__(self, "message", scrub_text_for_audit(self.message))
+        else:
+            checked_verdict(_recorded)
+            if (
+                self.exception_type not in ("TransformError", "ResumedPendingSink")
+                or type(self.message) is not str
+                or self.message != _recorded.text
+            ):
+                raise AuditIntegrityError("Failure message does not match the recorded verdict")
         if self.last_error is not None:
             object.__setattr__(self, "last_error", scrub_text_for_audit(self.last_error))
+
+    @classmethod
+    def from_recorded(cls, carrier: RecordedReason) -> FailureInfo:
+        """Preserve structured redaction and the bytes that the audit writer hashed."""
+        if type(carrier) is not RecordedReason:
+            raise AuditIntegrityError("Expected an owned recorded transform reason")
+        return cls(exception_type="TransformError", message=carrier.text, _recorded=carrier)
+
+    @classmethod
+    def from_resumed_recorded(cls, carrier: RecordedReason) -> FailureInfo:
+        """Keep the original verdict byte-for-byte while indicating a re-drive."""
+        if type(carrier) is not RecordedReason:
+            raise AuditIntegrityError("Expected an owned recorded transform reason")
+        return cls(exception_type="ResumedPendingSink", message=carrier.text, _recorded=carrier)
 
     @classmethod
     def from_max_retries_exceeded(cls, e: MaxRetriesExceeded) -> FailureInfo:
@@ -235,7 +317,7 @@ class FailureInfo:
             exception_type="MaxRetriesExceeded",
             message=str(e),
             attempts=e.attempts,
-            last_error=str(e.last_error),
+            last_error=render_exception_for_audit(e.last_error),
         )
 
 
@@ -267,6 +349,9 @@ class TransformResult:
     success_reason: TransformSuccessReason | None = None
 
     # Audit fields - set by executor, not by plugin
+    recorded_reason: RecordedReason | None = field(default=None, init=False, repr=False)
+    pending_decision: PendingDecisionRef | None = field(default=None, init=False, repr=False)
+    opener_state_id: str | None = field(default=None, init=False, repr=False)
     input_hash: str | None = field(default=None, repr=False)
     output_hash: str | None = field(default=None, repr=False)
     duration_ms: float | None = field(default=None, repr=False)
@@ -275,6 +360,7 @@ class TransformResult:
     # Contains operational metadata like pool stats, ordering info
     # Enables pool metadata to flow to context_after_json
     context_after: NodeStateContext | None = field(default=None, repr=False)
+    complete_fields: CompleteFields | None = field(default=None, repr=False, kw_only=True)
 
     def __post_init__(self) -> None:
         """Validate invariants - success and error results MUST satisfy their contracts."""
@@ -344,6 +430,8 @@ class TransformResult:
                     "TransformResult with status='error' MUST NOT include success_reason. "
                     "Error results carry reason only. This is a plugin bug."
                 )
+        if self.complete_fields is not None:
+            require_complete_error_fields(self.reason if self.status == "error" else None, self.complete_fields)
 
     @property
     def is_multi_row(self) -> bool:
@@ -467,6 +555,7 @@ class TransformResult:
         *,
         retryable: bool = False,
         context_after: NodeStateContext | None = None,
+        complete_fields: CompleteFields | None = None,
     ) -> TransformResult:
         """Create error result with structured reason.
 
@@ -475,6 +564,7 @@ class TransformResult:
                     TransformErrorCategory (compile-time validated).
                     See TransformErrorReason for all available context fields.
             retryable: Whether the error is transient and should be retried.
+            complete_fields: Ordered missing or colliding names derived from the declaration.
             context_after: Optional operational metadata for audit trail
                           (e.g., pool stats from partial execution).
 
@@ -489,6 +579,7 @@ class TransformResult:
             retryable=retryable,
             rows=None,
             context_after=context_after,
+            complete_fields=complete_fields,
         )
 
 
@@ -575,6 +666,7 @@ class RowResult:
     error: FailureInfo | None = None
     scheduler_pending_sink: bool = False
     authoritative_error_hash: str | None = None
+    pending_decision: PendingDecisionRef | None = None
     join_group_id: str | None = None
     counts_failed_barrier: bool = False
 
@@ -592,7 +684,7 @@ class RowResult:
                 f"RowResult.scheduler_pending_sink must be bool, got {type(self.scheduler_pending_sink).__name__}"
             )
         if self.authoritative_error_hash is not None:
-            if type(self.authoritative_error_hash) is not str or not self.authoritative_error_hash:
+            if type(self.authoritative_error_hash) is not str or not self.authoritative_error_hash.strip():
                 raise OrchestrationInvariantError("RowResult.authoritative_error_hash must be a non-empty string when set")
             if self.path not in (TerminalPath.ON_ERROR_ROUTED, TerminalPath.QUARANTINED_AT_SOURCE):
                 raise OrchestrationInvariantError(
@@ -703,7 +795,7 @@ class ArtifactDescriptor:
         if artifact_type not in _ARTIFACT_TYPES:
             raise ValueError(f"artifact_type must be one of {sorted(_ARTIFACT_TYPES)}, got {artifact_type!r}")
         path_or_uri = _require_non_empty_str(self.path_or_uri, "path_or_uri")
-        _require_no_artifact_uri_credentials(path_or_uri)
+        _require_no_artifact_uri_credentials(path_or_uri, artifact_type=artifact_type)
         _require_artifact_hash(self.content_hash)
         require_int(self.size_bytes, "size_bytes", min_value=0)
         _require_artifact_metadata(self.metadata)
@@ -749,7 +841,7 @@ class ArtifactDescriptor:
 
         return cls(
             artifact_type="database",
-            path_or_uri=f"db://{table}@{url.sanitized_url}",
+            path_or_uri=f"{_database_table_reference(table)}@{url.sanitized_url}",
             content_hash=content_hash,
             size_bytes=payload_size,
             metadata=MappingProxyType(metadata),
@@ -835,6 +927,10 @@ class SourceRow:
     # Engine-owned provenance for sealed finite-source emissions. Ordinary
     # streaming sources leave this unset; intake consumes their context queue.
     validation_error_id: str | None = None
+    # Display provenance only. Rejected data never acquires a validation contract.
+    quarantine_header_contract: SchemaContract | None = None
+    # Engine-owned evidence for values already replaced in a sealed snapshot.
+    quarantine_substitutions: tuple[QuarantineSubstitution, ...] = ()
 
     def __post_init__(self) -> None:
         """Validate quarantine field invariants.
@@ -843,7 +939,15 @@ class SourceRow:
         Non-quarantined rows MUST NOT have quarantine fields set (prevents
         accidental misuse where quarantine metadata is silently ignored).
         """
+        if type(self.quarantine_substitutions) is not tuple or any(
+            type(item) is not QuarantineSubstitution for item in self.quarantine_substitutions
+        ):
+            raise TypeError("Quarantine substitutions must be a tuple of QuarantineSubstitution records")
+        if self.quarantine_substitutions and (not self.is_quarantined or self.validation_error_id is None):
+            raise ValueError("Quarantine substitutions require a quarantined row with a validation error identity")
         if self.is_quarantined:
+            if self.quarantine_header_contract is not None:
+                _require_quarantine_headers(self.row, self.quarantine_header_contract)
             if self.source_row_index is None:
                 raise ValueError("Quarantined SourceRow must have source_row_index. Pass source_row_index= to SourceRow.quarantined().")
             require_int(self.source_row_index, "SourceRow.source_row_index", min_value=0)
@@ -855,6 +959,8 @@ class SourceRow:
             if self.validation_error_id is not None:
                 _require_non_empty_str(self.validation_error_id, "validation_error_id")
         else:
+            if self.quarantine_header_contract is not None:
+                raise ValueError("Valid SourceRow cannot carry quarantine header metadata")
             if self.source_row_index is None:
                 raise ValueError("Valid SourceRow must have source_row_index. Pass source_row_index= to SourceRow.valid().")
             require_int(self.source_row_index, "SourceRow.source_row_index", min_value=0)
@@ -898,6 +1004,7 @@ class SourceRow:
         *,
         source_row_index: int,
         validation_error_id: str | None = None,
+        header_contract: SchemaContract | None = None,
     ) -> SourceRow:
         """Create a quarantined row result.
 
@@ -909,6 +1016,8 @@ class SourceRow:
             source_row_index: Source-authored row position for emitted
                 quarantined rows.
             validation_error_id: Existing audit identity sealed by engine intake.
+            header_contract: Original spellings for keys in a rejected dict.
+                Omit when there are no spellings to preserve.
         """
         return cls(
             row=row,
@@ -918,6 +1027,7 @@ class SourceRow:
             contract=None,  # Quarantined rows don't have contracts
             source_row_index=source_row_index,
             validation_error_id=validation_error_id,
+            quarantine_header_contract=header_contract,
         )
 
     def to_pipeline_row(self) -> PipelineRow:

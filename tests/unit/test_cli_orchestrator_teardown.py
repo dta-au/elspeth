@@ -16,19 +16,25 @@ from __future__ import annotations
 
 import ast
 import inspect
+import json
 import textwrap
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import ClassVar
+from typing import Any, ClassVar
 from unittest.mock import patch
 
 import pytest
 from typer.testing import CliRunner
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.cli import _close_orchestrator_resources, app
+from elspeth.cli import _close_orchestrator_resources, app, bootstrap_and_run
+from elspeth.contracts import RunStatus
+from elspeth.contracts.run_result import RunResult
+from elspeth.core.dag import ExecutionGraph
+from elspeth.core.landscape import LandscapeDB
+from tests.unit.cli.test_signed_export_fresh_preflight import _export_settings
 
 
 class _CloseRaises:
@@ -86,7 +92,21 @@ class _FakeContextManager:
         return False
 
 
+def _run_result() -> RunResult:
+    return RunResult(
+        run_id="run-1",
+        status=RunStatus.COMPLETED,
+        rows_processed=1,
+        rows_succeeded=1,
+        rows_failed=0,
+        rows_routed_success=0,
+        rows_routed_failure=0,
+    )
+
+
 def _interactive_config() -> SimpleNamespace:
+    from elspeth.core.config import PayloadStoreSettings
+
     return SimpleNamespace(
         landscape=SimpleNamespace(
             url="sqlite:///audit.db",
@@ -97,10 +117,7 @@ def _interactive_config() -> SimpleNamespace:
             dump_to_jsonl_payload_base_path=None,
             export=SimpleNamespace(enabled=False),
         ),
-        payload_store=SimpleNamespace(
-            backend="filesystem",
-            base_path=Path(".elspeth/payloads"),
-        ),
+        payload_store=PayloadStoreSettings(),
     )
 
 
@@ -113,7 +130,7 @@ def _patched_interactive_execution(db: object, run_result: object | BaseExceptio
 
     with (
         patch("elspeth.core.landscape.LandscapeDB", new=_LandscapeDBFactory(db)),
-        patch("elspeth.core.payload_store.FilesystemPayloadStore", new=_FakePayloadStore),
+        patch("elspeth.cli.open_run_store", new=lambda _db, config: _FakePayloadStore(config.payload_store.base_path)),
         patch("elspeth.cli._orchestrator_context", new=lambda *_args, **_kwargs: _FakeContextManager(ctx)),
         patch("elspeth.plugins.infrastructure.runtime_factory.make_sink_factory", new=lambda _config: object()),
         patch(
@@ -178,7 +195,7 @@ def test_interactive_pipeline_failure_is_not_masked_by_db_close_failure():
     with _patched_interactive_execution(db, ValueError("pipeline failed")), pytest.raises(ValueError, match="pipeline failed"):
         _execute_pipeline_with_instances(
             _interactive_config(),
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 
@@ -188,11 +205,11 @@ def test_interactive_success_propagates_db_close_failure():
     from elspeth.cli import _execute_pipeline_with_instances
 
     db = _CloseRaises(RuntimeError("close failed"))
-    run_result = SimpleNamespace(run_id="run-1", status="completed", rows_processed=1)
+    run_result = _run_result()
     with _patched_interactive_execution(db, run_result), pytest.raises(RuntimeError, match="close failed"):
         _execute_pipeline_with_instances(
             _interactive_config(),
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 
@@ -201,7 +218,7 @@ def test_cli_runtime_threads_audit_export_store_resources_to_orchestrator() -> N
     from elspeth.cli import _execute_pipeline_with_instances
 
     db = _CloseOk()
-    run_result = SimpleNamespace(run_id="run-1", status="completed", rows_processed=1)
+    run_result = _run_result()
     config = _interactive_config()
     config.landscape.export = SimpleNamespace(enabled=True)
     content_store = object()
@@ -215,7 +232,7 @@ def test_cli_runtime_threads_audit_export_store_resources_to_orchestrator() -> N
     ):
         _execute_pipeline_with_instances(
             config,
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 
@@ -227,14 +244,14 @@ def test_cli_runtime_requires_the_landscape_export_contract() -> None:
     from elspeth.cli import _execute_pipeline_with_instances
 
     db = _CloseOk()
-    run_result = SimpleNamespace(run_id="run-1", status="completed", rows_processed=1)
+    run_result = _run_result()
     config = _interactive_config()
     del config.landscape.export
 
     with _patched_interactive_execution(db, run_result), pytest.raises(AttributeError, match="export"):
         _execute_pipeline_with_instances(
             config,
-            graph=object(),
+            graph=ExecutionGraph(),
             plugins=object(),
         )
 
@@ -248,7 +265,7 @@ def test_explain_exit_not_masked_by_db_close_failure():
         patch("elspeth.cli_helpers.resolve_audit_passphrase", new=lambda _landscape_settings: None),
         patch("elspeth.cli_helpers.resolve_run_id", new=lambda _run_id, _factory: None),
         patch("elspeth.core.landscape.LandscapeDB", new=_LandscapeDBFactory(db)),
-        patch("elspeth.core.landscape.factory.RecorderFactory", new=lambda _db: SimpleNamespace()),
+        patch("elspeth.core.landscape.factory.RecorderFactory.read_only", return_value=SimpleNamespace()),
     ):
         result = CliRunner().invoke(
             app,
@@ -265,10 +282,11 @@ def test_explain_exit_not_masked_by_db_close_failure():
 
 
 def test_cli_db_commands_use_failure_preserving_close_helper():
-    """Resume, explain, and purge must not use bare db.close() teardown."""
+    """Resume and explain must not use bare db.close() teardown."""
     import elspeth.cli as cli
 
-    for command in (cli.resume, cli.explain, cli.purge):
+    # purge opens no database in this release; tests/unit/cli/test_purge_command.py proves it (rows and tree unchanged).
+    for command in (cli.resume, cli.explain):
         source = textwrap.dedent(inspect.getsource(command))
         assert "_close_landscape_db" in source, command.__name__
         tree = ast.parse(source)
@@ -281,3 +299,44 @@ def test_cli_db_commands_use_failure_preserving_close_helper():
                 and node.func.value.id == "db"
             ):
                 pytest.fail(f"{command.__name__} uses bare db.close() instead of _close_landscape_db()")
+
+
+@pytest.mark.parametrize("entry", ["run", "dependency"])
+@pytest.mark.parametrize("store", ["payload", "audit-export"])
+def test_store_failure_closes_the_open_landscape(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entry: str, store: str) -> None:
+    """Both stores are built after the Landscape opens, so their failure must still close it."""
+    monkeypatch.chdir(tmp_path)
+    settings = _export_settings(tmp_path, signed=False, exporter_version="landscape-exporter-auth-v2", compartment_id="test-compartment")
+    opened: list[LandscapeDB] = []
+    open_landscape = LandscapeDB.from_url
+
+    def record_open(*args: Any, **kwargs: Any) -> LandscapeDB:
+        db = open_landscape(*args, **kwargs)
+        opened.append(db)
+        return db
+
+    monkeypatch.setattr(LandscapeDB, "from_url", record_open)
+    if store == "payload":
+
+        def refuse_payload_store(db: LandscapeDB, _config: object) -> None:
+            assert db is opened[-1] and db.engine is not None
+            raise NotADirectoryError("payload root")
+
+        monkeypatch.setattr("elspeth.cli.open_run_store", refuse_payload_store)
+    else:
+        # A file where the content store needs a directory fails its real constructor.
+        (tmp_path / ".elspeth").mkdir()
+        (tmp_path / ".elspeth" / "audit-export-content-store").touch()
+
+    if entry == "run":
+        result = CliRunner().invoke(app, ["--no-dotenv", "run", "--settings", str(settings), "--execute", "--format", "json"])
+        assert result.exit_code != 0
+        assert json.loads(result.stderr.splitlines()[-1])["error_type"] == "NotADirectoryError"
+    else:
+        with pytest.raises(NotADirectoryError):
+            bootstrap_and_run(settings)
+
+    assert opened
+    for db in opened:
+        with pytest.raises(RuntimeError):
+            _ = db.engine

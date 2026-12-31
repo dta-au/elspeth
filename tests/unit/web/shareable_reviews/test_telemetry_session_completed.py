@@ -17,7 +17,6 @@ from __future__ import annotations
 import contextlib
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 from uuid import UUID, uuid4
@@ -28,7 +27,6 @@ from sqlalchemy.exc import InvalidRequestError, OperationalError
 from sqlalchemy.pool import StaticPool
 
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
-from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web.audit_readiness.models import AuditReadinessSnapshot, ReadinessRow
 from elspeth.web.coordination import repository as coordination_repository
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
@@ -44,7 +42,10 @@ from elspeth.web.sessions.telemetry import build_sessions_telemetry, observed_va
 from elspeth.web.shareable_reviews.service import ShareableReviewService
 from elspeth.web.shareable_reviews.signer import ShareTokenSigner
 from tests.fixtures.identities import ensure_test_identity
+from tests.unit.web.shareable_reviews import test_service as review_fixtures
+from tests.unit.web.shareable_reviews.test_service import ReviewStore
 
+payload_store = review_fixtures.payload_store
 _VALID_SIGNING_KEY = b"k" * 32
 
 
@@ -137,11 +138,6 @@ def engine():  # type: ignore[no-untyped-def]
     eng = create_session_engine("sqlite:///:memory:", poolclass=StaticPool, connect_args={"check_same_thread": False})
     initialize_session_schema(eng)
     return eng
-
-
-@pytest.fixture
-def payload_store(tmp_path: Path) -> FilesystemPayloadStore:
-    return FilesystemPayloadStore(tmp_path / "blobs")
 
 
 @pytest.fixture
@@ -286,7 +282,7 @@ def _readiness_snapshot(session_id: UUID) -> AuditReadinessSnapshot:
 def _build_service_with_fresh_telemetry(  # type: ignore[no-untyped-def]
     *,
     engine,
-    payload_store: FilesystemPayloadStore,
+    payload_store: ReviewStore,
     signer: ShareTokenSigner,
     session_record: _SessionRecord,
     state_record: _StateRecord,
@@ -315,8 +311,7 @@ def _build_service_with_fresh_telemetry(  # type: ignore[no-untyped-def]
         settings=settings,
         sessions_db_engine=engine,
         session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
-        payload_store=payload_store,
-        legacy_payload_store=None,
+        grants=payload_store.grants,
         telemetry=telemetry,
         blob_service=_UnreadBlobService(),
     )
@@ -329,7 +324,7 @@ def _build_service_with_fresh_telemetry(  # type: ignore[no-untyped-def]
 @pytest.mark.asyncio
 async def test_mark_ready_for_review_emits_completion_counter(
     session_engine_with_row,  # type: ignore[no-untyped-def]
-    payload_store: FilesystemPayloadStore,
+    payload_store: ReviewStore,
     signer: ShareTokenSigner,
     session_record: _SessionRecord,
     state_record: _StateRecord,
@@ -389,7 +384,7 @@ async def test_mark_ready_for_review_emits_completion_counter(
 @pytest.mark.asyncio
 async def test_mark_ready_for_review_audit_failure_does_not_emit_counter(
     session_engine_with_row,  # type: ignore[no-untyped-def]
-    payload_store: FilesystemPayloadStore,
+    payload_store: ReviewStore,
     signer: ShareTokenSigner,
     session_record: _SessionRecord,
     state_record: _StateRecord,

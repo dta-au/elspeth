@@ -23,6 +23,9 @@ from sqlalchemy import select
 from elspeth.cli_helpers import instantiate_plugins_from_config
 from elspeth.config_loading import load_settings_from_yaml_string
 from elspeth.contracts import CallStatus, CallType
+from elspeth.contracts.audit import decode_call_error
+from elspeth.contracts.errors import RejectedAttempt
+from elspeth.contracts.generation import MalformedGenerationError
 from elspeth.core.canonical import stable_hash
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
@@ -225,8 +228,13 @@ def run_colour_pipeline(
         result = Orchestrator(db).run(config, graph=graph, settings=settings, payload_store=payload_store)
     assert result.status.name == ("COMPLETED" if scenario == "happy" else "COMPLETED_WITH_FAILURES")
     expected_calls = Counter((colour, query) for colour in COLOUR_ANSWERS for query in ("good_colour_pair", "approximate_hex"))
+    assert len(expected_calls) == 10
+    # Only the query whose required answer is missing consumes its retry budget.
+    rejected_count = 0
+    if scenario == "missing_answer":
+        rejected_count = settings.retry.max_attempts
+        expected_calls["green", "approximate_hex"] = rejected_count
     assert Counter(calls) == expected_calls + Counter({("preflight", "preflight"): 1})
-    assert len([call for call in calls if call != ("preflight", "preflight")]) == 10
 
     with output_path.open(newline="") as output:
         reader = csv.DictReader(output)
@@ -277,8 +285,10 @@ def run_colour_pipeline(
     audited_calls = [
         call for call in factory.query.get_calls_for_states([state.state_id for state in states]) if call.call_type == CallType.LLM
     ]
-    assert len(audited_calls) == 10
-    assert all(call.status == CallStatus.SUCCESS for call in audited_calls)
+    assert len(audited_calls) == expected_calls.total()
+    assert Counter(call.status for call in audited_calls) == Counter(
+        {CallStatus.SUCCESS: expected_calls.total() - rejected_count, CallStatus.ERROR: rejected_count}
+    )
     assert all(call.request_ref is not None and call.response_ref is not None for call in audited_calls)
 
     retained_llm = _jsonl_rows(llm_error_path)
@@ -293,6 +303,28 @@ def run_colour_pipeline(
         assert details["reason"] == "missing_output_field"
         assert details["field"] == "answer"
         assert details["query_name"] == "approximate_hex"
+        assert details["failed_query_name"] == "approximate_hex"
+        assert details["discarded_successful_queries"] == 1
+        assert details["attempts"] == rejected_count
+        # Landscape returns calls in execution order within the row. The
+        # transform error must identify every rejected generation in that order.
+        rejected = [call for call in audited_calls if call.status is CallStatus.ERROR]
+        assert len({call.state_id for call in rejected}) == 1
+        assert details["rejected_attempts"] == [RejectedAttempt(call_id=call.call_id, reason="missing_output_field") for call in rejected]
+        for call in rejected:
+            failure = decode_call_error(call.error_json)
+            assert failure is not None
+            assert failure["type"] == MalformedGenerationError.__name__
+            assert failure["message"] == "missing_output_field"
+            assert failure["category"] == "response_processing" and failure["retryable"] is True
+            request = factory.execution.get_call_request_data(call.call_id).data
+            response = factory.execution.get_call_response_data(call.call_id).data
+            assert request is not None and response is not None
+            assert [message["content"] for message in request["messages"] if message["role"] == "user"] == [
+                "What is an approximate hex value for green?"
+            ]
+            assert response["content"] == "{}"
+            assert (call.returned_model, call.prompt_tokens, call.completion_tokens) == (model, 10, 5)
     else:
         assert retained_llm == []
         assert transform_errors == []

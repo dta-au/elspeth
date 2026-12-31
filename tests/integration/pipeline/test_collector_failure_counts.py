@@ -746,8 +746,12 @@ def test_counts_are_per_run_when_two_runs_share_node_ids(tmp_path: Path, monkeyp
     db = LandscapeDB(f"sqlite:///{tmp_path / 'shared.db'}")
     try:
         _flip_first_call(monkeypatch, "returned_error")  # the first flush fails, every later one succeeds
-        failed = run_pipeline(build_pipeline(tmp_path / "first", _COLLECTOR_PIPELINE, _DOCS, db=db))
-        clean = run_pipeline(build_pipeline(tmp_path / "second", _COLLECTOR_PIPELINE, _DOCS, db=db))
+        first = build_pipeline(tmp_path / "first", _COLLECTOR_PIPELINE, _DOCS, db=db)
+        failed = run_pipeline(first)
+        second = build_pipeline(tmp_path / "second", _COLLECTOR_PIPELINE, _DOCS, db=db)
+        # Keep input and output files separate while sharing the Landscape's registered root.
+        second["payload_store"] = first["payload_store"]
+        clean = run_pipeline(second)
         with db.connection() as conn:
             node_ids = conn.execute(select(nodes_table.c.run_id, nodes_table.c.node_id).where(nodes_table.c.node_type == "collector")).all()
         assert {run for run, _node in node_ids} == {failed.run_id, clean.run_id}

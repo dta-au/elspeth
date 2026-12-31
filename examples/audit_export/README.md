@@ -50,10 +50,12 @@ If you see an error like:
 
 > SchemaCompatibilityError: Landscape database schema is outdated
 
-This means you have an old `audit.db` from a previous version. Fix by deleting it:
+This means you have an old `audit.db` from a previous version. Fix by deleting it
+together with its payload folder:
 
 ```bash
 rm examples/audit_export/runs/audit.db
+rm -rf examples/audit_export/runs/payloads
 ```
 
 Then re-run the example.

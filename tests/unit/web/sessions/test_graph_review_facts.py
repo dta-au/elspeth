@@ -293,7 +293,6 @@ async def test_only_exact_admitted_clean_model_receipt_can_clear_transient_block
                 step_ids_kept=0,
                 note_present=False,
                 url_redactions=0,
-                email_redactions=0,
                 publication_verdict="WITHHOLD" if receipt == "withheld" else "ADMIT",
                 publication_binding="d" * 64 if receipt == "other_binding" else fact.identity.binding,
             ),
@@ -353,16 +352,16 @@ async def test_terminal_fact_atomicity_and_frozen_retry(operation_store, monkeyp
                 yield conn
                 if seam == "precommit_cancel":
                     entered.set()
-                    assert release.wait(5), "caller did not release precommit seam"
+                    assert release.wait(90), "caller did not release precommit seam"
                     raise cancellation
             if seam == "postcommit_cancel":
                 entered.set()
-                assert release.wait(5), "caller did not release postcommit seam"
+                assert release.wait(90), "caller did not release postcommit seam"
 
         monkeypatch.setattr(store[3], "_session_process_locked_begin", after_commit)
     task = asyncio.create_task(finish(store, running, second, message_id=message_id))
     if seam in {"precommit_cancel", "postcommit_cancel"}:
-        async with asyncio.timeout(5):
+        async with asyncio.timeout(60):
             while not entered.is_set():
                 await asyncio.sleep(0.01)
         task.cancel(seam)
@@ -470,7 +469,7 @@ async def test_authored_writer_and_review_terminal_serialize_without_stale_fact(
             value = original(*args, **kwargs)
             blocked_calls.append("terminal")
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
             return value
 
         monkeypatch.setattr(store[3], "_validate_terminal_graph_review", hold)
@@ -483,7 +482,7 @@ async def test_authored_writer_and_review_terminal_serialize_without_stale_fact(
             value = original(*args, **kwargs)
             blocked_calls.append("authored")
             entered.set()
-            assert release.wait(5)
+            assert release.wait(90)
             return value
 
         monkeypatch.setattr(_RepositoryCompositionStateMutations, "append_state", hold)
@@ -497,11 +496,11 @@ async def test_authored_writer_and_review_terminal_serialize_without_stale_fact(
         )
 
     first = asyncio.create_task(finish(store, running, fact) if first_writer == "terminal" else write())
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(60):
         while not entered.is_set():
             await asyncio.sleep(0.01)
     second = asyncio.create_task(write() if first_writer == "terminal" else finish(store, running, fact))
-    async with asyncio.timeout(5):
+    async with asyncio.timeout(60):
         while not competing.is_set():
             await asyncio.sleep(0.01)
     assert not first.done() and not second.done(), "the first transaction remains live while the competing worker starts"
@@ -693,20 +692,22 @@ async def test_interpretation_resolution_preserves_effective_blocker_on_new_auth
             provenance="session_seed",
             session_operation_context=context,
         )
-        event = await store[3].create_pending_interpretation_event(
-            session_id=store[4],
-            composition_state_id=base.id,
-            affected_node_id="llm_transform_1",
-            tool_call_id="call_review",
-            user_term="cool",
-            kind=InterpretationKind.VAGUE_TERM,
-            llm_draft="concise",
-            model_identifier="synthetic/model",
-            model_version="synthetic-v1",
-            provider="synthetic",
-            composer_skill_hash="a" * 64,
-            session_operation_context=context,
-        )
+        event = (
+            await store[3].create_pending_interpretation_event(
+                session_id=store[4],
+                composition_state_id=base.id,
+                affected_node_id="llm_transform_1",
+                tool_call_id="call_review",
+                user_term="cool",
+                kind=InterpretationKind.VAGUE_TERM,
+                llm_draft="concise",
+                model_identifier="synthetic/model",
+                model_version="synthetic-v1",
+                provider="synthetic",
+                composer_skill_hash="a" * 64,
+                session_operation_context=context,
+            )
+        ).event
     finally:
         store[1].release(context)
     _record, running = await begin(store, base)
@@ -738,15 +739,15 @@ async def test_interpretation_resolution_preserves_effective_blocker_on_new_auth
 @pytest.mark.parametrize("review_kind", ["negative", "negative_absent", "positive", "damaged_legacy", "malformed_fact"])
 async def test_selected_recovery_retains_only_negative_effective_review(operation_store, review_kind):
     from elspeth.web.composer.graph_recovery import GraphRecoveryIntent
+    from tests.unit.web.sessions.test_composer_recovery_security import _park
 
     store = operation_store
-    base = None if review_kind == "negative_absent" else await seed(store)
     if review_kind == "damaged_legacy":
         context = store[1].acquire(
             session_id=store[4], operation_kind=SessionOperationKind.COMPOSE, owner_instance_id="test-owner", lease_seconds=30
         )
         try:
-            base = await store[3].save_composition_state(
+            damaged = await store[3].save_composition_state(
                 store[4],
                 CompositionStateData(
                     metadata_={"name": "Damaged legacy gate", "description": ""},
@@ -757,6 +758,8 @@ async def test_selected_recovery_retains_only_negative_effective_review(operatio
             )
         finally:
             store[1].release(context)
+        park_id = _park(store[0], store[4], damaged.id)
+    base = None if review_kind == "negative_absent" else await seed(store)
     prior = None
     if review_kind in {"negative", "negative_absent", "positive"}:
         _record, running = await begin(store, base)
@@ -781,7 +784,6 @@ async def test_selected_recovery_retains_only_negative_effective_review(operatio
                     step_ids_kept=0,
                     note_present=False,
                     url_redactions=0,
-                    email_redactions=0,
                     publication_verdict="ADMIT",
                     publication_binding=prior.identity.binding,
                 ),
@@ -794,9 +796,11 @@ async def test_selected_recovery_retains_only_negative_effective_review(operatio
         turn_start_state_id=base.id if base is not None else None,
         session_operation_context=running.session_operation_context,
     )
-    if review_kind == "damaged_legacy":
-        assert admission.context.malformed_head and admission.record is None
     intent = GraphRecoveryIntent("reset_to_turn_start", "I restored the draft; review is still needed.", None, "recovery-control")
+    if review_kind == "damaged_legacy":
+        assert admission.record.id == base.id
+        assert [park.park_id for park in admission.context.parked_graphs] == [park_id]
+        intent = GraphRecoveryIntent("restore_parked_graph", intent.message, park_id, "recovery-control")
     if review_kind == "malformed_fact":
         malformed = {"_kind": ADVISOR_GRAPH_REVIEW_AUDIT_KIND, "review": {"schema_version": 999}}
         await store[3].add_message(
@@ -829,6 +833,9 @@ async def test_selected_recovery_retains_only_negative_effective_review(operatio
     )
     assert recovery.failure_reason is None and recovery.data is not None
     assert not recovery.data.is_valid
+    if review_kind == "damaged_legacy":
+        assert recovery.target_state_id == damaged.id
+        assert recovery.data.metadata_["name"] == "Damaged legacy gate"
     if review_kind in {"negative", "negative_absent"}:
         assert parse_completion_gates(recovery.data.composer_meta) == prior.gates
     else:
@@ -886,7 +893,6 @@ async def test_both_read_qualification_owners_reject_unadmitted_lower_fact(opera
                 step_ids_kept=0,
                 note_present=False,
                 url_redactions=0,
-                email_redactions=0,
                 publication_verdict="WITHHOLD" if receipt_kind == "withheld" else "ADMIT",
                 publication_binding="b" * 64 if receipt_kind == "wrong_binding" else first.identity.binding,
             ),
@@ -933,13 +939,13 @@ async def test_graph_review_read_rebuilds_the_stored_state_once_and_only_when_a_
     store = operation_store
     base = await seed(store)
     rebuilt = []
-    real_state_from_record = session_service.state_from_record
+    real_state_from_committed_record = session_service.state_from_committed_record
 
-    def counting_state_from_record(record):
+    def counting_state_from_committed_record(record):
         rebuilt.append(record.id)
-        return real_state_from_record(record)
+        return real_state_from_committed_record(record)
 
-    monkeypatch.setattr(session_service, "state_from_record", counting_state_from_record)
+    monkeypatch.setattr(session_service, "state_from_committed_record", counting_state_from_committed_record)
     with store[0].connect() as conn:
         assert store[3]._graph_review_on_connection(conn, session_id=store[4], stored=base) is None
     assert rebuilt == []

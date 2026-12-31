@@ -26,15 +26,20 @@ from uuid import uuid4
 
 import pytest
 
+from elspeth.plugins.sources.field_normalization import FieldMappingCollisionError
+from elspeth.plugins.sources.json_source import JSONSourceConfig
+from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.source_inspection import (
     SourceInspectionFacts,
     _declared_field_is_required,
     _declared_field_name,
     derive_extra_column_risk,
     derive_required_header_mismatch_risk,
+    facts_from_dict,
     facts_to_dict,
     inspect_blob_content,
     inspect_csv_source_content,
+    inspect_json_source_content,
 )
 
 
@@ -136,6 +141,133 @@ class TestSourceKindDetection:
         """A .json file whose content is `{...}\n{...}\n` is JSONL."""
         f = inspect_blob_content(content=b'{"a": 1}\n{"a": 2}\n', filename="x.json", mime_type="application/json")
         assert f.source_kind == "jsonl"
+
+    @pytest.mark.parametrize(
+        ("content", "kind"),
+        [
+            pytest.param(b'{"rows":[\n{"id":1},\n{"id":2}\n]}', "json", id="wrapped-one-record-per-line"),
+            pytest.param(b'{"rows":[\r\n{"id":1},\r\n{"id":2}\r\n]}\r\n', "json", id="wrapped-windows-line-ends"),
+            pytest.param(b'{\n"first":\n{"id":1},\n"second":\n{"id":2}\n}', "json", id="object-values-on-their-own-line"),
+            pytest.param(b'[\n{"id":1},\n{"id":2}\n]', "json", id="list-one-record-per-line"),
+            pytest.param(b'{"id":1}\n{"id":2}\n', "jsonl", id="lines"),
+            pytest.param(b'\n\n{"id":1}\r\n\r\n{"id":2}\r\n', "jsonl", id="lines-with-blank-ones"),
+            pytest.param(b'{"id":1}\r{"id":2}\r', "jsonl", id="lines-ended-by-carriage-return"),
+            pytest.param(b'{"id":1}\n  {"id":2}\n', "jsonl", id="lines-indented"),
+            pytest.param(b'{"id":NaN}\n{"id":2}\n', "jsonl", id="lines-first-value-refused"),
+            pytest.param(b'{"id":0},\n{"id":1}\n{"id":2}\n', "jsonl", id="lines-first-with-a-comma"),
+            pytest.param(b'{"id":0\n{"id":1}\n{"id":2}\n', "jsonl", id="lines-first-damaged"),
+            pytest.param(b'{"id":1}\xc2\xa0\n{"id":2}\n', "jsonl", id="lines-with-a-nonbreaking-space"),
+        ],
+    )
+    def test_json_lines_are_told_from_a_wrapped_document(self, content: bytes, kind: str) -> None:
+        for total_size_bytes in (len(content), 1_000_000):
+            facts = inspect_blob_content(
+                content=content, filename="x.json", mime_type="application/json", total_size_bytes=total_size_bytes
+            )
+            assert facts.source_kind == kind
+
+    @pytest.mark.parametrize("content", [b'{"id":1}', b'{"id":1}\n', b'{"id":1}\n\n \n'])
+    def test_one_object_alone_is_a_json_document(self, content: bytes) -> None:
+        facts = inspect_blob_content(content=content, filename="x.json", mime_type="application/json")
+        assert facts.source_kind == "json"
+
+    @pytest.mark.parametrize("line", [b'{"id":1}', b'{"rows":[{"id":1},{"id":2}]}'])
+    def test_white_space_up_to_the_cut_leaves_json_undecided(self, line: bytes) -> None:
+        facts = inspect_blob_content(content=line + b" \n" * 5_000, filename="x.json", mime_type="application/json")
+        assert facts.source_kind == "unknown"
+
+    @pytest.mark.parametrize(
+        ("content", "kind"),
+        [(b'{"id":1}\n{"id":2}\n', "jsonl"), (b'{"rows":[\n{"id":1},\n{"id":2}\n]}', "json"), (b'[{"id":1},{"id":2}]', "json")],
+    )
+    def test_a_byte_order_mark_changes_neither_kind_nor_records(self, content: bytes, kind: str) -> None:
+        plain, marked = (
+            inspect_blob_content(content=mark + content, filename="x.json", mime_type="application/json") for mark in (b"", b"\xef\xbb\xbf")
+        )
+        assert (marked.source_kind, marked.sample_row_count, marked.observed_headers) == (kind, 2, ("id",))
+        assert marked.warnings == plain.warnings
+
+    @pytest.mark.parametrize("wrapped", [True, False])
+    def test_a_first_line_longer_than_the_sample_leaves_json_undecided(self, wrapped: bool) -> None:
+        records = [json.dumps({"id": number, "text": "x" * 9_000}) for number in (1, 2)]
+        content = (f'{{"rows": [{", ".join(records)}]}}' if wrapped else "\n".join(records)).encode()
+        facts = inspect_blob_content(content=content, filename="x.json", mime_type="application/json")
+        assert facts.source_kind == "unknown"
+        assert facts.warnings == (
+            "json_or_jsonl_undecided: the 8192 bytes inspected show no second line, so this is either one JSON document "
+            "(format json) or one JSON object per line (format jsonl); read on with get_blob_content or, if it refuses the file, ask the user",
+        )
+
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    @pytest.mark.parametrize(
+        ("file_format", "content", "leading_records"),
+        [("jsonl", '{"id":1}\n{"id":2}\n', False), ("json", '[{"id":1},{"id":2}]', False), ("json", '[{"id":1},{"id":2}]', True)],
+    )
+    def test_a_configured_source_reads_past_a_byte_order_mark(
+        self, file_format: str, content: str, encoding: str, leading_records: bool
+    ) -> None:
+        options = {
+            "path": "x.json",
+            "format": file_format,
+            "schema": {"mode": "observed"},
+            "on_validation_failure": "discard",
+            "encoding": encoding,
+        }
+        config = JSONSourceConfig.from_dict(options, plugin_name="json")
+        marked = ("\ufeff" + content).encode(encoding)
+        inspection = inspect_json_source_content(
+            content=marked,
+            filename="x.json",
+            mime_type="application/json",
+            config=config,
+            total_size_bytes=len(marked),
+            leading_records=leading_records,
+        )
+        assert (inspection.row_fields, inspection.all_rows_inspected, inspection.facts.warnings) == ((("id",), ("id",)), True, ())
+
+    @pytest.mark.parametrize("destination", ["discard", "rejected"])
+    def test_json_type_drift_does_not_publish_new_names(self, destination: str) -> None:
+        config = JSONSourceConfig.from_dict(
+            {
+                "path": "items.jsonl",
+                "schema": {"mode": "observed"},
+                "on_validation_failure": destination,
+                "field_mapping": {"code": "id"},
+            }
+        )
+        content = b'{"n":1}\n{"n":"wrong","code":2,"extra":3}\n{"n":2,"id":4}\n'
+        inspection = inspect_json_source_content(
+            content=content, filename="items.jsonl", mime_type="application/jsonl", config=config, total_size_bytes=len(content)
+        )
+        assert inspection.facts.observed_headers == ("n", "id")
+        assert inspection.facts.sample_row_count == 2
+        assert inspection.row_fields == (("n",), ("n", "id", "extra"), ("n", "id"))
+
+    @pytest.mark.parametrize(
+        ("filename", "encoding", "prefix", "cut"), [("x.json", "utf-8", '[{"x":"', 1), ("x.jsonl", "utf-16-le", '{"x":1}\n{"x":"', 2)]
+    )
+    def test_configured_json_defers_a_cut_character(self, filename: str, encoding: str, prefix: str, cut: int) -> None:
+        config = JSONSourceConfig.from_dict(
+            {"path": filename, "encoding": encoding, "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+        )
+        content = prefix.encode(encoding) + "😀".encode(encoding)[:cut]
+        inspection = inspect_json_source_content(
+            content=content, filename=filename, mime_type="application/json", config=config, total_size_bytes=len(content) + 10
+        )
+        assert not inspection.all_rows_inspected
+        assert not any("configured_json_decode_failed" in warning for warning in inspection.facts.warnings)
+        if filename.endswith(".jsonl"):
+            assert inspection.row_fields == (("x",),)
+
+    def test_an_admitted_json_record_keeps_its_mapped_name(self) -> None:
+        config = JSONSourceConfig.from_dict(
+            {"path": "x.json", "schema": {"mode": "observed"}, "field_mapping": {"code": "id"}, "on_validation_failure": "discard"}
+        )
+        content = b'[{"code":1},{"id":2}]'
+        with pytest.raises(FieldMappingCollisionError):
+            inspect_json_source_content(
+                content=content, filename="x.json", mime_type="application/json", config=config, total_size_bytes=len(content)
+            )
 
     def test_text_by_mime(self) -> None:
         f = inspect_blob_content(content=b"line1\nline2\n", filename="x", mime_type="text/plain")
@@ -405,6 +537,13 @@ class TestCsvInspection:
         assert f.observed_headers == ("name", "age", "city"), f.observed_headers
         # An encoding warning names the detected BOM encoding.
         assert any("utf-16-le" in w and ("encoding" in w or "bom" in w.lower()) for w in f.warnings), f.warnings
+
+    @pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
+    def test_only_the_leading_mark_is_consumed(self, encoding: str) -> None:
+        """A second U+FEFF is data, for the inspection as for the source that reads the file."""
+        content = "\ufeff\ufeff\nx\n".encode(encoding)
+        f = inspect_blob_content(content=content, filename="notes.txt", mime_type="text/plain")
+        assert f.sample_row_count == 2
 
     def test_utf8_bom_csv_strips_bom_and_warns(self) -> None:
         """A UTF-8 BOM CSV must have its BOM stripped from the first header
@@ -686,6 +825,8 @@ class TestTextInspection:
         assert f.url_candidates == ("https://example.com",)
         assert any("compatible HTTP fetch transform" in w for w in f.warnings)
         assert all("web_scrape" not in w for w in f.warnings)
+        # A link can be plain data: the hint depends on what was asked for.
+        assert all("must" not in w for w in f.warnings)
 
     def test_multi_line_text_with_urls(self) -> None:
         f = inspect_blob_content(
@@ -759,6 +900,30 @@ class TestRedactedIdentity:
 
 
 class TestBoundedReads:
+    @pytest.mark.parametrize(
+        ("filename", "start", "encoding"),
+        [
+            ("x.csv", "id,name\n1,", "utf-8"),
+            ("x.csv", "id,name\n1,", "utf-16"),
+            ("x.csv", "id,name\n1,", "utf-32"),
+            ("x.json", '[{"id":"', "utf-8"),
+            ("x.jsonl", '{"id":1}\n{"id":"', "utf-8"),
+        ],
+    )
+    def test_a_partial_character_is_invalid_only_at_eof(self, filename: str, start: str, encoding: str) -> None:
+        prefix = (start + "🌱").encode(encoding)[:-1]
+
+        def binary_warning(content: bytes, remaining: int) -> bool:
+            facts = inspect_blob_content(
+                content=content, filename=filename, mime_type="application/octet-stream", total_size_bytes=len(content) + remaining
+            )
+            return any(w.startswith("binary_or_non_utf8_content:") for w in facts.warnings)
+
+        assert binary_warning(prefix, 0)
+        assert not binary_warning(prefix, 10)
+        if encoding == "utf-8":
+            assert binary_warning(start.encode() + b"\xff" + prefix, 10)
+
     def test_oversized_blob_truncated_to_8_kib(self) -> None:
         # 16 KiB of CSV — only the first 8 KiB should be inspected.
         big = b"a,b\n" + b"1,2\n" * 4096
@@ -1153,8 +1318,8 @@ class TestInspectBlobContentHostileInputs:
         assert f.source_kind == "json"
 
     def test_json_deeply_nested_object_does_not_crash(self) -> None:
-        """JSON depth bomb via nested objects."""
-        depth = 1500
+        """JSON depth bomb via nested objects, whole within the sample."""
+        depth = 1300
         opens = '{"a":' * depth
         closes = "}" * depth
         payload = opens + "1" + closes
@@ -1165,6 +1330,18 @@ class TestInspectBlobContentHostileInputs:
         )
         assert isinstance(f, SourceInspectionFacts)
         assert f.source_kind == "json"
+        assert any("full content sampled" in warning for warning in f.warnings)
+
+    def test_a_cut_deeply_nested_object_does_not_crash(self) -> None:
+        payload = '{"a":' * 1_500 + "1" + "}" * 1_500
+        f = inspect_blob_content(content=payload.encode(), filename="x.json", mime_type="application/json")
+        assert f.source_kind == "unknown"
+
+    def test_json_deeply_nested_first_line_does_not_crash(self) -> None:
+        depth = 1300
+        first = '{"a":' * depth + "1" + "}" * depth
+        f = inspect_blob_content(content=f'{first}\n{{"a":1}}\n'.encode(), filename="x.json", mime_type="application/json")
+        assert f.source_kind == "jsonl"
 
     def test_csv_single_oversize_quoted_field_does_not_crash(self) -> None:
         """CSV with an 8-KiB single quoted field with embedded newlines."""
@@ -1346,3 +1523,19 @@ class TestRiskChecksCompareInRuntimeNameSpace:
         declared = ("ticketid: str", "customername: str")
 
         assert derive_required_header_mismatch_risk(facts, declared) == ()
+
+
+@pytest.mark.parametrize("kind", ["csv", "jsonl", "json", "text", "unknown"])
+def test_reconstructs_each_persisted_kind_and_inferred_type(kind: str) -> None:
+    raw = facts_to_dict(inspect_blob_content(content=b"header\nvalue\n", filename="data.csv", mime_type="text/csv"))
+    inferred = {"count": "int", "amount": "float", "active": "bool", "name": "str", "missing": "null"}
+    restored = facts_from_dict({**raw, "source_kind": kind, "inferred_types": inferred})
+    assert restored.source_kind == kind
+    assert restored.inferred_types == inferred
+
+
+@pytest.mark.parametrize("bad", [{"source_kind": "unlisted"}, {"inferred_types": {"header": "unlisted"}}])
+def test_refuses_unlisted_kind_or_inferred_type(bad) -> None:
+    raw = facts_to_dict(inspect_blob_content(content=b"header\nvalue\n", filename="data.csv", mime_type="text/csv"))
+    with pytest.raises(InvariantError, match="malformed record"):
+        facts_from_dict({**raw, **bad})

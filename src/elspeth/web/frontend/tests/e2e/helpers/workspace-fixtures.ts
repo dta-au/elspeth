@@ -6,7 +6,6 @@ import type {
   AuditReadinessSnapshot,
   ChatMessage,
   CompositionState,
-  NodeSpec,
   Run,
   RunAccounting,
   ValidationResult,
@@ -18,6 +17,7 @@ import type {
 
 import {
   authedContext,
+  type CompositionStateSeed,
   createSession,
   deleteSession,
   seedCompositionState,
@@ -160,7 +160,7 @@ async function seedCanonicalComposition(
           return `llm_stage_${stage}_deterministic_llm_review`;
         })
       : [];
-    const tallDialogNodes: NodeSpec[] = tallDialogNodeIds.map((id, index) => ({
+    const tallDialogNodes: CompositionStateSeed["nodes"] = tallDialogNodeIds.map((id, index) => ({
       id,
       node_type: "transform",
       plugin: "llm",

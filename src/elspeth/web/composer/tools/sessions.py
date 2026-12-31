@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from types import MappingProxyType
-from typing import Annotated, Any, Final, Literal, NotRequired, TypedDict, cast
+from typing import Annotated, Any, Final, Literal, cast
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictInt, field_validator
@@ -14,20 +14,25 @@ from pydantic import ValidationError as PydanticValidationError
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import EffectArgumentsDigest, ProposalAcceptance
 from elspeth.contracts.composer_interpretation import (
     InterpretationChoice,
     InterpretationEventRecord,
     InterpretationKind,
     InterpretationSource,
 )
+from elspeth.contracts.composer_state import EdgeType
 from elspeth.contracts.enums import OutputMode, is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.sink import FILE_SINK_PLUGIN_SLASH_TEXT
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP, BLOB_INLINE_PER_REF_BYTE_CAP
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.protocol import BlobQuotaExceededError
+from elspeth.web.composer.authority_hashing import composer_authority_hash
+from elspeth.web.composer.graph_recovery import component_name_clashes, dangling_edge_ids, qualify_editable_checkpoint
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.path_canonicalization import canonical_sink_local_paths
 from elspeth.web.composer.pipeline_custody import finalize_pipeline_custody_sync, prepare_pipeline_custody, prompt_call_arguments_hash
@@ -35,6 +40,8 @@ from elspeth.web.composer.protocol import (
     INTERPRETATION_RATE_CAP_PER_SESSION_DAY_EXPECTATION,
     INTERPRETATION_RATE_CAP_PER_TERM_EXPECTATION,
     LLM_PROMPT_REVIEW_DRAFT_EXPECTATION,
+    LLM_QUERY_PROMPT_EXPECTATION,
+    PIPELINE_DECISION_NAME_EXPECTATION,
     REQUEST_INTERPRETATION_REVIEW_KIND_EXPECTATION,
     REQUEST_INTERPRETATION_REVIEW_KIND_VALUES,
     REQUEST_INTERPRETATION_REVIEW_KINDS,
@@ -57,6 +64,7 @@ from elspeth.web.composer.source_demand import (
     sample_header_for_source,
 )
 from elspeth.web.composer.state import (
+    COMPOSER_NODE_TYPES,
     CandidateReviewReferenceFacts,
     CompositionState,
     EdgeSpec,
@@ -69,8 +77,10 @@ from elspeth.web.composer.state import (
     _batch_aware_required_input_fields_error,
     _validate_gate_expression,
     _validate_gate_route_parity,
+    llm_queries_without_prompt,
     queue_node_contract_error,
 )
+from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
 from elspeth.web.composer.tools._common import (
     _ECHOED_REVIEW_METADATA_NOTE,
     _ECHOED_SOURCE_AUTHORING_NOTE,
@@ -78,8 +88,13 @@ from elspeth.web.composer.tools._common import (
     _LLM_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _OUTPUT_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
+    _TRIGGER_CONDITION_DESCRIPTION,
     FailureRouteChoiceError,
+    FailureRouteField,
+    FailureRouteIntent,
+    OmittedFailureRoute,
     PluginPolicyViolation,
+    ResolvedFailureRoute,
     ReviewedSourceAuthority,
     ToolContext,
     ToolResult,
@@ -122,11 +137,12 @@ from elspeth.web.composer.tools._common import (
     rejected_component_prefix,
     resolve_failure_route_choice,
     review_reconciliation_failure_message,
+    supplied_failure_route,
     validate_composer_file_sink_collision_policy,
 )
+from elspeth.web.composer.tools.binding import ReceivedToolArguments, bind_arguments, bind_arguments_with_received
 from elspeth.web.composer.tools.blobs import (
     PROMPT_UNCHANGED_NODE_IDS_KEY,
-    PROMPT_UNCHANGED_NOTE,
     PROMPT_UNCHANGED_NOTE_KEY,
     _blob_create_payload,
     _blob_creation_provenance,
@@ -135,6 +151,7 @@ from elspeth.web.composer.tools.blobs import (
     _persist_prepared_blob_create,
     _prepare_blob_create,
     _PreparedBlobCreate,
+    _prompt_and_reviews_unchanged,
     _PromptReplacement,
     _resolve_blob_quota_bytes,
     _structured_prompt_template_refusal,
@@ -149,12 +166,15 @@ from elspeth.web.composer.tools.declarations import (
     ToolEffects,
     ToolKind,
 )
+from elspeth.web.composer.tools.mutation_responses import PROMPT_UNCHANGED_NOTE
+from elspeth.web.composer.tools.pipeline_responses import SET_PIPELINE_RESPONSE
 from elspeth.web.composer.tools.sources import (
-    _MIME_TO_SOURCE,
     _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
-    _delimiter_extra_for_csv_blob,
+    _data_key_advice,
     _drop_echoed_source_authoring,
+    _file_implied_options,
     _header_only_inline_csv_conflict,
+    _json_format_error,
     _options_with_derived_guarantees,
     _options_with_source_blob_review,
     _planner_guarantee_stamp_error,
@@ -177,13 +197,14 @@ from elspeth.web.interpretation_state import (
     BACKEND_AUTO_SURFACE_TOOL_CALL_PREFIX,
     INTERPRETATION_REQUIREMENTS_KEY,
     SOURCE_AUTHORING_KEY,
-    VAGUE_TERM_QUERY_OVERRIDE_PREFIX,
-    VAGUE_TERM_UNWIRED_PREFIX,
     InterpretationReviewCapacityError,
     UnknownInterpretationRequirementError,
     composition_review_contract_error,
     current_source_data_contract_demand,
     interpretation_sites,
+    is_registered_decision_term,
+    llm_prompt_review_refusal,
+    open_unfit_reviews,
     parse_interpretation_requirements,
     prompt_review_draft_from_options,
     reconcile_authoritative_reviews,
@@ -195,17 +216,17 @@ from elspeth.web.interpretation_state import (
 from elspeth.web.provider_config_policy import (
     web_aws_s3_endpoint_url_policy_error,
 )
-from elspeth.web.sessions.protocol import InterpretationResolveError
+from elspeth.web.sessions.protocol import InterpretationResolveError, PendingInterpretationCreationResult
 from elspeth.web.validation import (
     _validate_accepted_value_content,
-    reject_credential_shaped_content,
+    reject_credential_material,
 )
 
-ADVISOR_TRIGGER_PROACTIVE_SECURITY: Final[str] = "proactive_security_safety"
+ADVISOR_TRIGGER_PROACTIVE_SECURITY: Final = "proactive_security_safety"
 
-ADVISOR_TRIGGER_PROACTIVE_RED_LISTED: Final[str] = "proactive_red_listed_plugin"
+ADVISOR_TRIGGER_PROACTIVE_RED_LISTED: Final = "proactive_red_listed_plugin"
 
-ADVISOR_TRIGGER_CANNOT_COMPLETE: Final[str] = "cannot_complete"
+ADVISOR_TRIGGER_CANNOT_COMPLETE: Final = "cannot_complete"
 
 ADVISOR_TRIGGER_VALUES: Final[tuple[str, ...]] = (
     ADVISOR_TRIGGER_PROACTIVE_SECURITY,
@@ -217,9 +238,9 @@ ADVISOR_TRIGGER_VALUES: Final[tuple[str, ...]] = (
 # (early/end). Deliberately NOT in ADVISOR_TRIGGER_VALUES: those are the
 # LLM-selectable set validated against Tier-3 input; these are produced by the
 # trusted compose loop itself and bypass the Tier-3 trigger allowlist.
-ADVISOR_TRIGGER_DETERMINISTIC_EARLY: Final[str] = "deterministic_early_checkpoint"
+ADVISOR_TRIGGER_DETERMINISTIC_EARLY: Final = "deterministic_early_checkpoint"
 
-ADVISOR_TRIGGER_DETERMINISTIC_END: Final[str] = "deterministic_end_checkpoint"
+ADVISOR_TRIGGER_DETERMINISTIC_END: Final = "deterministic_end_checkpoint"
 
 # How many defective components one full-replacement rejection lists. A
 # reporting cap only — every component that fails still fails, and the
@@ -233,14 +254,6 @@ ADVISOR_TRIGGER_DETERMINISTIC_END: Final[str] = "deterministic_end_checkpoint"
 _MAX_REPORTED_COMPONENT_REJECTIONS: Final[int] = 8
 
 
-class _AdvisorHintRequest(TypedDict):
-    trigger: Literal["proactive_security_safety", "proactive_red_listed_plugin", "cannot_complete"]
-    problem_summary: str
-    recent_errors: list[str]
-    attempted_actions: list[str]
-    schema_excerpt: NotRequired[str]
-
-
 class RequestAdvisorHintArgumentsModel(BaseModel):
     """Public advisor input; backend checkpoint fields are not authorable."""
 
@@ -251,18 +264,6 @@ class RequestAdvisorHintArgumentsModel(BaseModel):
     schema_excerpt: _OmittableString = Field(default=None, max_length=8000)
 
     model_config = ConfigDict(extra="forbid")
-
-    def to_internal_request(self) -> _AdvisorHintRequest:
-        """Project typed public fields into the shared checkpoint formatter."""
-        request: _AdvisorHintRequest = {
-            "trigger": self.trigger,
-            "problem_summary": self.problem_summary,
-            "recent_errors": self.recent_errors,
-            "attempted_actions": self.attempted_actions,
-        }
-        if self.schema_excerpt is not None:
-            request["schema_excerpt"] = self.schema_excerpt
-        return request
 
 
 class GetPipelineStateArgumentsModel(BaseModel):
@@ -313,6 +314,7 @@ class _RequestInterpretationReviewArgumentsModel(BaseModel):
     def _draft_length_recovery(cls, value: object) -> object:
         if isinstance(value, str) and len(value) > 8192:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected=(
                     "an inline review draft of at most 8192 characters; omit llm_draft to use the exact staged draft, "
@@ -327,6 +329,7 @@ class _RequestInterpretationReviewArgumentsModel(BaseModel):
     def _kind_must_be_requestable(cls, value: InterpretationKind) -> InterpretationKind:
         if value not in REQUEST_INTERPRETATION_REVIEW_KINDS:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="kind",
                 expected=REQUEST_INTERPRETATION_REVIEW_KIND_EXPECTATION,
                 actual_type=("llm_prompt_template — surfaced automatically by the backend at turn finalization; do not request it"),
@@ -349,7 +352,7 @@ def _validate_source_artifact_review_content(value: str) -> None:
         codepoint = ord(character)
         if codepoint == 0x7F or (codepoint < 0x20 and character not in "\t\n\r"):
             raise ValueError("source artifact review content must not contain non-printable control characters")
-    reject_credential_shaped_content(value)
+    reject_credential_material(value)
 
 
 def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None:
@@ -367,9 +370,10 @@ def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None
     the accepted-value/source-artifact validators.
     """
     try:
-        reject_credential_shaped_content(draft)
+        reject_credential_material(draft)
     except ValueError as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="llm_draft",
             expected="content that does not match a known credential shape",
             actual_type="credential-shaped content rejected at the tool boundary",
@@ -389,6 +393,7 @@ def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None
             _validate_accepted_value_content(draft)
         except ValueError as exc:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected="review content that passes the reported rule; correct that issue and request the review again",
                 actual_type=str(exc),
@@ -398,6 +403,7 @@ def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None
             _validate_source_artifact_review_content(draft)
         except ValueError as exc:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected="review content that passes the reported rule; correct that issue and request the review again",
                 actual_type=str(exc),
@@ -696,7 +702,7 @@ def _inline_file_size_refusal(prepared_prompt_blobs: list[tuple[str, _PreparedBl
     source="LLM composer tool-call arguments",
     source_param="arguments",
     suppresses=("R1", "R5"),
-    invariant="raises ToolArgumentError on SetPipelineArgumentsModel shape mismatch; never coerces",
+    invariant="raises ToolArgumentError on SetPipelineArgumentsModel shape mismatch",
     test_ref="tests/unit/web/composer/test_promote_set_pipeline.py::TestPromoteSetPipelineArgErrorRouting::test_candidate_builder_empty_arguments_raise_tool_argument_error",
     test_fingerprint="ddefe4e76642cb6a0fa8708b8100f4b6f1ee27f1cd3c9eebe9529daedb4778cd",
 )
@@ -704,40 +710,48 @@ def build_set_pipeline_candidate(
     arguments: Mapping[str, Any],
     state: CompositionState,
     context: ToolContext,
+    *,
+    admission: AdmissionCapture | None = None,
 ) -> SetPipelineCandidate:
-    """Validate and construct a pipeline without publishing or persisting it.
+    """Admit raw planner arguments and construct a candidate without persisting it."""
+    declaration = _SET_PIPELINE_DECLARATION
+    bound = declaration.binding.admit(
+        declaration.name, ReceivedToolArguments(arguments), state, context, default_effects=declaration.default_effects()
+    )
+    if not isinstance(bound.arguments, SetPipelineArgumentsModel):
+        raise AuditIntegrityError("set_pipeline candidate requires admitted pipeline arguments")
+    if admission is not None:
+        admission.record(bound, state, context.plugin_snapshot)
+    return _build_set_pipeline_candidate(bound.arguments, state, context)
 
-    Tier-3 boundary: ``args`` is an LLM-supplied dict.  Validated via the
-    Pydantic redaction-bearing model :class:`SetPipelineArgumentsModel` —
-    the single source of truth for the argument schema, superseding the
-    deleted ``_TOOL_REQUIRED_PATHS["set_pipeline"]`` entry in
-    ``service.py``.
 
-    On :class:`pydantic.ValidationError` the handler re-raises as
-    :class:`ToolArgumentError` so the compose loop's ARG_ERROR routing at
-    ``service.py:2480`` receives the right exception class.
+# Only these editor reasons have the same public validation meaning.
+_CHECKPOINT_VALIDATION_CODES: Final = frozenset(
+    {
+        "duplicate_node_id",
+        "duplicate_output_name",
+        "duplicate_edge_id",
+        "edge_unknown_node",
+        "node_id_invalid",
+        "reserved_node_id",
+        "output_name_invalid",
+        "source_name_invalid",
+        "structural_node_plugin_forbidden",
+    }
+)
 
-    Dispatcher-wired kwargs
-    -----------------------
-    The dispatcher at :func:`execute_tool` (``tools.py:5530-5540``) supplies
-    ``session_engine`` and ``session_id`` as kwargs.  These are NOT part of
-    the LLM-supplied ``arguments`` mapping — they are wired from the composer
-    service request context — so they are NOT modelled in
-    :class:`SetPipelineArgumentsModel`.  The Pydantic model validates only
-    the LLM-supplied dict; the kwargs enter through the function signature.
 
-    Semantic vs argument-shape failures
-    ------------------------------------
-    Pydantic enforces argument shape (type, required-fields, extra=forbid).
-    Per-component semantic checks (plugin existence in catalog, path
-    allowlist, manual blob_ref injection rejection, source.blob_id +
-    source.inline_blob exclusivity, gate-condition expression validity)
-    remain in this handler and produce recoverable ``_failure_result``
-    responses with repair hints.  Two channels for two failure shapes
-    (type vs semantic) — same pattern as
-    :class:`SetSourceArgumentsModel` plugin-not-in-catalog handling.
-    """
-    args = dict(arguments)
+_NAMED_CHECKPOINT_REASONS: Final = frozenset(
+    {"duplicate_node_id", "duplicate_output_name", "duplicate_edge_id", "edge_unknown_node", "graph_namespace_collision"}
+)
+
+
+def _build_set_pipeline_candidate(
+    validated: SetPipelineArgumentsModel,
+    state: CompositionState,
+    context: ToolContext,
+) -> SetPipelineCandidate:
+    """Build a candidate from admitted fields; only settlement uses the received evidence."""
     data_dir = context.data_dir
     session_engine = context.session_engine
     session_id = context.session_id
@@ -754,7 +768,7 @@ def build_set_pipeline_candidate(
                 _candidate_rejection_result(
                     state,
                     size_refusal,
-                    error_code="BLOB_QUOTA_EXCEEDED",
+                    error_code="blob_quota_exceeded",
                     rejected_component=None,
                 ),
                 context.catalog,
@@ -799,7 +813,7 @@ def build_set_pipeline_candidate(
         #
         # ``rejected_component`` is the validation-component ref this
         # rejection is ABOUT (``source`` / ``source:<name>`` / ``node:<id>`` /
-        # ``output:<name>``), keyword-required so a whole-candidate rejection
+        # ``edge:<id>`` / ``output:<name>``), keyword-required so a whole-candidate rejection
         # says ``None`` out loud. It rides on the leading entry AND mints the
         # message prefix, so prose and stamp cannot disagree — the same
         # explicit-at-the-construction-site carrying `plugin_identity` uses
@@ -947,16 +961,6 @@ def build_set_pipeline_candidate(
         reviewed_options: Mapping[str, Any] = reviewed["options"]
         return reviewed_options
 
-    try:
-        validated = SetPipelineArgumentsModel.model_validate(args)
-    except PydanticValidationError as exc:
-        raise ToolArgumentError(
-            argument="set_pipeline arguments",
-            expected="object conforming to SetPipelineArgumentsModel",
-            actual_type=type(exc).__name__,
-            category=ToolArgumentErrorCategory.MODEL_VALIDATION,
-        ) from exc
-
     if validated.source is not None and validated.sources is not None:
         return _failure_result(
             state,
@@ -976,27 +980,27 @@ def build_set_pipeline_candidate(
             error_code="no_source_configured",
         )
 
-    source_failure_routes: dict[str, str] = {}
-    node_failure_routes: dict[int, str] = {}
-    output_failure_routes: dict[int, str] = {}
+    source_failure_routes: dict[str, ResolvedFailureRoute] = {}
+    node_failure_routes: dict[int, ResolvedFailureRoute] = {}
+    output_failure_routes: dict[int, ResolvedFailureRoute] = {}
 
     def _required_choice(
-        value: str | None,
+        intent: FailureRouteIntent,
         *,
-        supplied: bool,
-        field: Literal["on_error", "on_validation_failure", "on_write_failure"],
+        field: FailureRouteField,
         component: str,
-    ) -> str | None:
+    ) -> ResolvedFailureRoute | None:
         try:
-            return resolve_failure_route_choice(value, supplied=supplied, field=field)
+            return resolve_failure_route_choice(intent, field=field)
         except FailureRouteChoiceError as exc:
             _record_component_rejection(_failure_result(state, str(exc), rejected_component=component, error_code="failure_route_required"))
             return None
 
     if validated.source is not None:
         route = _required_choice(
-            validated.source.on_validation_failure,
-            supplied="on_validation_failure" in validated.source.model_fields_set,
+            supplied_failure_route(validated.source.on_validation_failure)
+            if "on_validation_failure" in validated.source.model_fields_set
+            else OmittedFailureRoute(),
             field="on_validation_failure",
             component="source",
         )
@@ -1004,24 +1008,26 @@ def build_set_pipeline_candidate(
             source_failure_routes["source"] = route
     for name, source_model in (validated.sources or {}).items():
         route = _required_choice(
-            source_model.on_validation_failure,
-            supplied="on_validation_failure" in source_model.model_fields_set,
+            supplied_failure_route(source_model.on_validation_failure)
+            if "on_validation_failure" in source_model.model_fields_set
+            else OmittedFailureRoute(),
             field="on_validation_failure",
             component=_source_component_id(name),
         )
         if route is not None:
             source_failure_routes[name] = route
     for index, node in enumerate(validated.nodes):
-        if node.node_type in ("transform", "aggregation"):
+        if node.node_type in ("transform", "aggregation", "gate"):
             route = _required_choice(
-                node.on_error, supplied="on_error" in node.model_fields_set, field="on_error", component=f"node:{node.id}"
+                supplied_failure_route(node.on_error) if "on_error" in node.model_fields_set else OmittedFailureRoute(),
+                field="on_error",
+                component=f"node:{node.id}",
             )
             if route is not None:
                 node_failure_routes[index] = route
     for index, output in enumerate(validated.outputs):
         route = _required_choice(
-            output.on_write_failure,
-            supplied="on_write_failure" in output.model_fields_set,
+            supplied_failure_route(output.on_write_failure) if "on_write_failure" in output.model_fields_set else OmittedFailureRoute(),
             field="on_write_failure",
             component=f"output:{output.sink_name}",
         )
@@ -1138,7 +1144,7 @@ def build_set_pipeline_candidate(
             )
         source_blob_id = legacy_source_model.blob_id
         inline_blob = legacy_source_model.inline_blob
-        src_on_vf = source_failure_routes["source"]
+        src_on_vf = source_failure_routes["source"].value
         if source_blob_id is not None and inline_blob is not None:
             return _failure_result(
                 state,
@@ -1244,26 +1250,14 @@ def build_set_pipeline_candidate(
                     state, guarantee_stamp_error, error_code="source_data_contract_required", rejected_component="source"
                 )
 
-            # ``prepared_inline_blob.mime_type`` was validated by
-            # ``_prepare_blob_create`` against ``_ALLOWED_BLOB_MIME_TYPES``,
-            # which is the exact key set of ``_MIME_TO_SOURCE``. A KeyError
-            # here means those constants drifted, not a recoverable LLM input
-            # condition.
-            inferred_plugin, inferred_options = _MIME_TO_SOURCE[prepared_inline_blob.mime_type]
-            mime_options: dict[str, str] = inferred_options if inferred_plugin == src_plugin else {}
-            # A ``.tsv`` inline blob (uploaded as text/csv) must bind a tab
-            # delimiter; ``_MIME_TO_SOURCE`` is mime-keyed and cannot express it.
-            # Derive it from the filename like ``inspect_blob_content`` does, gated
-            # on the plugin actually being bound and not clobbering a caller value.
-            delimiter_options = _delimiter_extra_for_csv_blob(
-                src_plugin,
-                prepared_inline_blob.filename,
-                legacy_src_options,
-            )
             legacy_src_options = {
                 **legacy_src_options,
-                **mime_options,
-                **delimiter_options,
+                **_file_implied_options(
+                    src_plugin,
+                    mime_type=prepared_inline_blob.mime_type,
+                    filename=prepared_inline_blob.filename,
+                    caller_options=legacy_src_options,
+                ),
                 "path": str(prepared_inline_blob.storage_path),
                 "blob_ref": prepared_inline_blob.blob_id,
                 **_source_authoring_options(prepared_inline_blob.creation_modality, prepared_inline_blob.content_hash),
@@ -1341,17 +1335,31 @@ def build_set_pipeline_candidate(
             source_name="source",
         )
         if src_prevalidation is not None:
+            inline_advice = (
+                ""
+                if prepared_inline_blob is None
+                else _data_key_advice(src_plugin, legacy_src_options, mime_type=prepared_inline_blob.mime_type)
+            )
             # Parity with the sources-map branch above: the identical
             # option-shape message was coded there and codeless here (pack
             # pressure-suite run 1 surfaced the asymmetry as a bare
             # 'validation_error' in the planner view).
             return _failure_result(
                 state,
-                src_prevalidation[0],
+                src_prevalidation[0] + inline_advice,
                 error_code=src_prevalidation[1],
                 plugin_identity=("source", src_plugin),
                 rejected_component="source",
             )
+        if src_plugin == "json" and prepared_inline_blob is not None:
+            format_error = _json_format_error(
+                legacy_src_options,
+                prepared_inline_blob.content_bytes,
+                on_validation_failure=src_on_vf,
+                reading="source.inline_blob would be read",
+            )
+            if format_error is not None:
+                return _failure_result(state, format_error, error_code="source_options_file_mismatch", rejected_component="source")
         source_specs["source"] = SourceSpec(
             plugin=src_plugin,
             on_success=legacy_source_model.on_success,
@@ -1387,7 +1395,7 @@ def build_set_pipeline_candidate(
             source_ref = _source_component_id(source_name)
             src_plugin = source_model.plugin
             src_options = dict(source_model.options)
-            src_on_vf = source_failure_routes[source_name]
+            src_on_vf = source_failure_routes[source_name].value
             reviewed_options = _reviewed_source_options(
                 source_name=source_name,
                 plugin=src_plugin,
@@ -1591,11 +1599,21 @@ def build_set_pipeline_candidate(
     canonical_node_options: dict[int, Mapping[str, Any]] = {}
     current_nodes = {node.id: node for node in state.nodes}
     superseded_review_ids: list[str] = []
-    prompt_unchanged_node_ids: list[str] = []
+    resent_prompt_node_ids: set[str] = set()
     for node_index, node in enumerate(validated.nodes):
         node_id = node.id
         node_ref = f"node:{node_id}"
         node_type = node.node_type
+        if node_type not in COMPOSER_NODE_TYPES:
+            _record_component_rejection(
+                _failure_result(
+                    state,
+                    f"The node_type is not supported. Expected one of: {', '.join(sorted(COMPOSER_NODE_TYPES))}.",
+                    error_code="unknown_node_type",
+                    rejected_component=node_ref,
+                )
+            )
+            continue
         node_plugin = node.plugin
         node_options: Mapping[str, Any] = node.options
         if node_plugin == "llm":
@@ -1764,7 +1782,7 @@ def build_set_pipeline_candidate(
             kept_options = _written_options_keeping_an_unchanged_prompt(current_nodes[node_id].options, node_options, merge_patch=False)
             if kept_options is not None:
                 node_options = kept_options
-                prompt_unchanged_node_ids.append(node_id)
+                resent_prompt_node_ids.add(node_id)
             replacement = _whole_prompt_text_replacement(current_nodes[node_id].options, node_options)
         if replacement is not None:
             # A stored row that is already non-canonical is refused first, so
@@ -1775,7 +1793,12 @@ def build_set_pipeline_candidate(
                     _failure_result(state, stored_error, error_code="interpretation_requirements_invalid", rejected_component=node_ref)
                 )
                 continue
-            node_options = _written_options_for_prompt_replacement(node_options, replacement)
+            node_options, conflict = _written_options_for_prompt_replacement(node_options, current_nodes[node_id].options)
+            if conflict is not None:
+                _record_component_rejection(
+                    _failure_result(state, f"Node '{node_id}': {conflict}", error_code="vague_term_unwired", rejected_component=node_ref)
+                )
+                continue
             superseded_review_ids.extend(replacement.superseded_review_ids)
         review_options = _options_with_default_llm_reviews(
             node_id=node_id,
@@ -1965,28 +1988,13 @@ def build_set_pipeline_candidate(
         canonical_node_options[node_index] = review_options
 
     # 3. Validate output plugins and options
-    #
-    # ``options_missing`` distinguishes "operator omitted the options key
-    # entirely" from "operator supplied options: {}".  Post-Pydantic the
-    # default-factory replaces an absent key with ``{}`` on the model side,
-    # so we look at the raw ``args`` dict to recover the operator's
-    # original intent for the repair-hint branch.  The semantic-validation
-    # branch (file-sink collision policy, path allowlist) still runs on
-    # the validated dict.
-    # ``args`` is typed ``dict[str, Any]`` per the function signature
-    # (raw LLM tool-call payload). The Tier-3 LLM-boundary read is
-    # ``args.get("outputs")`` — the value may be absent, present-as-list,
-    # or present-as-some-other-shape; downstream isinstance checks
-    # narrow the value. A pre-isinstance on ``args`` itself is
-    # redundant (the type system already proves it is a Mapping).
-    raw_outputs = args.get("outputs")
     # Root bare relative sink paths in the managed outputs pool exactly as
     # the canonical sink form does: "write it to colours.json" is the natural authoring form, and the
     # raw value would otherwise park an unrepairable S2 rejection. '..'
     # segments are rejected outright; absolutes pass through to the S2
     # allowlist below. The canonical dict feeds validation AND the stored
     # OutputSpec so one runnable value flows everywhere.
-    canonical_out_options: dict[int, dict[str, Any]] = {}
+    canonical_out_options: dict[int, dict[str, JsonValue]] = {}
     # An output whose paths would not canonicalize has no entry below, so its
     # remaining checks are skipped outright rather than reading a missing
     # canonical option dict.
@@ -2027,18 +2035,16 @@ def build_set_pipeline_candidate(
         if plugin_error is not None:
             _record_component_rejection(_plugin_policy_failure(state, plugin_error, rejected_component=output_ref))
             continue
-        raw_out_args: Mapping[str, Any] = {}
-        if isinstance(raw_outputs, list) and 0 <= index < len(raw_outputs):
-            raw_entry = raw_outputs[index]
-            if isinstance(raw_entry, Mapping):
-                raw_out_args = raw_entry
-        options_missing = "options" not in raw_out_args
+        # The admitted model distinguishes omission from explicit {} even
+        # for a direct tuple or a frozen custody retry. Only omission gets
+        # the missing-options repair hint.
+        options_missing = "options" not in output.model_fields_set
         if options_missing:
             out_prevalidation = _prevalidate_sink(out_plugin, out_options)
             out_collision_error = validate_composer_file_sink_collision_policy(
                 out_plugin,
                 out_options,
-                require_explicit=data_dir is not None,
+                require_explicit=context.explicit_file_sink_policy_required,
             )
             validation_error = out_prevalidation if out_prevalidation is not None else out_collision_error
             if validation_error is not None:
@@ -2048,7 +2054,7 @@ def build_set_pipeline_candidate(
                         _missing_output_options_repair_error(
                             sink_name=out_name,
                             plugin_name=out_plugin,
-                            on_write_failure=output_failure_routes[index],
+                            on_write_failure=output_failure_routes[index].value,
                             validation_error=validation_error,
                         ),
                         # The repair hint embeds the sink's option-shape
@@ -2117,7 +2123,7 @@ def build_set_pipeline_candidate(
         out_collision_error = validate_composer_file_sink_collision_policy(
             out_plugin,
             out_options,
-            require_explicit=data_dir is not None,
+            require_explicit=context.explicit_file_sink_policy_required,
         )
         if out_collision_error is not None:
             _record_component_rejection(
@@ -2164,7 +2170,7 @@ def build_set_pipeline_candidate(
             plugin=n.plugin,
             input=n.input,
             on_success=n.on_success,
-            on_error=node_failure_routes[node_index] if nt in ("transform", "aggregation") else n.on_error,
+            on_error=node_failure_routes[node_index].value if nt in ("transform", "aggregation", "gate") else n.on_error,
             options=canonical_node_options[node_index],
             condition=n.condition,
             routes=n.routes,
@@ -2222,22 +2228,21 @@ def build_set_pipeline_candidate(
                 name=o.sink_name,
                 plugin=o.plugin,
                 options=canonical_out_options[output_index],
-                on_write_failure=output_failure_routes[output_index],
+                on_write_failure=output_failure_routes[output_index].value,
                 description=o.description,
             )
         )
 
-    # PipelineMetadata's __init__ supplies its own defaults for ``name`` and
-    # ``description``; honour those by passing through only explicitly
-    # supplied fields.  ``validated.metadata`` is None when the LLM omitted
-    # the ``metadata`` key entirely.
-    meta_kwargs: dict[str, str] = {}
+    # PipelineMetadata supplies its own defaults for ``name`` and
+    # ``description``; only explicitly supplied fields replace them.
+    # ``validated.metadata`` is None when the LLM omitted the ``metadata``
+    # key entirely.
+    metadata_spec = PipelineMetadata()
     if validated.metadata is not None:
         if validated.metadata.name is not None:
-            meta_kwargs["name"] = validated.metadata.name
+            metadata_spec = replace(metadata_spec, name=validated.metadata.name)
         if validated.metadata.description is not None:
-            meta_kwargs["description"] = validated.metadata.description
-    metadata_spec = PipelineMetadata(**meta_kwargs)
+            metadata_spec = replace(metadata_spec, description=validated.metadata.description)
 
     # 5. Build new state
     new_state = CompositionState(
@@ -2253,7 +2258,7 @@ def build_set_pipeline_candidate(
         message, error_code = invariant_error
         return _failure_result(state, message, error_code=error_code, rejected_component=None)
     try:
-        new_state = reconcile_authoritative_reviews(state, new_state)
+        new_state = reconcile_authoritative_reviews(state, new_state, turn_start=context.turn_start_state)
     except UnknownInterpretationRequirementError as exc:
         # Only the proposed-node renderer stamps component_id. Unattributed
         # failures must not disclose an inventory from an unknown custodian.
@@ -2309,14 +2314,88 @@ def build_set_pipeline_candidate(
         # An unwired vague_term likewise carries its own code: the repair is
         # wiring a prompt_template_parts interpretation_ref, not restaging
         # (session 4c42a794, 2026-09-01).
-        review_contract_code = (
-            "vague_term_query_override"
-            if review_contract_error.startswith(VAGUE_TERM_QUERY_OVERRIDE_PREFIX)
-            else "vague_term_unwired"
-            if review_contract_error.startswith(VAGUE_TERM_UNWIRED_PREFIX)
-            else "interpretation_review_contract_unsatisfied"
-        )
-        return _failure_result(state, review_contract_error, error_code=review_contract_code, rejected_component=None)
+        return _failure_result(state, review_contract_error.message, error_code=review_contract_error.error_code, rejected_component=None)
+
+    # A full replacement must be editable on its own. Incremental tools can
+    # still introduce an edge before its endpoint within a turn.
+    qualification = qualify_editable_checkpoint(new_state)
+    if not qualification.eligible:
+        # Only the live author can receive these names and IDs. Stored
+        # checkpoint qualification reports categories without candidate values.
+        # A reason that names no component reports the whole graph below.
+        unnamed_reasons = [reason for reason in qualification.reason_codes if reason not in _NAMED_CHECKPOINT_REASONS]
+        if len(unnamed_reasons) < len(qualification.reason_codes):
+            for clash in component_name_clashes(new_state):
+                if clash.reason == "duplicate_node_id":
+                    rejection = _failure_result(
+                        state,
+                        f"More than one node has the ID '{clash.name}' (duplicate_node_id). "
+                        "Give each node its own ID, update the edges that name it and resubmit set_pipeline.",
+                        error_code="duplicate_node_id",
+                        rejected_component=f"node:{clash.name}",
+                    )
+                elif clash.reason == "duplicate_output_name":
+                    rejection = _failure_result(
+                        state,
+                        f"More than one output has the name '{clash.name}' (duplicate_output_name). "
+                        "Give each output its own name, update the routes and edges that name it and resubmit set_pipeline.",
+                        error_code="duplicate_output_name",
+                        rejected_component=f"output:{clash.name}",
+                    )
+                elif clash.reason == "duplicate_edge_id":
+                    rejection = _failure_result(
+                        state,
+                        f"More than one edge has the ID '{clash.name}' (duplicate_edge_id). "
+                        "Give each edge its own ID and resubmit set_pipeline.",
+                        error_code="duplicate_edge_id",
+                        rejected_component=f"edge:{clash.name}",
+                    )
+                else:
+                    rejection = _failure_result(
+                        state,
+                        f"The name '{clash.name}' is used by {clash.describe_users()}. "
+                        "Sources, nodes and outputs share one set of names. Rename all but one of them, "
+                        "update the routes and edges that name them and resubmit set_pipeline.",
+                        error_code=(
+                            "checkpoint_ineligible"
+                            if clash.node_type is None
+                            else "queue_name_collision"
+                            if clash.node_type == "queue" and not clash.output
+                            else "node_id_collides_with_source_or_sink"
+                        ),
+                        rejected_component=_source_component_id(clash.name) if clash.node_type is None else f"node:{clash.name}",
+                    )
+                _record_component_rejection(rejection)
+            for edge_id in dangling_edge_ids(new_state):
+                _record_component_rejection(
+                    _failure_result(
+                        state,
+                        "The edge references an unknown endpoint (edge_unknown_node). "
+                        "Correct its endpoints or remove it and resubmit set_pipeline.",
+                        error_code="edge_unknown_node",
+                        rejected_component=f"edge:{edge_id}",
+                    )
+                )
+            if not component_rejections:
+                raise AuditIntegrityError("Checkpoint qualification lost the rejected component")
+        if unnamed_reasons:
+            # Lead with a reason that has its own code: its guidance names the repair.
+            coded = [code for code in unnamed_reasons if code in _CHECKPOINT_VALIDATION_CODES]
+            reason = coded[0] if coded else "checkpoint_ineligible"
+            _record_component_rejection(
+                _failure_result(
+                    state,
+                    f"The replacement graph is not editable ({', '.join(unnamed_reasons)}). "
+                    "Use distinct component names, unique nonblank IDs and edges between existing components. "
+                    "Correct the graph and resubmit set_pipeline.",
+                    error_code=reason,
+                    rejected_component=None,
+                )
+            )
+        rejected = _collected_component_failure()
+        if rejected is None:
+            raise AuditIntegrityError("Checkpoint qualification lost its refusal")
+        return rejected
 
     # 6. Report all nodes + sources + outputs as affected
     affected = (*(_source_component_id(name) for name in source_specs), *(n.id for n in node_specs), *(o.name for o in output_specs))
@@ -2334,11 +2413,14 @@ def build_set_pipeline_candidate(
         # the user which definitions no longer apply.
         superseded_payload = {"superseded_review_ids": list(superseded_review_ids)}
         data = superseded_payload if data is None else {**data, **superseded_payload}
+    prompt_unchanged_node_ids = [
+        node.id
+        for node in new_state.nodes
+        if node.id in resent_prompt_node_ids and _prompt_and_reviews_unchanged(current_nodes[node.id], node)
+    ]
     if prompt_unchanged_node_ids:
-        # Nodes whose write carried the stored prompt's own text without its
-        # parts: their stored prompt structure and reviews were kept.
         kept_payload = {
-            PROMPT_UNCHANGED_NODE_IDS_KEY: list(prompt_unchanged_node_ids),
+            PROMPT_UNCHANGED_NODE_IDS_KEY: prompt_unchanged_node_ids,
             PROMPT_UNCHANGED_NOTE_KEY: PROMPT_UNCHANGED_NOTE,
         }
         data = kept_payload if data is None else {**data, **kept_payload}
@@ -2377,16 +2459,21 @@ def _custody_arguments(
 
 
 def _execute_set_pipeline(
-    args: dict[str, Any],
+    validated: SetPipelineArgumentsModel,
+    received: ReceivedToolArguments,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
     """Build and settle one atomic full-pipeline replacement."""
-    candidate = build_set_pipeline_candidate(args, state, context)
+    candidate = _build_set_pipeline_candidate(validated, state, context)
     result = candidate.result
     prepared_inline_blob = candidate.prepared_inline_blob
     if not result.success or (prepared_inline_blob is None and not candidate.prepared_prompt_blobs):
         return result
+
+    origin = context.require_effect_origin()
+    if type(origin) is ProposalAcceptance:
+        raise AuditIntegrityError("Stored pipeline proposal contains inline file content")
 
     session_engine = context.session_engine
     session_id = context.session_id
@@ -2397,24 +2484,43 @@ def _execute_set_pipeline(
             error_code="source_binding_context_unavailable",
             rejected_component="source",
         )
-    original_arguments = cast(dict[str, JsonValue], args)
+    original_arguments: dict[str, JsonValue] = deep_thaw(received.value)
+    custody_args = _custody_arguments(original_arguments, prepared_inline_blob)
+    max_storage = _resolve_blob_quota_bytes(context.max_blob_storage_per_session_bytes)
     prompt_arguments_hash = (
         prompt_call_arguments_hash(original_arguments, prepared_inline_blob)
         if prepared_inline_blob is not None and candidate.prepared_prompt_blobs
         else None
+    )
+    preparation = None
+    if candidate.prepared_prompt_blobs:
+        preparation = prepare_pipeline_custody(
+            custody_args,
+            None,
+            session_id=session_id,
+            max_storage_per_session=max_storage,
+            prompt_blobs=candidate.prepared_prompt_blobs,
+            prompt_arguments_hash=prompt_arguments_hash,
+        )
+    effect_arguments = (
+        preparation.arguments_digest
+        if preparation is not None
+        else EffectArgumentsDigest.set_pipeline(authority_hash=composer_authority_hash(custody_args))
     )
     if prepared_inline_blob is not None:
         quota_error = _persist_prepared_blob_create(
             prepared_inline_blob,
             session_engine=session_engine,
             session_id=session_id,
+            origin=origin,
+            effect_arguments=effect_arguments,
             max_blob_storage_per_session_bytes=context.max_blob_storage_per_session_bytes,
             session_operation_context=context.session_operation_context,
             session_operation_authority=context.session_operation_authority,
         )
         if quota_error is not None:
-            return _candidate_rejection_result(state, quota_error, error_code="BLOB_QUOTA_EXCEEDED", rejected_component="source")
-    if not candidate.prepared_prompt_blobs:
+            return _candidate_rejection_result(state, quota_error, error_code="blob_quota_exceeded", rejected_component="source")
+    if preparation is None:
         if prepared_inline_blob is None:
             raise AuditIntegrityError("inline source preparation missing after candidate acceptance")
         inline_payload = {"inline_blob": _blob_create_payload(prepared_inline_blob)}
@@ -2424,22 +2530,14 @@ def _execute_set_pipeline(
         return replace(result, data=data)
     if context.data_dir is None:
         raise AuditIntegrityError("inline pipeline custody requires data_dir")
-    custody_args = _custody_arguments(original_arguments, prepared_inline_blob)
-    max_storage = _resolve_blob_quota_bytes(context.max_blob_storage_per_session_bytes)
-    preparation = prepare_pipeline_custody(
-        custody_args,
-        None,
-        session_id=session_id,
-        max_storage_per_session=max_storage,
-        prompt_blobs=candidate.prepared_prompt_blobs,
-        prompt_arguments_hash=prompt_arguments_hash,
-    )
     try:
         finalize_pipeline_custody_sync(
             preparation,
             engine=session_engine,
             data_dir=context.data_dir,
             max_storage_per_session=max_storage,
+            origin=origin,
+            effect_arguments=effect_arguments,
             session_operation_context=context.session_operation_context,
             session_operation_authority=context.session_operation_authority,
         )
@@ -2447,7 +2545,7 @@ def _execute_set_pipeline(
         return _candidate_rejection_result(
             state,
             f"Session blob quota exceeded: {exc.current_bytes} bytes would exceed {exc.limit_bytes} byte limit.",
-            error_code="BLOB_QUOTA_EXCEEDED",
+            error_code="blob_quota_exceeded",
             rejected_component=None,
         )
     safe_candidate = build_set_pipeline_candidate(preparation.arguments, state, context)
@@ -2476,17 +2574,8 @@ def _execute_set_pipeline(
     return replace(safe_result, data=data)
 
 
-def _handle_set_pipeline(
-    arguments: dict[str, Any],
-    state: CompositionState,
-    context: ToolContext,
-) -> ToolResult:
-    return _execute_set_pipeline(arguments, state, context)
-
-
-def _set_pipeline_effects(arguments: Mapping[str, Any]) -> ToolEffects:
+def _set_pipeline_effects(validated: SetPipelineArgumentsModel) -> ToolEffects:
     """Classify prospective inline custody without preparing or writing bytes."""
-    validated = _validate_mutation_arguments(SetPipelineArgumentsModel, arguments, "set_pipeline arguments")
     if validated.source is not None and validated.source.inline_blob is not None:
         return ToolEffects((*GRAPH_EFFECTS.domains, EffectDomain.BLOB_STORE))
     for node in validated.nodes:
@@ -2506,8 +2595,10 @@ def _set_pipeline_effects(arguments: Mapping[str, Any]) -> ToolEffects:
 
 _SET_PIPELINE_DECLARATION = ToolDeclaration(
     name="set_pipeline",
-    handler=_handle_set_pipeline,
-    argument_effects=_set_pipeline_effects,
+    response_contract=SET_PIPELINE_RESPONSE,
+    binding=bind_arguments_with_received(
+        SetPipelineArgumentsModel, _execute_set_pipeline, label="set_pipeline arguments", effects=_set_pipeline_effects
+    ),
     kind=ToolKind.MUTATION,
     description=(
         "Atomically create or fully rebuild a pipeline. For a narrow edit to an existing pipeline, name the "
@@ -2525,17 +2616,16 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                 "type": "object",
                 "additionalProperties": False,
                 "description": (
-                    "Source configuration. Use blob_id to bind an already uploaded session blob, or "
-                    "inline_blob to materialize user-provided literal data atomically with the pipeline. "
-                    "null carries NO meaning — it is not 'keep the existing source'. Every call must "
-                    "supply source or sources as a real object: on a full rebuild, re-supply the "
-                    "complete existing source block, including blob_id only when that block carries one."
+                    "Bind with blob_id or create a blob atomically with inline_blob. "
+                    "Two non-null bindings are ambiguous and rejected. Supply a source or sources object. "
+                    "A null source never preserves the current source. On rebuild, repeat the full source "
+                    "block including any existing blob_id."
                 ),
                 "properties": {
                     "plugin": {"type": "string"},
                     "blob_id": {
                         "type": ["string", "null"],
-                        "description": "Existing ready session blob ID to bind as this source (resolved exactly like set_source_from_blob).",
+                        "description": "Ready session blob ID as in set_source_from_blob. Here, null means absent.",
                     },
                     "options": {
                         "type": "object",
@@ -2561,7 +2651,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                     "inline_blob": {
                         "type": ["object", "null"],
                         "additionalProperties": False,
-                        "description": "Inline source content to create as a session blob before binding. Fields mirror create_blob.",
+                        "description": "Literal source data with create_blob fields. Here, null means absent.",
                         "properties": {
                             "filename": {"type": "string"},
                             "mime_type": {
@@ -2641,9 +2731,9 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                                 "Node-level error policy (transform/aggregation/gate): 'discard' or a declared sink "
                                 "name. A transform or gate inside a valid bound region may instead divert loss to that "
                                 "enclosing region's closer; aggregations cannot. Arbitrary processing inputs are forbidden. "
-                                "Transforms/aggregations require an explicit non-empty choice; full replacement "
-                                "does not reuse prior choices. For a gate it covers row expression-evaluation errors and is authored on the "
-                                "node, never as an edge; omit it to preserve fail-fast behavior. A failed aggregation batch applies this policy to every buffered row; discard records quarantine outcomes."
+                                "Transforms, aggregations and gates require an explicit choice on every replacement. "
+                                "Set it on the gate, never as an edge, for evaluation failures, unknown routes or results other than booleans or text. "
+                                "A failed aggregation batch applies this policy to every buffered row. Discard records quarantine outcomes."
                             ),
                         },
                         "options": {
@@ -2678,7 +2768,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                             "properties": {
                                 "count": {"type": ["integer", "null"]},
                                 "timeout_seconds": {"type": ["number", "null"]},
-                                "condition": {"type": ["string", "null"]},
+                                "condition": {"type": ["string", "null"], "description": _TRIGGER_CONDITION_DESCRIPTION},
                             },
                             "additionalProperties": False,
                         },
@@ -2743,7 +2833,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                         "to_node": {"type": "string"},
                         "edge_type": {
                             "type": "string",
-                            "enum": ["on_success", "on_error", "route_true", "route_false", "fork"],
+                            "enum": list(literal_values(EdgeType)),
                         },
                         "label": {"type": ["string", "null"]},
                     },
@@ -2839,15 +2929,8 @@ def _is_full_state_component_alias(component: Any) -> bool:
     return isinstance(component, str) and component.strip().lower() in _FULL_STATE_COMPONENT_ALIAS_SET
 
 
-@observation_boundary(
-    tier=3,
-    source="LLM composer tool-call arguments",
-    source_param="args",
-    suppresses=("R1",),
-    invariant="omitted component returns full state; unknown component returns a repairable failure result; never raises on args",
-)
 def _execute_get_pipeline_state(
-    args: dict[str, Any],
+    validated: GetPipelineStateArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2857,7 +2940,6 @@ def _execute_get_pipeline_state(
     Otherwise returns the full state: source, all nodes with options, all
     outputs with options, edges, and metadata.
     """
-    validated = _validate_mutation_arguments(GetPipelineStateArgumentsModel, args, "get_pipeline_state arguments")
     component = validated.component
     data: Any
     # A whole-graph read (no component, or a full-state alias) is refused when
@@ -2931,23 +3013,24 @@ def _execute_get_pipeline_state(
     )
 
 
-def _handle_get_pipeline_state(args: dict[str, JsonValue], state: CompositionState, context: ToolContext) -> ToolResult:
-    result = _execute_get_pipeline_state(args, state, context)
+def _handle_get_pipeline_state(validated: GetPipelineStateArgumentsModel, state: CompositionState, context: ToolContext) -> ToolResult:
+    result = _execute_get_pipeline_state(validated, state, context)
     return enforce_state_inspection_limit(result, context)
 
 
 _GET_PIPELINE_STATE_DECLARATION = ToolDeclaration(
     name="get_pipeline_state",
-    handler=_handle_get_pipeline_state,
+    binding=bind_arguments(GetPipelineStateArgumentsModel, _handle_get_pipeline_state, label="get_pipeline_state arguments"),
     kind=ToolKind.DISCOVERY,
     response_contract=PIPELINE_STATE_RESPONSE_CONTRACT,
     description=(
-        "Inspect graph or since_start changes. Oversized whole-graph reads return a structural `view`; "
+        "Inspect graph or since_start changes. Oversized whole-graph reads return a structural `view`, "
+        "or are refused when full diagnostics leave no room (name a component or field_path); "
         "pages carry exact `content`, `encoding`, `field_path`, `offset_chars`, `total_chars`, `next_offset_chars` and `sha256`. "
         "Use field_path for exact values; pass the hash to continue. "
-        "When full diagnostics would crowd out a page, its `validation` lists only the first error codes and a `post_call_hints` line gives the totals; "
+        "When full diagnostics would crowd out any other page, its `validation` lists only the first error codes and a `post_call_hints` line gives the totals; "
         "preview_pipeline returns the full diagnostics. "
-        "Changes give `baseline_kind`, `from_version`, `projection`, and `changes` with `operation`, `path`, optional `value`. "
+        "Changes give `baseline_kind`, `from_version`, `projection`, and `changes` with `operation`, `path`, optional `value`; `sources_order` or a node's `branches_order` is there only if that order changed. "
         'For the web set_pipeline tool, put the flat `set_pipeline_arguments` document inside {"pipeline": <document>}; do not send its source/nodes/edges/outputs fields at the top level. '
         "Full diagnostic reads include `inspection`: `requested_component`, `resolved_component` and `accepted_full_state_aliases`."
     ),
@@ -2998,6 +3081,7 @@ def _find_node_or_raise(state: CompositionState, affected_node_id: str) -> NodeS
     if node is None:
         known = sorted(n.id for n in state.nodes)
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected=f"id of an existing LLM transform (known ids: {known!r})",
             actual_type=f"unknown id {affected_node_id!r}",
@@ -3016,12 +3100,14 @@ def _matching_interpretation_sites(
         sites = interpretation_sites(state)
     except InterpretationReviewCapacityError as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected="source data-contract analysis within the bounded work limit",
             actual_type="source/required-field combination exceeds the review-analysis limit",
         ) from exc
     except (TypeError, ValueError) as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected="well-formed interpretation authoring metadata",
             actual_type=f"invalid interpretation metadata: {exc}",
@@ -3076,6 +3162,7 @@ def _assert_affected_component(
         source_name = source_name_from_component_id(affected_node_id)
         if source_name is None:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected="'source' for invented_source or 'source:<name>' for a named source",
                 actual_type="node id",
@@ -3083,12 +3170,14 @@ def _assert_affected_component(
         source = state.sources.get(source_name)
         if source is None or SOURCE_AUTHORING_KEY not in source.options:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected="source with composer-authored source metadata",
                 actual_type="source without metadata",
             )
         if INTERPRETATION_REQUIREMENTS_KEY not in source.options:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=f"source to contain a pending {kind.value} requirement for the requested term",
                 actual_type=f"missing pending {kind.value} review site",
@@ -3096,6 +3185,7 @@ def _assert_affected_component(
         matched_terms = _matching_interpretation_sites(state, affected_node_id, kind, user_term)
         if not matched_terms:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=f"source to contain a pending {kind.value} requirement for the requested term",
                 actual_type=f"missing pending {kind.value} review site",
@@ -3121,6 +3211,7 @@ def _assert_affected_component(
                     break
         if llm_draft is not None and draft is not None and draft != llm_draft:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected="the exact source review requirement draft staged in source.options.interpretation_requirements",
                 actual_type="invented_source event draft does not match the source review requirement draft",
@@ -3131,6 +3222,7 @@ def _assert_affected_component(
         source_name = source_name_from_component_id(affected_node_id)
         if source_name is None:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=SOURCE_DATA_CONTRACT_TARGET_EXPECTATION,
                 actual_type="node id",
@@ -3138,6 +3230,7 @@ def _assert_affected_component(
         source = state.sources.get(source_name)
         if source is None:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=SOURCE_DATA_CONTRACT_EXISTING_SOURCE_EXPECTATION,
                 actual_type=SOURCE_DATA_CONTRACT_MISSING_SOURCE_ACTUAL_TYPE,
@@ -3145,6 +3238,7 @@ def _assert_affected_component(
         matched_terms = _matching_interpretation_sites(state, affected_node_id, kind, user_term)
         if not matched_terms:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=SOURCE_DATA_CONTRACT_DEMAND_EXPECTATION,
                 actual_type=f"missing pending {kind.value} review site",
@@ -3156,6 +3250,7 @@ def _assert_affected_component(
         computed_draft = build_source_data_contract_draft(demand, sample_header_for_source(source))
         if llm_draft is not None and llm_draft != computed_draft:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected=SOURCE_DATA_CONTRACT_DRAFT_EXPECTATION,
                 actual_type=SOURCE_DATA_CONTRACT_DRAFT_MISMATCH_ACTUAL_TYPE,
@@ -3167,6 +3262,7 @@ def _assert_affected_component(
         matched_terms = _matching_interpretation_sites(state, affected_node_id, kind, user_term)
         if not matched_terms:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=f"node {affected_node_id!r} to contain a pending {kind.value} requirement for the requested term",
                 actual_type=f"missing pending {kind.value} review site",
@@ -3186,6 +3282,7 @@ def _assert_affected_component(
                     break
         if llm_draft is not None and draft is not None and draft != llm_draft:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected="the exact node review requirement draft staged in options.interpretation_requirements",
                 actual_type="pipeline_decision event draft does not match the node review requirement draft",
@@ -3200,6 +3297,7 @@ def _assert_affected_component(
             )
         except ValueError as exc:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=str(exc),
                 actual_type="pipeline_decision node that failed semantic review",
@@ -3210,30 +3308,47 @@ def _assert_affected_component(
     plugin = node.plugin
     if plugin != "llm":
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected="id of a node whose plugin is 'llm'",
             actual_type=f"node {affected_node_id!r} has plugin={plugin!r}",
         )
 
-    options = node.options if node.options else {}
-    # ``llm_model_choice`` reviews a different field of the same LLM node;
-    # the prompt-template existence guard does not apply (a model can
-    # legitimately be set before the prompt is authored mid-compose).
-    if kind is not InterpretationKind.LLM_MODEL_CHOICE:
+    options = node.options
+    if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
+        # The writer of either review requires the step's prompts.
+        if llm_prompt_review_refusal(options) is not None:
+            # Query names belong in the draft diagnostic, not the tool response.
+            if llm_queries_without_prompt(options):
+                expectation = LLM_QUERY_PROMPT_EXPECTATION
+                actual = "missing value"
+            elif options.get("queries") is None:
+                expectation = "the current non-empty options.prompt_template"
+                actual = "invalid prompt_template state"
+            else:
+                expectation = LLM_PROMPT_REVIEW_DRAFT_EXPECTATION
+                actual = "invalid value"
+            raise ToolArgumentError(
+                code="semantic_rule",
+                argument="affected_node_id",
+                expected=expectation,
+                actual_type=actual,
+            )
+    elif kind is InterpretationKind.VAGUE_TERM:
         prompt_template = options.get("prompt_template")
         if not isinstance(prompt_template, str) or not prompt_template:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=f"node {affected_node_id!r} to declare non-empty options.prompt_template",
                 actual_type=f"options.prompt_template is {type(prompt_template).__name__}",
             )
-    else:
-        prompt_template = None
 
     matched_terms = _matching_interpretation_sites(state, affected_node_id, kind, user_term)
     if not matched_terms:
         expected_kind = kind.value
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected=(f"node {affected_node_id!r} to contain a pending {expected_kind} requirement or placeholder for the requested term"),
             actual_type=f"missing pending {expected_kind} review site",
@@ -3248,6 +3363,7 @@ def _assert_affected_component(
     # the dead event is never created; the LLM can recover by wiring the node.
     if kind is InterpretationKind.VAGUE_TERM and vague_term_wiring_count(options, user_term=user_term) != 1:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="affected_node_id",
             expected=(
                 f"node {affected_node_id!r} to wire the requested interpretation into the prompt — "
@@ -3274,6 +3390,7 @@ def _assert_affected_component(
                 current_draft = matching[0].get("draft")
                 if llm_draft is not None and (not isinstance(current_draft, str) or current_draft != llm_draft):
                     raise ToolArgumentError(
+                        code="semantic_rule",
                         argument="llm_draft",
                         expected="the exact current vague-term requirement draft",
                         actual_type="stale vague-term draft",
@@ -3286,6 +3403,7 @@ def _assert_affected_component(
         review_draft = prompt_review_draft_from_options(options)
         if llm_draft is not None and llm_draft != review_draft:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected=LLM_PROMPT_REVIEW_DRAFT_EXPECTATION,
                 actual_type="stale prompt-template draft",
@@ -3295,12 +3413,14 @@ def _assert_affected_component(
         current_model = options.get("model")
         if not isinstance(current_model, str) or not current_model:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="affected_node_id",
                 expected=f"node {affected_node_id!r} to declare non-empty options.model",
                 actual_type=f"options.model is {type(current_model).__name__}",
             )
         if llm_draft is not None and llm_draft != current_model:
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="llm_draft",
                 expected=f"current options.model for node {affected_node_id!r}",
                 actual_type="stale model-choice draft",
@@ -3362,6 +3482,7 @@ def _detect_unresolved_interpretation_placeholders_typed(
         prompt_template = node.options["prompt_template"]
         if not isinstance(prompt_template, str):
             raise ToolArgumentError(
+                code="semantic_rule",
                 argument="nodes[].options.prompt_template",
                 expected="a string",
                 actual_type=type(prompt_template).__name__,
@@ -3369,9 +3490,9 @@ def _detect_unresolved_interpretation_placeholders_typed(
     return list(transform_vague_term_site_tuples(tuple(nodes)))
 
 
-RATE_CAP_PER_TERM_CODE: Final[str] = "RATE_CAP_PER_TERM"
+RATE_CAP_PER_TERM_CODE: Final[str] = ToolArgumentErrorCategory.RATE_CAP_PER_TERM.value
 
-RATE_CAP_PER_SESSION_DAY_CODE: Final[str] = "RATE_CAP_PER_SESSION_DAY"
+RATE_CAP_PER_SESSION_DAY_CODE: Final[str] = ToolArgumentErrorCategory.RATE_CAP_PER_SESSION_DAY.value
 
 # Dispatch discriminant for the dedup-on-resolved branch. Mirrors the
 # RATE_CAP_* code constants: the compose loop and downstream telemetry
@@ -3379,7 +3500,7 @@ RATE_CAP_PER_SESSION_DAY_CODE: Final[str] = "RATE_CAP_PER_SESSION_DAY"
 # the message string. Set when the LLM tries to re-stage a logical review
 # (same kind + user_term + affected_node_id) that the user has already
 # resolved in this composition branch.
-DUPLICATE_RESOLVED_INTERPRETATION_CODE: Final[str] = "DUPLICATE_RESOLVED_INTERPRETATION"
+DUPLICATE_RESOLVED_INTERPRETATION_CODE: Final[str] = ToolArgumentErrorCategory.DUPLICATE_RESOLVED_INTERPRETATION.value
 
 RATE_CAP_CODE_TO_TELEMETRY_CAP_TYPE: Final[Mapping[str, str]] = MappingProxyType(
     {
@@ -3415,6 +3536,23 @@ class InterpretationRateCapHit:
     request_number: int
 
 
+async def rate_capped_reviews(
+    list_events_fn: Callable[..., Awaitable[list[InterpretationEventRecord]]],
+    session_id: UUID,
+    *,
+    composition_state_id: UUID,
+    now: datetime,
+) -> list[InterpretationEventRecord]:
+    """Read the reviews the two caps can count: ``vague_term`` ones of this state, or of today."""
+    return await list_events_fn(
+        session_id,
+        status="all",
+        composition_state_id=composition_state_id,
+        kind=InterpretationKind.VAGUE_TERM,
+        or_created_since=_utc_day_start(now),
+    )
+
+
 def interpretation_rate_cap_hit(
     events: Sequence[InterpretationEventRecord],
     *,
@@ -3429,8 +3567,8 @@ def interpretation_rate_cap_hit(
     The single counting rule for both caps (F-30/F-31), shared by the tool
     handler's refusal (:func:`_check_interpretation_rate_limits`) and the
     compose loop's repair gate, which must not ask the planner to request a
-    review this rule refuses. ``events`` is the session's full event list
-    (``status="all"``). Per-term is checked first, then per-session-day.
+    review this rule refuses. ``events`` is what :func:`rate_capped_reviews`
+    read. Per-term is checked first, then per-session-day.
     """
     # Count only what the caps govern (elspeth-558fa5a321): LLM surfacing
     # invocations of the capped kind. The handler only calls this check for
@@ -3605,7 +3743,7 @@ async def _check_interpretation_rate_limits(
     in.
     """
     cap_hit = interpretation_rate_cap_hit(
-        await list_events_fn(session_id, status="all"),
+        await rate_capped_reviews(list_events_fn, session_id, composition_state_id=composition_state_id, now=now),
         user_term=user_term,
         composition_state_id=composition_state_id,
         per_term_cap=per_term_cap,
@@ -3655,8 +3793,10 @@ async def _handle_request_interpretation_review(
     model_version: str,
     provider: str,
     composer_skill_hash: str,
-    create_pending_interpretation_event: Callable[..., Awaitable[InterpretationEventRecord]],
+    create_pending_interpretation_event: Callable[..., Awaitable[PendingInterpretationCreationResult]],
     list_interpretation_events: Callable[..., Awaitable[list[InterpretationEventRecord]]],
+    admission: AdmissionCapture | None = None,
+    on_written: Callable[[PendingInterpretationCreationResult], None] | None = None,
 ) -> ToolResult:
     """Stage a pending interpretation event for user review.
 
@@ -3675,15 +3815,18 @@ async def _handle_request_interpretation_review(
         arguments,
         "request_interpretation_review arguments",
     )
+    if admission is not None:
+        admit_intercepted(admission, parsed)
     # F-34 credential prefilter: Tier-3 boundary check before any DB write.
-    # ``reject_credential_shaped_content`` raises ``ValueError``; we wrap
+    # ``reject_credential_material`` raises ``ValueError``; we wrap
     # as ToolArgumentError so the compose loop's ARG_ERROR routing catches
     # it (a bare ValueError would land in the plugin-crash catch-all and
     # mis-classify the failure as a Tier-1 plugin bug).
     try:
-        reject_credential_shaped_content(parsed.user_term)
+        reject_credential_material(parsed.user_term)
     except ValueError as exc:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="user_term",
             expected="content that does not match a known credential shape",
             actual_type="credential-shaped content rejected at the tool boundary",
@@ -3693,6 +3836,13 @@ async def _handle_request_interpretation_review(
     # bad submitted draft reports as a content error, not a site error).
     if parsed.llm_draft is not None:
         _validate_review_draft_content(parsed.kind, parsed.llm_draft)
+    if parsed.kind is InterpretationKind.PIPELINE_DECISION and not is_registered_decision_term(parsed.user_term):
+        raise ToolArgumentError(
+            code="semantic_rule",
+            argument="user_term",
+            expected=PIPELINE_DECISION_NAME_EXPECTATION,
+            actual_type="invalid value",
+        )
     # Tier-3 boundary check on the LLM-supplied component/kind pair. Missing
     # component, wrong component kind, and absent review metadata all raise
     # ARG_ERROR so the LLM can retry after fixing composition state. This must
@@ -3703,9 +3853,12 @@ async def _handle_request_interpretation_review(
     # the LLM must never need to re-emit staged draft bytes through
     # tool-call JSON, where escape-sequence round-trips made byte-identical
     # re-emission deterministically fail).
-    resolved_draft = _assert_affected_component(state, parsed.affected_node_id, parsed.kind, parsed.user_term, parsed.llm_draft)
+    resolved_draft = _assert_affected_component(
+        open_unfit_reviews(state), parsed.affected_node_id, parsed.kind, parsed.user_term, parsed.llm_draft
+    )
     if resolved_draft is None:
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="llm_draft",
             expected=(
                 "a review draft: this site has no staged requirement draft to resolve, so llm_draft is required — "
@@ -3772,7 +3925,7 @@ async def _handle_request_interpretation_review(
     # in principle race with another writer; the service is the authoritative
     # consistency gate).
     try:
-        event = await create_pending_interpretation_event(
+        written = await create_pending_interpretation_event(
             session_id=session_id,
             composition_state_id=composition_state_id,
             affected_node_id=parsed.affected_node_id,
@@ -3794,11 +3947,16 @@ async def _handle_request_interpretation_review(
         # state instead of letting the typed service conflict fall into
         # the dispatcher's plugin-crash path (elspeth-9c01c943a5).
         raise ToolArgumentError(
+            code="semantic_rule",
             argument="composition_state_id",
             expected="the current composition state with matching reviewed content; reload the latest state and retry",
             actual_type="stale composition state or reviewed content",
         ) from exc
+    if on_written is not None:
+        on_written(written)
+    event = written.event
     if event.interpretation_source is InterpretationSource.AUTO_INTERPRETED_OPT_OUT:
+        # The dispatcher takes over the decided draft; it holds the session head.
         return ToolResult(
             success=True,
             updated_state=state,

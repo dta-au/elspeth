@@ -468,3 +468,44 @@ def test_rejection_index_refuses_a_duplicate_tool_call_id() -> None:
     assert set(indexed) == {"call_1", "call_2"}
     with pytest.raises(AuditIntegrityError):
         _rejections_by_tool_call_id((record("r1", "call_1"), record("r2", "call_1")))
+
+
+@pytest.mark.asyncio
+async def test_opt_in_names_an_uncoded_refusal_not_a_standing_graph_error(test_client: TestClient) -> None:
+    """An uncoded refusal on an empty draft reaches the operator as itself.
+
+    The refusal leads ``validation.errors`` uncoded; the empty draft's own
+    errors that follow it carry codes (``no_source_configured``). The operator
+    view must report the refusal, not the first coded standing error.
+    """
+    from elspeth.web.composer.tools._common import _failure_result
+
+    refusal = "Blob '00000000-0000-4000-8000-000000000000' not found."
+    result = _failure_result(_empty_state(), refusal)
+    # Control: a coded standing error follows the uncoded refusal.
+    assert result.validation.errors[0].error_code is None
+    standing_codes = {entry.error_code for entry in result.validation.errors[1:] if entry.error_code}
+    assert standing_codes
+    outcome = _ToolOutcome(
+        call=_call("call_uncoded", "inspect_source"),
+        response=result,
+        error_class=None,
+        error_category=None,
+        error_message=None,
+        pre_version=1,
+        post_version=1,
+    )
+    session_id = _open_session(test_client)
+    await _persist_turn(test_client, session_id, (outcome,))
+
+    response = await _get(
+        test_client,
+        f"/api/sessions/{session_id}/messages?include_tool_rows=true&include_rejection_reasons=true",
+    )
+
+    assert response.status_code == 200
+    rejection = _tool_rows_by_call_id(response.json())["call_uncoded"]["rejection"]
+    assert rejection["message"] == refusal
+    assert rejection["error_code"] is None
+    assert rejection["error_code"] not in standing_codes
+    assert rejection["tool_name"] == "inspect_source"

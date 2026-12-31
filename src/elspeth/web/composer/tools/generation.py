@@ -3,33 +3,46 @@
 from __future__ import annotations
 
 import ast
-import csv
 import hmac
-import io
+import json
 import re
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, replace
 from types import MappingProxyType
-from typing import Any, Final, Literal, TypedDict, assert_never, final
+from typing import Any, Final, Literal, TypedDict, Unpack, assert_never, final
 from uuid import UUID
 
 from opentelemetry import metrics
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from sqlalchemy import Engine
 
+from elspeth.contracts.contract_builder import ContractBuilder
+from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
+from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, PluginAssistanceExample
+from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
+from elspeth.contracts.plugin_roles import require_output_declaring_plugin
 from elspeth.contracts.schema import FieldDefinition, get_aggregation_contract_options, get_raw_schema_config
+from elspeth.contracts.schema_contract import PipelineRow
+from elspeth.contracts.schema_contract_factory import create_contract_from_config
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.value_source import get_catalog_values
+from elspeth.core.config import _MAX_CONNECTION_NAME_LENGTH, _MAX_NODE_NAME_LENGTH, _RESERVED_EDGE_LABELS
 from elspeth.core.expression_parser import ExpressionEvaluationError, ExpressionEvaluationKind, ExpressionParser
-from elspeth.plugins.infrastructure.config_base import PluginConfigError
+from elspeth.plugins.infrastructure.config_base import (
+    APPEND_OUTPUT_COLLISION_POLICIES,
+    WRITE_OUTPUT_COLLISION_POLICIES,
+    PluginConfigError,
+)
 from elspeth.plugins.infrastructure.manager import (
     get_shared_plugin_manager,
     http_fetch_transform_names,
 )
+from elspeth.plugins.sources.field_normalization import check_declared_fields_reachable
 from elspeth.plugins.sources.json_source import JSONSourceConfig
 from elspeth.plugins.transforms.llm.model_catalog import (
     MODEL_CATALOG_OPENROUTER,
@@ -38,8 +51,11 @@ from elspeth.plugins.transforms.llm.model_catalog import (
 )
 from elspeth.web.blobs.protocol import BlobIntegrityError
 from elspeth.web.catalog.protocol import PluginKind
-from elspeth.web.composer._producer_resolver import ProducerEntry, ProducerResolver, is_source_producer_id, source_producer_id
-from elspeth.web.composer._validation_probe import prepare_validation_probe_options
+from elspeth.web.composer._producer_resolver import ProducerResolver, published_success_connection, source_producer_id
+from elspeth.web.composer._validation_probe import is_inline_content_reference, prepare_validation_probe_options
+from elspeth.web.composer.csv_source_sample import CSVSourceSample, sample_csv_source
+from elspeth.web.composer.error_codes import EXACT_VALIDATION_EXPLANATION_FACTS as EXACT_VALIDATION_EXPLANATION_FACTS
+from elspeth.web.composer.hint_requirements import validate_hint_requirements
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.source_inspection import (
@@ -50,6 +66,8 @@ from elspeth.web.composer.source_inspection import (
     inspect_blob_content,
     inspect_csv_source_content,
     inspect_json_source_content,
+    inspect_text_source_content,
+    runtime_resolved_observed_headers,
 )
 from elspeth.web.composer.state import (
     _LLM_SYSTEM_PROMPT_MISSING_EXPLANATION,
@@ -66,6 +84,11 @@ from elspeth.web.composer.state import (
     _TRANSFORM_DECLARED_NOT_GUARANTEED_FIX,
     _TRANSFORM_OUTPUT_COLLISION_EXPLANATION,
     _TRANSFORM_OUTPUT_COLLISION_FIX,
+    BATCH_VALUE_FIELD_TYPES,
+    COMPOSER_COALESCE_MERGES,
+    COMPOSER_COALESCE_POLICIES,
+    COMPOSER_NODE_TYPES,
+    NESTED_MERGE_FIELDS_REWIRE,
     CompositionState,
     NodeSpec,
     SourceSpec,
@@ -79,6 +102,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tool_result_envelope import ValidationCodeGuidance, ValidationGuidance
 from elspeth.web.composer.tools._common import (
     _PLUGIN_UNAVAILABLE_EXPLANATIONS,
+    _TRIGGER_CONDITION_DESCRIPTION,
     EmptyToolArgumentsModel,
     ToolContext,
     ToolResult,
@@ -87,7 +111,6 @@ from elspeth.web.composer.tools._common import (
     _saved_graph_plugin_policy_failure,
     _saved_graph_rejection_result,
     _source_options_for_prevalidation,
-    _validate_mutation_arguments,
     diff_states,
 )
 from elspeth.web.composer.tools._generation_responses import (
@@ -97,7 +120,8 @@ from elspeth.web.composer.tools._generation_responses import (
     PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
     PREVIEW_PIPELINE_RESPONSE_CONTRACT,
 )
-from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_RESPONSE_CONTRACT
+from elspeth.web.composer.tools._generation_schema_response import PLUGIN_SCHEMA_PROMISED_FIELDS, PLUGIN_SCHEMA_RESPONSE_CONTRACT
+from elspeth.web.composer.tools.binding import bind_arguments
 from elspeth.web.composer.tools.blobs import (
     BlobToolRecord,
     _locked_read_ready_blob,
@@ -108,8 +132,11 @@ from elspeth.web.composer.tools.declarations import (
 )
 from elspeth.web.execution.schemas import CHECK_OUTCOME_SKIPPED_AFTER_FAILURE, ValidationResult
 from elspeth.web.interpretation_state import (
+    DISPLAY_TITLE_MAX_LENGTH,
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
+    REGISTERED_PIPELINE_DECISION_USER_TERMS,
+    VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
     materialize_state_for_authoring,
 )
 from elspeth.web.plugin_policy.models import PluginUnavailableReason
@@ -309,11 +336,10 @@ class ListModelsArgumentsModel(BaseModel):
 
 
 def _handle_get_plugin_schema(
-    arguments: dict[str, Any],
+    validated: GetPluginSchemaArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    validated = _validate_mutation_arguments(GetPluginSchemaArgumentsModel, arguments, "get_plugin_schema arguments")
     plugin_type = validated.plugin_type
     name = validated.name
     policy_error = _plugin_selection_violation(context, plugin_type, name)
@@ -326,13 +352,14 @@ def _handle_get_plugin_schema(
 _GET_PLUGIN_SCHEMA_DECLARATION = ToolDeclaration(
     response_contract=PLUGIN_SCHEMA_RESPONSE_CONTRACT,
     name="get_plugin_schema",
-    handler=_handle_get_plugin_schema,
+    binding=bind_arguments(GetPluginSchemaArgumentsModel, _handle_get_plugin_schema, label="get_plugin_schema arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
-        "Get the full configuration schema for a plugin. Result `data` carries `name`, `plugin_type`, "
-        "`description`, `json_schema`, `knob_schema`, `usage_when_not_to_use` (the plugin's own stated "
-        "prohibition, binding on selection; null when it states none), `composer_hints`, `secret_requirements`, and "
-        "`web_config_authority` (`user_configurable` — author raw `options` directly; "
+        "Get a plugin's configuration schema. Both `data` shapes share "
+        + ", ".join(f"`{field}`" for field in PLUGIN_SCHEMA_PROMISED_FIELDS)
+        + ". Compact results add `plugin_id` and `schema_hash`. Full results add `name`, `plugin_type` and `description`. "
+        "`usage_when_not_to_use` is the plugin's own stated prohibition, binding on selection, and is null when it states none. "
+        "`web_config_authority` tells you how to configure the plugin (`user_configurable` — author raw `options` directly; "
         "`user_configurable_with_policy` — author raw `options` the same way; `operator_profiled` — do not "
         "author raw options, author `options.profile` instead)."
     ),
@@ -381,11 +408,10 @@ EXPRESSION_GRAMMAR_RESPONSE_CONTRACT = SelectedResponseContract(_admit_expressio
 
 
 def _handle_get_expression_grammar(
-    arguments: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, arguments, "get_expression_grammar arguments")
     del context  # unused; signature uniformity with the other handlers.
     # A closed one-key payload, not the bare reference string: ``ToolResult``
     # admits only mapping / sequence / model payloads (elspeth-e405ad7cd2,
@@ -397,7 +423,7 @@ def _handle_get_expression_grammar(
 _GET_EXPRESSION_GRAMMAR_DECLARATION = ToolDeclaration(
     response_contract=EXPRESSION_GRAMMAR_RESPONSE_CONTRACT,
     name="get_expression_grammar",
-    handler=_handle_get_expression_grammar,
+    binding=bind_arguments(EmptyToolArgumentsModel, _handle_get_expression_grammar, label="get_expression_grammar arguments"),
     kind=ToolKind.DISCOVERY,
     description="Get the gate expression syntax reference. The result carries the full reference text under `grammar`.",
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},
@@ -456,6 +482,56 @@ _LEGACY_PLUGIN_UNAVAILABLE_REASONS: Final = (
 )
 
 
+_DUPLICATE_NODE_FIX: Final = (
+    "Resubmit the complete set_pipeline proposal with unique node ids. Keep each pending review's node id, type and plugin. "
+    "Update every reference to the renamed node, including routes, edges and scope_opener. In a saved pipeline without "
+    "reviews, removal by id removes every node with that id. Restore intended nodes and wiring."
+)
+_DUPLICATE_OUTPUT_FIX: Final = (
+    "Resubmit the complete set_pipeline proposal with unique sink_name values and retarget routes and edges. "
+    "In a saved pipeline, removing an output by sink_name removes every output with that sink_name. "
+    "Restore the intended outputs, routes and edges."
+)
+_DUPLICATE_EDGE_FIX: Final = (
+    "Resubmit the complete set_pipeline proposal with unique edge ids and preserve the intended routes. "
+    "In a saved pipeline, removing an edge by id removes every edge with that id and can clear a mirrored sink route."
+)
+_SEPARATE_FORKS_FIX: Final = (
+    "For separate barriers sharing a fork, place an unbound fan-out outside all bound regions. Give each barrier "
+    "its own fork gate on a separate arm. Preserve each arm's processing and use globally unique branch names. "
+    f"{NESTED_MERGE_FIELDS_REWIRE}"
+)
+_SOURCE_GUARANTEES_FIX: Final = (
+    "Check the candidate's producers. Trace a missing field back through forwarding nodes to the node or source that creates it, "
+    "and supply it there. Without explicit guaranteed_fields, declare the field as required in fields (fixed or flexible). "
+    "required_fields alone gives no guarantee. Use flexible mode for uploads or paths. You must not author "
+    "guaranteed_fields from samples. Header inference needs observed Composer-authored CSV (text/csv, UTF-8), "
+    "skip_rows=0 and no columns, field_mapping, fields or guaranteed_fields overrides."
+)
+_INVALID_OPTIONS_FIX: Final = (
+    "Correct the option the validator names in the rejected call, then send that call again complete. A rejected new "
+    "component was not saved, so there is nothing to patch. Only a component get_pipeline_state shows can be edited in place."
+)
+_AGGREGATION_TRIGGER_FIX: Final = (
+    "For EOF omit trigger or use {} (required for EOF-only plugins). If allowed, trigger.count is a "
+    "positive integer. Respect get_plugin_schema's composer_hints row cap even at EOF."
+)
+_CONSUMER_REWIRE: Final = (
+    "Update the input or mapped branch value and both sides of {x: x} for renamed branches. "
+    "Match row_union input to its first branch connection. Update or remove affected edges, keeping genuine sink references. "
+    "Keep downstream field requirements satisfied, including renamed nested fields."
+)
+
+
+_RESERVED_NAMES: Final[str] = ", ".join(f"'{label}'" for label in sorted(_RESERVED_EDGE_LABELS))
+_CONNECTION_NAME_RULE: Final[str] = (
+    f"of 1-{_MAX_CONNECTION_NAME_LENGTH} characters that starts with a letter, a digit or one underscore and uses only letters, "
+    f"digits, underscores and hyphens. Do not use a reserved name ({_RESERVED_NAMES})"
+)
+_COALESCE_POLICIES: Final[str] = ", ".join(COMPOSER_COALESCE_POLICIES).replace("best_effort", "best_effort (requires timeout_seconds)")
+_WRITE_POLICIES: Final[str] = " or ".join(f"'{policy}'" for policy in sorted(WRITE_OUTPUT_COLLISION_POLICIES))
+_APPEND_POLICIES: Final[str] = " or ".join(f"'{policy}'" for policy in sorted(APPEND_OUTPUT_COLLISION_POLICIES))
+
 _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"diff_baseline_unavailable|No baseline available",
@@ -463,59 +539,30 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "Use get_pipeline_state for the current state. Request a diff again when this surface supplies its comparison baseline.",
     ),
     (
-        r"No source configured",
-        "The pipeline has no data source. Every pipeline needs exactly one source to read input data from.",
-        "Use set_source to configure a source plugin (e.g. csv, json, dataverse).",
-    ),
-    (
-        r"No sinks configured",
-        "The pipeline has no outputs. At least one sink is needed to write results.",
-        "Use set_output to add an output (e.g. csv, json).",
-    ),
-    (
-        r"references unknown node '(.+)' as from_node",
-        "An edge references a node that doesn't exist in the pipeline as its source.",
-        "Check the edge's from_node value. Either add the missing node with upsert_node or fix the edge with upsert_edge.",
-    ),
-    (
-        r"references unknown node '(.+)' as to_node",
-        "An edge references a node or output that doesn't exist in the pipeline as its target.",
-        "Check the edge's to_node value. Either add the missing node/output or fix the edge.",
-    ),
-    (
         r"Duplicate node ID: '(.+)'",
         "Two nodes have the same ID. Each node must have a unique identifier.",
-        "Rename one of the duplicate nodes using upsert_node with a different id.",
+        _DUPLICATE_NODE_FIX,
     ),
     (
         r"Duplicate output name: '(.+)'",
         "Two outputs have the same name. Each output must have a unique name.",
-        "Rename one of the duplicate outputs using set_output with a different sink_name.",
+        _DUPLICATE_OUTPUT_FIX,
     ),
     (
         r"Duplicate edge ID: '(.+)'",
         "Two edges have the same ID. Each edge must have a unique identifier.",
-        "Remove the duplicate edge with remove_edge and re-add with a unique id.",
-    ),
-    (
-        r"Gate '(.+)' is missing required field '(.+)'",
-        "A gate node is missing a required configuration field (condition or routes).",
-        "Update the gate with upsert_node, providing the missing field.",
+        _DUPLICATE_EDGE_FIX,
     ),
     (
         r"Transform '(.+)' must not have '(.+)' field",
         "A transform node has a field that only gates should have (condition or routes).",
-        "Update the node with upsert_node. Set node_type to 'gate' if routing is needed, or remove the field.",
-    ),
-    (
-        r"Coalesce '(.+)' is missing required field '(.+)'",
-        "A coalesce node is missing a required field (branches or policy).",
-        "Update the coalesce node with upsert_node, providing the missing field.",
+        "Set node_type to 'gate' if routing is needed, or remove the field.",
     ),
     (
         r"coalesce_config_invalid|Coalesce '(.+)' does not accept options",
         "A coalesce is a built-in structural node; it has no runtime options contract, so authored options cannot be preserved.",
-        "Remove options from the coalesce and author only its input, branches, policy, merge, and optional timeout_seconds.",
+        "Resubmit the complete set_pipeline proposal without coalesce options. Keep its input, branches, policy, "
+        "merge, optional timeout_seconds and any on_success sink route.",
     ),
     (
         r"row_union_config_invalid",
@@ -535,8 +582,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"row_union_branch_invalid",
-        "A row_union branch name or connection is empty, duplicated, or otherwise invalid.",
-        "Give every branch a non-empty unique alias and a non-empty unique incoming connection.",
+        "A row_union branch name or connection is empty or breaks the runtime name rules.",
+        f"Give every branch a unique alias and a unique incoming connection, each a name {_CONNECTION_NAME_RULE}. "
+        "Rename the matching fork_to branch, and every route or input that uses the old name, in the same proposal.",
     ),
     (
         r"row_union_input_mismatch",
@@ -545,8 +593,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"row_union_on_success_invalid",
-        "A row_union must publish released rows through a non-empty on_success connection.",
-        "Set on_success to a downstream processing connection.",
+        "A row_union must publish released rows through an on_success connection with a valid name.",
+        f"Set on_success to a downstream processing connection: a name {_CONNECTION_NAME_RULE}. Give the reader's input the same name.",
     ),
     (
         r"row_union_timeout_invalid",
@@ -577,7 +625,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"row_union_nested_fork_invalid",
         "A nested fork inside a row_union branch replaces the enclosing branch identity, so the require-all group cannot complete.",
-        "Move the nested fork before the fork that feeds the row_union, or terminate the nested branch at a sink.",
+        "Resubmit the complete set_pipeline proposal with fan-out outside all bound regions, before the row_union fork. "
+        "Keep every branch of that fork wired to the union. Repeat bypassed processing that supplies readers' required fields.",
     ),
     (
         r"row_union_downstream_group_invalid",
@@ -589,44 +638,32 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"row_union_schema_incompatible",
-        "Row_union branch schemas cannot feed one long-format stream: fixed schemas must share the same complete declared "
-        "shape; flexible schemas may add branch-only fields but not conflicting types on shared fields. "
-        "'row_union_schema' facts, when present, describe the first incompatible pair. 'branches' holds exactly two "
-        "records, distinct from the row_union's branches option; each record's 'branch' is the node's branch label. "
-        "'mode' ('fixed' or 'flexible') and complete 'fields' come from the schema resolved for that branch's connection "
-        "— declared, or computed from a transform's or aggregation's options, never from the row_union itself. Each "
-        "'fields' entry carries 'name', 'field_type' (str, int, float, bool or any), 'required' and 'nullable'. "
-        "'conflicting_fields' names the fields to fix: for fixed pairs, every field on only one branch plus every field "
-        "whose 'field_type', 'required' or 'nullable' differ; for flexible pairs, only shared fields with differing "
-        "'field_type' ('any' never conflicts).",
-        "Use the row_union_schema facts; the branches option only names inputs. Resolve each 'branch' to its connection "
-        "(list entry, or mapping value), then to its publisher: on_success, on_error, a routes value, a fork_to entry, "
-        "or, for an aggregation that omits on_success, its own node id. From a gate, walk upstream from its input to that "
-        "producer and edit its schema — declared, or a transform's/aggregation's output computed from options. Both "
-        "'mode' 'fixed': for 'conflicting_fields' names missing from one branch's 'fields', add or remove; for names in "
-        "both, make 'field_type', 'required' and 'nullable' identical. Either 'mode' 'flexible': change only 'field_type' "
-        "of those names to agree, or use 'any'; disjoint flexible-only fields stay. Only the first pair is reported — "
-        "repeat per branch. Only without 'row_union_schema' facts: call preview_pipeline where it is offered — its errors "
-        "on the saved state carry the same facts — else apply these rules to each producer's schema in your candidate.",
+        "For the first long-format conflict, check 'row_union_schema' when present. Compare 'conflicting_fields' across "
+        "'branches' by 'branch' and 'mode'. Fixed schemas need mutual structural compatibility (identical declarations suffice). "
+        "Compare 'fields' by 'name', 'field_type', 'required' and 'nullable'. With either flexible, only different concrete "
+        "types on shared fields conflict ('any' is compatible).",
+        "Resubmit the complete set_pipeline proposal after tracing row_union_schema conflicts to candidate producers. "
+        "Change the producing option or data, use a supported declaration matching the values, or convert before the union. "
+        "Distinct names work if shapes agree. Check every branch pair.",
     ),
     (
         r"fork_branch_multiple_barriers",
-        "One fork branch is declared by two barriers (coalesce and/or row_union). A fork branch delivers its arrival to "
-        "exactly one barrier, so the engine rejects the second claim at graph build time.",
-        "Keep the branch on a single barrier: delete it from the other barrier's branches, or give each barrier its own "
-        "fork branch name in the gate's fork_to and wire that branch to it.",
+        "Multiple barriers claim the same branch name. Each branch can join only one barrier.",
+        "Resubmit the complete set_pipeline proposal with each barrier closing one bound fork's complete roster of at least two "
+        "branches. Remove or replace each stray claim. Set row_union.input to the first branch connection. "
+        f"{_SEPARATE_FORKS_FIX}",
     ),
     (
         r"fork_mixed_closure_invalid",
-        "A fork routes some branches to a barrier and others direct to sinks. A fork is either fully "
+        "A fork routes some branches to a barrier and others to sinks or ordinary nodes. A fork is either fully "
         "bound (every branch reaches its one closer) or fully unbound (pure fan-out).",
-        "Route every fork branch to the same coalesce/row_union, or route every branch direct to sinks. "
+        "Route every fork branch to the same coalesce/row_union, or route every branch to a sink or an ordinary node. "
         "For a partial merge, use nested forks: an outer fan-out whose branch contains its own fork and closer.",
     ),
     (
         r"fork_multiple_closers_invalid",
-        "One fork's branches close at two different barriers, so no single roster can settle the group.",
-        "Give each barrier its own fork: split into nested forks, each closing whole-roster at one barrier.",
+        "One fork's branches close at multiple barriers.",
+        f"Resubmit the complete set_pipeline proposal with each bound fork's whole roster closing at one barrier. {_SEPARATE_FORKS_FIX}",
     ),
     (
         r"fork_roster_mismatch",
@@ -642,10 +679,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"bound_region_undeclared_expand|Multi-row transform '(.+)' inside bound region",
-        "A row-expanding transform sits inside a bound group without being a declared scope, so the "
-        "group's roster cannot account for its children.",
-        "Add a scopes: entry: name the expanding transform as opener and bind a collector that closes "
-        "before the enclosing group's closer (coalesce/row_union/collector).",
+        "A bound group cannot account for rows expanded without a declared scope.",
+        "Resubmit the complete set_pipeline proposal with a batch-aware collector needing no flush window. Set scope_name, "
+        "scope_opener (expander id) and scope_policy. Feed the expanding arm to the collector input. Retarget the enclosing "
+        "closer to the collector's on_success. Match row_union input to its first branch connection.",
     ),
     (
         # Ordered before the unbound-fork entry: both headlines start
@@ -671,8 +708,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         r"bound_region_aggregation_invalid",
         "An aggregation sits inside a bound group (fork→coalesce, fork→row_union, or scope). A batch flush "
         "consumes members the group's roster must account for, so losses inside the batch would be invisible.",
-        "Move the aggregation before the group's opener or after its closer; batch work inside a bound "
-        "region belongs to a scoped multi-row transform closed by a collector.",
+        "Move the aggregation before the group's opener or after its closer. Inside the region, "
+        "use a scoped expansion with a collector that emits one summary per group.",
     ),
     (
         r"on_error_closer_out_of_region|names closer .* but .* is not inside that closer's bound region",
@@ -756,9 +793,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"scope_name_invalid|Scope name '(.+)' (?:is reserved|contains invalid characters)|Scope name exceeds max length",
-        "The collector's scope_name violates the runtime name rules (length, character class, or a reserved label).",
-        "Set scope_name to a name that starts with a letter and uses only letters, digits, underscores, "
-        "and hyphens, avoiding reserved labels.",
+        "The collector's scope_name breaks the name rules, or is a reserved name.",
+        f"Set scope_name to a name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter and uses only letters, digits, "
+        f"underscores and hyphens. Do not use a reserved name ({_RESERVED_NAMES}).",
     ),
     (
         r"node_scope_fields_unsupported|does not accept collector scope field",
@@ -783,7 +820,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"aggregation_missing_plugin|Aggregation '(.+)' is missing required field 'plugin'",
         "An aggregation node needs a plugin to define its aggregation behaviour.",
-        "Update the aggregation with upsert_node, specifying the plugin name.",
+        "Name the aggregation's plugin: a batch-aware transform from list_transforms.",
     ),
     (
         r"coalesce_branch_unreachable|branches .* are not reachable",
@@ -822,7 +859,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"node_input_not_reachable|input '(.+)' is not reachable",
         "A node's input connection point is not produced by the runtime routing fields.",
-        "Set source.on_success or an upstream node's on_success/on_error/route/fork_to so it matches this node's input.",
+        "Resubmit the complete set_pipeline proposal feeding this input from source.on_success, an upstream success "
+        "connection or a gate route. A coalesce or aggregation without on_success publishes its id. Explicit coalesce "
+        "on_success must name a sink. An unbound fork_to branch may feed a transform or gate input, or terminate at a matching sink. "
+        "Update or remove affected edges.",
     ),
     (
         r"Unknown .+ plugin '(.+)'",
@@ -832,7 +872,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"Path violation \(S2\).*[Ss]ource",
         "The source file path is outside the allowed directories.",
-        "Source paths must be under the blobs/ directory. Upload a file first or use set_source_from_blob.",
+        "Source paths must be under the blobs/ directory. Upload a file first, then bind it by its blob_id.",
     ),
     (
         r"Path violation \(S2\).*[Ss]ink",
@@ -847,17 +887,17 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"Invalid options for source '(.+)':",
         "The source plugin configuration is invalid. A required option may be missing or have an invalid value.",
-        "Use get_pipeline_state with component='source' to see current options, then use patch_source_options to fix.",
+        _INVALID_OPTIONS_FIX,
     ),
     (
         r"Invalid options for transform '(.+)':",
         "A transform node has invalid configuration. A required option may be missing or have an invalid value.",
-        "Use get_pipeline_state to see the node's current options, then use patch_node_options to fix.",
+        _INVALID_OPTIONS_FIX,
     ),
     (
         r"Invalid options for sink '(.+)':",
         "A sink output has invalid configuration. A required option may be missing (e.g. path for file-based sinks).",
-        "Use get_pipeline_state to see the output's current options, then use patch_output_options to fix.",
+        _INVALID_OPTIONS_FIX,
     ),
     # Contract-family entries are ORDER-SENSITIVE: the extras (locked-input)
     # messages and the sink-edge messages both start with "Schema contract
@@ -881,10 +921,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "Change ONLY that edge: relax the consumer schema (mode: flexible), add every name in 'extra_fields' to the "
         "consumer schema's fields, or insert a field_mapper with select_only: true upstream to drop them — except when "
         "'consumer' is itself a field_mapper, where a second field_mapper is redundant: adjust upstream config instead so "
-        "the extras are not emitted — patch_source_options when 'producer' is a source (source_name is the part after "
-        "'source:'; bare 'source' is the default), patch_node_options when it is a node id; a row_union producer emits "
+        "the extras are not emitted — the source's options when 'producer' is a source (its name is the part after "
+        "'source:'; bare 'source' is the default), the node's options when it is a node id; a row_union producer emits "
         "what its arms emit, so change the emitting arm, not the row_union. Only without contract facts: set schema.mode: "
-        "flexible on the rejected component with patch_node_options.",
+        "flexible on the rejected component.",
     ),
     # Rule C precedes Rule D: both headlines start "Transform ", and this pass
     # matches in list order (see the order-sensitivity note above). The two rules
@@ -930,106 +970,41 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"coalesce_union_type_incompatible|[Ii]ncompatible types for field",
-        "A union coalesce merges its branches into one row, so a field carried by more than one branch must have the same "
-        "type on each; here two branches carry the same field with different types. 'any' is a distinct type, NOT a "
-        "wildcard: 'any' against 'int' conflicts. A branch can also carry a field it never declared: a transform "
-        "contributes its own output fields to a branch's schema — a value_transform target uses its authored type or the type its expression proves over declared inputs, and 'any' only when unresolved. "
-        "A field_mapper adds a target as 'any' only when neither the target nor, for a rename, the "
-        "renamed source is declared (a rename inherits the source's type when the source is declared). So the named field "
-        "may appear in neither branch's authored schema. The rejection's 'coalesce_union_type' facts name the conflict, "
-        "when present: 'field' is the shared field name; 'branch_a' and 'branch_b' are the two branch names as declared "
-        "on branches, and 'type_a'/'type_b' are the type (str, int, float, bool, or any) each branch's producer carries "
-        "for it.",
-        "Read the field and branch names off the rejection's facts, not your schemas. Resolve each branch name to its "
-        "connection (its branches entry), then to the producer publishing it: on_success, on_error, a routes value, a "
-        "fork_to entry, or, for an aggregation with no on_success, its own node id; if that producer is a gate (it has no "
-        "schema), repeat from its input. That producer's schema, never the coalesce's branches, is where type_a/type_b "
-        "come from; when that schema is observed, the type is still fixed before any row: the one the producer stamps on "
-        "a value it computes (derived from declared inputs where provable, otherwise 'any') or, for a field it passes through or renames, the declaration it "
-        "carries from upstream (often the source's) — the rejection message names each declaring node. Declare the "
-        "merged type on EVERY branch's producer (mode: flexible); the declaration wins over the type a transform would "
-        "otherwise contribute. Authored types must admit actual results; a provably incompatible value_transform target is refused at build, and residual value-dependent mismatches route at runtime. "
-        "Three producers need another move: a type_coerce conversion's type is its 'to', so retype 'to'; a "
-        "value_transform that rewrites a field arriving with another type reads that declaration as its input "
-        "contract too, so write the result under a new name instead; for a field_mapper rename you may instead declare "
-        "its SOURCE field upstream. If the branches genuinely carry different kinds of value, rename one, or convert "
-        "the diverging branch's type before the coalesce. Only without "
-        "'coalesce_union_type' facts: call preview_pipeline where it is offered — its errors carry the same facts against "
-        "the current saved state.",
+        "Union merge requires identical types for a shared field, including 'any'. When present, 'coalesce_union_type' "
+        "names the 'field' and compares 'branch_a' and 'type_a' with 'branch_b' and 'type_b'.",
+        "Resubmit the complete set_pipeline proposal with matching types or distinct field names. Trace each branch "
+        "to its producer in your candidate. Change the producing option or data, use a supported declaration matching "
+        "the values, or convert before the coalesce. Removing a declaration can leave a computed field in place.",
     ),
     (
         r"sink_contract_violation|Schema contract violation: '.*' -> 'output:[^']+'",
-        "A sink schema requires fields that its upstream producer does not guarantee. The rejection's 'contract' facts, "
-        "when present, name that edge: 'producer' ('source', 'source:<name>', or a node id) is the guaranteeing end, "
-        "'consumer' is the sink written as 'output:<sink name>', and 'missing_fields' are the field names the sink "
-        "requires that the producer does not guarantee — required by the sink's schema block or by a sink option that "
-        "names the field it writes from (e.g. a text or document sink's 'field').",
-        "Fix 'consumer' (sink_name = after 'output:') via patch_output_options, resending the full 'schema': remove each "
-        "'missing_fields' name from required_fields and, if declared in fields, append '?' to its type; or make "
-        "'producer' guarantee it via patch_source_options ('source'/'source:<name>'; source_name is the part after "
-        "'source:') or, for a transform, aggregation or collector id, patch_node_options. A queue, row_union or "
-        "non-require_all union coalesce guarantees the INTERSECTION of its arms — find them in your own candidate (the "
-        "nodes whose routing publishes into it, or its branches' producers) and patch every one. A nested coalesce "
-        "guarantees its branch NAMES only under require_all — repoint there; else it guarantees nothing: use union merge "
-        "or require_all. Call preview_pipeline until the violation is gone: that edge_contracts row stops being a "
-        "violation once EVERY 'missing_fields' name is gone from what the sink REQUIRES — it then reads satisfied "
-        "true, or disappears entirely where the sink is left requiring nothing. Emptying required_fields is not the "
-        "whole repair: a name the sink still requires through its 'fields', or through a writing option such as a "
-        "text or document sink's 'field', keeps the violation standing. For uploaded or path-bound sources, you "
-        "must not author schema.guaranteed_fields from sample headers: patch_source_options with schema.mode "
-        "'flexible' and non-optional 'fields' to enforce the required columns per row ('fixed' only for a required "
-        "closed schema), or retain observed mode and request_interpretation_review(kind='source_data_contract', "
-        "affected_node_id='source' or 'source:<name>', user_term='source_data_contract'), omitting llm_draft, and "
-        "let the user acknowledge the server-computed field promise. This review requires the intended source "
-        "and demanding consumers to be saved already; it cannot review a rejected candidate or a scaffold "
-        "without those consumers. For a rejected full replacement, prefer an explicit runtime contract. "
-        "Composer-authored source content receives "
-        "its complete verified guarantee through source binding. Only "
-        "without 'contract' facts: get_pipeline_state on the sink, then reconcile its required fields upstream.",
+        "The sink lacks upstream guarantees. Check 'contract' when present for 'producer', 'consumer' (output:<name>) and 'missing_fields'.",
+        "Resubmit the complete set_pipeline proposal after supplying missing fields or revising sink requirements and writing options. "
+        "To make a field optional, remove it from required_fields and guaranteed_fields. Set required=false "
+        "or, in shorthand, append '?' only if absent. "
+        f"{_SOURCE_GUARANTEES_FIX} "
+        "For saved pipelines, edit sink options, source options or node options and preview the pipeline, "
+        "or have the user acknowledge an eligible source_data_contract review.",
     ),
     (
         r"schema_contract_violation|Schema contract violation:",
-        "A downstream node requires fields that its upstream producer does not guarantee. An observed-mode source "
-        "guarantees only its declared guaranteed_fields (text and llm sources add their own output fields); a plugin-free "
-        "gate only passes through what its upstream guarantees. The rejection's 'contract' facts, when present, name the "
-        "edge in YOUR rejected candidate: 'producer' ('source', 'source:<name>', or a node id — transform, aggregation, "
-        "collector, queue, row_union, or coalesce), 'consumer' (the requiring node's id), and 'missing_fields' — the "
-        "names the consumer requires (explicitly, via a fixed/flexible schema's non-optional fields, or via an option "
-        "naming an input column) that the producer does not guarantee. A queue or row_union guarantees only the "
-        "INTERSECTION of its arms; a union coalesce the intersection of its participating branches, or their UNION under "
-        "policy require_all. A nested coalesce guarantees only its branch NAMES, only under require_all, never their "
-        "inner fields.",
-        "First check whether the consumer creates the missing field itself. For batch_replicate with "
-        "include_copy_index=true, copy_index is an OUTPUT field: remove it from the consumer's input schema "
-        "(fields, required_fields, and guaranteed_fields) via patch_node_options, resending the full schema; "
-        "do not add it to the source. Otherwise, make 'producer' guarantee every 'missing_fields' name "
-        "(patch_source_options for a source — source_name is the "
-        "part after 'source:', bare 'source' is the default; patch_node_options for a transform, aggregation or "
-        "collector). A queue, row_union, or non-require_all union coalesce is named only by its id: find its arms in your "
-        "candidate and add the field to EVERY arm (one for a require_all union). Nested coalesce with policy require_all: "
-        "repoint the requirement at a branch name; otherwise it guarantees nothing: switch it to merge: union, or set "
-        "policy: require_all AND repoint at a branch name. Where preview_pipeline is offered, re-preview until the error "
-        "is gone. For uploaded or path-bound sources, you must not author schema.guaranteed_fields from sample "
-        "headers. Use patch_source_options with schema.mode 'flexible' and non-optional 'fields' for a runtime "
-        "contract ('fixed' only for a required closed schema), or retain observed mode and "
-        "request_interpretation_review(kind='source_data_contract', affected_node_id='source' or 'source:<name>', "
-        "user_term='source_data_contract'), omitting llm_draft, and let the user acknowledge the server-computed "
-        "promise. This review requires the intended source and demanding consumers to be saved already; "
-        "it cannot review a rejected candidate or a scaffold without those consumers. For a rejected full "
-        "replacement, prefer an explicit runtime contract. Composer-authored source content receives its "
-        "verified guarantee through source binding. "
-        "Only without 'contract' facts: take 'from', 'to' and "
-        "'missing_fields' from preview_pipeline's unsatisfied edge_contracts row or errors.",
+        "A node lacks upstream guarantees. Check 'contract' when present for 'producer', 'consumer' and 'missing_fields'.",
+        "Resubmit the complete set_pipeline proposal after supplying missing inputs or correcting requirements. "
+        "If batch_replicate creates copy_index, do not add it to the source. Remove it from the input schema and dependent "
+        "lists including audit_fields. Keep a real input field in fixed or flexible mode. "
+        f"{_SOURCE_GUARANTEES_FIX} "
+        "For saved pipelines, edit source options or node options and preview the pipeline, "
+        "or have the user acknowledge an eligible source_data_contract review.",
     ),
     # ── Closed structural node-shape codes ──────────────────────────────────
     # The planner repair feedback strips validation messages; these codes are
     # the only signal it carries, so each must be explainable here.
     (
         r"unknown[ _]node_type",
-        "The node_type is not one of the composer's node kinds: aggregation, coalesce, gate, queue, row_union, transform. There is no 'fork' node_type.",
+        f"The node_type is not one of the composer's node kinds: {', '.join(sorted(COMPOSER_NODE_TYPES))}. There is no 'fork' node_type.",
         "Keep your current pipeline shape and change ONLY the invalid node: forking is expressed with a GATE node — "
         "node_type='gate', condition='True', routes={'true': 'fork', 'false': 'fork'}, "
-        "fork_to=['branch_a', 'branch_b']; each branch node reads one branch name as its input. "
+        "fork_to=['branch_a', 'branch_b'], on_error='discard'; each branch node reads one branch name as its input. "
         "Use COALESCE (branches + policy + merge) for N-to-one field merging: a downstream node consumes the coalesce id. "
         "Use row_union for require_all N-to-N reconvergence that releases every original branch row: branches maps fork aliases "
         "to arriving connections, input repeats the first branch value, and on_success names downstream processing.",
@@ -1085,25 +1060,30 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"coalesce_policy_invalid|coalesce_merge_invalid|coalesce_policy_quorum_unsupported|coalesce_merge_select_unsupported|coalesce_best_effort_requires_timeout",
         "Coalesce policy and merge use the engine's closed vocabularies, narrowed to what the composer can make runnable.",
-        "Set policy to one of: require_all, best_effort (requires timeout_seconds), first — and merge to one of: union, nested. The engine's quorum (needs quorum_count) and select (needs select_branch) cannot be authored here. For an A/B rejoin that combines branch fields into one row: policy='require_all', merge='union'.",
+        f"Set policy to one of: {_COALESCE_POLICIES} — and merge to one of: {', '.join(COMPOSER_COALESCE_MERGES)}. The engine's quorum (needs quorum_count) and select (needs select_branch) cannot be authored here. For an A/B rejoin that combines branch fields into one row: policy='require_all', merge='union'.",
     ),
     (
         r"pipeline_decision_unregistered",
         "A pipeline_decision interpretation review may only use one of the registered decision kinds — novel decision terms can never be reviewed or resolved.",
-        "Remove the pipeline_decision entry from the node's interpretation_requirements (record the rationale in metadata.description instead), or use an llm_prompt_template review for prompt-shaped decisions. Registered kinds: drop_raw_html_fields, web_scrape_http_identity, prompt_injection_shield_recommendation.",
+        "Remove the pipeline_decision entry from the node's interpretation_requirements (record the rationale in metadata.description instead), or use an llm_prompt_template review for prompt-shaped decisions. "
+        f"Registered kinds: {', '.join(sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS))}.",
     ),
     (
         r"interpretation_requirements_invalid",
         "A node's interpretation_requirements entry is malformed. interpretation_requirements is a list of review entry objects, each carrying string fields kind, user_term, and draft; the server-owned id and status fields are filled automatically.",
-        'Simplest fix: omit interpretation_requirements entirely — the required LLM reviews (prompt template, model choice) are auto-staged by the server, and the prompt-injection-shield recommendation is advisory. If you must stage a review, re-emit each entry as an object {kind, user_term, draft} with non-empty string values and optional display_title (a human-readable name of 1-200 characters) — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata.',
+        "Correct the malformed entry and send it again: each entry is an object {kind, user_term, draft} with non-empty string values and optional display_title "
+        f"(a human-readable name of 1-{DISPLAY_TITLE_MAX_LENGTH} characters)"
+        ' — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata. Leave out only the reviews of an LLM prompt template and model choice, which the server stages. '
+        "Leaving out a gate, web request identity or prompt shield decision does not settle it: it stays open until the user decides on its card.",
     ),
     (
         r"plugin_options_invalid",
-        "One of the component's options failed its plugin schema. This code alone does not identify WHICH option: the rejection's 'detail' field carries the validator's own message naming the exact option and requirement — read it before hypothesising a cause.",
+        "A component option failed its plugin schema. Read the validator's message in 'detail' or the validation error's 'message' field to identify the option and requirement.",
         "Preserve the user's explicit names, values, types and interface requirements when applying the validator's repair. "
         "A schema-valid spelling does not authorize changing those requirements. If the plugin cannot express them, report "
-        "the concrete capability gap and supported alternatives instead of silently changing the request. Use 'detail' "
-        "to identify the offending options. Only if detail is absent: call get_plugin_schema(<plugin_type>, <plugin_name>) "
+        "the concrete capability gap and supported alternatives instead of silently changing the request. "
+        "If 'detail' or validation.errors[].message requires a deployment value, use the value the user supplied for this deployment or ask for it. "
+        "If neither field identifies the option, call get_plugin_schema(<plugin_type>, <plugin_name>) "
         "for exact option shapes and allowed values, fix only the offending options, and re-emit. Common traps: an llm node "
         "must declare the row fields its template reads; [] is for intentional whole-row or computed-key reads and a "
         "field-scoped shield cannot credit it. Observed source schemas report lexical types; created fields use output "
@@ -1126,7 +1106,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "bound-region closer. Arbitrary processing destinations are forbidden. The rejection's "
         "'connectivity' facts carry the offending value as 'dangling_on_error' and the candidate's sink names as "
         "'declared_sinks'.",
-        "Use upsert_node to set the gate's on_error='discard', or copy one of the connectivity facts' declared_sinks "
+        "Set the gate's on_error='discard', or copy one of the connectivity facts' declared_sinks "
         "exactly. If the intended destination is an eligible enclosing closer, correct that binding instead. "
         "Preserve the user's retention choices and required-control coverage. Gate evaluation-error routing "
         "is configured on the gate node; do not add an on_error edge.",
@@ -1143,8 +1123,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"gate_route_labels_mismatch|route labels don't match",
-        'A boolean gate condition routes on exactly the labels "true" and "false" — both must be present even when they share a destination.',
-        'Use routes={"true": <destination>, "false": <destination>}. For a pure fan-out gate: condition=\'True\', routes={"true": "fork", "false": "fork"}, fork_to=[<branch connections>]. Only string-returning conditions may use custom route labels.',
+        'A boolean gate condition routes on exactly the labels "true" and "false" — both must be present even when they share a destination. A number can never match a route label.',
+        "If the condition returns a number, compare it with the intended value (for example len(row['items']) > 3) or return a "
+        "string label. For a boolean condition, "
+        'use routes={"true": <destination>, "false": <destination>}. For a pure fan-out gate: condition=\'True\', routes={"true": "fork", "false": "fork"}, fork_to=[<branch connections>], on_error=\'discard\'. Only string-returning conditions may use custom route labels.',
     ),
     (
         r"gate_condition_ignores_stated_threshold",
@@ -1173,12 +1155,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"vague_term_query_override|Pending vague_term review is bypassed by a query template",
         "A query on the node has its own template, so the node-level reviewed slot would not reach it.",
-        "Remove the per-query template(s) or move the reviewed term to a node whose queries all use the node-level template. "
-        "A patch replaces queries whole, so restate every query when removing a template. A whole-pipeline rewrite "
-        "(set_pipeline) without the query's own template is accepted. If a review card for the term was already raised, "
-        "the user can approve it. Only if a file is meant to be the prompt for every query on the node, bind it to the "
-        "node's prompt_template with wire_blob_inline_ref; that replaces the whole node-level prompt and retires its term "
-        "reviews. A refusal from wire_blob_inline_ref lists its own repairs; follow those.",
+        VAGUE_TERM_QUERY_OVERRIDE_REPAIR,
     ),
     (
         r"vague_term_unwired|Pending vague_term review is not wired for resolution",
@@ -1191,7 +1168,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "Wire the requirement into the node's prompt: author prompt_template_parts as an ordered list of parts "
         'where exactly one entry is {"kind": "interpretation_ref", "requirement_id": "<the requirement id named '
         'in the rejection>"} and the surrounding text lives in {"kind": "text", "text": ...} parts. '
-        "Alternatively drop the interpretation_requirements row and keep exactly one legacy "
+        "Or drop the interpretation_requirements row and write the term as plain prose, with no "
         "{{interpretation:<user_term>}} placeholder. Do not restage the review; the repair is wiring.",
     ),
     (
@@ -1215,11 +1192,12 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"file_sink_write_policy_invalid|must set collision_policy explicitly|must set mode explicitly",
         "File sinks require an explicit write policy: options.mode and options.collision_policy must both be present and consistent.",
-        "Set options.mode='write' with collision_policy='auto_increment' (or 'fail_if_exists'), or options.mode='append' with collision_policy='append_or_create', on every file-based outputs[] entry.",
+        f"Set options.mode='write' with collision_policy {_WRITE_POLICIES}, or options.mode='append' with collision_policy "
+        f"{_APPEND_POLICIES}, on every file-based outputs[] entry. A document sink or a JSON array file cannot append; for JSON use format='jsonl'.",
     ),
     (
         r"no_source_configured|No source configured",
-        "The pipeline has no source; every pipeline reads rows from exactly one configured source (or named sources). "
+        "The pipeline has no source; every pipeline reads rows from one source or from a map of named sources. "
         "set_pipeline is a full replacement, so source: null never means 'keep the existing source'.",
         "Include a source block in the set_pipeline call — plugin, on_success connection, and options with a schema. "
         "Rebuilding an already-sourced pipeline: re-supply the existing source by copying its blob_id (from "
@@ -1233,7 +1211,9 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"source_name_invalid",
         "A named source uses an invalid name.",
-        "Source names must be short lowercase identifiers; rename the source key and re-emit.",
+        f"Choose a lowercase source name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter and uses only letters, "
+        f"digits, underscores and hyphens. Do not use a reserved name ({_RESERVED_NAMES}). Rename the source key and update "
+        "every edge that names the source.",
     ),
     (
         r"reserved_node_id|Reserved node id|reserved source producer namespace",
@@ -1243,38 +1223,49 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"duplicate_node_id|Duplicate node ID",
         "Two nodes share the same id; node ids must be unique.",
-        "Rename one of the nodes and update the routing fields that reference it.",
+        _DUPLICATE_NODE_FIX,
     ),
     (
         r"duplicate_output_name|Duplicate output name",
         "Two outputs share the same sink name; sink names must be unique.",
-        "Rename one of the outputs and update any on_success/on_error/route that targets it.",
+        _DUPLICATE_OUTPUT_FIX,
     ),
     (
         r"duplicate_edge_id|Duplicate edge ID",
         "Two edges share the same id.",
-        "Edges are UI-only; drop the duplicate edge entry (runtime routing uses the connection fields, not edges).",
+        _DUPLICATE_EDGE_FIX,
     ),
     (
         r"edge_unknown_node|references unknown node",
-        "An edge names a from_node or to_node that does not exist in the pipeline.",
-        "Edges are UI-only; drop the stale edge or fix its node reference — runtime routing uses the connection fields.",
+        "An endpoint is missing or invalid for the edge's direction.",
+        "Resubmit the complete set_pipeline proposal with the edge corrected or dropped. Use existing endpoints, "
+        "sources only as origins (from_node) and sinks only as destinations (to_node). For a saved pipeline, "
+        "correct the edge's from_node or to_node, or remove the edge by id. Check mirrored sink routes.",
     ),
     (
         r"duplicate_connection_producer|Duplicate producer for connection",
-        "Two different components publish rows to the same connection name; every connection has exactly one producer.",
+        "Different components publish rows to the same connection name. Only a queue may have more than one producer.",
         "Rename one producer's on_success (or route/fork_to target) to a distinct connection name and point the intended "
-        "consumer's input at it. To merge branches, use a coalesce node — not a shared connection name.",
+        "consumer's input at it. To join a fork's branches, use a coalesce or row_union. To send independent producers to one "
+        "reader, keep the shared name and add a queue whose id and input are both that name.",
     ),
     (
         r"duplicate_connection_consumer|Duplicate consumer for connection",
-        "Two or more nodes read the same connection as their input; every connection has exactly one consumer.",
-        "Give each consumer its own input connection (fan out with a gate fork_to if they need the same rows).",
+        "Multiple inputs or mapped branches claim the same connection, even if both belong to one barrier.",
+        "Resubmit the complete set_pipeline proposal with distinct connections per input or mapped branch. "
+        "For copies use a fork_to gate outside all bound regions, before the barrier's originating fork when one exists. "
+        "Use a transform or gate "
+        "per arm. Repeat bypassed processing needed for readers' required fields. Keep mappings on their own arms and "
+        "row_union input equal to its first branch connection.",
     ),
     (
         r"connection_sink_name_overlap|Connection names overlap with sink names|collides with a sink of the same name",
-        "A connection name and a sink name are identical; connection and sink names must be disjoint so routing is unambiguous.",
-        "Rename the connection (the node id or on_success value) so it no longer matches any outputs[].sink_name.",
+        "A connection and a sink share a name, making routing ambiguous.",
+        "Resubmit the complete set_pipeline proposal with an unused connection name. Update matching on_success, routes or implicit ids. "
+        "For ordinary connections, rename the producer's on_success or routes destination and every consumer's corresponding input "
+        "to the same unused name, distinct from all outputs[].sink_name values. "
+        "Rename a queue's id and own input together. For branches update fork_to and the barrier branch key or list entry. "
+        f"{_CONSUMER_REWIRE}",
     ),
     (
         r"gate_condition_invalid",
@@ -1295,16 +1286,12 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"batch_transform_misplaced",
-        "A batch-aware plugin sits in a node kind it cannot run in. Three placements carry this code: a batch-only "
-        "plugin as node_type='transform' (it processes a whole batch, never one row); a plugin that reads the "
-        "aggregation flush window (report_assemble) as a collector, whose end-of-group flush has no window; and "
-        "a batch plugin under passthrough whose flush does not emit one row per buffered row (such as batch_stats, batch_replicate, or an annotator that skips rows).",
-        "Choose the correction for the rejected candidate's node_type and output_mode. A transform: re-emit the node with "
-        "node_type='aggregation' and a trigger (e.g. trigger={'count': N}), or pick a row-level transform plugin. "
-        "A collector: keep the collector, close the scope with a batch-aware plugin that reads no flush window "
-        "(list_transforms, then get_plugin_schema), and if the refused plugin is still wanted, run it as an aggregation "
-        "downstream of the collector. Turning the collector itself into an aggregation leaves the scope without a "
-        "closer. For a non-1:1 batch plugin use output_mode: 'transform' (the default), or choose a plugin whose catalogue aggregation_output_modes includes passthrough.",
+        "The plugin cannot use this node type, trigger or output mode. A collector has no aggregation flush window.",
+        "Check list_transforms and get_plugin_schema. Resubmit the complete set_pipeline proposal using row-level transforms. "
+        "Keep collector scope and wiring. Use a batch-aware collector needing no flush window and omit trigger, output_mode and on_error. "
+        "To retain the refused plugin, wire it downstream outside all bound regions as node_type='aggregation' with explicit on_error. "
+        "Use output_mode='transform' unless aggregation_output_modes lists passthrough (one row per buffered row). "
+        f"{_AGGREGATION_TRIGGER_FIX}",
     ),
     (
         r"batch_required_fields_invalid",
@@ -1315,13 +1302,14 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"batch_value_field_not_numeric",
-        "batch_distribution_profile.value_field must reference a numeric (int/float) field, but the upstream schema declares a non-numeric type.",
+        f"batch_distribution_profile.value_field must reference a numeric ({'/'.join(BATCH_VALUE_FIELD_TYPES)}) field, but the upstream schema declares a non-numeric type.",
         "Point value_field at a numeric field, or use batch_top_k for categorical distributions.",
     ),
     (
         r"queue_config_invalid",
         "A queue node's shape is invalid — a queue's id must equal its input, with no plugin, routing, or options beyond a description.",
-        "Re-emit the queue with id == input and only a description in options, or remove the queue node.",
+        "Re-emit the queue with id == input and only a description in options, and point each producer's on_success at the "
+        "queue id. Or remove the queue node and give its consumer the producer's connection as input.",
     ),
     (
         r"structural_node_plugin_forbidden",
@@ -1330,18 +1318,25 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     ),
     (
         r"queue_no_consumer",
-        "A queue has no downstream consumer; a queue must feed exactly one ordinary node.",
+        "A queue has no downstream consumer; exactly one node input or mapped branch must read it.",
         "Give one downstream node input='<queue id>', or remove the queue.",
     ),
     (
         r"queue_name_collision|collides with a source of the same name",
         "A queue's id collides with a source name; source and queue names must be globally unique.",
-        "Rename the queue node (its id and the consumer's input) so it no longer matches any source name.",
+        "Resubmit the complete set_pipeline proposal with an unused queue name distinct from source and sink names. Set the queue's "
+        "id and its own input to that name and retarget every producer feeding the queue. "
+        f"{_CONSUMER_REWIRE}",
     ),
     (
         r"aggregation_trigger_invalid|trigger is invalid",
         "An aggregation's trigger failed to parse.",
-        "Set trigger to a valid shape, e.g. trigger={'count': N} to aggregate every N rows, or omit it to aggregate at end of source.",
+        "Resubmit the complete set_pipeline proposal. If the plugin works only after complete source exhaustion, leave the "
+        "trigger out. Otherwise keep only the trigger keys that the user asked for and a count that the plugin's row cap needs, "
+        "and correct them. "
+        f"trigger.timeout_seconds is a positive number. trigger.condition is a {_TRIGGER_CONDITION_DESCRIPTION} "
+        "For any other plugin leave the trigger out only if the user did not ask for an early flush and no row cap needs one. "
+        f"{_AGGREGATION_TRIGGER_FIX}",
     ),
     (
         r"web_scrape_http_identity_invalid",
@@ -1355,8 +1350,10 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "A prompt_template interpolates bare variable names the render context does not define — templates see row data only "
         "as 'row.<field>' and lookup data as 'lookup.<key>', so rendering raises 'Undefined variable' at runtime and none of "
         "the row's data reaches the model.",
-        "Rewrite each bare name as '{{ row.<field> }}' using a field the upstream schema provides (e.g. '{{ text }}' becomes "
-        "'{{ row.text }}'), or '{{ lookup.<key> }}' for lookup data, or remove the reference.",
+        "Rewrite each bare name as '{{ row.<name> }}' (e.g. '{{ text }}' becomes '{{ row.text }}'), or '{{ lookup.<key> }}' for "
+        "lookup data, or remove the reference. In a single-prompt template, <name> is a field the upstream schema provides and "
+        "required_input_fields declares. In a query's template, <name> is a key of that query's input_fields; read any other "
+        "declared column as '{{ row.source_row.<column> }}'.",
     ),
     (
         r"query_template_unbound_row_fields|input_fields binds only",
@@ -1586,6 +1583,57 @@ def _direct_plugin_policy_guidance() -> tuple[DirectValidationGuidance, ...]:
 
 _DIRECT_VALIDATION_GUIDANCE: Final = (
     DirectValidationGuidance(
+        "checkpoint_ineligible",
+        "The complete graph cannot be saved for editing: a source, node and output share a name, an edge id is blank, a "
+        "queue's id is not its own input, or a value is not plain JSON. Nothing was saved.",
+        "Resubmit the complete set_pipeline proposal. Give every source, node and output a name no other component uses, and "
+        "update each route, input and edge that used the old name. Give every edge a non-blank id. Re-emit a queue with "
+        "id == input. Use only JSON values in options.",
+    ),
+    DirectValidationGuidance(
+        "node_id_collides_with_source_or_sink",
+        "The named node has the same name as an output or a source. Sources, nodes and outputs share one set of names.",
+        "Give the node an unused id. Update each input, branches value, edge and scope_opener that used the old id for the node. "
+        "A queue's own input and the routes that feed it change with its id. Leave the routes and edges that meant the source "
+        "or output as they are.",
+    ),
+    DirectValidationGuidance(
+        "coalesce_branches_invalid",
+        "A coalesce needs at least two different branches, and each branch name and connection must be a string.",
+        "Set branches to every branch of the gate that forks these rows, each name once. If the rows are not forked, remove "
+        "the coalesce and route the previous step's on_success to where the coalesce sent them.",
+    ),
+    DirectValidationGuidance(
+        "node_id_invalid",
+        "A node id breaks the name rules, or is a reserved name.",
+        f"Choose an id of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter and uses only letters, digits, "
+        "underscores and hyphens; a queue's id is lowercase. Do not use 'source', a 'source:' prefix or a reserved name "
+        f"({_RESERVED_NAMES}). Update every route, input, edge and scope_opener that used the old id.",
+    ),
+    DirectValidationGuidance(
+        "output_name_invalid",
+        "An output's sink_name breaks the name rules, or is a reserved name.",
+        f"Choose a lowercase sink_name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter, a digit or one "
+        "underscore and uses only letters, digits, underscores and hyphens. Do not use a reserved name "
+        f"({_RESERVED_NAMES}). Update every route and edge that names the output.",
+    ),
+    DirectValidationGuidance(
+        "connection_label_invalid",
+        "A routing label is missing, blank, or invalid for its field.",
+        f"Use a name {_CONNECTION_NAME_RULE}; 'fork' is valid only as a route destination. Name the intended connection or sink, "
+        "or omit the field where allowed. Rename both ends of a connection together. List each branch once.",
+    ),
+    DirectValidationGuidance(
+        "contract_probe_failed",
+        "Preview could not construct a pass-through transform to verify which input fields reach its output.",
+        "Inspect the named transform and check its plugin options. Run execution validation to verify the downstream field requirements.",
+    ),
+    DirectValidationGuidance(
+        "collector_nested_output_invalid",
+        "A nested collector must emit exactly one row per enclosing member.",
+        "Configure the collector to emit one summary per group. Move replication after the merge.",
+    ),
+    DirectValidationGuidance(
         "inline_prompt_too_long",
         "New or changed inline LLM prompt text exceeds 100 words or 1,000 prose characters.",
         "Put the complete text in a UTF-8 text file and bind the file. In set_pipeline, use an inline_blob member at the prompt field.",
@@ -1639,6 +1687,13 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "cannot name a coalesce, row_union or collector: an aggregation never sits inside a bound region.",
     ),
     DirectValidationGuidance(
+        "gate_missing_on_error",
+        "Every gate must say where a row goes if its condition cannot be evaluated or its result is not one of the routes.",
+        "Keep the gate's id, input, condition, routes and any fork_to, and add on_error: a declared sink name when these "
+        "rows matter, or 'discard' to send them to no output. Send the whole gate with upsert_node (where offered), or the "
+        "whole graph with set_pipeline. Ask the user if the choice is unclear.",
+    ),
+    DirectValidationGuidance(
         "failure_route_required",
         "This ordinary component has no explicit non-empty failure choice. Composer does not choose a route for it.",
         "Supply the component's failure field with 'discard' or an eligible named route. Existing sink and required-control "
@@ -1687,6 +1742,14 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "routing_only_edit_invalid",
         "A routing-only upsert_node carried a field it does not change, a null route, or a node that is not a transform.",
         "Send id, node_type 'transform', input and only the routes that change. Use patch_node_options for options; send the whole step with upsert_node for anything else.",
+    ),
+    DirectValidationGuidance(
+        "pipeline_cycle",
+        "A cycle occurs when following routes brings rows back to a node they already passed through.",
+        "Find the route that closes the cycle: a node's on_success, on_error, routes destination or fork_to branch, "
+        "or the node id an aggregation or coalesce publishes when it has no on_success. "
+        "Point that route at a sink or at a connection read by a node further downstream, as that node type and field allow, "
+        "or rewire the consuming input. Never route rows to a node's own input or an upstream connection.",
     ),
     DirectValidationGuidance(
         "splice_ids_not_distinct",
@@ -1760,8 +1823,8 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "such as a value_transform target — is compared as written, so the header spelling never meets the field. The "
         "rejection's 'contract' facts, when present, name the upstream node ('producer') and the rejected node "
         "('consumer') and list the header-spelled names in 'missing_fields'.",
-        "Rewrite each name in 'missing_fields' as the carried name the refusal gives: the normalized header, the source field_mapping target ({name: b} means declare b), or the headerless column as written. Patch the rejected consumer (patch_node_options for a "
-        "transform, aggregation or collector; patch_output_options for 'output:<sink name>'). For a created target, the "
+        "Rewrite each name in 'missing_fields' as the carried name the refusal gives: the normalized header, the source field_mapping target ({name: b} means declare b), or the headerless column as written. Change the options of the rejected "
+        "consumer ('output:<sink name>' is an output). For a created target, the "
         "carried name OVERWRITES the arriving field; if you meant a new field, choose a name that does not normalize "
         "to an arriving field. Never add a field_mapper to restore the header spelling to satisfy this — declare the "
         "carried name instead.",
@@ -1775,8 +1838,8 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "written), a source field_mapping or a rename (the target records the name it was renamed from), a node that "
         "creates it, or a statistics-style aggregation or collector (every field it emits records its own name), or a "
         "transform renames the field that header names away. The template fails every row.",
-        "Rewrite the lookup to the declared name the message names (row['score_text'] or row.score_text) with "
-        "patch_node_options on the rejected node. Do not rename the field back or add a field_mapper to recreate the "
+        "Rewrite the lookup to the declared name the message names (row['score_text'] or row.score_text) in "
+        "the rejected node's options. Do not rename the field back or add a field_mapper to recreate the "
         "header spelling.",
     ),
     DirectValidationGuidance(
@@ -1787,7 +1850,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "Remove the newly authored schema.guaranteed_fields from the rejected proposal, or echo the stored "
         "acknowledged stamp unchanged. Either declare a runtime-enforced schema with mode 'flexible' or "
         "'fixed' and non-optional fields using the source's runtime field names, then retry the proposal; "
-        "or retain observed mode and request_interpretation_review(kind='source_data_contract', "
+        "or retain observed mode and call request_interpretation_review (where offered) with (kind='source_data_contract', "
         "affected_node_id='source' or 'source:<name>', user_term='source_data_contract'), omitting llm_draft, "
         "only when the intended source and demanding consumers are already saved and have a pending "
         "source data-contract review site. The review reads the current saved graph, never the rejected "
@@ -1855,10 +1918,10 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "In the composer, file_inject content must be a file the user uploaded: anything else is refused for this "
         "plugin, and so is default_content. The candidate was not applied.",
         "Tell the user to save the text as a file and upload it. Once it is uploaded, find it with list_blobs / "
-        "get_blob_metadata and attach it: for an entry that already exists, wire_blob_inline_ref at "
+        "get_blob_metadata and attach it: for an entry that is already saved, wire_blob_inline_ref (where offered) at "
         "node:<node_id>.options.files.<entry_name>.content; when the call creates the node or the entry, set that "
         'entry\'s content to {"blob_ref": "<blob_id>", "mode": "inline_content", "sha256": "<content_hash>"} with the '
-        "blob's id and content_hash. Instead of default_content use on_miss: null or on_miss: fail and handle the "
+        'blob\'s id and content_hash. Instead of default_content use on_miss: "null" (that string) or on_miss: "fail" and handle the '
         "miss downstream. An entry name must start with a letter or '_' and contain only letters, digits, '_' and '-'.",
     ),
     DirectValidationGuidance(
@@ -1883,7 +1946,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     DirectValidationGuidance(
         "inline_source_comparison_incomplete",
         "The ready uploaded CSV candidate scan exceeded its fixed limit, so the inline-source comparison did not finish.",
-        "Identify the intended input through list_blobs and bind its exact source.blob_id or use set_source_from_blob. "
+        "Identify the intended input through list_blobs and bind it as the source by its exact blob_id. "
         "Keep the intended artifact; an incomplete comparison does not prove a matching upload or a content conflict.",
     ),
     DirectValidationGuidance(
@@ -1899,7 +1962,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "marker in the rejected call. Do not echo credential values or rebuild unrelated pipeline components.",
     ),
     DirectValidationGuidance(
-        "BLOB_QUOTA_EXCEEDED",
+        "blob_quota_exceeded",
         "The call needed more stored content than a limit allows, and the message names which: an inline file over the "
         "per-file limit, the call's inline files over the pipeline total for file-held text, or the session's blob "
         "storage quota. The change was not applied.",
@@ -1942,6 +2005,20 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "The artifact changed while its source binding was being checked. The attempted binding was not applied.",
         "Re-read the intended artifact's current metadata and content evidence, then retry the binding against that "
         "version. Do not keep a stale hash or change unrelated graph structure.",
+    ),
+    DirectValidationGuidance(
+        "outputs_share_write_target",
+        "Two outputs name the same file or object, and at least one of them would replace or refuse what the other wrote.",
+        "Give each output named in the message its own options.path (key for aws_s3, blob_path for azure_blob). If the user wants one "
+        "shared file, set options.mode='append' with collision_policy='append_or_create' on every one of them, where the message offers it. "
+        "Or merge them into one output that all steps route to.",
+    ),
+    DirectValidationGuidance(
+        "source_options_file_mismatch",
+        "The settings named in the message do not fit the source's file. The call sent them, it kept the source's stored "
+        "options, or they follow from the file's stored type or name. Nothing was changed.",
+        "Look at the file, then make the call again and send options that describe it. Except in a patch, options you send "
+        "replace all the stored ones, so repeat those you still need. Ask the user when the file does not settle a value.",
     ),
     DirectValidationGuidance(
         "source_blob_encoding_invalid",
@@ -2104,6 +2181,44 @@ def explain_validation_code(code: str) -> tuple[str, str] | None:
     return record[1], record[2]
 
 
+def _exact_validation_explanation(code: str) -> tuple[str, str] | None:
+    """Resolve exact closed codes, including facts only supplied on request."""
+    inline = explain_validation_code(code)
+    if inline is not None:
+        return inline
+    if code not in EXACT_VALIDATION_EXPLANATION_FACTS:
+        return None
+    return EXACT_VALIDATION_EXPLANATION_FACTS[code], "Use the original diagnostic for details specific to this occurrence."
+
+
+_LEADING_CODE: Final = re.compile(r"(\w+):\s")
+
+
+def _explanation_by_code(error_text: str) -> tuple[str, str, str] | None:
+    """``(code, explanation, fix)`` when ``error_text`` is a code, one entry as JSON with its ``error_code``, or ``code: message``.
+
+    The code names the fault; the message can fit the explanation of another.
+    A code elsewhere in the text does not count: a node, a field or an option
+    value may have the name of one.
+    """
+    text = error_text.strip()
+    entry, _ = parse_json_strict(text)
+    leading = _LEADING_CODE.match(text)
+    code, message = text, text
+    if type(entry) is dict and "error_code" in entry:
+        code = entry["error_code"]
+        message = entry["message"] if "message" in entry else ""
+    elif leading is not None:
+        code = leading[1]
+    if type(code) is not str or type(message) is not str:
+        return None
+    guidance = _exact_validation_explanation(code)
+    if guidance is None:
+        return None
+    explanation, fix = guidance
+    return code, explanation, _augment_with_expected_hint(fix, message)
+
+
 # Static usage line, never per-request data. Live planners called
 # explain_validation_error with junk ({"error_text": "ValidationError"})
 # because nothing said the exact code string is the lookup key. Kept
@@ -2118,12 +2233,9 @@ EXPLAIN_VALIDATION_ERROR_GUIDANCE: Final[str] = "To expand any code, call explai
 """Planner-surface pointer: there the catalogue text rides inline on each entry, so no container is named."""
 
 EXPLAIN_TOOL_GUIDANCE: Final[str] = (
-    "An entry whose error_code has no entry under 'validation_guidance.codes' — or that has no error_code "
-    "at all — can be expanded by calling explain_validation_error with the entry's error_code, or with its "
-    "full message when it has none."
+    "To expand an entry not listed under 'validation_guidance.codes', pass its exact error_code as error_text to explain_validation_error."
 )
-"""Freeform-envelope pointer (``validation_guidance.explain_tool``): names the container the codes live in,
-so the model knows which codes the call can still add something for (elspeth-e405ad7cd2)."""
+"""Freeform-envelope pointer for entries with facts supplied only on request."""
 
 
 def build_validation_guidance(codes: Iterable[str | None]) -> ValidationGuidance | None:
@@ -2150,88 +2262,64 @@ def build_validation_guidance(codes: Iterable[str | None]) -> ValidationGuidance
     collapses ``validation.errors[].message``. The provider sees the full
     text; persistence sees a placeholder.
 
-    ``explain_tool`` is advertised only while some code arrived WITHOUT inline
-    guidance, which is exactly when the call can still add something: for an
-    already-enriched code the tool returns byte-equivalent text and the turn
-    is wasted (elspeth-41b406c9fc). An unresolved code is still worth the
-    call on this surface — the tool also matches on the full validator
-    message, which this envelope carries and the code lookup cannot use.
+    Advertise ``explain_tool`` if and only if at least one entry has a code
+    resolvable only on request and no entry has a code that resolves neither
+    inline nor on request. Codeless entries neither add nor suppress the pointer.
 
     Returns ``None`` for an envelope with no error entries at all, so a
     success carries no key.
     """
     resolved: dict[str, ValidationCodeGuidance] = {}
     saw_entry = False
-    any_unresolved = False
+    any_on_request = False
+    any_unresolved_code = False
     for code in codes:
         saw_entry = True
         if code is None:
-            any_unresolved = True
             continue
         guidance = explain_validation_code(code)
         if guidance is None:
-            any_unresolved = True
+            if _exact_validation_explanation(code) is None:
+                any_unresolved_code = True
+            else:
+                any_on_request = True
             continue
         explanation, suggested_fix = guidance
         resolved[code] = ValidationCodeGuidance(explanation=explanation, suggested_fix=suggested_fix)
     if not saw_entry:
         return None
     payload = ValidationGuidance(codes=resolved)
-    if any_unresolved:
+    if any_on_request and not any_unresolved_code:
         payload["explain_tool"] = EXPLAIN_TOOL_GUIDANCE
     return payload
 
 
-# Static text, never per-request data — the same public-constant posture as
-# every catalogue entry above, so it cannot re-open the message boundary the
-# planner's allowlist protects.
-_WITHHELD_VALIDATION_GUIDANCE: Final[tuple[str, str]] = (
-    "This error is on a component whose configuration is bound server-side for this surface. "
-    "Its true component id and validator detail are deliberately withheld: the message could "
-    "quote reviewed private values that are redacted from this conversation.",
-    "Do not guess at the withheld configuration — you cannot see or edit it. Re-verify only the "
-    "components you authored yourself: call get_plugin_schema(<plugin_type>, <plugin_name>) for "
-    "the exact option shapes and allowed values, and change only fields the other errors name. "
-    "If visible rejection classifiers repeat, compare the fields you changed: matching classifiers alone do not "
-    "prove the cause is unchanged or that repair is impossible. When necessary facts remain withheld, explain that "
-    "limitation and ask for the smallest actionable input rather than guessing.",
-)
+class _ExplanationWithoutCodePayload(TypedDict):
+    error_text: str
+    explanation: str
+    suggested_fix: str
 
 
-def explain_withheld_validation_code(code: str) -> tuple[str, str] | None:
-    """Blind-mode ``(explanation, suggested_fix)`` for a withheld rejection entry.
+class _ExplanationWithCodePayload(TypedDict):
+    error_text: str
+    error_code: str
+    explanation: str
+    suggested_fix: str
 
-    The planner's repair feedback withholds a rejection entry's component id
-    and validator detail when the entry is about a finalizer-owned component
-    (such as auto-wired controls). The ordinary catalogue guidance is
-    dishonest in that mode: ``plugin_options_invalid``'s fix opens with
-    "Apply exactly what 'detail' names" when no detail is present, which
-    sent live planners chasing a field that does not exist and burned the
-    repair budget on re-emissions. This accessor returns guidance that is
-    honest about the blindness for EVERY code — unlike
-    :func:`explain_validation_code` it never returns ``None`` for a
-    well-formed code, because naming the withholding is precisely the point.
-    """
-    if type(code) is not str or not code:
-        return None
-    if code in {reason.value for reason in PluginUnavailableReason}:
-        guidance = explain_validation_code(code)
-        assert guidance is not None
-        # Availability remedies use only the closed code, not private validator
-        # detail. Keep that diagnosis while explicitly withholding the binding.
-        return (
-            f"{_WITHHELD_VALIDATION_GUIDANCE[0]} {guidance[0]}",
-            f"Do not guess at or edit the withheld configuration. {guidance[1]}",
-        )
-    return _WITHHELD_VALIDATION_GUIDANCE
+
+def _explanation_without_code_payload(error_text: str, explanation: str, suggested_fix: str) -> _ExplanationWithoutCodePayload:
+    return {"error_text": error_text, "explanation": explanation, "suggested_fix": suggested_fix}
+
+
+def _explanation_with_code_payload(error_text: str, error_code: str, explanation: str, suggested_fix: str) -> _ExplanationWithCodePayload:
+    return {"error_text": error_text, "error_code": error_code, "explanation": explanation, "suggested_fix": suggested_fix}
 
 
 def _execute_explain_validation_error(
-    args: dict[str, Any],
+    validated: ExplainValidationErrorArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    validated = _validate_mutation_arguments(ExplainValidationErrorArgumentsModel, args, "explain_validation_error arguments")
     """Explain a validation error with human-readable diagnosis and fix."""
     validation = context.catalog.validate_composition_state(state).validation
     error_text = validated.error_text
@@ -2243,21 +2331,21 @@ def _execute_explain_validation_error(
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data={
-                "error_text": error_text,
-                "explanation": "A union merge encountered more than one value for the same field and its runtime collision policy failed that merge group.",
-                "suggested_fix": "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
-            },
+            data=_explanation_without_code_payload(
+                error_text,
+                "A union merge encountered more than one value for the same field and its runtime collision policy failed that merge group.",
+                "Inspect the contributing branches in run diagnostics and give independent results distinct field names. The collision policy is external runtime configuration; Composer cannot author it.",
+            ),
         )
-    exact = explain_validation_code(error_text)
-    if exact is not None:
-        explanation, fix = exact
+    named = _explanation_by_code(error_text)
+    if named is not None:
+        named_code, explanation, fix = named
         return ToolResult(
             success=True,
             updated_state=state,
             validation=validation,
             affected_nodes=(),
-            data={"error_text": error_text, "error_code": error_text, "explanation": explanation, "suggested_fix": fix},
+            data=_explanation_with_code_payload(error_text, named_code, explanation, fix),
         )
     for record in _VALIDATION_ERROR_PATTERNS:
         pattern, explanation, fix = record
@@ -2270,17 +2358,17 @@ def _execute_explain_validation_error(
                 (code for code in codes if code.lower() in error_text.lower()),
                 codes[0] if len(codes) == 1 else None,
             )
+            suggested_fix = _augment_with_expected_hint(fix, error_text)
             return ToolResult(
                 success=True,
                 updated_state=state,
                 validation=validation,
                 affected_nodes=(),
-                data={
-                    "error_text": error_text,
-                    **({"error_code": matched_code} if matched_code is not None else {}),
-                    "explanation": explanation,
-                    "suggested_fix": _augment_with_expected_hint(fix, error_text),
-                },
+                data=(
+                    _explanation_with_code_payload(error_text, matched_code, explanation, suggested_fix)
+                    if matched_code is not None
+                    else _explanation_without_code_payload(error_text, explanation, suggested_fix)
+                ),
             )
     # Fuzzy route: live planners pass junk like "ValidationError" or
     # "node:X ValidationError validation_error" instead of the message or the
@@ -2299,51 +2387,49 @@ def _execute_explain_validation_error(
                 updated_state=state,
                 validation=validation,
                 affected_nodes=(),
-                data={
-                    "error_text": error_text,
-                    "error_code": code,
-                    "explanation": explanation,
-                    "suggested_fix": _augment_with_expected_hint(fix, error_text),
-                },
+                data=_explanation_with_code_payload(error_text, code, explanation, _augment_with_expected_hint(fix, error_text)),
             )
     # No match at all — teach usage instead of an unhelpful generic. The codes
     # are a public static catalogue, so listing them leaks nothing — but ONLY
     # inside ``suggested_fix``: a ``known_codes`` array here (117 entries)
     # exceeds RESPONSE_PROJECTION_MAX_CONTAINER_WIDTH (64) and collapses the
     # whole persisted audit row to a ``response_projection_limit`` stub
-    # (elspeth-3e28029d2f). The planner reads the same codes from the string.
+    # (elspeth-3e28029d2f). Keep listing the inline catalogue here. An exact-only
+    # request starts with the code from the original diagnostic.
     return ToolResult(
         success=True,
         updated_state=state,
         validation=validation,
         affected_nodes=(),
-        data={
-            "error_text": error_text,
-            "explanation": "The text does not match any known validation message or closed error_code.",
-            "suggested_fix": _augment_with_expected_hint(
+        data=_explanation_without_code_payload(
+            error_text,
+            "The text does not match any known validation message or closed error_code.",
+            _augment_with_expected_hint(
                 "Call explain_validation_error with the exact error_code string from the rejection "
                 "feedback's validation.errors[].error_code. Closed codes: " + ", ".join(_CLOSED_VALIDATION_ERROR_CODES) + ".",
                 error_text,
             ),
-        },
+        ),
     )
 
 
 _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
     name="explain_validation_error",
     response_contract=EXPLAIN_VALIDATION_ERROR_RESPONSE_CONTRACT,
-    handler=_execute_explain_validation_error,
+    binding=bind_arguments(
+        ExplainValidationErrorArgumentsModel, _execute_explain_validation_error, label="explain_validation_error arguments"
+    ),
     kind=ToolKind.DISCOVERY,
     description="Get a human-readable explanation of a validation error "
-    "with suggested fixes. Pass the entry's `message`, or its `error_code` when "
-    "that is all you have. Returns the `error_text` echoed, an `explanation`, a "
+    "with suggested fixes. Pass the entry's `error_code`; only an entry without one "
+    "is looked up by its full `message`. Returns the `error_text` echoed, an `explanation`, a "
     "`suggested_fix`, and — when the text matched a closed code — the `error_code`.",
     json_schema={
         "type": "object",
         "properties": {
             "error_text": {
                 "type": "string",
-                "description": "The validation error message to explain.",
+                "description": "The entry's exact error_code, or its full message when it has no code.",
             },
         },
         "required": ["error_text"],
@@ -2353,9 +2439,28 @@ _EXPLAIN_VALIDATION_ERROR_DECLARATION = ToolDeclaration(
 )
 
 
-def _serialize_plugin_assistance_example(
-    example: Any,
-) -> dict[str, Any]:
+class _PluginAssistanceExamplePayload(TypedDict):
+    title: str
+    # Open plugin config; the selected response contract admits the JSON leaves.
+    before: dict[str, object] | None
+    after: dict[str, object] | None
+
+
+class _PluginAssistancePayload(TypedDict):
+    plugin_type: PluginKind
+    plugin_name: str
+    issue_code: str | None
+    summary: str | None
+    suggested_fixes: list[str]
+    examples: list[_PluginAssistanceExamplePayload]
+    composer_hints: list[ComposerHintWire]
+
+
+def _serialize_plugin_assistance_hint(hint: ComposerHint) -> ComposerHintWire:
+    return hint.to_wire()
+
+
+def _serialize_plugin_assistance_example(example: PluginAssistanceExample) -> _PluginAssistanceExamplePayload:
     """Serialize a PluginAssistanceExample for LLM consumption.
 
     Mirrors the serialize-at-the-boundary pattern used by
@@ -2372,7 +2477,7 @@ def _serialize_plugin_assistance_example(
 
 
 def _execute_get_plugin_assistance(
-    args: dict[str, Any],
+    validated: GetPluginAssistanceArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2382,8 +2487,7 @@ def _execute_get_plugin_assistance(
 
     * ``issue_code is None`` (or absent) — discovery-time guidance. The
       plugin returns a one-line ``summary`` and ``composer_hints``
-      (same surface that list_sources, list_sinks and get_plugin_schema
-      already carry; the list_transforms index does not).
+      (also available from get_plugin_schema for that plugin).
       ``examples`` may also be populated here — it is plugin-defined,
       not exclusive to failure mode (e.g. ``llm`` publishes a worked
       ``queries`` exemplar in discovery mode).
@@ -2401,7 +2505,14 @@ def _execute_get_plugin_assistance(
     arguments belong to the owned argument model; admitted catalog or
     manager inconsistencies propagate through their fault owners.
     """
-    validated = _validate_mutation_arguments(GetPluginAssistanceArgumentsModel, args, "get_plugin_assistance arguments")
+    return _get_plugin_assistance_admitted(validated, state, context)
+
+
+def _get_plugin_assistance_admitted(
+    validated: GetPluginAssistanceArgumentsModel,
+    state: CompositionState,
+    context: ToolContext,
+) -> ToolResult:
     plugin_type = validated.plugin_type
     plugin_name = validated.plugin_name
     issue_code = validated.issue_code
@@ -2412,8 +2523,9 @@ def _execute_get_plugin_assistance(
     context.catalog.get_schema(plugin_type, plugin_name)
 
     manager = get_shared_plugin_manager()
+    plugin_cls: type[SourceProtocol] | type[TransformProtocol] | type[SinkProtocol]
     if plugin_type == "source":
-        plugin_cls: Any = manager.get_source_by_name(plugin_name)
+        plugin_cls = manager.get_source_by_name(plugin_name)
     elif plugin_type == "transform":
         plugin_cls = manager.get_transform_by_name(plugin_name)
     else:
@@ -2424,7 +2536,7 @@ def _execute_get_plugin_assistance(
         assistance = context.catalog.project_agent_assistance(plugin_type, plugin_name, assistance)
 
     if assistance is None:
-        payload: dict[str, Any] = {
+        payload: _PluginAssistancePayload = {
             "plugin_type": plugin_type,
             "plugin_name": plugin_name,
             "issue_code": issue_code,
@@ -2435,6 +2547,7 @@ def _execute_get_plugin_assistance(
         }
         return _discovery_result(state, payload)
 
+    hints = validate_hint_requirements(assistance.composer_hints)
     payload = {
         "plugin_type": plugin_type,
         "plugin_name": assistance.plugin_name,
@@ -2442,7 +2555,7 @@ def _execute_get_plugin_assistance(
         "summary": assistance.summary,
         "suggested_fixes": list(assistance.suggested_fixes),
         "examples": [_serialize_plugin_assistance_example(ex) for ex in assistance.examples],
-        "composer_hints": list(assistance.composer_hints),
+        "composer_hints": [_serialize_plugin_assistance_hint(hint) for hint in hints],
     }
     return _discovery_result(state, payload)
 
@@ -2450,15 +2563,14 @@ def _execute_get_plugin_assistance(
 _GET_PLUGIN_ASSISTANCE_DECLARATION = ToolDeclaration(
     name="get_plugin_assistance",
     response_contract=PLUGIN_ASSISTANCE_RESPONSE_CONTRACT,
-    handler=_execute_get_plugin_assistance,
+    binding=bind_arguments(GetPluginAssistanceArgumentsModel, _execute_get_plugin_assistance, label="get_plugin_assistance arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "Retrieve plugin-owned guidance for a source, transform, or sink. "
         "Two modes by ``issue_code``:\n"
         "  * Omit ``issue_code`` (or pass null) to get discovery-time guidance "
-        "    — a `summary` of the plugin and its `composer_hints`. (The same hints "
-        "    are also carried on list_sources / list_sinks / "
-        "    get_plugin_schema responses; this tool is the explicit path.) `examples` "
+        "    — a `summary` of the plugin and its `composer_hints`. "
+        "get_plugin_schema also returns these hints for the chosen plugin. `examples` "
         "    may also be populated in this mode — it is plugin-defined, not exclusive "
         "    to failure mode.\n"
         "  * Pass an ``issue_code`` (validators emit these as requirement_code "
@@ -2504,13 +2616,25 @@ class AuditInfoResponse:
     audit_export_summary: str
 
 
+class _AuditInfoPayload(TypedDict):
+    """Fixed dictionary emitted before selected response admission."""
+
+    enabled: Literal[True]
+    composer_modifiable: Literal[False]
+    summary: str
+    audit_export_summary: str
+
+
+_AUDIT_INFO_PAYLOAD_KEYS = frozenset[str]().union(*resolve_payload_schema_key_sets(_AuditInfoPayload))
+
+
 def _admit_audit_info(value: object) -> AuditInfoResponse:
     if type(value) is AuditInfoResponse:
         enabled = value.enabled
         modifiable = value.composer_modifiable
         summary = value.summary
         export = value.audit_export_summary
-    elif isinstance(value, Mapping) and value.keys() == {"enabled", "composer_modifiable", "summary", "audit_export_summary"}:
+    elif isinstance(value, Mapping) and value.keys() == _AUDIT_INFO_PAYLOAD_KEYS:
         enabled = value["enabled"]
         modifiable = value["composer_modifiable"]
         summary = value["summary"]
@@ -2535,11 +2659,10 @@ AUDIT_INFO_RESPONSE_CONTRACT = SelectedResponseContract(_admit_audit_info, _enco
 
 
 def _execute_get_audit_info(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "get_audit_info arguments")
     """Return constant facts about the Landscape audit trail.
 
     Audit is mandatory (`LandscapeSettings` rejects `enabled=false` at
@@ -2555,7 +2678,7 @@ def _execute_get_audit_info(
     does not need the URL itself.
     """
     del context  # unused; signature uniformity with the other handlers.
-    payload = {
+    payload: _AuditInfoPayload = {
         "enabled": True,
         "composer_modifiable": False,
         "summary": (
@@ -2585,7 +2708,7 @@ def _execute_get_audit_info(
 _GET_AUDIT_INFO_DECLARATION = ToolDeclaration(
     response_contract=AUDIT_INFO_RESPONSE_CONTRACT,
     name="get_audit_info",
-    handler=_execute_get_audit_info,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_get_audit_info, label="get_audit_info arguments"),
     kind=ToolKind.DISCOVERY,
     description=(
         "Return facts about ELSPETH's Landscape audit trail. Call this BEFORE "
@@ -2605,8 +2728,25 @@ _GET_AUDIT_INFO_DECLARATION = ToolDeclaration(
 )
 
 
+class _ModelListPayload(TypedDict):
+    models: list[str]
+    count: int
+    truncated: bool
+
+
+class _ModelProvidersPayload(TypedDict):
+    providers: dict[str, int]
+    total_models: int
+    hint: str
+
+
+def _require_list_models_catalog(_state: CompositionState, _context: ToolContext) -> None:
+    """Surface catalog faults before admitting arguments, as on the raw path."""
+    read_litellm_model_list()
+
+
 def _execute_list_models(
-    args: dict[str, Any],
+    validated: ListModelsArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
@@ -2632,17 +2772,10 @@ def _execute_list_models(
     del context  # unused; signature uniformity with the other handlers.
     all_models: list[str] = list(read_litellm_model_list())
 
-    # ``args`` is LLM tool-call arguments (Tier 3). Both ``provider`` and
-    # ``limit`` are optional (json_schema ``required: []``). ``provider``
-    # absence is recorded honestly as ``None`` (membership form). ``limit``
-    # absence resolves to the documented default of 50 (the json_schema
-    # description states "default 50") — a meaning-preserving substitution, not
-    # fabrication. The scalar type checks use ``type() is`` so a bool ``limit``
-    # (``isinstance(True, int)`` is True) is correctly rejected at the boundary.
-    validated = _validate_mutation_arguments(ListModelsArgumentsModel, args, "list_models arguments")
     provider = validated.provider
     limit = validated.limit
 
+    data: _ModelListPayload | _ModelProvidersPayload
     if provider is not None and type(provider) is str:
         normalised = provider.rstrip("/")
         if normalised == OPENROUTER_LITELLM_PREFIX.rstrip("/"):
@@ -2660,7 +2793,7 @@ def _execute_list_models(
         else:
             filtered = [m for m in all_models if m.startswith(provider)]
         truncated = len(filtered) > limit
-        data: dict[str, Any] = {
+        data = {
             "models": filtered[:limit],
             "count": len(filtered),
             "truncated": truncated,
@@ -2705,7 +2838,9 @@ def _execute_list_models(
 _LIST_MODELS_DECLARATION = ToolDeclaration(
     name="list_models",
     response_contract=LIST_MODELS_RESPONSE_CONTRACT,
-    handler=_execute_list_models,
+    binding=bind_arguments(
+        ListModelsArgumentsModel, _execute_list_models, label="list_models arguments", precondition=_require_list_models_catalog
+    ),
     kind=ToolKind.DISCOVERY,
     description="List available LLM model identifiers. Without a provider "
     "filter, returns provider names and counts. With a provider filter, "
@@ -2750,14 +2885,19 @@ _BLOCKING_DIAGNOSTIC_CODES: Final[frozenset[str]] = frozenset(
         "gate_expression_type_mismatch_against_source_schema",
         "declared_input_type_mismatch_against_source_schema",
         "gate_expression_unbounded_string_amplification",
-        "text_source_url_without_web_scrape",
         "source_inspection_failed",
         "source_blob_unavailable",
     }
 )
 _MAX_PROOF_BLOB_SOURCES: Final[int] = 256
-_MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS: Final[int] = 256
-_MAX_DECLARED_INPUT_TYPE_DIAGNOSTICS: Final[int] = 16
+_MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS: Final[int] = 25_000
+_MAX_LISTED_TYPE_FINDINGS: Final[int] = 16
+_TYPE_FINDING_CODES: Final[frozenset[str]] = frozenset(
+    {
+        "aggregation_numeric_value_field_type_mismatch_against_source_schema",
+        "declared_input_type_mismatch_against_source_schema",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2893,12 +3033,26 @@ def _admit_source_proof_claims(state: CompositionState) -> tuple[tuple[str, Sour
     return tuple(claims)
 
 
-class _BlockingDiagnosticPayload(TypedDict):
+class _DiagnosticDetails(TypedDict):
     code: str
-    severity: Literal["blocking"]
     message: str
     suggested_repair: str
     evidence_locator: Mapping[str, Any]
+
+
+class _BlockingDiagnosticPayload(_DiagnosticDetails):
+    severity: Literal["blocking"]
+
+
+class _WarningDiagnosticPayload(_DiagnosticDetails):
+    severity: Literal["warning"]
+
+
+type _DiagnosticPayload = _BlockingDiagnosticPayload | _WarningDiagnosticPayload
+
+
+def _warning_diagnostic(**details: Unpack[_DiagnosticDetails]) -> _WarningDiagnosticPayload:
+    return {**details, "severity": "warning"}
 
 
 def _blocking_diagnostic(
@@ -3034,138 +3188,166 @@ def _source_schema_mode(source: SourceSpec) -> str | None:
     return mode.strip().lower()
 
 
-def _csv_record_is_terminated(record_text: str, record: list[str], *, delimiter: str) -> bool:
-    """Whether ``record_text`` (the final record of a cut prefix) is a whole record.
-
-    A trailing newline can still belong to an open quoted field. Re-parsing the
-    record with one more newline appended leaves it unchanged only when the
-    record really ended at that newline (the same test ``source_inspection``
-    applies to its sample tail). Works on structure only; no value is inspected.
-    """
-    if not record_text.endswith(("\r", "\n")):
-        return False
-    return next(csv.reader(io.StringIO(record_text + "\n", newline=""), delimiter=delimiter)) == record
-
-
-def _sample_csv_rows(
-    content: bytes,
-    *,
-    filename: str,
-    total_size_bytes: int,
-    max_rows: int = 100,
-) -> tuple[dict[str, str], ...]:
-    """Bounded rows from the head of an observed CSV, never including a cut record.
-
-    ``content`` is a prefix of a blob of ``total_size_bytes``. When the byte cut
-    (``len(sample) < total_size_bytes``) lands inside a record, that record
-    lacks its trailing fields, and a correct gate condition would fail on it.
-    It is therefore excluded; a blob that was not cut keeps its final record
-    even without a terminator. A prefix too short to hold a complete header
-    yields no rows.
-    """
-    sample = content[: 8 * 1024]
-    cut = total_size_bytes > len(sample)
-    text = sample.decode("utf-8", errors="replace")
-    delimiter = "\t" if filename.lower().endswith(".tsv") else ","
-    stream = io.StringIO(text, newline="")
-    reader = csv.reader(stream, delimiter=delimiter)
-    header: list[str] | None = None
-    rows: list[dict[str, str]] = []
-    record_start = 0
-    for record in reader:
-        record_end = stream.tell()
-        record_text = text[record_start:record_end]
-        record_start = record_end
-        if cut and record_end == len(text) and not _csv_record_is_terminated(record_text, record, delimiter=delimiter):
-            break
-        if header is None:
-            header = record
-            continue
-        if not record:
-            continue
-        if len(rows) >= max_rows:
-            break
-        # Short rows lack their trailing keys and extra values have no key, as
-        # with ``csv.DictReader``'s defaults.
-        rows.append(dict(zip(header, record, strict=False)))
-    return tuple(rows)
+def _row_field_name(node: ast.AST) -> str | None:
+    match node:
+        case ast.Subscript(value=ast.Name(id="row"), slice=ast.Constant(value=str() as name)):
+            return name
+        case ast.Call(func=ast.Attribute(value=ast.Name(id="row"), attr="get"), args=[ast.Constant(value=str() as name)]):
+            return name
+        case _:
+            return None
 
 
 def _row_fields_referenced_by_condition(condition: str) -> tuple[str, ...]:
     tree = ast.parse(condition, mode="eval")
-    fields: list[str] = []
-    for node in ast.walk(tree):
-        if (
-            isinstance(node, ast.Subscript)
-            and isinstance(node.value, ast.Name)
-            and node.value.id == "row"
-            and isinstance(node.slice, ast.Constant)
-            and isinstance(node.slice.value, str)
-        ):
-            fields.append(node.slice.value)
-            continue
-        if (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "get"
-            and isinstance(node.func.value, ast.Name)
-            and node.func.value.id == "row"
-            and len(node.args) == 1
-            and isinstance(node.args[0], ast.Constant)
-            and isinstance(node.args[0].value, str)
-        ):
-            fields.append(node.args[0].value)
-    return tuple(dict.fromkeys(fields))
+    return tuple(dict.fromkeys(name for part in ast.walk(tree) if (name := _row_field_name(part)) is not None))
+
+
+def _always_evaluated(node: ast.AST) -> Iterator[ast.AST]:
+    """Parts of the condition that a successful evaluation cannot skip."""
+    yield node
+    match node:
+        case ast.BoolOp(values=[first, *_]):
+            yield from _always_evaluated(first)
+        case ast.IfExp(test=ast.Constant(value=value) as test, body=body, orelse=otherwise):
+            yield from _always_evaluated(test)
+            yield from _always_evaluated(body if value else otherwise)
+        case ast.IfExp(test=test):
+            yield from _always_evaluated(test)
+        case ast.Compare(left=left, comparators=[right, *_]):
+            yield from _always_evaluated(left)
+            yield from _always_evaluated(right)
+        case _:
+            for child in ast.iter_child_nodes(node):
+                yield from _always_evaluated(child)
+
+
+def _fields_that_prevent_evaluation(tree: ast.Expression, row: PipelineRow) -> Iterator[tuple[str | None, ExpressionEvaluationKind]]:
+    for node in _always_evaluated(tree.body):
+        match node:
+            case ast.BinOp(
+                left=left,
+                op=ast.Div() | ast.FloorDiv() | ast.Mod(),
+                right=ast.Constant(value=0) | ast.UnaryOp(op=ast.USub() | ast.UAdd(), operand=ast.Constant(value=0)),
+            ) if _is_number(left):
+                yield None, "division_by_zero"
+            case ast.Subscript():
+                name = _row_field_name(node)
+                if name is not None and name not in row:
+                    yield name, "missing_key"
+            case (
+                ast.Compare(left=left, ops=[ast.Lt() | ast.LtE() | ast.Gt() | ast.GtE(), *_], comparators=[right, *_])
+                | ast.BinOp(left=left, op=ast.Add() | ast.Sub() | ast.Div() | ast.FloorDiv(), right=right)
+            ):
+                for field, number in ((left, right), (right, left)):
+                    if _is_number(number) and (name := _row_field_name(field)) is not None:
+                        yield name, _failure_of_text_as_a_number(field, present=name in row)
+            case ast.UnaryOp(op=ast.USub() | ast.UAdd(), operand=operand) if (name := _row_field_name(operand)) is not None:
+                yield name, _failure_of_text_as_a_number(operand, present=name in row)
+
+
+def _failure_of_text_as_a_number(field: ast.expr, *, present: bool) -> ExpressionEvaluationKind:
+    # row['name'] fails at the lookup; row.get('name') gives None, which is no number either.
+    return "missing_key" if isinstance(field, ast.Subscript) and not present else "incompatible_types"
+
+
+def _is_number(node: ast.expr) -> bool:
+    match node:
+        case ast.UnaryOp(op=ast.USub() | ast.UAdd(), operand=ast.Constant(value=int() | float())):
+            return True
+        case ast.Constant(value=int() | float()):
+            return True
+        case _:
+            return False
+
+
+type _GateFailureKind = ExpressionEvaluationKind | Literal["no_route"]
+
+
+@dataclass(frozen=True, slots=True)
+class _GateSampleFailure:
+    """A sampled row whose condition failed to produce a route."""
+
+    row_index: int
+    kind: _GateFailureKind
+
+
+class _GateProbe:
+    """One gate's verdict on each immutable sample row, shared with the route walk."""
+
+    def __init__(self, condition: str, budget: _DeclaredInputTypeProofBudget) -> None:
+        self.parser = ExpressionParser(condition)
+        self.fields = _row_fields_referenced_by_condition(condition)
+        self.amplifies = self.parser.has_string_amplification_risk()
+        self.constant = self.parser.is_constant_expression()
+        self.budget = budget
+        self.results: dict[PipelineRow, tuple[str | None, ExpressionEvaluationKind | None]] = {}
+
+    def evaluate(self, row: PipelineRow) -> tuple[str | None, ExpressionEvaluationKind | None]:
+        if row not in self.results:
+            self.budget.visit(4 + len(self.parser.expression) // 20)
+            try:
+                result = self.parser.evaluate(row)
+            except ExpressionEvaluationError as exc:
+                self.results[row] = None, exc.kind
+            else:
+                label = ("true" if result else "false") if type(result) is bool else result
+                self.results[row] = label if type(label) is str else None, None
+        return self.results[row]
+
+
+def _route_failure_is_certain(result: ast.expr, gate: NodeSpec, row: PipelineRow, walks: _ProofWalks, source_name: str) -> bool:
+    """Prove that a sampled route miss must recur for every row at this gate."""
+    match result:
+        case ast.IfExp(test=ast.Constant(value=value), body=body, orelse=otherwise):
+            return _route_failure_is_certain(body if value else otherwise, gate, row, walks, source_name)
+        case ast.Constant():
+            return True
+        case ast.Call() if (key := _row_field_name(result)) is not None and key not in row:
+            return _source_field_reaches_connection_without_type_change(
+                walks, gate.input, source_name=source_name, field_name=key, proof="absent"
+            )
+        case ast.BinOp(op=ast.Add(), left=ast.Constant(value=str() as prefix)):
+            walks.budget.visit(len(gate.routes or ()))
+            return not any(label.startswith(prefix) for label in gate.routes or ())
+        case ast.BinOp(op=ast.Add(), right=ast.Constant(value=str() as suffix)):
+            walks.budget.visit(len(gate.routes or ()))
+            return not any(label.endswith(suffix) for label in gate.routes or ())
+        case _:
+            return False
 
 
 def _gate_expression_type_diagnostics_for_observed_csv(
     state: CompositionState,
     source_name: str,
-    source: SourceSpec,
+    walks: _ProofWalks,
     *,
     blob_id: str,
-    filename: str,
-    content: bytes,
-    total_size_bytes: int,
+    rows: tuple[PipelineRow, ...],
+    route_findings: list[_DiagnosticPayload],
 ) -> list[Mapping[str, Any]]:
-    """Evaluate provably field-preserving source-fed gates against sampled rows.
-
-    Observed CSV sources emit raw strings because there are no declared field
-    types to coerce against. A gate such as ``row['amount'] >= 1000`` is
-    syntactically valid but fails at runtime when the evaluator compares
-    ``str`` with ``int``. This preview proof step uses the same expression
-    evaluator against bounded raw rows and reports the type mismatch without
-    surfacing row values.
-    """
-    if _source_schema_mode(source) != "observed":
-        return []
-
-    rows = _sample_csv_rows(content, filename=filename, total_size_bytes=total_size_bytes)
-    if not rows:
-        return []
-
+    """Block only conditions that cannot route any row at the gate."""
     diagnostics: list[Mapping[str, Any]] = []
-    gate_nodes = (node for node in state.nodes if node.node_type == "gate" and node.condition is not None)
-    for node in gate_nodes:
+    for node in state.nodes:
         condition = node.condition
-        if condition is None:
+        if node.node_type != "gate" or condition is None or node.input not in walks.connections(source_name):
             continue
-        if _validate_gate_expression(condition) is not None:
+        probe = walks.gate(node)
+        if probe is None:
             continue
-        fields = _row_fields_referenced_by_condition(condition)
-        if not fields or not all(
+        fields = probe.fields
+        can_sample = bool(fields) and all(
             _source_field_reaches_connection_without_type_change(
-                state,
+                walks,
                 node.input,
                 source_name=source_name,
-                field_name=field_name,
+                field_name=rows[0].contract.find_name(name) or name,
+                proof="some_value",
             )
-            for field_name in fields
-        ):
-            continue
-        parser = ExpressionParser(condition)
+            for name in fields
+        )
         field = fields[0] if fields else None
-        if parser.has_string_amplification_risk():
+        if can_sample and probe.amplifies:
             # THREAT-001: str repetition / printf-formatting over observed
             # (string-typed) fields allocates output linear in the literal,
             # per sampled row, inside the web process. Diagnose IN PLACE OF
@@ -3181,9 +3363,9 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                         "if string repetition/formatting is intended, it is not a routable gate condition."
                     ),
                     suggested_repair=(
-                        "Patch the source schema to declare the field with an explicit numeric type, for "
-                        "example schema.mode='fixed' or 'flexible' with schema.fields including "
-                        f"{field + ': int' if field is not None else '<field>: int'}, then re-run preview_pipeline."
+                        "If the multiplied field is a number, declare it with an explicit numeric type in the source schema "
+                        "or convert it with a type_coerce before the gate. If text is meant, compare the text itself "
+                        "instead of a repeated or formatted copy. Then re-run preview_pipeline."
                     ),
                     evidence_locator={
                         "source": "blob",
@@ -3196,40 +3378,18 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                 )
             )
             continue
-        for row_index, row in enumerate(rows):
+        failures: list[_GateSampleFailure] = []
+        # An empty field list may also mean a computed lookup. Only a complete
+        # enumeration proves the result independent of the row.
+        independent = not fields and not probe.amplifies and probe.parser.static_field_reads().complete
+        sample = rows if can_sample else rows[:1] if independent else ()
+        for row_index, row in enumerate(sample):
             try:
-                parser.evaluate(row)
-            except ExpressionEvaluationError as exc:
-                # Names this condition reads that the failing row does not
-                # carry: names only, no value. Tells a misspelt (or short-row)
-                # ``row.get('typo')`` from a real string-vs-number mismatch.
-                absent_fields = tuple(name for name in fields if name not in row)
-                message, suggested_repair = _gate_evaluation_failure_text(
-                    exc.kind,
-                    node_id=node.id,
-                    condition=condition,
-                    # Only a single-field condition can name the field to type;
-                    # with several, ``fields[0]`` may be a string-compared one.
-                    field=field if len(fields) == 1 else None,
-                    absent_fields=absent_fields,
-                )
-                diagnostics.append(
-                    _blocking_diagnostic(
-                        code="gate_expression_type_mismatch_against_source_schema",
-                        message=message,
-                        suggested_repair=suggested_repair,
-                        evidence_locator={
-                            "source": "blob",
-                            "blob_id": str(blob_id),
-                            "node_id": node.id,
-                            "field": field,
-                            "fields": list(fields),
-                            "sample_row_index": row_index,
-                            "source_schema_mode": "observed",
-                        },
-                    )
-                )
-                break
+                label, failure = probe.evaluate(row)
+                if failure is not None:
+                    failures.append(_GateSampleFailure(row_index=row_index, kind=failure))
+                elif _configured_gate_target(node, label) is None:
+                    failures.append(_GateSampleFailure(row_index=row_index, kind="no_route"))
             except MemoryError:
                 # Belt-and-braces behind the amplification predicate: a
                 # resource event must not receive the schema-typing repair.
@@ -3259,7 +3419,107 @@ def _gate_expression_type_diagnostics_for_observed_csv(
                     )
                 )
                 break
+        else:
+            if sample and not failures:
+                continue
+            tree = ast.parse(condition, mode="eval")
+            blocker = next(
+                (
+                    (name, kind)
+                    for name, kind in _fields_that_prevent_evaluation(tree, rows[0])
+                    if name is None
+                    or all(
+                        _source_field_reaches_connection_without_type_change(
+                            walks,
+                            node.input,
+                            source_name=source_name,
+                            field_name=spelling,
+                            proof="text" if name in rows[0] else "absent",
+                        )
+                        for spelling in {name, rows[0].contract.find_name(name) or name}
+                    )
+                ),
+                None,
+            )
+            reported_fields: tuple[str, ...]
+            kind: _GateFailureKind
+            if blocker is not None:
+                # A finding explains the field that proves it, not the first error of the sample.
+                name, kind = blocker
+                reported_fields = () if name is None else (name,)
+            elif failures:
+                reported_fields, kind = fields, failures[0].kind
+            else:
+                continue
+            blocking = can_sample and blocker is not None
+            if kind == "no_route":
+                blocking = independent or _route_failure_is_certain(tree.body, node, rows[0], walks, source_name)
+            failed_index = failures[0].row_index if failures else None
+            row = rows[failed_index] if failed_index is not None else rows[0]
+            message, suggested_repair = _gate_failure_text_with_verdict(
+                kind,
+                node_id=node.id,
+                condition=condition,
+                # The name to declare in a schema is the runtime name; with several fields the one to type is unknown.
+                field=(row.contract.find_name(reported_fields[0]) or reported_fields[0]) if len(reported_fields) == 1 else None,
+                absent_fields=tuple(name for name in reported_fields if name not in row),
+                blocking=blocking,
+                every_sampled_row_fails=len(failures) == len(rows),
+            )
+            emit = _blocking_diagnostic if blocking else _warning_diagnostic
+            route_findings.append(
+                emit(
+                    code="gate_expression_type_mismatch_against_source_schema",
+                    message=message,
+                    suggested_repair=suggested_repair,
+                    evidence_locator={
+                        "source": "blob",
+                        "blob_id": blob_id,
+                        "node_id": node.id,
+                        "field": reported_fields[0] if reported_fields else None,
+                        "fields": list(fields),
+                        # Without a failed row in the sample there is no row to name.
+                        **({} if failed_index is None else {"sample_row_index": failed_index}),
+                        "source_schema_mode": "observed",
+                    },
+                )
+            )
     return diagnostics
+
+
+def _gate_failure_text_with_verdict(
+    kind: _GateFailureKind,
+    *,
+    node_id: str,
+    condition: str,
+    field: str | None,
+    absent_fields: tuple[str, ...],
+    blocking: bool,
+    every_sampled_row_fails: bool,
+) -> tuple[str, str]:
+    if kind == "no_route":
+        if blocking:
+            message = f"Gate '{node_id}' can match no configured route. No row gets through the gate."
+        else:
+            message = f"Gate '{node_id}' matched no configured route for a sampled row. "
+            if every_sampled_row_fails:
+                message += "The condition failed on every sampled row. Other rows may still match. "
+            message += "A row that reaches the gate with an unmatched result leaves through on_error. This does not stop the run."
+        return (
+            message,
+            "Check the field names and make the condition return a label in routes, or a boolean with matching true and false routes. Then preview again.",
+        )
+    message, repair = _gate_evaluation_failure_text(kind, node_id=node_id, condition=condition, field=field, absent_fields=absent_fields)
+    if blocking:
+        message += " This condition cannot be evaluated for any row of the source, so no row gets through the gate."
+    elif every_sampled_row_fails:
+        message += (
+            " The condition fails on every sampled row. A row that reaches the gate and fails leaves through on_error. "
+            "Whether the run succeeds without such rows is not certain, so this finding does not stop the run."
+        )
+    else:
+        message += " A row that reaches the gate and fails leaves through on_error; this finding does not stop the run."
+    return message, repair
 
 
 _GATE_EVALUATION_WITHHELD_NOTE: Final[str] = (
@@ -3275,7 +3535,7 @@ def _gate_evaluation_failure_text(
     field: str | None,
     absent_fields: tuple[str, ...],
 ) -> tuple[str, str]:
-    """Value-free ``(message, suggested_repair)`` for a gate that failed on sampled rows.
+    """Value-free ``(message, suggested_repair)`` for a sampled or proven gate failure.
 
     Dispatches on the closed ``ExpressionEvaluationKind`` so the text names the
     actual cause: only ``incompatible_types`` can be the observed-CSV
@@ -3300,45 +3560,52 @@ def _gate_evaluation_failure_text(
             if absent_fields:
                 names = ", ".join(repr(name) for name in absent_fields)
                 return (
-                    f"{subject} fails against sampled observed CSV rows before runtime. It reads {names}, which the "
-                    "sampled row it failed on does not carry; row.get() of an absent field yields None, and None "
-                    "cannot be compared, so a misspelt field name is reported as a type failure. Otherwise observed CSV source values "
-                    f"are strings unless the source schema declares explicit field types. {_GATE_EVALUATION_WITHHELD_NOTE}",
-                    f"First compare {names} with the source's observed field names (call inspect_source) and "
-                    "correct a misspelt name in the gate condition. This check keys each sampled row by the file's raw "
-                    "header spelling, while the runtime row keys are the normalized names (runtime_headers); if the "
-                    "condition already uses a runtime name, tell the user the preview cannot judge it rather than "
-                    "renaming it to the raw spelling. If the names are right and the sampled row is merely short, "
-                    "guard the read, for example row.get('<field>') is not None and <condition>. Only if the "
-                    "names are right, the rows are complete and the field is "
+                    f"{subject} reads {names}, which the sampled row does not carry. "
+                    "row.get() of an absent field yields None, so a comparison can fail with incompatible types. "
+                    f"{_GATE_EVALUATION_WITHHELD_NOTE}",
+                    f"Compare {names} with the source's field names (call inspect_source; runtime_headers are the names in the run, before the source's field_mapping) "
+                    "and correct a misspelt name in the gate condition. Only if every name is right and the field is "
                     "meant to be numeric, patch the source schema to declare it with an explicit numeric type, for "
                     "example schema.mode='fixed' or 'flexible' with schema.fields including <field>: int, then "
                     "re-run preview_pipeline.",
                 )
+            if field is not None and field.startswith("_"):
+                declaration = (
+                    f"A schema cannot declare {field!r}, because the name starts with an underscore. Give the column another name in "
+                    "the source's field_mapping, read that name in the condition, and declare it with an explicit numeric type in "
+                    "schema.fields under schema.mode='fixed' or 'flexible', then re-run preview_pipeline. "
+                )
+            else:
+                declaration = (
+                    "Patch the source schema to declare the compared field with an explicit numeric "
+                    "type, for example schema.mode='fixed' or 'flexible' with schema.fields including "
+                    f"{field + ': int' if field is not None else '<field>: int'}, then re-run preview_pipeline. "
+                )
             return (
-                f"{subject} fails against sampled observed CSV rows before runtime. Observed CSV "
+                f"{subject} mixes incompatible types. Observed CSV "
                 "source values are strings unless the source schema declares explicit field types. "
                 f"{_GATE_EVALUATION_WITHHELD_NOTE}",
-                "Patch the source schema to declare the compared field with an explicit numeric "
-                "type, for example schema.mode='fixed' or 'flexible' with schema.fields including "
-                f"{field + ': int' if field is not None else '<field>: int'}, then re-run preview_pipeline. "
+                f"{declaration}"
                 "If the field is meant to stay text, the incompatibility is elsewhere in the condition: check "
                 "the operand and argument types of each comparison, function call and index in it, and correct "
                 "the one that mixes types.",
             )
         case "missing_key":
+            if absent_fields:
+                names = ", ".join(repr(name) for name in absent_fields)
+                description = (
+                    "which is not a column of the source, neither by its runtime name nor by its header"
+                    if len(absent_fields) == 1
+                    else "none of which is a column of the source by runtime name or header"
+                )
+                return (
+                    f"{subject} looks up a key that is not there. It reads {names}, {description}. {_GATE_EVALUATION_WITHHELD_NOTE}",
+                    f"Compare {names} with the source's field names (call inspect_source and check runtime_headers, then apply the source's field_mapping). "
+                    "Correct the name in the gate condition or the source's field_mapping, then re-run preview_pipeline.",
+                )
             return (
-                f"{subject} reads a field that a sampled observed CSV row does not carry. Either the name is not "
-                "a column of the source, or that row is shorter than the header, or the name is a normalized "
-                "runtime name (this check keys each sampled row by the file's raw header spelling); the check "
-                f"covers only the first rows of the file. It is not a field-typing mismatch. {_GATE_EVALUATION_WITHHELD_NOTE}",
-                "Compare every field name the condition reads with the source's observed field names "
-                "(call inspect_source) and correct a misspelt name in the gate condition or the source "
-                "column mapping. If the names are right, some data rows are short: fix the source data or guard "
-                "the read, for example row.get('<field>') is not None and <condition>, then re-run preview_pipeline. "
-                "If the condition already uses a runtime name from runtime_headers, the preview cannot judge it: "
-                "do not rename it to the raw spelling, and tell the user the preview check is blocking a name "
-                "that is correct at runtime.",
+                f"{subject} looks up a key that is not there. {_GATE_EVALUATION_WITHHELD_NOTE}",
+                "Check the keys of the mapping in the condition, then re-run preview_pipeline.",
             )
         case "index_out_of_range":
             return (
@@ -3348,7 +3615,7 @@ def _gate_evaluation_failure_text(
             )
         case "division_by_zero":
             return (
-                f"{subject} divides by zero for a sampled row. This is not a field-typing mismatch. {_GATE_EVALUATION_WITHHELD_NOTE}",
+                f"{subject} divides by zero. This is not a field-typing mismatch. {_GATE_EVALUATION_WITHHELD_NOTE}",
                 "Guard the divisor in the gate condition (for example require it to be non-zero before "
                 "dividing), then re-run preview_pipeline.",
             )
@@ -3372,6 +3639,15 @@ def _gate_evaluation_failure_text(
                 f"{subject} produced a non-finite result (NaN or infinity) for a sampled row. This is "
                 f"not a field-typing mismatch. {_GATE_EVALUATION_WITHHELD_NOTE}",
                 "Rework the arithmetic so it cannot yield NaN or infinity (guard the operands), then re-run preview_pipeline.",
+            )
+        case "result_too_large":
+            return (
+                f"{subject} makes a value that is too long for a sampled row, or whose length is not known before it is made: "
+                "repeated, joined or %-formatted text or lists may be at most 4,194,304 characters or items longer than the longest "
+                f"value they are made from, and a product of whole numbers may have 4,300 digits. {_GATE_EVALUATION_WITHHELD_NOTE}",
+                "Compare the fields themselves instead of a repeated or combined copy, and use only text as a %-template. A step "
+                "before the gate has the same limit for each operation, so keep long parts in separate fields. Then re-run "
+                "preview_pipeline.",
             )
         case "unexpected_error":
             return (
@@ -3411,25 +3687,17 @@ def _pass_through_transform_plugin_names() -> frozenset[str]:
     return frozenset(cls.name for cls in transforms if cls.passes_through_input)
 
 
-def _probe_transform_output_declared_field_names(plugin: str, options: Mapping[str, Any]) -> frozenset[str] | None:
-    """Field names a transform's own output schema config declares, or None.
+@dataclass(frozen=True, slots=True)
+class _TransformProof:
+    written: Mapping[str, str | None]
+    passes_through_input: bool
 
-    ``None`` means the probe could not construct the plugin from these options
-    (draft/malformed config — the contract-config validation rules own
-    reporting that) — callers must ABSTAIN. An empty frozenset means the
-    plugin constructed but declares no output fields; per the engine's
-    declaration discipline (``resolve_guaranteed_field_type``), a pass-through
-    transform that declares nothing has opted out of stating what it emits,
-    so callers must abstain on that too rather than treating silence as
-    type-preservation (the observed-mode ``type_coerce`` trap,
-    elspeth-85e8afa2f5 panel review).
+    def __post_init__(self) -> None:
+        freeze_fields(self, "written")
 
-    Declarations are read from BOTH channels: typed ``fields`` (type_coerce
-    re-declares its whole input with conversion targets retyped) and
-    ``guaranteed_fields`` (an observed-schema llm names its ADDED fields
-    there with ``fields=None`` — the two channels are decoupled by design,
-    see ``validate_typed_producer_guaranteed_extras``).
-    """
+
+def _probe_written_field_types(plugin: str, options: Mapping[str, Any]) -> _TransformProof | None:
+    """Read the configured instance. Nullable or untyped writes have no proven type."""
     try:
         transform = get_shared_plugin_manager().create_transform(
             plugin,
@@ -3440,244 +3708,197 @@ def _probe_transform_output_declared_field_names(plugin: str, options: Mapping[s
             raise
         return None
     try:
-        config = transform._output_schema_config
-        if config is None:
-            return frozenset()
-        declared: set[str] = set()
-        if config.fields:
-            declared.update(field_def.name for field_def in config.fields)
-        if config.guaranteed_fields:
-            declared.update(config.guaranteed_fields)
-        return frozenset(declared)
+        declaring = require_output_declaring_plugin(transform)
+        written = dict.fromkeys(transform.declared_created_fields) | {
+            definition.name: None if definition.nullable else definition.field_type for definition in declaring.created_output_fields()
+        }
+        return _TransformProof(written, transform.passes_through_input)
     finally:
         transform.close()
 
 
-@trust_boundary(
-    tier=3,
-    source="value_transform NodeSpec options (composer/user-authored config re-read from persisted session state)",
-    source_param="node",
-    suppresses=("R5",),
-    invariant=(
-        "returns False (the field-preservation proof abstains) for absent, non-sequence, or "
-        "non-mapping operations shapes and for any operation targeting the field; never raises "
-        "on malformed node options"
-    ),
-    non_raising=True,
-)
-def _value_transform_preserves_field(node: NodeSpec, field_name: str) -> bool:
-    # ``node.options`` is composer/user-authored config re-read from persisted
-    # session state — Tier-3 origin. Membership form (not ``.get``) records the
-    # honest absence→None at the boundary; the subtype guards below remain
-    # because frozen config arrives as MappingProxyType/tuple subtypes.
-    operations = node.options["operations"] if "operations" in node.options else None
-    if not isinstance(operations, (list, tuple)):
-        return False
-    for operation in operations:
-        if not isinstance(operation, Mapping):
-            return False
-        target = operation["target"] if "target" in operation else None
-        if target == field_name:
-            return False
-    return True
+class _ProofLimit(Exception):
+    """Leave an unfinished CSV type check without giving a verdict."""
 
 
-def _field_preservation_walker(
-    state: CompositionState,
-    *,
-    source_name: str,
-    field_name: str,
-) -> tuple[ProducerResolver, Callable[..., bool], Callable[..., bool]]:
-    """Build the shared field-preservation walk over one composition.
+@dataclass(slots=True)
+class _DeclaredInputTypeProofBudget:
+    """Share work across sources. Count sixteen graph visits as one comparison.
 
-    Returns ``(resolver, producer_preserves, connection_preserves)`` — the
-    closures the connection-form and sink-form entry points below both drive.
-
-    The walk intentionally recognises only field-preserving nodes. Declared
-    queues traverse their predecessor set source-by-source; unrelated fan-in
-    never stands in for the target source. Unknown transforms may coerce,
-    overwrite, delete, or synthesize the field, so the proof step abstains
-    instead of emitting a false positive.
+    A gate sample costs four visits plus one for each twenty characters of
+    the condition. These weights leave room for 500 steps with 40 fields
+    or 500 simple gates over 100 rows.
     """
-    resolver = ProducerResolver.build(
-        source=None,
-        sources=state.sources,
-        nodes=state.nodes,
-        sink_names=frozenset(output.name for output in state.outputs),
-    )
-    target_source_id = source_producer_id(source_name)
-    # One producer has one field-preservation answer for this walker (the
-    # source and field are fixed above).  Queue fan-in can make the same
-    # upstream producer reachable through many paths, so retain completed
-    # answers instead of expanding that shared subgraph once per path.
-    producer_results: dict[str, bool] = {}
 
-    def _producer_preserves_field(
-        producer: ProducerEntry,
-        *,
-        visiting: frozenset[str],
-    ) -> bool:
-        if is_source_producer_id(producer.producer_id):
-            return producer.producer_id == target_source_id
-        if producer.producer_id in visiting:
-            return False
-        if producer.producer_id in producer_results:
-            return producer_results[producer.producer_id]
-        node = resolver.get_node(producer.producer_id)
-        if node is None:
-            return False
-        next_visiting = visiting | {producer.producer_id}
-        if node.node_type == "queue":
-            result = any(
-                _producer_preserves_field(predecessor, visiting=next_visiting) for predecessor in resolver.queue_predecessors(node.id)
-            )
-        elif node.node_type == "gate":
-            result = _connection_preserves_field(node.input, visiting=next_visiting)
-        elif node.node_type in ("coalesce", "row_union"):
-            # A merged/released row's field value comes from exactly one branch
-            # payload, so the field is provably preserved only when EVERY
-            # branch delivers it from the target source unchanged (unanimity —
-            # the true path is always among those considered, so an extra
-            # branch can only force abstention, never a wrong positive). A
-            # nested-merge coalesce rewrites the top level to branch names, so
-            # no top-level source field survives it.
-            if node.node_type == "coalesce" and node.merge == "nested":
-                result = False
+    checks_remaining: int = _MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS
+    exhausted: bool = False
+    visits: int = 0
+
+    def spend(self, cost: int = 1) -> None:
+        if self.checks_remaining < cost:
+            raise _ProofLimit
+        self.checks_remaining -= cost
+
+    def visit(self, count: int = 1) -> None:
+        self.visits += count
+        if self.visits >= 16:
+            cost, self.visits = divmod(self.visits, 16)
+            self.spend(cost)
+
+
+_FieldProof = Literal["some_value", "text", "absent"]
+
+
+class _ProofWalks:
+    """Index readers once. Sources entering the same queue have the same downstream paths."""
+
+    def __init__(self, state: CompositionState) -> None:
+        self.budget = _DeclaredInputTypeProofBudget()
+        self.sources = state.sources
+        self.sinks = frozenset(output.name for output in state.outputs)
+        self.resolver = ProducerResolver.build(source=None, sources=state.sources, nodes=state.nodes, sink_names=self.sinks)
+        self.readers: dict[str, list[NodeSpec]] = {}
+        self.required: dict[str, int] = {}
+        for node in state.nodes:
+            if node.node_type == "queue":
+                continue
+            inputs = set(_coalesce_branch_connections(node.branches)) if node.node_type in ("coalesce", "row_union") else {node.input}
+            self.required[node.id] = len(inputs)
+            for connection in inputs:
+                self.readers.setdefault(connection, []).append(node)
+        self.parents: dict[str, int] = {}
+        self.transforms: dict[str, _TransformProof | None] = {}
+        self.fields: dict[tuple[str, str, _FieldProof | None], set[str]] = {}
+        self.configured: dict[tuple[str, str], _TransformProof | None] = {}
+        self.inspections: dict[tuple[str, str], SourceInspectionFacts] = {}
+        self.samples: dict[tuple[str, str, str], CSVSourceSample] = {}
+        self.gates: dict[str, _GateProbe | None] = {}
+        self.stopped_sources: dict[str, tuple[int, list[_DiagnosticPayload]]] = {}
+
+    def gate(self, node: NodeSpec) -> _GateProbe | None:
+        condition = node.condition
+        if condition is None:
+            return None
+        if node.id not in self.gates:
+            self.gates[node.id] = _GateProbe(condition, self.budget) if _validate_gate_expression(condition) is None else None
+        return self.gates[node.id]
+
+    def parent_count(self, connection: str) -> int:
+        if connection not in self.parents:
+            if connection in self.sinks:
+                self.parents[connection] = len({p.producer_id for p in self.resolver.sink_producers(connection)})
             else:
-                branch_connections = _coalesce_branch_connections(node.branches)
-                result = bool(branch_connections) and all(
-                    _connection_preserves_field(connection, visiting=next_visiting) for connection in branch_connections
+                self.parents[connection] = len(self.resolver.queue_predecessors(connection)) or 1
+        return self.parents[connection]
+
+    def preserves(self, node: NodeSpec, field: str, proof: _FieldProof) -> bool:
+        if node.node_type == "gate":
+            return True
+        if node.node_type in ("coalesce", "row_union"):
+            return proof != "absent" and not (node.node_type == "coalesce" and node.merge == "nested")
+        if node.node_type != "transform" or node.plugin is None:
+            return False
+        if proof == "absent" and node.plugin not in ("passthrough", "value_transform"):
+            return False
+        if node.id not in self.transforms:
+            key = node.plugin, json.dumps(deep_thaw(node.options))
+            if key not in self.configured:
+                self.configured[key] = (
+                    _probe_written_field_types(node.plugin, node.options) if node.plugin in _pass_through_transform_plugin_names() else None
                 )
-        elif node.plugin == "passthrough" or (node.plugin == "value_transform" and _value_transform_preserves_field(node, field_name)):
-            result = _connection_preserves_field(node.input, visiting=next_visiting)
-        elif node.node_type == "transform" and node.plugin is not None and node.plugin in _pass_through_transform_plugin_names():
-            # Engine declaration discipline (``resolve_guaranteed_field_type``):
-            # a pass-through transform forwards the whole input row, and one
-            # that rewrites a field in place declares it in its OUTPUT schema
-            # config (type_coerce declares conversion targets, value_transform
-            # its operation targets). Recurse only past a transform that
-            # declares SOMETHING and does not declare this field; a transform
-            # declaring nothing has opted out of that discipline (observed-mode
-            # type_coerce) and the walk abstains rather than guessing.
-            declared_output_fields = _probe_transform_output_declared_field_names(node.plugin, node.options)
-            if declared_output_fields and field_name not in declared_output_fields:
-                result = _connection_preserves_field(node.input, visiting=next_visiting)
-            else:
-                result = False
-        else:
-            result = False
-        producer_results[producer.producer_id] = result
-        return result
+            self.transforms[node.id] = self.configured[key]
+        transform = self.transforms[node.id]
+        return (
+            transform is not None
+            and transform.passes_through_input
+            and (field not in transform.written or (proof == "text" and transform.written[field] == "str"))
+        )
 
-    def _connection_preserves_field(
-        current: str,
-        *,
-        visiting: frozenset[str],
-    ) -> bool:
-        producer = resolver.find_producer_for(current)
-        if producer is None:
-            return False
-        return _producer_preserves_field(producer, visiting=visiting)
+    def connections(self, source_name: str, field: str = "", proof: _FieldProof | None = None) -> set[str]:
+        """Propagate only established facts. No provisional negative can survive a cycle.
 
-    return resolver, _producer_preserves_field, _connection_preserves_field
+        Without a field proof, index structural reachability. A single producer
+        suffices for a sample, but all producers must agree for a certainty.
+        A merge needs every branch for either field proof.
+        """
+        start = self.sources[source_name].on_success
+        key = (start, field, proof)
+        if key in self.fields:
+            return self.fields[key]
+        reached: set[str] = set()
+        arrivals: Counter[str] = Counter()
+        branches: Counter[str] = Counter()
+        pending = [start]
+        while pending:
+            connection = pending.pop()
+            if connection in reached or connection in self.resolver.duplicate_connections:
+                continue
+            if proof in ("text", "absent"):
+                arrivals[connection] += 1
+                if arrivals[connection] < self.parent_count(connection):
+                    continue
+            reached.add(connection)
+            if connection not in self.readers:
+                continue
+            for node in self.readers[connection]:
+                self.budget.visit()
+                if proof is not None:
+                    branches[node.id] += 1
+                    if branches[node.id] != self.required[node.id] or not self.preserves(node, field, proof):
+                        continue
+                elif node.id in branches:
+                    continue
+                else:
+                    branches[node.id] = 1
+                targets: set[str | None] = {*_all_gate_targets(node)} if node.node_type == "gate" else {published_success_connection(node)}
+                if node.on_error is not None and node.on_error in self.sinks:
+                    targets.add(node.on_error)
+                if len(targets) > 1:
+                    self.budget.visit(len(targets) - 1)
+                pending.extend(target for target in targets if target is not None)
+        self.fields[key] = reached
+        return reached
 
 
 def _source_field_reaches_connection_without_type_change(
-    state: CompositionState,
-    connection_name: str,
-    *,
-    source_name: str,
-    field_name: str,
+    walks: _ProofWalks, connection_name: str, *, source_name: str, field_name: str, proof: _FieldProof = "text"
 ) -> bool:
-    """Return True when a source field flows to a connection unchanged."""
-    _resolver, _producer_preserves, connection_preserves = _field_preservation_walker(
-        state,
-        source_name=source_name,
-        field_name=field_name,
-    )
-    return connection_preserves(connection_name, visiting=frozenset())
+    return connection_name in walks.connections(source_name, field_name, proof)
 
 
-def _source_field_reaches_sink_without_type_change(
-    state: CompositionState,
-    sink_name: str,
-    *,
-    source_name: str,
-    field_name: str,
-) -> bool:
-    """Return True when a source field flows to a sink's input unchanged.
+def _csv_field_severity(walks: _ProofWalks, target: str, *, source_name: str, field_name: str) -> Literal["blocking", "warning"] | None:
+    if target in walks.connections(source_name, field_name, "text"):
+        return "blocking"
+    if target in walks.connections(source_name, field_name, "some_value"):
+        return "warning"
+    return None
 
-    Sink-targeted edges never enter the resolver's connection map (a sink is
-    terminal), so this walks the sink's direct producers instead. A sink can
-    have fan-in: rows arrive from EVERY producer, so the field is provably
-    str-typed on arrival only when every producer preserves it — one abstaining
-    producer collapses the answer to abstention, mirroring the queue/coalesce
-    unanimity posture.
-    """
-    resolver, producer_preserves, _connection_preserves = _field_preservation_walker(
-        state,
-        source_name=source_name,
-        field_name=field_name,
-    )
-    producers = resolver.sink_producers(sink_name)
-    if not producers:
-        return False
-    # Two route labels from one gate onto one sink are two registration-order
-    # entries for the same producer; dedupe on producer_id before the vote.
-    unique_producers = {producer.producer_id: producer for producer in producers}
-    return all(producer_preserves(producer, visiting=frozenset()) for producer in unique_producers.values())
+
+def _sample_type(row: PipelineRow, name: str, inferred_types: Mapping[str, str] | None) -> str:
+    header = row.contract.get_field(name).original_name
+    return inferred_types[header] if inferred_types is not None and header in inferred_types else "unknown"
+
+
+_UNCHANGED_ROWS_WARNING = " Rows of this source that arrive unchanged fail here. This finding does not stop the run."
 
 
 def _numeric_aggregation_diagnostics_for_observed_csv(
     state: CompositionState,
     source_name: str,
-    source: SourceSpec,
+    walks: _ProofWalks,
     *,
     blob_id: str,
     inferred_types: Mapping[str, str] | None,
-    observed_headers: tuple[str, ...] | None,
-) -> list[Mapping[str, Any]]:
-    """Block observed CSV strings before numeric batch-plugin runtime failures.
+    rows: tuple[PipelineRow, ...],
+) -> list[_DiagnosticPayload]:
+    """Check numeric batch plugins, wherever they stand.
 
-    Keyed on the PLUGIN alone. There used to be a `node.node_type ==
-    "aggregation"` gate here, which silently dropped the whole diagnostic for
-    the identical plugin wired as a collector (archived issue elspeth-1016a47e8f).
-    It was removed rather than widened to `{"aggregation", "collector"}`,
-    because the composer has no canonical set of "batch-barrier node kinds" to
-    derive such a tuple from, and hand-writing one would be a fifth inline copy
-    of a kind literal on an axis sibling elspeth-b3117ec3ac is canonicalizing.
-
-    The gate was redundant, not load-bearing:
-      * every member of ``_NUMERIC_VALUE_FIELD_AGGREGATION_PLUGINS`` has
-        ``supports_row_mode_when_batch_aware=False``, so it is in
-        ``_known_batch_aware_transform_plugins_requiring_aggregation()`` and
-        ``_batch_aware_placement_error`` — the composer's own placement
-        authority — already refuses ``node_type="transform"`` for it;
-      * plugin-free kinds (gate/coalesce/row_union/queue) have
-        ``node.plugin is None`` and can never match the set.
-    So plugin membership already implies a batch-barrier kind for any
-    composition that validates, and the check now derives from the plugin
-    rather than restating a kind list beside it.
-
-    Two consequences, both deliberate and both erring toward OVER-firing a
-    blocking diagnostic rather than under-firing — the correct direction for a
-    validation control:
-      * on an INVALID draft that misplaces one of these plugins as a
-        ``transform``, this now fires alongside the placement error. The
-        statement is still true (the field really does arrive as ``str``) and
-        the draft is already blocked, so the planner simply gets better repair
-        context;
-      * a plugin-bearing node kind added in future inherits the diagnostic
-        automatically instead of silently losing it, which is how this defect
-        arose in the first place.
+    Keyed on the plugin alone: the placement rules already keep these plugins
+    out of row-by-row steps, and a filter on the node kind would lose collectors.
     """
-    if _source_schema_mode(source) != "observed" or observed_headers is None:
-        return []
-
-    observed_header_set = set(observed_headers)
-    diagnostics: list[Mapping[str, Any]] = []
+    diagnostics: list[_DiagnosticPayload] = []
     for node in state.nodes:
-        if node.plugin not in _NUMERIC_VALUE_FIELD_AGGREGATION_PLUGINS:
+        if node.plugin not in _NUMERIC_VALUE_FIELD_AGGREGATION_PLUGINS or node.input not in walks.connections(source_name):
             continue
         options, _owner = get_aggregation_contract_options(node.options, owner=f"node:{node.id}")
         # ``options`` is the external-origin (composer/user-authored) node
@@ -3685,36 +3906,16 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
         # form records honest absence→None; the following ``type() is`` check is
         # the boundary validation of the scalar value.
         value_field = options["value_field"] if "value_field" in options else None
-        if type(value_field) is not str or not value_field.strip():
+        if type(value_field) is not str or not value_field or value_field.isspace():
             continue
-        value_field = value_field.strip()
-        if value_field not in observed_header_set:
+        if rows[0].contract.find_field(value_field) is None:
             continue
-        if not _source_field_reaches_connection_without_type_change(
-            state,
-            node.input,
-            source_name=source_name,
-            field_name=value_field,
-        ):
+        walks.budget.spend()
+        severity = _csv_field_severity(walks, node.input, source_name=source_name, field_name=value_field)
+        if severity is None:
             continue
-
-        # ``inferred_types`` is our own Tier-2 derived inspection output. When
-        # present it is built by ``_inspect_csv`` as ``{h: ... for h in
-        # headers}`` against the SAME ``headers`` tuple it returns as
-        # ``observed_headers`` — i.e. it carries exactly one entry per observed
-        # header, never omitting one (``_merge_types`` always yields a type).
-        # The whole map can legitimately be absent (None) for an empty/parse-
-        # error blob, so that absence is handled explicitly. But ``value_field``
-        # was already confirmed present in ``observed_header_set`` above, so a
-        # non-None map is GUARANTEED to contain it: a missing key would be a
-        # Tier-2 invariant break in our own inspection output, which must crash
-        # (subscript), not be silently coerced to None by ``.get()``.
-        inferred_type = inferred_types[value_field] if inferred_types is not None else None
-        # The node kind is read off the node, never mapped from the code or the
-        # plugin name: a collector told to fix its pipeline "before aggregation"
-        # is being given an instruction about a node it does not have. Both
-        # placements named below were verified to validate clean AND to clear
-        # this diagnostic (elspeth-1016a47e8f).
+        emit = _blocking_diagnostic if severity == "blocking" else _warning_diagnostic
+        inferred_type = _sample_type(rows[0], value_field, inferred_types)
         node_kind = node.node_type
         scope_clause = (
             f" This {node_kind} closes an EXPAND scope, so the type_coerce node may sit either INSIDE the scope "
@@ -3723,13 +3924,13 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
             else ""
         )
         diagnostics.append(
-            _blocking_diagnostic(
+            emit(
                 code="aggregation_numeric_value_field_type_mismatch_against_source_schema",
                 message=(
                     f"{node_kind.capitalize()} '{node.id}' ({node.plugin}) uses numeric value_field '{value_field}', "
                     "but it is flowing from an observed CSV source. Observed CSV source values are strings "
                     "unless the source schema declares explicit field types or an upstream type_coerce node "
-                    f"converts the field before it reaches the {node_kind}."
+                    f"converts the field before it reaches the {node_kind}." + (_UNCHANGED_ROWS_WARNING if severity == "warning" else "")
                 ),
                 suggested_repair=(
                     "Patch the source schema to declare the batched field with an explicit numeric type "
@@ -3754,7 +3955,7 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
                     "plugin": node.plugin,
                     "field": value_field,
                     "observed_type": "str",
-                    "inferred_sample_type": inferred_type or "unknown",
+                    "inferred_sample_type": inferred_type,
                     "source_runtime_type": "str",
                     "source_schema_mode": "observed",
                 },
@@ -3762,6 +3963,135 @@ def _numeric_aggregation_diagnostics_for_observed_csv(
         )
 
     return diagnostics
+
+
+_INCOMPLETE_SAMPLE = "The CSV sample does not cover every row"
+
+
+def _check_source_delivery(
+    findings: list[_DiagnosticPayload], *, walks: _ProofWalks, source_name: str, sample: CSVSourceSample, position: int
+) -> list[_DiagnosticPayload]:
+    """Defer certain failures until we know whether another source can deliver."""
+    certain = [finding for finding in findings if finding["severity"] == "blocking"]
+    if not certain:
+        return findings
+    multiple = len(walks.sources) > 1
+    if multiple and not sample.is_every_row:
+        return _with_run_verdict(findings, _INCOMPLETE_SAMPLE)
+    places = [finding["evidence_locator"] for finding in certain]
+    reason = _reason_to_warn(
+        steps=frozenset(place["node_id"] for place in places if "node_id" in place),
+        outputs=frozenset(place["output_name"] for place in places if "output_name" in place),
+        walks=walks,
+        source=walks.sources[source_name],
+        sample=sample,
+    )
+    if multiple and reason is None:
+        walks.stopped_sources[source_name] = position, findings
+        return []
+    return _with_run_verdict(findings, reason)
+
+
+def _with_run_verdict(findings: list[_DiagnosticPayload], reason: str | None, *, scope: str = "the source") -> list[_DiagnosticPayload]:
+    verdict = (
+        f" No row from {scope} reaches a success path, so the run cannot succeed."
+        if reason is None
+        else f" {reason}, so this finding does not stop the run."
+    )
+    emit = _blocking_diagnostic if reason is None else _warning_diagnostic
+    return [
+        emit(
+            code=finding["code"],
+            message=finding["message"] + verdict,
+            suggested_repair=finding["suggested_repair"],
+            evidence_locator=finding["evidence_locator"],
+        )
+        if finding["severity"] == "blocking"
+        else finding
+        for finding in findings
+    ]
+
+
+def _reason_to_warn(
+    *, steps: frozenset[str], outputs: frozenset[str], walks: _ProofWalks, source: SourceSpec, sample: CSVSourceSample
+) -> str | None:
+    """Return None only when every row must fail.
+
+    Of a file that was read to its end the rows themselves are followed. Of a
+    longer one nothing is known about the later rows: no way may lead past, and
+    a row that the source refuses must not go to an output. A row that a step
+    or gate sends to its ``on_error`` output counts as failed, as in the run.
+    """
+    # For a complete multi-source check, a direct output mismatch needs no further graph visits.
+    if len(walks.sources) > 1 and source.on_success in outputs:
+        return None
+    readers = walks.readers
+
+    def way_past(first_row: PipelineRow | None) -> str | None:
+        """Follow one row, or any row for None, along each way that it can take."""
+        pending: list[tuple[str, PipelineRow | None]] = [(source.on_success, first_row)]
+        seen: set[tuple[str, bool]] = set()
+        while pending:
+            walks.budget.visit()
+            connection, row = pending.pop()
+            if connection in outputs or (connection, row is None) in seen:
+                continue
+            seen.add((connection, row is None))
+            if connection in walks.sinks:
+                return "Other rows may get through"
+            if connection not in readers or len(readers[connection]) != 1:
+                return "The route is unclear"
+            reader = readers[connection][0]
+            if reader.id in steps:
+                continue
+            if reader.node_type == "gate":
+                probe = walks.gate(reader)
+                # A constant condition reads no row, so any row shows what it does with an unknown one.
+                known = sample.rows[0] if row is None and probe is not None and probe.constant else row
+                targets = _gate_targets(reader, known, probe) if known is not None and probe is not None else None
+                pending.extend((target, row) for target in (_all_gate_targets(reader) if targets is None else targets))
+                continue
+            published = published_success_connection(reader)
+            if published is None:
+                return "The route is unclear"
+            pending.append((published, row if reader.plugin == "passthrough" else None))
+        return None
+
+    if sample.is_every_row:
+        return next((reason for row in sample.rows if (reason := way_past(row)) is not None), None)
+    if way_past(None) is not None:
+        return "The check cannot tell where later rows go"
+    if source.on_validation_failure != "discard":
+        return "Rows the source refuses go to a rejection output"
+    return None
+
+
+def _all_gate_targets(gate: NodeSpec) -> tuple[str, ...]:
+    """Every connection that the gate can send a row to."""
+    routes = tuple((gate.routes or {}).values())
+    return tuple(target for target in routes if target != "fork") + (tuple(gate.fork_to or ()) if "fork" in routes else ())
+
+
+def _configured_gate_target(gate: NodeSpec, label: str | None) -> str | None:
+    routes = gate.routes
+    return routes[label] if routes is not None and label is not None and label in routes else None
+
+
+def _gate_targets(gate: NodeSpec, row: PipelineRow, probe: _GateProbe) -> tuple[str, ...] | None:
+    """The connections the gate sends the row to, none when the row fails its condition, and None when that is not known."""
+    if probe.amplifies:
+        return None
+    try:
+        label, failure = probe.evaluate(row)
+    except MemoryError:
+        return None
+    if failure == "unexpected_error":
+        return None
+    target = _configured_gate_target(gate, label)
+    if target is None:
+        # The gate counts a result that names no route as a failed condition.
+        return ()
+    return tuple(gate.fork_to or ()) if target == "fork" else (target,)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3784,45 +4114,17 @@ class _DeclaredConcreteFields:
         return self.schema_unparseable or not self.fields
 
 
-@dataclass(slots=True)
-class _DeclaredInputTypeProofBudget:
-    """Request-wide bounds for the observed-CSV declared-input proof arm."""
-
-    checks_remaining: int = _MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS
-    diagnostics_remaining: int = _MAX_DECLARED_INPUT_TYPE_DIAGNOSTICS
-    exhausted: bool = False
-
-
 def _declared_input_type_diagnostics_for_observed_csv(
     state: CompositionState,
     source_name: str,
-    source: SourceSpec,
+    walks: _ProofWalks,
     *,
     blob_id: str,
     inferred_types: Mapping[str, str] | None,
-    observed_headers: tuple[str, ...] | None,
-    budget: _DeclaredInputTypeProofBudget,
-) -> list[Mapping[str, Any]]:
-    """Block concretely-typed input declarations fed observed CSV strings.
-
-    The incident class (elspeth-e6e552ce34): a downstream transform (or output)
-    declares an input field with a concrete non-str type (``id: int``) while
-    the field flows unchanged from an observed CSV source — whose values are
-    strings by construction. Authoring validation and the engine's edge
-    validation both bypass observed producers, so without this arm the mismatch
-    first fires as a per-row contract violation at run time, quarantining
-    every row.
-
-    Fires only on a provably field-preserving path (the
-    ``_field_preservation_walker`` entry points) — unknown transforms may
-    coerce the field, so the proof step abstains there rather than emitting a
-    false positive.
-    """
-    if _source_schema_mode(source) != "observed" or observed_headers is None:
-        return []
-
-    observed_header_set = set(observed_headers)
-    diagnostics: list[Mapping[str, Any]] = []
+    rows: tuple[PipelineRow, ...],
+) -> list[_DiagnosticPayload]:
+    """Check declared transform and output inputs against runtime CSV names."""
+    diagnostics: list[_DiagnosticPayload] = []
 
     def _declared_concrete_fields(options: Mapping[str, Any], *, owner: str) -> _DeclaredConcreteFields:
         # ``options`` is composer/user-authored config re-read from persisted
@@ -3841,7 +4143,7 @@ def _declared_input_type_diagnostics_for_observed_csv(
             fields=tuple(
                 field_def
                 for field_def in schema_config.fields
-                if field_def.field_type not in ("str", "any") and field_def.name in observed_header_set
+                if field_def.field_type not in ("str", "any") and rows[0].contract.find_field(field_def.name) is not None
             ),
             schema_unparseable=False,
         )
@@ -3852,22 +4154,21 @@ def _declared_input_type_diagnostics_for_observed_csv(
         component_id: str,
         plugin: str | None,
         field_def: FieldDefinition,
-        extra_evidence: Mapping[str, Any],
-    ) -> Mapping[str, Any]:
-        # ``inferred_types`` is our own Tier-2 derived inspection output —
-        # same invariant the aggregation arm documents: a non-None map is
-        # guaranteed to carry every observed header, so a missing key must
-        # crash (subscript), never coerce to None.
-        inferred_type = inferred_types[field_def.name] if inferred_types is not None else None
-        return _blocking_diagnostic(
+        severity: Literal["blocking", "warning"],
+        extra_evidence: Mapping[str, str],
+    ) -> _DiagnosticPayload:
+        inferred_type = _sample_type(rows[0], field_def.name, inferred_types)
+        emit = _blocking_diagnostic if severity == "blocking" else _warning_diagnostic
+        return emit(
             code="declared_input_type_mismatch_against_source_schema",
             message=(
                 f"{component_kind} '{component_id}' ({plugin}) declares input field "
-                f"'{field_def.name}' as {field_def.field_type}, but the field flows "
-                "unchanged from an observed CSV source. Observed CSV source values are "
-                "strings unless the source schema declares explicit field types, so "
-                f"'{field_def.name}' arrives as str and every row would fail this "
-                "consumer's input validation at runtime."
+                f"'{field_def.name}' as {field_def.field_type}. Observed CSV source values are strings."
+                + (
+                    _UNCHANGED_ROWS_WARNING
+                    if severity == "warning"
+                    else f" '{field_def.name}' arrives as str, so each row that arrives fails this consumer's input validation at runtime."
+                )
             ),
             suggested_repair=(
                 "Patch the SOURCE schema to declare the field with the intended type "
@@ -3887,136 +4188,60 @@ def _declared_input_type_diagnostics_for_observed_csv(
                 "field": field_def.name,
                 "declared_type": field_def.field_type,
                 "observed_type": "str",
-                "inferred_sample_type": inferred_type or "unknown",
+                "inferred_sample_type": inferred_type,
                 "source_runtime_type": "str",
                 "source_schema_mode": "observed",
                 **extra_evidence,
             },
         )
 
-    for node in state.nodes:
-        if node.node_type != "transform":
-            continue
-        declared = _declared_concrete_fields(node.options, owner=f"node:{node.id}")
+    reachable = walks.connections(source_name)
+    consumers = [
+        ("Transform", node.id, node.input, node.plugin, node.options)
+        for node in state.nodes
+        if node.node_type == "transform" and node.input in reachable
+    ]
+    consumers.extend(
+        ("Output", output.name, output.name, output.plugin, output.options) for output in state.outputs if output.name in reachable
+    )
+    for kind, name, connection, plugin, options in consumers:
+        step = kind == "Transform"
+        declared = _declared_concrete_fields(options, owner=f"node:{name}" if step else f"output:{name}")
         if declared.abstains:
             continue
         for field_def in declared.fields:
-            if budget.checks_remaining == 0:
-                budget.exhausted = True
-                return diagnostics
-            budget.checks_remaining -= 1
-            if not _source_field_reaches_connection_without_type_change(
-                state,
-                node.input,
-                source_name=source_name,
-                field_name=field_def.name,
-            ):
-                continue
-            if budget.diagnostics_remaining == 0:
-                budget.exhausted = True
-                return diagnostics
-            budget.diagnostics_remaining -= 1
-            diagnostics.append(
-                _mismatch_diagnostic(
-                    component_kind="Transform",
-                    component_id=node.id,
-                    plugin=node.plugin,
-                    field_def=field_def,
-                    extra_evidence={"node_id": node.id},
+            walks.budget.spend()
+            severity = _csv_field_severity(walks, connection, source_name=source_name, field_name=field_def.name)
+            if severity is not None:
+                diagnostics.append(
+                    _mismatch_diagnostic(
+                        component_kind=kind,
+                        component_id=name,
+                        plugin=plugin,
+                        field_def=field_def,
+                        severity=severity,
+                        extra_evidence={"node_id": name} if step else {"output_name": name},
+                    )
                 )
-            )
-
-    for output in state.outputs:
-        declared = _declared_concrete_fields(output.options, owner=f"output:{output.name}")
-        if declared.abstains:
-            continue
-        for field_def in declared.fields:
-            if budget.checks_remaining == 0:
-                budget.exhausted = True
-                return diagnostics
-            budget.checks_remaining -= 1
-            if not _source_field_reaches_sink_without_type_change(
-                state,
-                output.name,
-                source_name=source_name,
-                field_name=field_def.name,
-            ):
-                continue
-            if budget.diagnostics_remaining == 0:
-                budget.exhausted = True
-                return diagnostics
-            budget.diagnostics_remaining -= 1
-            diagnostics.append(
-                _mismatch_diagnostic(
-                    component_kind="Output",
-                    component_id=output.name,
-                    plugin=output.plugin,
-                    field_def=field_def,
-                    extra_evidence={"output_name": output.name},
-                )
-            )
-
     return diagnostics
 
 
 def _compute_proof_diagnostics_for_source(
     state: CompositionState,
     *,
+    walks: _ProofWalks,
     source_name: str,
     source: SourceSpec,
     blob_id: str,
     blob_resolver: Callable[[str], ResolvedProofBlob | UnresolvedClaimedProofBlob | None],
     declared_input_type_budget: _DeclaredInputTypeProofBudget,
 ) -> list[Mapping[str, Any]]:
-    """Compute machine-readable proof diagnostics for one blob-backed source.
+    """Check one verified prefix for header, schema, gate and consumer findings.
 
-    Promotes ``preview_pipeline`` from a "state validates" check into a
-    "state is plausibly runnable against observed input" proof. Returns a
-    machine-readable list of diagnostics — each entry has::
-
-        {
-            "code": "csv_fixed_schema_omits_observed_columns",
-            "severity": "blocking" | "warning" | "info",
-            "message": "human-readable description",
-            "suggested_repair": "tool/options the LLM should call",
-            "evidence_locator": {"source": "...", "node_id": "...", ...},
-        }
-
-    Diagnostics surfaced:
-
-      * ``csv_fixed_schema_omits_observed_columns`` — fixed CSV schema +
-        on_validation_failure=discard + at least one observed column
-        absent from declared fields. The combination silently discards
-        every row, which is the #1 historical convergence-failure mode.
-      * ``csv_source_blob_header_mismatch`` — CSV source with required
-        declared fields but no overlap with the parsed blob header. This
-        catches headerless CSV/list inputs before the first row is consumed
-        as a header and every data row is discarded.
-      * ``csv_source_field_resolution_error`` — CSVSource-style header
-        normalization or field_mapping resolution failed before schema
-        comparison could proceed.
-      * ``text_source_url_without_web_scrape`` — text source whose blob
-        content is a single URL but no compatible HTTP-fetch transform is
-        downstream. The URL string itself reaches sinks instead of the URL's
-        content. The stable historical code is retained for API compatibility.
-      * ``gate_expression_type_mismatch_against_source_schema`` — observed
-        CSV source values are still strings, and a gate reached through a
-        provably field-preserving path fails against sampled rows before runtime.
-      * ``aggregation_numeric_value_field_type_mismatch_against_source_schema`` —
-        observed CSV strings flow unchanged into a numeric aggregation
-        ``value_field`` before runtime can reject the batch.
-      * ``declared_input_type_mismatch_against_source_schema`` —
-        a transform or output declares a concretely-typed input field
-        (``id: int``) that flows unchanged from an observed CSV source,
-        whose values are strings by construction — every row would fail
-        that consumer's input validation at runtime (elspeth-e6e552ce34).
-      * ``source_inspection_warning`` — advisory inspection warnings are
-        mirrored here at ``info`` severity. Definite CSV normalization
-        failures and duplicate headers instead produce blocking diagnostics.
-
-    Bounded I/O: exactly one attempted blob resolution per call, bounded by
-    ``inspect_blob_content``'s 8 KiB / 100 row caps.
+    A source's own header check is independent of the shared CSV work budget.
+    Route mismatches and typed consumers share the verdict for the whole run.
     """
+
     diagnostics: list[Mapping[str, Any]] = []
 
     resolved_blob = blob_resolver(blob_id)
@@ -4044,56 +4269,53 @@ def _compute_proof_diagnostics_for_source(
     content = resolved_blob.verified_prefix
     total_size_bytes = resolved_blob.total_size_bytes
 
-    facts = inspect_blob_content(
-        content=content,
-        filename=blob["filename"],
-        mime_type=blob["mime_type"],
-        content_hash=blob["content_hash"],
-        total_size_bytes=total_size_bytes,
-    )
+    def unconfigured_facts() -> SourceInspectionFacts:
+        return inspect_blob_content(
+            content=content,
+            filename=blob["filename"],
+            mime_type=blob["mime_type"],
+            content_hash=blob["content_hash"],
+            total_size_bytes=total_size_bytes,
+        )
+
     json_inspection: ConfiguredJsonInspection | None = None
-    if source.plugin == "csv":
-        # ``source.options`` is composer/user-authored config re-read from
-        # persisted session state — Tier-3 origin (see the long note on the
-        # ``get_raw_schema_config`` catch below). ``_csv_source_delimiter`` /
-        # ``_csv_source_skip_rows`` / ``_csv_source_columns`` each re-validate a
-        # persisted external-origin option and raise a raw ``ValueError`` on a
-        # malformed value (non-single-char delimiter, non-int/negative skip_rows,
-        # non-sequence/non-str columns). ``compute_proof_diagnostics`` is called
-        # UNWRAPPED from ``_execute_preview_pipeline`` and the forced-repair gate,
-        # and the tool dispatcher only catches ``ToolArgumentError`` — so an
-        # unhandled ``ValueError`` here would escape and crash the preview_pipeline
-        # tool over recoverable bad external input. Wrap the whole inspect call,
-        # turn the failure into a per-blob blocking diagnostic (quarantine-
-        # equivalent), and early-return: every downstream diagnostic section
-        # (schema-mismatch, gate/aggregation type checks, text-URL, inspection
-        # warnings) depends on ``facts``, which we could not compute, so there is
-        # no independent diagnostic left to produce for this blob. The early
-        # return also makes the later ``columns`` use safe-by-construction —
-        # reaching it means ``columns`` already parsed here, so it is parsed
-        # once and reused rather than re-parsed outside this guard.
-        try:
-            columns = _csv_source_columns(source.options)
-            facts = inspect_csv_source_content(
-                content=content,
-                filename=blob["filename"],
-                mime_type=blob["mime_type"],
-                delimiter=_csv_source_delimiter(source.options),
-                skip_rows=_csv_source_skip_rows(source.options),
-                columns=columns,
-                content_hash=blob["content_hash"],
-                total_size_bytes=total_size_bytes,
-                encoding=source.options["encoding"] if "encoding" in source.options else "utf-8",
-            )
-        except ValueError as exc:
-            diagnostics.append(
-                _csv_source_field_resolution_error_diagnostic(
-                    blob_id=blob_id,
-                    facts=facts,
-                    exc=exc,
+    if source.plugin == "text":
+        facts = inspect_text_source_content(
+            content=content,
+            filename=blob["filename"],
+            mime_type=blob["mime_type"],
+            content_hash=blob["content_hash"],
+            total_size_bytes=total_size_bytes,
+        )
+    elif source.plugin == "csv":
+        if "delimiter" in source.options and is_inline_content_reference(deep_thaw(source.options["delimiter"])):
+            return [
+                _blocking_diagnostic(
+                    code="csv_source_field_resolution_error",
+                    message="A CSV delimiter cannot come from a file.",
+                    suggested_repair="Write the character into the source options.",
+                    evidence_locator={"source": "blob", "blob_id": blob_id},
                 )
-            )
-            return diagnostics
+            ]
+        # Parse the persisted options inside the same error boundary as the header.
+        # Key by the exact options so different readings of one blob stay separate.
+        try:
+            csv_key = blob_id, json.dumps(deep_thaw(source.options), sort_keys=True)
+            if csv_key not in walks.inspections:
+                walks.inspections[csv_key] = inspect_csv_source_content(
+                    content=content,
+                    filename=blob["filename"],
+                    mime_type=blob["mime_type"],
+                    delimiter=_csv_source_delimiter(source.options),
+                    skip_rows=_csv_source_skip_rows(source.options),
+                    columns=_csv_source_columns(source.options),
+                    content_hash=blob["content_hash"],
+                    total_size_bytes=total_size_bytes,
+                    encoding=source.options["encoding"] if "encoding" in source.options else "utf-8",
+                )
+            facts = walks.inspections[csv_key]
+        except ValueError as exc:
+            return [_csv_source_field_resolution_error_diagnostic(blob_id=blob_id, facts=unconfigured_facts(), exc=exc)]
 
     elif source.plugin == "json":
         try:
@@ -4128,6 +4350,31 @@ def _compute_proof_diagnostics_for_source(
             )
             return diagnostics
 
+    else:
+        facts = unconfigured_facts()
+
+    # The source resolves its columns before it reads a row, whatever its schema says.
+    field_mapping: dict[str, str] | None = None
+    field_resolution_failed = False
+    if source.plugin == "csv":
+        try:
+            field_mapping = _csv_source_field_mapping(source.options)
+            headers = runtime_resolved_observed_headers(facts, field_mapping=field_mapping)
+        except ValueError as exc:
+            diagnostics.append(_csv_source_field_resolution_error_diagnostic(blob_id=blob_id, facts=facts, exc=exc))
+            field_resolution_failed = True
+
+    multiple = len(walks.sources) > 1
+    destination = source.on_validation_failure
+
+    def report_rejection(finding: _BlockingDiagnosticPayload) -> None:
+        if multiple and destination == "discard":
+            walks.stopped_sources[source_name] = len(diagnostics), [finding]
+        elif multiple and destination in walks.sinks:
+            diagnostics.extend(_with_run_verdict([finding], "This source sends every row to its rejection output"))
+        else:
+            diagnostics.append(finding)
+
     # 1. Fixed CSV schema omits observed columns + discard => silent all-row drop.
     if facts.source_kind in {"csv", "json", "jsonl"}:
         # ``source.options`` is composer/user-authored configuration re-read
@@ -4144,7 +4391,7 @@ def _compute_proof_diagnostics_for_source(
         # (quarantine-equivalent: record what we found, skip the dependent
         # schema-mismatch analysis for this blob) rather than being allowed to
         # escape and crash the preview_pipeline tool. This mirrors the
-        # ``_csv_source_field_mapping`` try/except below. The typed
+        # ``_csv_source_field_mapping`` try/except above. The typed
         # ``SchemaConfig`` it returns replaces the prior raw-dict probing of
         # mode/fields; declared field specs are bridged back into the spec form
         # ``derive_*_risk`` consumes via ``to_dict()`` so the typed field
@@ -4166,41 +4413,24 @@ def _compute_proof_diagnostics_for_source(
             schema_config = None
         if schema_config is not None and schema_config.mode in {"fixed", "flexible"}:
             declared: tuple[Mapping[str, Any], ...] = tuple(schema_config.to_dict()["fields"] or ())
-            field_mapping: dict[str, str] | None = None
-            field_resolution_failed = False
-            if source.plugin == "csv":
-                try:
-                    field_mapping = _csv_source_field_mapping(source.options)
-                except ValueError as exc:
-                    diagnostics.append(
-                        _csv_source_field_resolution_error_diagnostic(
-                            blob_id=blob_id,
-                            facts=facts,
-                            exc=exc,
-                        )
-                    )
-                    field_resolution_failed = True
-
             missing_declared: tuple[str, ...] = ()
-            if not field_resolution_failed and facts.source_kind == "csv":
-                try:
-                    missing_declared = derive_required_header_mismatch_risk(
-                        facts,
-                        declared,
-                        field_mapping=field_mapping,
-                    )
-                except ValueError as exc:
-                    diagnostics.append(
-                        _csv_source_field_resolution_error_diagnostic(
-                            blob_id=blob_id,
-                            facts=facts,
-                            exc=exc,
-                        )
-                    )
-                    field_resolution_failed = True
-            if missing_declared and source.on_validation_failure == "discard":
+            if not field_resolution_failed and source.plugin == "csv":
+                missing_declared = derive_required_header_mismatch_risk(facts, declared, field_mapping=field_mapping)
+                if multiple and missing_declared:
+                    resolution = dict(zip(facts.observed_headers or (), headers, strict=True))
+                    try:
+                        columns = _csv_source_columns(source.options)
+                        check_declared_fields_reachable(missing_declared, columns=columns, field_mapping=field_mapping)
+                        contract = create_contract_from_config(schema_config, field_resolution=resolution)
+                        ContractBuilder(contract).refuse_uninferable_width(headers, subject="CSV header")
+                    except ValueError as exc:
+                        return [_csv_source_field_resolution_error_diagnostic(blob_id=blob_id, facts=facts, exc=exc)]
+            effect = "This source discards every row." if destination == "discard" else "Every row of this source fails validation."
+            if missing_declared and (multiple or destination == "discard"):
+                if not multiple:
+                    effect = "Every row will fail validation; with on_validation_failure='discard', the run will terminate empty."
                 observed_header_count = len(facts.observed_headers or ())
-                diagnostics.append(
+                report_rejection(
                     _blocking_diagnostic(
                         code="csv_source_blob_header_mismatch",
                         message=(
@@ -4208,9 +4438,7 @@ def _compute_proof_diagnostics_for_source(
                             f"but the bound blob's parsed header has {observed_header_count} column(s) "
                             "missing these required field names. Header values are redacted because "
                             "headerless CSV input can make the first data row look like headers. "
-                            "Every row will fail validation; "
-                            "with on_validation_failure='discard', the run will terminate empty. "
-                            "Either prepend a header row containing the declared field names or set "
+                            f"{effect} Either prepend a header row containing the declared field names or set "
                             "source options.columns to those names for headerless CSV input."
                         ),
                         suggested_repair=(
@@ -4232,29 +4460,19 @@ def _compute_proof_diagnostics_for_source(
             elif schema_config.mode == "fixed" and not field_resolution_failed:
                 missing: tuple[str, ...] = ()
                 if source.plugin == "csv":
-                    try:
-                        missing = derive_extra_column_risk(
-                            facts,
-                            declared,
-                            field_mapping=field_mapping,
-                        )
-                    except ValueError as exc:
-                        diagnostics.append(
-                            _csv_source_field_resolution_error_diagnostic(
-                                blob_id=blob_id,
-                                facts=facts,
-                                exc=exc,
+                    missing = derive_extra_column_risk(facts, declared, field_mapping=field_mapping)
+                    if missing and (multiple or destination == "discard"):
+                        if not multiple:
+                            effect = (
+                                "Combined with on_validation_failure='discard', every row will be dropped because "
+                                "each contains an undeclared column."
                             )
-                        )
-                    if missing and source.on_validation_failure == "discard":
-                        diagnostics.append(
+                        report_rejection(
                             _blocking_diagnostic(
                                 code="csv_fixed_schema_omits_observed_columns",
                                 message=(
                                     f"Source schema is mode=fixed but {len(missing)} observed column(s) "
-                                    "are not declared in schema.fields. Combined with "
-                                    "on_validation_failure='discard', every row will be dropped because "
-                                    "each contains an undeclared column. (Observed and missing column "
+                                    f"are not declared in schema.fields. {effect} (Observed and missing column "
                                     "values are withheld: an observed-mode or headerless CSV can make a "
                                     "data row look like column headers.)"
                                 ),
@@ -4276,97 +4494,106 @@ def _compute_proof_diagnostics_for_source(
                     declared_names = {field.name for field in schema_config.fields or ()}
                     extra_rows = [fields for fields in json_inspection.row_fields if fields is not None and set(fields) - declared_names]
                     if extra_rows and source.on_validation_failure == "discard":
-                        universal = json_inspection.all_rows_inspected and len(extra_rows) == len(json_inspection.row_fields)
-                        diagnostics.append(
-                            _blocking_diagnostic(
-                                code="csv_fixed_schema_omits_observed_columns",
-                                message=(
-                                    "Every selected JSON record contains undeclared fields; mode=fixed with "
-                                    "on_validation_failure='discard' will drop every row. All selected records were inspected."
-                                ),
-                                suggested_repair="Declare the carried JSON fields or use schema.mode='flexible', then preview again.",
-                                evidence_locator={
-                                    "source": "blob",
-                                    "blob_id": str(blob_id),
-                                    "selected_record_count": len(extra_rows),
-                                    "all_rows_inspected": True,
-                                },
+                        if json_inspection.all_rows_inspected and len(extra_rows) == len(json_inspection.row_fields):
+                            report_rejection(
+                                _blocking_diagnostic(
+                                    code="csv_fixed_schema_omits_observed_columns",
+                                    message=(
+                                        "Every selected JSON record contains undeclared fields; mode=fixed with "
+                                        "on_validation_failure='discard' will drop every row. All selected records were inspected."
+                                    ),
+                                    suggested_repair="Declare the carried JSON fields or use schema.mode='flexible', then preview again.",
+                                    evidence_locator={
+                                        "source": "blob",
+                                        "blob_id": str(blob_id),
+                                        "selected_record_count": len(extra_rows),
+                                        "all_rows_inspected": True,
+                                    },
+                                )
                             )
-                            if universal
-                            else {
-                                "code": "json_fixed_schema_sample_omits_fields",
-                                "severity": "warning",
-                                "message": "Some sampled JSON records contain undeclared fields and will be discarded; the sample does not prove every row will be lost.",
-                                "suggested_repair": "Inspect the configured record selection and declare its carried fields or use schema.mode='flexible'.",
-                                "evidence_locator": {
-                                    "source": "blob",
-                                    "blob_id": str(blob_id),
-                                    "sample_extra_record_count": len(extra_rows),
-                                    "all_rows_inspected": json_inspection.all_rows_inspected,
-                                },
-                            }
-                        )
+                        else:
+                            diagnostics.append(
+                                {
+                                    "code": "json_fixed_schema_sample_omits_fields",
+                                    "severity": "warning",
+                                    "message": "Some sampled JSON records contain undeclared fields and will be discarded; the sample does not prove every row will be lost.",
+                                    "suggested_repair": "Inspect the configured record selection and declare its carried fields or use schema.mode='flexible'.",
+                                    "evidence_locator": {
+                                        "source": "blob",
+                                        "blob_id": str(blob_id),
+                                        "sample_extra_record_count": len(extra_rows),
+                                        "all_rows_inspected": json_inspection.all_rows_inspected,
+                                    },
+                                }
+                            )
 
-    # 2. Observed CSV + numeric gate predicate => preview/runtime agreement gap.
-    if facts.source_kind == "csv":
-        diagnostics.extend(
-            _gate_expression_type_diagnostics_for_observed_csv(
-                state,
-                source_name,
-                source,
-                blob_id=str(blob_id),
-                filename=blob["filename"],
-                content=content,
-                total_size_bytes=total_size_bytes,
-            )
-        )
-        diagnostics.extend(
-            _numeric_aggregation_diagnostics_for_observed_csv(
-                state,
-                source_name,
-                source,
-                blob_id=str(blob_id),
-                inferred_types=facts.inferred_types,
-                observed_headers=facts.observed_headers,
-            )
-        )
-        diagnostics.extend(
-            _declared_input_type_diagnostics_for_observed_csv(
-                state,
-                source_name,
-                source,
-                blob_id=str(blob_id),
-                inferred_types=facts.inferred_types,
-                observed_headers=facts.observed_headers,
-                budget=declared_input_type_budget,
-            )
-        )
+    if source.plugin == "csv" and not declared_input_type_budget.exhausted and _source_schema_mode(source) == "observed":
+        walks.budget = declared_input_type_budget
+        sample_key = (*csv_key, source.on_validation_failure)
+        if sample_key not in walks.samples:
+            walks.samples[sample_key] = sample_csv_source(source, content=content, total_size_bytes=total_size_bytes)
+        sample = walks.samples[sample_key]
+        if rows := sample.rows:
+            try:
+                findings: list[_DiagnosticPayload] = []
+                diagnostics.extend(
+                    _gate_expression_type_diagnostics_for_observed_csv(
+                        state, source_name, walks, blob_id=blob_id, rows=rows, route_findings=findings
+                    )
+                )
+                findings.extend(
+                    _numeric_aggregation_diagnostics_for_observed_csv(
+                        state,
+                        source_name,
+                        walks,
+                        blob_id=blob_id,
+                        rows=rows,
+                        inferred_types=facts.inferred_types,
+                    )
+                )
+                findings.extend(
+                    _declared_input_type_diagnostics_for_observed_csv(
+                        state,
+                        source_name,
+                        walks,
+                        blob_id=blob_id,
+                        rows=rows,
+                        inferred_types=facts.inferred_types,
+                    )
+                )
+                diagnostics.extend(
+                    _check_source_delivery(findings, walks=walks, source_name=source_name, sample=sample, position=len(diagnostics))
+                )
+            except _ProofLimit:
+                # No verdict from a partial walk. Independent header findings still stand.
+                declared_input_type_budget.exhausted = True
 
-    # 3. Text source containing a single URL but no compatible HTTP fetcher
-    #    reachable from this source. An unrelated fetch branch does not count.
+    # 3. Warn about links in text when no compatible HTTP fetcher is downstream.
+    #    Each line is valid text. Only the request tells us whether to fetch the page.
     if facts.source_kind == "text" and facts.url_candidates:
         fetch_transform_names = http_fetch_transform_names()
         downstream_nodes = _runtime_nodes_downstream_of_connection(source.on_success, state.nodes)
         if not any(node.plugin in fetch_transform_names for node in downstream_nodes):
             diagnostics.append(
-                _blocking_diagnostic(
-                    code="text_source_url_without_web_scrape",
-                    message=(
-                        f"Source blob contains URL(s) {list(facts.url_candidates)} but no "
-                        "compatible HTTP fetch transform is wired downstream from this source. "
-                        "The URL string itself will flow to sinks, not the URL's content."
+                {
+                    "code": "text_source_url_without_web_scrape",
+                    "severity": "warning",
+                    "message": (
+                        f"The source text contains URL candidates {list(facts.url_candidates)}. "
+                        "No compatible HTTP fetch transform is wired downstream from this source, "
+                        "so a link goes on as the text it is. This does not stop the run."
                     ),
-                    suggested_repair=(
-                        "Discover an available compatible HTTP fetch transform, wire its input to "
-                        "this source's on_success connection, configure its URL field, and route "
-                        "the source through it."
+                    "suggested_repair": (
+                        "If the request needs the content of the page, discover an available compatible HTTP fetch transform, "
+                        "wire its input to this source's on_success connection, configure its URL field, and route the source "
+                        "through it. If the link is only part of the text, change nothing."
                     ),
-                    evidence_locator={
+                    "evidence_locator": {
                         "source": "blob",
                         "blob_id": str(blob_id),
                         "url_candidates": list(facts.url_candidates),
                     },
-                )
+                }
             )
 
     # 4. Surface inspection warnings as info-severity diagnostics so the model
@@ -4384,7 +4611,7 @@ def _compute_proof_diagnostics_for_source(
     #    re-uploaded. Explicit unique ``columns`` are a valid alternative only
     #    when the repeated first row is data from a genuinely headerless file.
     for warning in facts.warnings:
-        if warning.startswith("csv_duplicate_headers:"):
+        if source.plugin == "csv" and warning.startswith("csv_duplicate_headers:"):
             # Do not relay the warning verbatim. ``facts`` comes from bounded
             # source bytes, and a malformed/headerless CSV can make its first
             # data row look like headers. Recompute only structural facts at
@@ -4462,6 +4689,43 @@ def _compute_proof_diagnostics_for_source(
         )
 
     return diagnostics
+
+
+def _with_listed_type_findings(diagnostics: list[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Shorten the list of type findings after the verdict, those that refuse the pipeline first, and say how many are left out."""
+    found = [index for index, diagnostic in enumerate(diagnostics) if diagnostic["code"] in _TYPE_FINDING_CODES]
+    if len(found) <= _MAX_LISTED_TYPE_FINDINGS:
+        return diagnostics
+
+    def priority(index: int) -> tuple[bool, str, str, str, str]:
+        item = diagnostics[index]
+        place = item["evidence_locator"]
+        key = "node_id" if "node_id" in place else "output_name"
+        return item["severity"] != "blocking", key, place[key], place["field"], place["source_name"]
+
+    # Choose by identity, then report in the pipeline's order.
+    found.sort(key=priority)
+    first: dict[tuple[str, str], int] = {}
+    for index in found:
+        warning, kind, name, _, _ = priority(index)
+        if warning:
+            break
+        first.setdefault((kind, name), index)
+    keep = set(first.values())
+    for index in found:
+        if len(keep) >= _MAX_LISTED_TYPE_FINDINGS:
+            break
+        keep.add(index)
+    left_out = set(found) - keep
+    if not left_out:
+        return diagnostics
+    last = max(keep)
+    note = f" Further findings of this kind, not listed: {len(left_out)}."
+    return [
+        {**diagnostic, "message": diagnostic["message"] + note} if index == last else diagnostic
+        for index, diagnostic in enumerate(diagnostics)
+        if index not in left_out
+    ]
 
 
 def _attribute_proof_diagnostic_to_source(
@@ -4579,34 +4843,43 @@ def compute_proof_diagnostics(
         return resolved_by_blob_id[resolved_blob_id]
 
     diagnostics: list[Mapping[str, Any]] = []
-    declared_input_type_budget = _DeclaredInputTypeProofBudget()
+    walks = _ProofWalks(state)
+    declared_input_type_budget = walks.budget
+    by_source = {}
     for source_name, source, blob_id in blob_sources:
-        source_diagnostics = _compute_proof_diagnostics_for_source(
+        by_source[source_name] = _compute_proof_diagnostics_for_source(
             state,
+            walks=walks,
             source_name=source_name,
             source=source,
             blob_id=blob_id,
             blob_resolver=_memoized_resolver,
             declared_input_type_budget=declared_input_type_budget,
         )
+    all_stopped = walks.stopped_sources.keys() == state.sources.keys()
+    # Restore each deferred group in place before attribution and the diagnostic display limit.
+    for source_name, source_diagnostics in by_source.items():
+        if source_name in walks.stopped_sources:
+            position, findings = walks.stopped_sources[source_name]
+            reason = None if all_stopped else "Another source may still deliver rows"
+            if declared_input_type_budget.exhausted and _source_schema_mode(state.sources[source_name]) == "observed":
+                reason = "The CSV check reached its work limit"
+            source_diagnostics[position:position] = _with_run_verdict(findings, reason, scope="any source")
         diagnostics.extend(_attribute_proof_diagnostic_to_source(diagnostic, source_name=source_name) for diagnostic in source_diagnostics)
-        if declared_input_type_budget.exhausted:
-            diagnostics.append(
-                _blocking_diagnostic(
-                    code="source_inspection_failed",
-                    message=("Declared-input type proof exceeded its bounded request budget; no partial proof was admitted."),
-                    suggested_repair=(
-                        "Reduce the number of observed CSV sources or concretely typed consumer fields, "
-                        "partition the pipeline, then re-run preview_pipeline."
-                    ),
-                    evidence_locator={
-                        "source": "pipeline",
-                        "max_declared_input_type_checks": _MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS,
-                        "max_declared_input_type_diagnostics": _MAX_DECLARED_INPUT_TYPE_DIAGNOSTICS,
-                    },
-                )
-            )
-            break
+    diagnostics = _with_listed_type_findings(diagnostics)
+    if declared_input_type_budget.exhausted:
+        diagnostics.append(
+            {
+                "code": "source_inspection_warning",
+                "severity": "info",
+                "message": (
+                    "The CSV check reached its work limit. Some gate conditions, paths and input types were not checked. "
+                    "This does not stop the run."
+                ),
+                "suggested_repair": None,
+                "evidence_locator": {"source": "pipeline", "max_declared_input_type_checks": _MAX_DECLARED_INPUT_TYPE_PROOF_CHECKS},
+            }
+        )
     if any(d["code"] == "source_blob_unavailable" and d["severity"] == "blocking" for d in diagnostics):
         return ProofUnavailable(tuple(diagnostics))
     return ProofEvaluated(tuple(diagnostics))
@@ -4723,11 +4996,10 @@ def _structural_preview_block(state: CompositionState, tolerant_result: Validati
 
 
 def _execute_preview_pipeline(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "preview_pipeline arguments")
     """Preview pipeline configuration — dry-run validation with source summary.
 
     Three checks, each on its own surface: the authoring check rides on the
@@ -4860,7 +5132,7 @@ def _execute_preview_pipeline(
 _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
     name="preview_pipeline",
     response_contract=PREVIEW_PIPELINE_RESPONSE_CONTRACT,
-    handler=_execute_preview_pipeline,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_preview_pipeline, label="preview_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
     description="Preview the current pipeline without executing it. The "
     "envelope's `validation` is the authoring check and `runtime_preflight` "
@@ -4890,11 +5162,10 @@ _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
 
 
 def _execute_diff_pipeline(
-    args: dict[str, Any],
+    _validated: EmptyToolArgumentsModel,
     state: CompositionState,
     context: ToolContext,
 ) -> ToolResult:
-    _validate_mutation_arguments(EmptyToolArgumentsModel, args, "diff_pipeline arguments")
     """Compute a diff/change summary against a baseline state.
 
     The baseline is passed explicitly by the MCP server or web composer
@@ -4946,7 +5217,7 @@ def _execute_diff_pipeline(
 _DIFF_PIPELINE_DECLARATION = ToolDeclaration(
     name="diff_pipeline",
     response_contract=DIFF_PIPELINE_RESPONSE_CONTRACT,
-    handler=_execute_diff_pipeline,
+    binding=bind_arguments(EmptyToolArgumentsModel, _execute_diff_pipeline, label="diff_pipeline arguments"),
     kind=ToolKind.DISCOVERY,
     description="Compare with the newest validated state other than the working state. `baseline_kind`: `last_validated` "
     "or `request_start` if none is used. In-request edits can compare with request start; planner: `request_start`. "
@@ -4961,7 +5232,8 @@ _DIFF_PIPELINE_DECLARATION = ToolDeclaration(
     "`data`: `from_version` (baseline), `sources_changed`, "
     "`metadata_changed`, `total_changes`, `warnings_introduced`, "
     "`warnings_resolved`, and per-collection `added` / `removed` / `modified` "
-    "lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`. Without a "
+    "lists under `nodes`, `edges`, `outputs`, and — only when `sources_changed` — `sources`. "
+    "`order_changed` names collections in another order. Without a "
     "baseline it fails with `error` and "
     "`error_code` only.",
     json_schema={"type": "object", "properties": {}, "required": [], "additionalProperties": False},

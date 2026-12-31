@@ -13,15 +13,13 @@
 #     grandfathering is rotation-stable: an entry whose fingerprint shifted
 #     because of an upstream AST refactor still matches its baseline
 #     counterpart, so refactors are not penalised by demanding fresh judge runs.
-#     This gate is unsatisfiable on the current branch because the signing
-#     tooling covers trust_tier.tier_model only while C1 also sees non-tier-model
-#     per_file_rules.
+#     New per_file_rules entries are reported separately by C1.
 #
-#   C3 (check-override-rate): on every configured PR and push to
-#     main/master/RC*/release/* branches, the rolling-30d OVERRIDDEN_BY_OPERATOR
+#   C3 (check-override-rate): on admitted PRs and pushes to
+#     main/master/RC* branches, the rolling-30d OVERRIDDEN_BY_OPERATOR
 #     rate is checked against the workflow-pinned --max-rate 0.10
 #     threshold. Insufficient-data windows pass with a notice; the diagnostic
-#     produces stable signal only once the denominator grows past
+#     produces stable signal only once the denominator reaches
 #     --min-samples (default 10). Above-threshold data fails this advisory
 #     workflow without making it a repository merge gate.
 #
@@ -41,7 +39,7 @@
 # exclude the key. Minting or rotating a signature runs ONLY in an
 # operator-controlled shell, never here. Agents stage a review bundle via the
 # elspeth-judge MCP server; an operator fires `elspeth-lints sign-bundle` /
-# `rekey` in a key-bearing shell (see docs/judge-signature-handoff.md). This
+# `rekey` in a key-bearing shell (see .agents/skills/judge-signature-workflow/SKILL.md). This
 # invariant is enforced as a standing regression guard by
 # tests/unit/elspeth_lints/test_meta_ci_never_signs.py. (Re-enabling C1 is out
 # of scope for this change.)
@@ -50,23 +48,37 @@
 # status for this additional workflow. Neither it nor the individual
 # diagnostics is a required Git check. The aggregate fails unless C3 succeeds.
 #
-# Spec: notes/cicd-judge-cli-prototype-plan.md + the convergent-findings
-# remediation diff that introduced this workflow.
+# See elspeth-lints/src/elspeth_lints/core/override_rate.py.
 
 name: enforce-allowlist-judge-gates
 
 on:
   push:
-    branches: [main, master, "RC*", "release/**"]
+    branches: [main, master, "RC*"]
   pull_request:
     branches: [main, master, "RC*", "release/**"]
+    types: [opened, synchronize, reopened, edited, labeled, ready_for_review]
 
-# Cancel in-progress judge-gate runs when a new commit updates the same ref —
-# except on release/** refs, mirroring ci.yaml (elspeth-d8749aeaa3);
-# tests/unit/cicd pins the three workflows identical.
+# For release PRs into main, pushes to draft and non-draft PRs, marking the PR
+# ready for review, and adding the ci:run-release label share the qualification
+# group and cancel an in-progress run for an earlier head. A push to a
+# same-repository draft release PR into main starts no job of its own.
+# Other updates to same-repository draft release PRs into main (opened, edited,
+# reopened, or another label) use a separate group and never cancel a
+# qualification run.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/heads/release/') }}
+  group: >-
+    ${{ format('{0}-{1}{2}', github.workflow, github.ref,
+    github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+    startsWith(github.head_ref, 'release/') && github.base_ref == 'main' && github.event.pull_request.draft &&
+    github.event.action != 'synchronize' && github.event.action != 'ready_for_review' &&
+    !(github.event.action == 'labeled' && github.event.label.name == 'ci:run-release') &&
+    '-draft-hold' ||
+    github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/') && github.base_ref == 'main' &&
+    (github.event.action == 'synchronize' || github.event.action == 'ready_for_review' ||
+    (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release')) &&
+    '-release-run' || '') }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -88,42 +100,41 @@ defaults:
 jobs:
   check-override-rate:
     name: Override-rate drift gate (C3)
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    if: >-
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
+      (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main' ||
+       github.event.action == 'ready_for_review' || (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release'))
+    runs-on: ubuntu-24.04
     # Judge gates should fail fast if checkout/dependency/git plumbing hangs.
-    timeout-minutes: 15
+    timeout-minutes: 30
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
-    env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-override-rate
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # Shallow clone is fine; the gate reads HEAD content only.
+
+      - name: Let Git use the checkout in the container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
         with:
-          version: "0.10.2"
+          version: "0.13.8"
+          checksum: "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --no-install-project
 
       - name: Run check-override-rate
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         # Defaults: --window-days 30, --min-samples 10. The threshold is
         # passed explicitly because it is CI policy, not a CLI implementation
         # detail.
         # Insufficient-data windows pass with a notice; the gate is
-        # informational until the denominator grows past min-samples.
+        # informational until the denominator reaches min-samples.
         # Threshold changes are policy decisions and must land via ADR,
         # not by editing this workflow.
         run: |
@@ -151,27 +162,28 @@ jobs:
   # additional diagnostic and is intentionally outside branch protection.
   judge-gates-success:
     name: Judge gates success
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     needs:
       - check-override-rate
-    if: always()
+    if: >-
+      always() && (needs.check-override-rate.result != 'skipped' ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository))
     steps:
       - name: Reject fork pull requests
         env:
           IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           if [[ "$IS_FORK_PR" == "true" ]]; then
-            echo "Fork pull requests cannot run on the trusted local runners."
+            echo "Fork pull requests are excluded from these checks."
             exit 1
           fi
 
       - name: Check all judge gates passed
         run: |
-          # C1 (new-entry judge-coverage) is temporarily removed: the judge
-          # sign tooling supports trust_tier.tier_model only, so audit-evidence
-          # per_file_rules (freeze_guards / guard_symmetry / gve_attribution)
-          # cannot acquire judge metadata and C1 is unsatisfiable on-branch.
-          # Re-add the check-judge-coverage job + this guard once that lands.
+          # C1 (new-entry judge-coverage) is temporarily removed.
+          # Re-add the check-judge-coverage job and its guard once all
+          # covered allowlist shapes can acquire judge metadata.
           if [[ "${{ needs.check-override-rate.result }}" != "success" ]]; then
             echo "C3 override-rate drift gate did not pass (result: ${{ needs.check-override-rate.result }})"
             exit 1

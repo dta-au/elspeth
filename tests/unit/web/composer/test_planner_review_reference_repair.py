@@ -12,7 +12,7 @@ import pytest
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.audit import BufferingRecorder
-from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback, _FinalizerOwnedRefs
+from elspeth.web.composer.pipeline_planner import _allowlisted_candidate_feedback
 from elspeth.web.composer.state import CandidateReviewReferenceFacts
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
@@ -26,38 +26,6 @@ def _rejection() -> ToolResult:
     arguments = deep_thaw(_exact_arguments(previous).data)
     arguments["nodes"] = [_review_candidate(" \tService Type / PCS-LH! \n", "service_type:classify_pcs_lh")]
     return build_set_pipeline_candidate(arguments, previous, _trained_context()).result
-
-
-@pytest.mark.parametrize(
-    ("component", "config", "routing", "disclosed"),
-    [
-        ("node:classify_pcs_lh", frozenset(), frozenset(), True),
-        ("node:classify_pcs_lh", frozenset({"output:other"}), frozenset(), True),
-        ("node:classify_pcs_lh", frozenset({"node:classify_pcs_lh"}), frozenset(), False),
-        (None, frozenset({"output:other"}), frozenset(), False),
-        ("node:classify_pcs_lh", frozenset(), frozenset({"node:classify_pcs_lh"}), True),
-    ],
-)
-def test_review_reference_feedback_obeys_per_entry_option_custody(
-    component: str | None, config: frozenset[str], routing: frozenset[str], disclosed: bool
-) -> None:
-    result = _rejection()
-    (entry,) = result.validation.errors
-    # A private finalizer replacement must never cross the option boundary.
-    facts = CandidateReviewReferenceFacts("PRIVATE-UNKNOWN-CANARY", ("PRIVATE-VALID-CANARY",))
-    entry = replace(entry, rejected_component=component, review_reference=facts)
-    result = replace(result, validation=replace(result.validation, errors=(entry,)))
-    feedback = _allowlisted_candidate_feedback(result, finalizer_owned=_FinalizerOwnedRefs(config=config, routing=routing))
-    (projected,) = feedback["validation"]["errors"]
-    assert "detail" not in projected
-    if disclosed:
-        assert projected["review_reference"] == {
-            "unknown_requirement_id": "PRIVATE-UNKNOWN-CANARY",
-            "valid_requirement_ids": ["PRIVATE-VALID-CANARY"],
-        }
-    else:
-        assert "review_reference" not in projected
-        assert "PRIVATE-" not in json.dumps(feedback)
 
 
 def test_generic_reconciliation_prose_cannot_mint_reference_facts() -> None:
@@ -97,8 +65,7 @@ def test_reference_inventory_keeps_empty_list_and_is_closed_to_other_codes() -> 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("routing_owned", [False, True])
-async def test_one_shot_provider_corrects_unknown_reference_from_actual_feedback(tmp_path: Path, routing_owned: bool) -> None:
+async def test_one_shot_provider_corrects_unknown_reference_from_actual_feedback(tmp_path: Path) -> None:
     previous = replace(_state(nodes=(_node(plugin="passthrough"),)), nodes=())
     candidate = _pipeline(tmp_path)
     candidate["source"]["on_success"] = "in"
@@ -132,12 +99,6 @@ async def test_one_shot_provider_corrects_unknown_reference_from_actual_feedback
     completion = RepairingProvider()
     recorder = BufferingRecorder()
 
-    def finalize(authored: dict[str, Any]) -> dict[str, Any]:
-        finalized = deepcopy(authored)
-        if routing_owned:
-            finalized["nodes"][0]["on_error"] = "out"
-        return finalized
-
     proposal = await _plan(
         tmp_path=tmp_path,
         tool_context=context,
@@ -145,7 +106,6 @@ async def test_one_shot_provider_corrects_unknown_reference_from_actual_feedback
         current_state=previous,
         repair_budget=1,
         model_overrides={"escape_hatch_model": None},
-        candidate_finalizer=finalize,
         recorder=recorder,
     )
     assert len(completion.requests) == 2

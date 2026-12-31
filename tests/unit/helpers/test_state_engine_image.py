@@ -6,12 +6,15 @@ from collections.abc import Generator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from sqlalchemy import insert, update
 from tests.fixtures.audit_hashing import fake_sha256
 from tests.fixtures.landscape import landscape_database_now, leader_coordination_token, leader_token_for, member_token_for
+from tests.fixtures.payload_grants import _COPY, _DIGEST, _FILES, _SNAPSHOT, decide_import, make_share
+from tests.fixtures.run_payload_admission import active_run_payload
 from tests.helpers.state_engine import (
     EXCLUDED_STATE_ENGINE_TABLES,
     STATE_ENGINE_TABLES,
@@ -24,7 +27,13 @@ from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.schema import metadata, run_start_admissions_table, token_work_items_table
+from elspeth.core.landscape.schema import (
+    metadata,
+    payload_refusals_table,
+    payload_uses_table,
+    run_start_admissions_table,
+    token_work_items_table,
+)
 
 _OBSERVED_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 _CATALOG_SHA256 = "0" * 64
@@ -84,7 +93,7 @@ def seeded_run(tmp_path: Path) -> Generator[_SeededRun, None, None]:
         source_name="primary",
         plugin_name="test_source",
         config_hash=fake_sha256("source-config"),
-        lifecycle_state="loaded",
+        lifecycle_state="exhausted",
         coordination_token=leader_coordination_token(factory, run.run_id),
     )
     row, token = factory.data_flow.create_row_with_token(
@@ -130,8 +139,9 @@ def seeded_run(tmp_path: Path) -> Generator[_SeededRun, None, None]:
 
 
 def test_state_engine_table_inventory_covers_every_run_owned_table() -> None:
+    assert set(EXCLUDED_STATE_ENGINE_TABLES) <= set(metadata.tables)
     assert set(STATE_ENGINE_TABLES) == set(metadata.tables) - set(EXCLUDED_STATE_ENGINE_TABLES)
-    assert len(STATE_ENGINE_TABLES) == 47
+    assert len(STATE_ENGINE_TABLES) == 53
 
 
 def test_canonicalize_state_value_normalizes_temporal_enum_and_binary_values() -> None:
@@ -185,22 +195,25 @@ def test_durable_image_reports_only_allowlisted_delta(seeded_run: _SeededRun) ->
             delta.assert_only({"token_work_items": incomplete_columns})
 
 
-def test_capture_excludes_rows_owned_by_another_run(seeded_run: _SeededRun) -> None:
-    seeded_run.factory.run_lifecycle.begin_run(
+def _begin_foreign_run(seeded_run: _SeededRun) -> str:
+    return seeded_run.factory.run_lifecycle.begin_run(
         config={"test": "foreign"},
         canonical_version="v1",
         run_id="run-foreign",
         openrouter_catalog_sha256=_CATALOG_SHA256,
         openrouter_catalog_source="bundled",
         leader_worker_id="worker:foreign:leader",
-    )
+    ).run_id
 
+
+def test_capture_excludes_rows_owned_by_another_run(seeded_run: _SeededRun) -> None:
+    other_run_id = _begin_foreign_run(seeded_run)
     with seeded_run.db.engine.begin() as connection:
         connection.execute(
             insert(run_start_admissions_table),
             [
                 {"run_id": run_id, "permit_id": f"permit:{run_id}", "permit_epoch": 1, "subject_hash": "a" * 64, "state": "prepared"}
-                for run_id in (seeded_run.run_id, "run-foreign")
+                for run_id in (seeded_run.run_id, other_run_id)
             ],
         )
     image = capture_state_engine_image(seeded_run.factory, run_id=seeded_run.run_id)
@@ -209,7 +222,7 @@ def test_capture_excludes_rows_owned_by_another_run(seeded_run: _SeededRun) -> N
     assert [row["run_id"] for row in image.tables["run_start_admissions"]] == [seeded_run.run_id]
     with seeded_run.db.engine.begin() as connection:
         connection.execute(
-            update(run_start_admissions_table).where(run_start_admissions_table.c.run_id == "run-foreign").values(state="executing")
+            update(run_start_admissions_table).where(run_start_admissions_table.c.run_id == other_run_id).values(state="executing")
         )
     assert capture_state_engine_image(seeded_run.factory, run_id=seeded_run.run_id) == image
     with seeded_run.db.engine.begin() as connection:
@@ -219,3 +232,62 @@ def test_capture_excludes_rows_owned_by_another_run(seeded_run: _SeededRun) -> N
     changed = capture_state_engine_image(seeded_run.factory, run_id=seeded_run.run_id)
     assert changed.tables["run_start_admissions"][0]["state"] == "executing"
     assert image.diff(changed).changed_columns == {"run_start_admissions": {"state"}}
+
+
+@pytest.fixture
+def image_db(tmp_path: Path) -> Generator[LandscapeDB, None, None]:
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'payload-image.db'}") as db:
+        yield db
+
+
+def test_run_and_shared_owners_are_partitioned(image_db: LandscapeDB, tmp_path: Path) -> None:
+    db = image_db
+    service, grant = make_share(db, tmp_path)
+    with service.hold(grant, expires_at=grant.expires_at) as held:
+        decision = decide_import(service, held, accept=True, destination_id="copy", manifest_hash=_COPY)
+        assert decision is not None
+    primary = active_run_payload(db, tmp_path / "payloads", grant.grant_id)
+    other = active_run_payload(db, tmp_path / "payloads", "foreign")
+    for store in (primary, other):
+        assert store.store(_SNAPSHOT) == _DIGEST
+    before = capture_state_engine_image(db, run_id=primary.run_id)
+    assert {name for name in before.tables if name.startswith("payload_")} == {
+        "payload_store_identity",
+        "payload_namespaces",
+        "payload_grants",
+        "payload_imports",
+        "payload_uses",
+        "payload_refusals",
+    }
+    assert [row["grant_id"] for row in before.tables["payload_grants"]] == [grant.grant_id]
+    assert [row["import_id"] for row in before.tables["payload_imports"]] == [decision.import_id]
+    files = {sha256(data).hexdigest() for data in _FILES}
+    shared = {(grant.namespace, "GRANT", grant.grant_id, "CONTENT", "", key) for key in files}
+    shared.add((grant.namespace, "GRANT", grant.grant_id, "SNAPSHOT", "", _DIGEST))
+    shared.update((grant.namespace, "IMPORT", decision.import_id, "CONTENT", "", key) for key in files | {_DIGEST})
+    for store in (primary, other):
+        image = capture_state_engine_image(db, run_id=store.run_id)
+        observed = {tuple(row[col.name] for col in payload_uses_table.columns) for row in image.tables["payload_uses"]}
+        assert observed == shared | {(store.binding.namespace, "RUN", store.run_id, "CONTENT", "", _DIGEST)}
+    for store in (other, primary):
+        with db.write_connection() as conn:
+            conn.execute(
+                payload_refusals_table.insert().values(
+                    namespace=store.binding.namespace,
+                    run_id=store.run_id,
+                    row_id="row",
+                    decision_key="a" * 64,
+                    digest="b" * 64,
+                    worker_id=store.authority.worker_id,
+                    evidence_json="{}",
+                )
+            )
+        after = capture_state_engine_image(db, run_id=primary.run_id)
+        if store is other:
+            assert before == after
+        else:
+            assert before.tables["payload_refusals"] == ()
+            assert before != after
+            assert [(row["run_id"], row["decision_key"], row["digest"]) for row in after.tables["payload_refusals"]] == [
+                (primary.run_id, "a" * 64, "b" * 64)
+            ]

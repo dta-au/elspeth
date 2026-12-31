@@ -66,6 +66,51 @@ sites:
     It rejects effective settings changes beyond run_mode, replay_from and the deliberate serial worker
     invocation. Composer YAML has no run_mode or replay_from surface and supplies no archive; these are
     run invocation concerns explicitly refused by yaml_importer and the web runtime loader.
+- key: 5076010af9143d9f
+  path: src/elspeth/config_loading.py
+  qualname: _merge_file_and_variables
+  exception: FileNotFoundError
+  message: 'Config file not found: {}'
+  ordinal: 0
+  disposition: not_authorable
+  note: The file and variable part of load_settings, the CLI loader. Composer Stage 2 uses load_settings_from_yaml_string
+    and never touches a config path.
+- key: d78a6e11a862677c
+  path: src/elspeth/config_loading.py
+  qualname: _merge_file_and_variables
+  exception: ValueError
+  message: 'Configuration file {} must be a YAML mapping (key: value), not {}'
+  ordinal: 0
+  disposition: not_authorable
+  note: Same CLI-only file read as the entry above; the composer path never reads a settings file.
+- key: 3d22c5f419677ea7
+  path: src/elspeth/config_loading.py
+  qualname: _merge_file_and_variables
+  exception: ValueError
+  message: 'Unknown configuration keys in {}: {}. Check for typos. Valid top-level keys: {}'
+  ordinal: 0
+  disposition: not_authorable
+  note: Same CLI-only file read; the unknown-key check reads the YAML file from disk, which the composer
+    path never provides.
+- key: 4cfdf5299c4c371a
+  path: src/elspeth/config_loading.py
+  qualname: _merge_file_and_variables
+  exception: ValueError
+  message: '{}: the key in line {} stands twice in its section; rename or remove one of them'
+  ordinal: 0
+  disposition: not_authorable
+  note: Same CLI-only file read. A composer draft holds its sections as mappings, in which a key cannot
+    stand twice, and its YAML import refuses such a text before a draft exists.
+- key: a307f6121d0b2460
+  path: src/elspeth/config_loading.py
+  qualname: _refuse_two_variables_for_one_setting
+  exception: ValueError
+  message: The environment variables {} and {} name the same setting; remove one of them
+  ordinal: 0
+  disposition: not_authorable
+  note: The file and variable part of load_settings and load_store_settings, the CLI loaders, is the only
+    caller. The composer path reads no ELSPETH_ variables (load_settings_from_config_dict and load_settings_from_yaml_string
+    skip Dynaconf).
 - key: fe6f2834f0f46258
   path: src/elspeth/config_loading.py
   qualname: _reject_sensitive_plugin_env_placeholders_before_expansion
@@ -149,23 +194,6 @@ sites:
   note: This YAML-string loader requires a supplied PowerAutomateArchive and is a nonlive invocation path.
     Composer authoring uses load_settings_from_yaml_string without an archive and generate_yaml always
     serializes a mapping; it cannot select this entry point or supply a non-mapping generated document.
-- key: d4c584dc8e39ee9b
-  path: src/elspeth/config_loading.py
-  qualname: load_settings
-  exception: FileNotFoundError
-  message: 'Config file not found: {}'
-  ordinal: 0
-  disposition: not_authorable
-  note: load_settings is the Dynaconf/file CLI loader. Composer Stage 2 uses load_settings_from_yaml_string
-    (validation.py:222) and never touches a config path.
-- key: 16b3eec7848c2216
-  path: src/elspeth/config_loading.py
-  qualname: load_settings
-  exception: ValueError
-  message: 'Configuration file {} must be a YAML mapping (key: value), not {}'
-  ordinal: 0
-  disposition: not_authorable
-  note: Same CLI-only file loader (config.py:2908); the composer path never reads a settings file (validation.py:221-223).
 - key: bfc5095fd105e6bd
   path: src/elspeth/config_loading.py
   qualname: load_settings
@@ -175,15 +203,6 @@ sites:
   disposition: not_authorable
   note: load_settings is the CLI file loader. The rejected Power Automate replay or verify invocation
     requires archived evidence; composer authoring neither loads a file nor emits run_mode or replay_from.
-- key: 82c333f93d15d482
-  path: src/elspeth/config_loading.py
-  qualname: load_settings
-  exception: ValueError
-  message: 'Unknown configuration keys in {}: {}. Check for typos. Valid top-level keys: {}'
-  ordinal: 0
-  disposition: not_authorable
-  note: Same CLI-only file loader (config.py:2912); the unknown-key check reads the YAML file from disk,
-    which the composer path never provides (validation.py:221-223).
 - key: 76fae481860b23b9
   path: src/elspeth/config_loading.py
   qualname: load_settings_from_config_dict
@@ -1002,6 +1021,17 @@ sites:
   disposition: mirrored
   counterpart:
   - pipeline_collection_cap_exceeded
+- key: 4e5915465c329e88
+  path: src/elspeth/core/config.py
+  qualname: GateSettings.require_on_error
+  exception: ValueError
+  message: Gate '{}' is missing required field 'on_error'. Set on_error to a sink name that receives the
+    rows the gate cannot route, or to 'discard' to send them to no out
+  ordinal: 0
+  disposition: mirrored
+  counterpart:
+  - gate_missing_on_error
+  note: Stage 1 refuses a gate whose on_error is None, empty or blank; probed with all three in tests/unit/web/composer/test_state_gate_options.py.
 - key: e7e2835d6b561a51
   path: src/elspeth/core/config.py
   qualname: GateSettings.validate_boolean_routes
@@ -1126,17 +1156,16 @@ sites:
   - node_id_invalid
   note: state.py:157 emits "Gate name must not be empty" for an empty gate node id. Counterpart is WORKING-TREE-ONLY,
     absent from HEAD — see header.
-- key: 7e5386771717fe80
+- key: 9850a596195299d4
   path: src/elspeth/core/config.py
   qualname: GateSettings.validate_on_error
   exception: ValueError
-  message: on_error must be a sink name, 'discard', or omitted
+  message: on_error must be a sink name or 'discard'
   ordinal: 0
   disposition: mirrored
   counterpart:
-  - gate_on_error_unknown_sink
-  note: 'Probed on_error="  ": Stage 1 red with gate_on_error_unknown_sink (state.py:1593). The tool layer
-    additionally pins min_length=1 on the argument (transforms.py:82).'
+  - gate_missing_on_error
+  note: 'Probed on_error="   ": Stage 1 red with gate_missing_on_error.'
 - key: 10328c324c64bd13
   path: src/elspeth/core/config.py
   qualname: GateSettings.validate_routes
@@ -1406,24 +1435,30 @@ sites:
   disposition: not_authorable
   note: '`landscape` is deliberately omitted from generated YAML (yaml_generator.py:352-353), so landscape.enabled
     always takes its True default and config.py:1573 cannot fire.'
-- key: ad6f8c28d5e4a6bc
+- key: ec26bf52506bfa54
   path: src/elspeth/core/config.py
   qualname: LandscapeSettings.validate_backend_url_consistency
   exception: ValueError
-  message: backend={} requires URL scheme {}, got {} from url={}
+  message: backend={} requires URL scheme {}, got {}
   ordinal: 0
   disposition: not_authorable
-  note: landscape.backend/url are operator-owned and never emitted by the generator (yaml_generator.py:352-353);
-    the web runtime supplies the URL at execution time.
-- key: a970a9cb8a3b11c7
+  note: The YAML generator omits landscape. The operator supplies the backend and URL at execution time.
+- key: b29e91f05c8ae7d8
   path: src/elspeth/core/config.py
-  qualname: PayloadStoreSettings
-  exception: FieldConstraint
-  message: 'retention_days: gt'
+  qualname: PayloadStoreSettings._refuse_payload_retention
+  exception: ValueError
+  message: Remove payload_store.retention_days because this build cannot clean up payloads.
   ordinal: 0
   disposition: not_authorable
-  note: Operational settings section (landscape/export/retry/rate-limit/telemetry/db/checkpoint/payload-store)
-    the composer never emits; Field constraint enumerated 2026-08-17.
+  note: Composer does not emit payload retention settings. YAML import rejects this operator setting.
+- key: 020b1a792055848d
+  path: src/elspeth/core/config.py
+  qualname: RateLimitSettings
+  exception: FieldConstraint
+  message: 'default_limiter_wait_seconds: gt'
+  ordinal: 0
+  disposition: not_authorable
+  note: The Web operator sets the default wait cap. Composer declines the rate_limit section.
 - key: 4831a8e6ac294be8
   path: src/elspeth/core/config.py
   qualname: RateLimitSettings
@@ -1738,6 +1773,14 @@ sites:
   disposition: not_authorable
   note: config.py:391 (HTTPS required) guards SecretsConfig.vault_url; the composer emits no `secrets:`
     section (yaml_generator.py:197-354).
+- key: 26f25fd804d63cc4
+  path: src/elspeth/core/config.py
+  qualname: ServiceRateLimit
+  exception: FieldConstraint
+  message: 'limiter_wait_seconds: gt'
+  ordinal: 0
+  disposition: not_authorable
+  note: The Web operator sets service wait caps. Composer declines the rate_limit section.
 - key: 19130bc267504464
   path: src/elspeth/core/config.py
   qualname: ServiceRateLimit
@@ -1923,19 +1966,28 @@ sites:
     Probed: Stage 1 is_valid=True, Stage 2 (validate_pipeline_for_trained_operator) raises ValueError
     "YAML parse failed: ComposerError". Stage 1 bounds no options nesting depth. elspeth-2ed41f0a4a census
     2026-08-17.'
-- key: 38f688705859f499
+- key: cb8a0eafc1ec1c26
+  path: src/elspeth/core/config.py
+  qualname: _clean_web_address_for_audit
+  exception: SecretFingerprintError
+  message: The option '{}' of plugin '{}' has a part that can be a credential, but ELSPETH_FINGERPRINT_KEY
+    is not set. Either set the environment variable or use ELSPETH_A
+  ordinal: 0
+  disposition: structural
+  note: The raise needs a server without ELSPETH_FINGERPRINT_KEY and without ELSPETH_ALLOW_RAW_SECRETS=true,
+    as at _fingerprint_process_value. It depends on the server environment, not on the authored shape,
+    and no authoring check can observe that environment.
+- key: df03266db0be88a1
   path: src/elspeth/core/config.py
   qualname: _expand_env_string.replacer
   exception: ValueError
-  message: Required environment variable '{}' is not set. Either set the variable or use ${{var_name}:-default}
-    syntax for optional values.
+  message: Required environment variable '{}' is not set. Export it or, without --managed, put it in a
+    .env in the folder you start from or in a file named with --env-file
   ordinal: 0
   disposition: structural
-  note: Carried from 3df12e6a684506f7 (_expand_env_vars._expand_string.replacer) after the 2026-08-31
-    closure hoist; guard re-verified on the hoisted tree. The raise lives in _expand_env_string, reached
-    only via _expand_env_value inside the _expand_env_vars pass (config.py:2491), which load_settings_from_config_dict
-    runs only under `if expand_env_vars:` (config.py:3502-3503). The web preflight passes expand_env_vars=False
-    at both load sites (web/execution/service.py), so this pass never executes on a composer-authored
+  note: The raise lives in _expand_env_string, reached only via _expand_env_value inside the _expand_env_vars
+    pass, which load_settings_from_config_dict runs only under `if expand_env_vars:`. Every web load site
+    (web/execution/) passes expand_env_vars=False, so this pass never executes on a composer-authored
     pipeline and no authored value can reach the raise.
 - key: 39ea951af8715cb6
   path: src/elspeth/core/config.py
@@ -2065,37 +2117,6 @@ sites:
     collision even with ELSPETH_FINGERPRINT_KEY SET; unlike sibling 39ea951af8715cb6 this raise is not
     env-conditioned. Stage 1 does not inspect nested option payloads for secret-field shape. elspeth-2ed41f0a4a
     census 2026-08-17.'
-- key: 00f2bf94a9e053a4
-  path: src/elspeth/core/config.py
-  qualname: _sanitize_dsn
-  exception: SecretFingerprintError
-  message: Database URL contains a password but ELSPETH_FINGERPRINT_KEY is not set. Either set the environment
-    variable or use ELSPETH_ALLOW_RAW_SECRETS=true for developme
-  ordinal: 0
-  disposition: structural
-  note: 'The parsed-URL password branch is gated on `fail_if_no_key` — it fires only when ELSPETH_FINGERPRINT_KEY
-    is unset and ELSPETH_ALLOW_RAW_SECRETS is not "true" (config.py:2749 supplies the flag). Probed a
-    database sink with url="postgresql://u:pw@h/db" in a keyless env: Stage 1 does not return is_valid=false,
-    it RAISES SecretFingerprintError out of validate() — so there is no Stage-1-green/Stage-2-red shape
-    here, only a deployment invariant that no authoring-side check can observe. Contrast the sibling e1794d62d3353207,
-    which is NOT env-gated.'
-- key: e1794d62d3353207
-  path: src/elspeth/core/config.py
-  qualname: _sanitize_dsn
-  exception: SecretFingerprintError
-  message: Unparsable database URL appears to contain credentials (detected '://<user>:<password>@<host>'
-    pattern). Fix the URL so SQLAlchemy can parse it, or remove the e
-  ordinal: 0
-  disposition: unmirrored
-  note: 'elspeth-96e2dd023f (parity residue ticket, 2026-08-17). config.py:2577 — the "unparsable URL
-    that still looks credentialed" branch, reached when sqlalchemy make_url() raises ArgumentError (config.py:2568).
-    It is OUTSIDE the fail_if_no_key guard: probed _sanitize_dsn("://u:pw@h/db") with ELSPETH_FINGERPRINT_KEY
-    SET and it raises exactly this message. (A mistyped scheme like "postgreql://" is ACCEPTED by make_url,
-    and "…@[::bad/db" raises ValueError, which config.py:2568 does not catch — only a genuinely ArgumentError-unparsable
-    authority reaches the raise.) Probed a database sink with url="://u:pw@h/db": Stage 1 is_valid=True
-    — Stage 1 has no database-URL syntax rule. On a default deployment Stage 2 stops one gate earlier
-    (SinkEffectCapabilityError, database sinks need an operator-declared target-side-effect ledger); where
-    an operator has declared one, this raise is what fires. elspeth-2ed41f0a4a census 2026-08-17.'
 - key: 076e98a9b4386c16
   path: src/elspeth/core/config.py
   qualname: _validate_connection_name_chars
@@ -2283,6 +2304,18 @@ sites:
     The twin itself is untouched, per the plan''s "the row_union twin already exists and stays." Scope/collector
     regions: not yet composer-authorable at all (Task 12), so uncovered by construction, not a gap — this
     disposition covers coalesce and row_union only.'
+- key: 028f9e17546ba3a7
+  path: src/elspeth/core/dag/bound_regions.py
+  qualname: validate_openers_bound_in_region
+  exception: GraphValidationError
+  message: <dynamic:error>
+  ordinal: 0
+  disposition: abstains
+  counterpart:
+  - collector_nested_output_invalid
+  note: Stage 1 uses nested_collector_output_error for configured collectors on proved coalesce, row_union
+    and scope paths. Unresolved lineage or a deferred plugin probe leaves the decision to the runtime
+    graph build.
 - key: a3dfef620d2b1f55
   path: src/elspeth/core/dag/bound_regions.py
   qualname: validate_openers_bound_in_region
@@ -2459,6 +2492,18 @@ sites:
     Abstains where the runtime walk reaches further: the composer does not recurse through fan-in (coalesce/queue/row_union)
     producers or collectors, so a branch whose type is only provable through one is not refused at Stage
     1 (under-refusal; the build still refuses).'
+- key: e9c3a4f307edbada
+  path: src/elspeth/core/dag/builder.py
+  qualname: _refuse_shared_write_targets
+  exception: GraphValidationError
+  message: 'Outputs {} write to the same target: {}. With these settings one of them would replace the
+    rows of another or fail because of them. {}.'
+  ordinal: 0
+  disposition: unmirrored
+  note: 'The composer can author two outputs with one file or object, and Stage 1 accepts them, because
+    the comparison needs constructed outputs. The web validation and the preview refuse them with the
+    code outputs_share_write_target. Recorded for 0.8.22: composer Stage 1 mirror of shared output targets;
+    ratchet back to 12 when it lands.'
 - key: 562c0a28d56a6581
   path: src/elspeth/core/dag/builder.py
   qualname: _validate_output_schema_contract
@@ -2988,6 +3033,19 @@ sites:
   note: FrameworkBugError at builder.py:258 — every producer node is given an output_schema_config at
     add_node time (sources/transforms/aggregations from config, gates and coalesce via _assign_schema).
     A None here is a builder defect, not authored input.
+- key: 0c5f4f3fce87b35c
+  path: src/elspeth/core/dag/builder.py
+  qualname: build_execution_graph.node_id
+  exception: GraphValidationError
+  message: <call:str>
+  ordinal: 0
+  disposition: unmirrored
+  note: 'elspeth-96e2dd023f (parity residue ticket). The collision of X and X_fingerprint in a nested
+    option, raised by _recurse, now also stops the graph build and names the component. Measured 2026-12-27
+    with an llm lookup that holds both names: Stage 1 accepts the draft, the web validation refuses it
+    at graph_structure for that node, and the same lookup without the second name passes. That is Stage
+    2 coverage, not a mirror. One Stage 1 check of nested option names closes this entry and the one of
+    _recurse.'
 - key: 142f133d74e795e8
   path: src/elspeth/core/dag/builder.py
   qualname: build_execution_graph.node_id

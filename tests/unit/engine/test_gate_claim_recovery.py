@@ -11,6 +11,7 @@ from elspeth.contracts.types import NodeID
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import GateSettings
 from elspeth.core.dag.graph import RouteDestination
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.core.landscape.schema import node_states_table, scheduler_events_table, token_work_items_table
 from elspeth.engine.processor import DAGTraversalContext, RowProcessor
 from elspeth.engine.spans import SpanFactory
@@ -21,7 +22,7 @@ def test_reclaimed_gate_claim_persists_second_attempt() -> None:
     """Real claim and recovery verbs feed a gate whose first audit write survived the lost lease."""
     setup = make_recorder_with_run(run_id="gate-claim-recovery", source_node_id="source", leader_worker_id="leader")
     gate_id = NodeID(register_test_node(setup.data_flow, setup.run_id, "gate", node_type=NodeType.GATE, plugin_name="gate"))
-    gate = GateSettings(name="gate", input="inbound", condition="True", routes={"true": "discard", "false": "discard"})
+    gate = GateSettings(name="gate", input="inbound", condition="True", on_error="discard", routes={"true": "discard", "false": "discard"})
     leader = leader_coordination_token(setup.factory, setup.run_id)
     follower = setup.factory.run_coordination.admit_follower(
         run_id=setup.run_id, worker_id="follower", config_hash=stable_hash({}), window_seconds=80
@@ -58,6 +59,7 @@ def test_reclaimed_gate_claim_persists_second_attempt() -> None:
         source_node_id=NodeID(setup.source_node_id),
         source_on_success="default",
         route_resolution_map={(gate_id, "true"): RouteDestination.discard()},
+        group_bindings=GroupBindingRegistry(bindings=()),
         traversal=DAGTraversalContext(
             node_step_map={NodeID(setup.source_node_id): 0, gate_id: 1},
             node_to_plugin={gate_id: gate},
@@ -67,6 +69,8 @@ def test_reclaimed_gate_claim_persists_second_attempt() -> None:
         scheduler=scheduler,
         scheduler_lease_owner=leader.membership.worker_id,
         coordination_token=leader,
+        check_coordination_latch=None,
+        stop_cause=None,
     )
     # The first owner finished the gate write, then left before disposing its
     # scheduler claim. Only that gate node_state survives from the attempt.

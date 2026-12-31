@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
+from contextlib import contextmanager, nullcontext
 from datetime import datetime, timedelta
 from typing import Annotated, cast
 from uuid import UUID
 
+import structlog
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from pydantic import ValidationError
@@ -31,6 +33,7 @@ from elspeth.web.sessions.composer_operations import (
     ComposerOperationActiveError,
     ComposerOperationCapacityError,
     ComposerOperationConflictError,
+    ComposerOperationDamagedError,
     ComposerOperationError,
     ComposerOperationKind,
     ComposerOperationPreconditionRefused,
@@ -65,10 +68,35 @@ from .._helpers import (
 )
 
 router = APIRouter()
+slog = structlog.get_logger()
 
 
 def _authority(request: Request) -> ComposerAsyncOperationAuthority:
     return cast(ComposerAsyncOperationAuthority, request.app.state.composer_async_operation_authority)
+
+
+@contextmanager
+def _damage_refuses_only_its_session(session_id: UUID) -> Iterator[None]:
+    """Answer a damaged stored operation with its own refusal.
+
+    Nothing is in progress and a retry cannot help, so neither the active
+    refusal nor a server error is true. Every other session keeps working.
+    """
+    try:
+        yield
+    except ComposerOperationDamagedError as exc:
+        slog.error("composer_operation.damaged_refused", session_id=str(session_id), reason=str(exc))
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "error_type": "composer_operation_damaged",
+                "detail": (
+                    "A stored request in this session is damaged and cannot continue. Your other sessions are not affected. "
+                    "If this session accepts no new messages, archive it and start a new one."
+                ),
+            },
+            headers={"Cache-Control": "no-store"},
+        ) from exc
 
 
 def composer_operation_deadline_remaining_ms(*, deadline_at: datetime, db_now: datetime) -> int:
@@ -145,21 +173,22 @@ async def admit(
         raise AuditIntegrityError("Composer admission requires the application's shared SQL composer budget")
 
     try:
-        row, _fresh = await admit_composer_operation(
-            _authority(request),
-            quota=rate_limiter.composer_admission,
-            session_id=session_id,
-            operation_id=body.operation_id,
-            kind=kind,
-            request_hash=composer_operation_request_hash(session_id=session_id, kind=kind, request=body),
-            actor_user_id=user.user_id,
-            request_id=request.state.request_id,
-            base_state_id=body.state_id,
-            request_json=body.model_dump_json(),
-            deadline_seconds=settings.composer_timeout_seconds,
-            max_nonterminal=settings.composer_async_max_queued_operations,
-            auth_provider_type=settings.auth_provider,
-        )
+        with _damage_refuses_only_its_session(session_id):
+            row, _fresh = await admit_composer_operation(
+                _authority(request),
+                quota=rate_limiter.composer_admission,
+                session_id=session_id,
+                operation_id=body.operation_id,
+                kind=kind,
+                request_hash=composer_operation_request_hash(session_id=session_id, kind=kind, request=body),
+                actor_user_id=user.user_id,
+                request_id=request.state.request_id,
+                base_state_id=body.state_id,
+                request_json=body.model_dump_json(),
+                deadline_seconds=settings.composer_timeout_seconds,
+                max_nonterminal=settings.composer_async_max_queued_operations,
+                auth_provider_type=settings.auth_provider,
+            )
     except ComposerQuotaExceeded as exc:
         raise HTTPException(
             status_code=429,
@@ -227,14 +256,15 @@ async def list_composer_operation_failures(
         position = decode_composer_failure_cursor(cursor) if cursor is not None else None
     except ValueError as exc:
         raise HTTPException(status_code=422, detail="Invalid operation history cursor", headers={"Cache-Control": "no-store"}) from exc
-    items, next_cursor = await run_sync_in_worker(
-        _authority(request).list_failure_outcomes,
-        session_id=session_id,
-        actor_user_id=user.user_id,
-        limit=limit if limit is not None else 50,
-        cursor=position,
-        operation_id=str(operation_id) if operation_id is not None else None,
-    )
+    with _damage_refuses_only_its_session(session_id):
+        items, next_cursor = await run_sync_in_worker(
+            _authority(request).list_failure_outcomes,
+            session_id=session_id,
+            actor_user_id=user.user_id,
+            limit=limit if limit is not None else 50,
+            cursor=position,
+            operation_id=str(operation_id) if operation_id is not None else None,
+        )
     response.headers["Cache-Control"] = "no-store"
     return ComposerOperationFailurePageResponse(
         session_id=session_id,
@@ -257,7 +287,10 @@ async def get_composer_operation(
         raise HTTPException(
             status_code=exc.status_code, detail=exc.detail, headers={**(exc.headers or {}), "Cache-Control": "no-store"}
         ) from exc
-    row, now = await run_sync_in_worker(_authority(request).get_with_database_now, session_id=session_id, operation_id=str(operation_id))
+    with _damage_refuses_only_its_session(session_id):
+        row, now = await run_sync_in_worker(
+            _authority(request).get_with_database_now, session_id=session_id, operation_id=str(operation_id)
+        )
     if row is None or row.actor_user_id != user.user_id:
         raise HTTPException(status_code=404, detail="Operation not found", headers={"Cache-Control": "no-store"})
     response.headers["Cache-Control"] = "no-store"
@@ -278,12 +311,17 @@ async def cancel_composer_operation(
         raise HTTPException(
             status_code=exc.status_code, detail=exc.detail, headers={**(exc.headers or {}), "Cache-Control": "no-store"}
         ) from exc
-    row = await run_sync_in_worker(_authority(request).get, session_id=session_id, operation_id=str(operation_id))
+    with _damage_refuses_only_its_session(session_id):
+        row = await run_sync_in_worker(_authority(request).get, session_id=session_id, operation_id=str(operation_id))
     if row is None or row.actor_user_id != user.user_id:
         raise HTTPException(status_code=404, detail="Operation not found", headers={"Cache-Control": "no-store"})
-    await run_sync_in_worker(
-        _authority(request).request_cancel, session_id=session_id, operation_id=str(operation_id), cancelled_failure=request_cancelled_error
-    )
+    with _damage_refuses_only_its_session(session_id):
+        await run_sync_in_worker(
+            _authority(request).request_cancel,
+            session_id=session_id,
+            operation_id=str(operation_id),
+            cancelled_failure=request_cancelled_error,
+        )
     result = await get_composer_operation(session_id, operation_id, request, response, user)
     response.status_code = 202 if result.status in ("queued", "running") else 200
     if result.status in ("queued", "running"):
@@ -291,7 +329,16 @@ async def cancel_composer_operation(
     return result
 
 
-@router.get("/{session_id}/operations/{operation_id}/stream")
+@router.get(
+    "/{session_id}/operations/{operation_id}/stream",
+    response_class=Response,
+    responses={
+        200: {
+            "description": "Composer status, progress, heartbeat and terminal events.",
+            "content": {"text/event-stream": {"schema": {"type": "string"}}},
+        }
+    },
+)
 async def stream_operation(
     session_id: UUID, operation_id: UUID, request: Request, user: Annotated[UserIdentity, Depends(require_pipeline_user)]
 ) -> BoundedComposerStreamResponse:
@@ -311,9 +358,11 @@ async def stream_operation(
         nonlocal observed_database_seconds, observed_monotonic, initial_authorization
         if not await auth.authorize(token=token, principal=user, session_id=session_id):
             return False
-        job, database_now = await run_stream_read_in_worker(
-            authority.get_with_database_now, session_id=session_id, operation_id=str(operation_id)
-        )
+        # Once the stream has started, a failed read closes it instead.
+        with _damage_refuses_only_its_session(session_id) if initial_authorization else nullcontext():
+            job, database_now = await run_stream_read_in_worker(
+                authority.get_with_database_now, session_id=session_id, operation_id=str(operation_id)
+            )
         observed_database_seconds = database_now.timestamp()
         observed_monotonic = asyncio.get_running_loop().time()
         if job is None or job.actor_user_id != user.user_id:

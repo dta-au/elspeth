@@ -35,10 +35,12 @@ import threading
 import time
 import weakref
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
+from contextlib import nullcontext
 from pathlib import Path
 from types import CodeType, FrameType, FunctionType
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import event
@@ -46,10 +48,13 @@ from sqlalchemy.engine import Connection
 
 import elspeth
 import elspeth_lints
-from elspeth.contracts import RunStatus, SourceRow
+from elspeth.contracts import Determinism, NodeType, RunStatus
 from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
 from elspeth.contracts.hashing import canonical_json as contracts_canonical_json
 from elspeth.contracts.hashing import stable_hash as contracts_stable_hash
+from elspeth.contracts.scheduler import SourceIngestSpec
+from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.core.canonical import canonical_json as core_canonical_json
 from elspeth.core.canonical import compute_full_topology_hash
 from elspeth.core.canonical import stable_hash as core_stable_hash
@@ -58,12 +63,19 @@ from elspeth.core.checkpoint.compatibility import CheckpointCompatibilityValidat
 from elspeth.core.config import CheckpointSettings, CoalesceSettings, ElspethSettings, GateSettings, SinkSettings, SourceSettings
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.execution.result_payloads import SinkPayloads
+from elspeth.core.payload_ledger import files
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
 from tests.fixtures.factories import wire_transforms
-from tests.fixtures.plugins import CollectSink, ListSource, PassTransform
+from tests.fixtures.landscape import make_factory
+from tests.fixtures.payload_source import cost_source
+from tests.fixtures.plugins import CollectSink, PassTransform
+from tests.fixtures.run_payload_admission import active_run_payload
+from tests.helpers.payload_writes import owner_uses
 
 _SIZES = (2, 4, 6)  # Equal spacing exposes quadratic growth; below the scheduler's 64-drain maintenance period.
 _HASH_DEFINITIONS = (
@@ -77,6 +89,8 @@ _HASH_FUNCTIONS = {
     for function, name in _HASH_DEFINITIONS
 }
 _COUNTERS = ("statements", "commits", *(name for _, name in _HASH_DEFINITIONS))
+_INSTALL = f"core/payload_ledger/files.py:{files.install.__code__.co_firstlineno}:install"
+_SINK_BATCH = f"core/landscape/execution/result_payloads.py:{SinkPayloads.acquire.__code__.co_firstlineno}:acquire"
 
 
 # Each shape/dialect needs exact (fixed, per-row) integers for every counter.
@@ -91,27 +105,32 @@ def _bucket_pins(raw: str) -> dict[str, tuple[int, int]]:
     return pairs
 
 
+# The fixed part holds one read of run_sources at the end of a run: which sources
+# were not read to their end.
 _PINS: dict[str, dict[str, dict[str, object]]] = {
     "sqlite": {
         "linear": {
             "counters": {
-                "statements": (587, 97),
-                "commits": (67, 13),
-                "core.canonical.canonical_json": (20, 14),
-                "core.canonical.stable_hash": (16, 13),
-                "contracts.hashing.canonical_json": (106, 45),
-                "contracts.hashing.stable_hash": (29, 15),
+                "statements": (816, 95),
+                "commits": (97, 11),
+                "core.canonical.canonical_json": (23, 17),
+                "core.canonical.stable_hash": (15, 14),
+                "contracts.hashing.canonical_json": (130, 112),
+                "contracts.hashing.stable_hash": (40, 64),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 75 13
+BEGIN <expression> 109 11
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
-INSERT checkpoints 1 1
+INSERT checkpoints 2 0
 INSERT edges 5 0
 INSERT node_states 1 3
 INSERT nodes 4 0
 INSERT operations 2 0
+INSERT payload_namespaces 1 0
+INSERT payload_store_identity 1 0
+INSERT payload_uses 2 2
 INSERT routing_events 0 1
 INSERT rows 0 1
 INSERT run_coordination 1 0
@@ -127,35 +146,50 @@ INSERT sink_effects 1 0
 INSERT token_outcomes 1 0
 INSERT token_work_items 0 1
 INSERT tokens 0 1
-PRAGMA foreign_keys 3 0
-PRAGMA journal_mode 3 0
-PRAGMA query_only 54 10
-SELECT <expression> 129 11
+PRAGMA foreign_keys 5 0
+PRAGMA journal_mode 5 0
+PRAGMA query_only 106 8
+PRAGMA synchronous 12 3
+RELEASE <expression> 3 2
+SAVEPOINT <expression> 3 2
+SELECT <expression> 134 6
 SELECT artifacts 1 0
 SELECT calls 3 0
-SELECT checkpoints 1 1
+SELECT checkpoints 2 0
 SELECT collector_group_failures 1 0
-SELECT node_states 6 9
-SELECT nodes 5 1
-SELECT operations 11 0
+SELECT group_losses 2 0
+SELECT node_states 10 6
+SELECT nodes 6 1
+SELECT operations 15 0
+SELECT payload_namespaces 7 0
+SELECT payload_store_identity 7 0
+SELECT payload_uses 18 8
 SELECT routing_events 0 4
-SELECT rows 0 2
-SELECT run_sources 3 0
-SELECT run_workers 1 0
-SELECT runs 4 0
-SELECT sink_effect_attempts 26 0
-SELECT sink_effect_members 10 0
+SELECT rows 1 2
+SELECT run_attributions 4 0
+SELECT run_coordination 1 0
+SELECT run_prompt_inputs 1 0
+SELECT run_sources 4 0
+SELECT run_start_admissions 4 0
+SELECT run_web_plugin_policy 1 0
+SELECT run_workers 3 0
+SELECT runs 29 5
+SELECT scheduler_events 2 2
+SELECT sink_effect_attempts 22 0
+SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
-SELECT sink_effects 51 0
-SELECT token_lineage_frames 1 1
-SELECT token_outcomes 4 1
-SELECT token_parents 0 1
-SELECT token_work_items 5 7
-SELECT tokens 2 4
+SELECT sink_effects 57 0
+SELECT token_lineage_frames 2 0
+SELECT token_outcomes 5 0
+SELECT token_parents 1 0
+SELECT token_work_items 5 8
+SELECT tokens 5 1
+SELECT validation_errors 1 0
 UPDATE node_states 1 2
 UPDATE nodes 1 0
 UPDATE operations 2 0
-UPDATE run_coordination 115 10
+UPDATE payload_namespaces 1 0
+UPDATE run_coordination 121 3
 UPDATE run_sources 3 0
 UPDATE run_workers 3 6
 UPDATE runs 1 0
@@ -164,23 +198,24 @@ UPDATE sink_effect_members 2 0
 UPDATE sink_effect_streams 2 0
 UPDATE sink_effects 10 0
 UPDATE token_work_items 1 2
+WITH <expression> 1 0
 """),
         },
         "fork": {
             "counters": {
-                "statements": (622, 338),
-                "commits": (70, 45),
-                "core.canonical.canonical_json": (24, 36),
-                "core.canonical.stable_hash": (20, 20),
-                "contracts.hashing.canonical_json": (114, 75),
-                "contracts.hashing.stable_hash": (33, 22),
+                "statements": (877, 451),
+                "commits": (106, 55),
+                "core.canonical.canonical_json": (27, 57),
+                "core.canonical.stable_hash": (19, 23),
+                "contracts.hashing.canonical_json": (138, 339),
+                "contracts.hashing.stable_hash": (44, 218),
             },
             "sql_buckets": _bucket_pins("""
-BEGIN <expression> 83 53
+BEGIN <expression> 124 63
 DELETE checkpoints 1 0
 INSERT artifacts 1 0
 INSERT calls 3 0
-INSERT checkpoints 1 1
+INSERT checkpoints 2 0
 INSERT coalesce_effect_members 0 1
 INSERT coalesce_effects 0 1
 INSERT edges 6 0
@@ -188,6 +223,9 @@ INSERT group_records 0 1
 INSERT node_states 1 5
 INSERT nodes 6 0
 INSERT operations 2 0
+INSERT payload_namespaces 1 0
+INSERT payload_store_identity 1 0
+INSERT payload_uses 2 4
 INSERT routing_events 0 1
 INSERT rows 0 1
 INSERT run_coordination 1 0
@@ -205,40 +243,54 @@ INSERT token_outcomes 1 2
 INSERT token_parents 0 2
 INSERT token_work_items 0 3
 INSERT tokens 0 3
-PRAGMA foreign_keys 3 0
-PRAGMA journal_mode 3 0
-PRAGMA query_only 54 48
-SELECT <expression> 138 40
+PRAGMA foreign_keys 5 0
+PRAGMA journal_mode 5 0
+PRAGMA query_only 118 70
+PRAGMA synchronous 12 10
+RELEASE <expression> 3 4
+SAVEPOINT <expression> 3 4
+SELECT <expression> 143 35
 SELECT artifacts 1 0
 SELECT calls 3 0
-SELECT checkpoints 1 1
+SELECT checkpoints 2 0
 SELECT coalesce_effect_members 0 1
-SELECT coalesce_effects 0 2
+SELECT coalesce_effects 0 3
 SELECT collector_group_failures 1 0
-SELECT group_losses 1 6
+SELECT group_losses 2 0
 SELECT group_records 0 2
-SELECT node_states 6 18
-SELECT nodes 5 5
-SELECT operations 11 0
+SELECT node_states 10 13
+SELECT nodes 6 5
+SELECT operations 15 0
+SELECT payload_namespaces 7 0
+SELECT payload_store_identity 7 0
+SELECT payload_uses 18 41
 SELECT routing_events 0 4
-SELECT rows 0 8
-SELECT run_sources 3 0
-SELECT run_workers 1 2
-SELECT runs 4 0
-SELECT sink_effect_attempts 26 0
-SELECT sink_effect_members 10 0
+SELECT rows 1 11
+SELECT run_attributions 4 0
+SELECT run_coordination 1 0
+SELECT run_prompt_inputs 1 0
+SELECT run_sources 4 0
+SELECT run_start_admissions 4 0
+SELECT run_web_plugin_policy 1 0
+SELECT run_workers 3 2
+SELECT runs 29 17
+SELECT scheduler_events 2 19
+SELECT sink_effect_attempts 22 0
+SELECT sink_effect_members 18 0
 SELECT sink_effect_streams 11 0
-SELECT sink_effects 51 0
-SELECT token_lineage_frames 1 8
-SELECT token_outcomes 4 4
-SELECT token_parents 1 4
-SELECT token_work_items 9 26
-SELECT tokens 2 17
+SELECT sink_effects 57 0
+SELECT token_lineage_frames 7 14
+SELECT token_outcomes 5 2
+SELECT token_parents 4 1
+SELECT token_work_items 8 32
+SELECT tokens 7 13
+SELECT validation_errors 1 0
 UPDATE coalesce_effects 0 1
 UPDATE node_states 1 3
 UPDATE nodes 1 0
 UPDATE operations 2 0
-UPDATE run_coordination 124 25
+UPDATE payload_namespaces 1 0
+UPDATE run_coordination 130 18
 UPDATE run_sources 3 0
 UPDATE run_workers 3 14
 UPDATE runs 1 0
@@ -247,28 +299,32 @@ UPDATE sink_effect_members 2 0
 UPDATE sink_effect_streams 2 0
 UPDATE sink_effects 10 0
 UPDATE token_work_items 1 11
+WITH <expression> 1 0
 """),
         },
     },
     "postgres": {
         "linear": {
             "counters": {
-                "statements": (502, 79),
-                "commits": (67, 13),
-                "core.canonical.canonical_json": (20, 14),
-                "core.canonical.stable_hash": (16, 13),
-                "contracts.hashing.canonical_json": (106, 45),
-                "contracts.hashing.stable_hash": (29, 15),
+                "statements": (674, 80),
+                "commits": (97, 11),
+                "core.canonical.canonical_json": (23, 17),
+                "core.canonical.stable_hash": (15, 14),
+                "contracts.hashing.canonical_json": (130, 112),
+                "contracts.hashing.stable_hash": (40, 64),
             },
             "sql_buckets": {
                 "DELETE checkpoints": (1, 0),
                 "INSERT artifacts": (1, 0),
                 "INSERT calls": (3, 0),
-                "INSERT checkpoints": (1, 1),
+                "INSERT checkpoints": (2, 0),
                 "INSERT edges": (5, 0),
                 "INSERT node_states": (1, 3),
                 "INSERT nodes": (4, 0),
                 "INSERT operations": (2, 0),
+                "INSERT payload_namespaces": (1, 0),
+                "INSERT payload_store_identity": (1, 0),
+                "INSERT payload_uses": (3, 2),
                 "INSERT routing_events": (0, 1),
                 "INSERT rows": (0, 1),
                 "INSERT run_coordination": (1, 0),
@@ -284,33 +340,48 @@ UPDATE token_work_items 1 11
                 "INSERT token_outcomes": (1, 0),
                 "INSERT token_work_items": (0, 1),
                 "INSERT tokens": (0, 1),
-                "SELECT <expression>": (148, 12),
+                "RELEASE <expression>": (0, 1),
+                "SAVEPOINT <expression>": (0, 1),
+                "SELECT <expression>": (171, 12),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
-                "SELECT checkpoints": (1, 1),
+                "SELECT checkpoints": (2, 0),
                 "SELECT collector_group_failures": (1, 0),
-                "SELECT node_states": (7, 9),
-                "SELECT nodes": (5, 1),
-                "SELECT operations": (11, 0),
+                "SELECT group_losses": (2, 0),
+                "SELECT node_states": (11, 6),
+                "SELECT nodes": (6, 1),
+                "SELECT operations": (15, 0),
+                "SELECT payload_namespaces": (7, 0),
+                "SELECT payload_store_identity": (7, 0),
+                "SELECT payload_uses": (15, 6),
+                "SELECT pg_catalog.current_setting": (5, 2),
                 "SELECT routing_events": (0, 4),
-                "SELECT rows": (0, 2),
-                "SELECT run_sources": (3, 0),
-                "SELECT run_workers": (1, 0),
-                "SELECT runs": (4, 0),
-                "SELECT sink_effect_attempts": (26, 0),
-                "SELECT sink_effect_members": (10, 0),
+                "SELECT rows": (1, 2),
+                "SELECT run_attributions": (4, 0),
+                "SELECT run_coordination": (1, 0),
+                "SELECT run_prompt_inputs": (1, 0),
+                "SELECT run_sources": (4, 0),
+                "SELECT run_start_admissions": (4, 0),
+                "SELECT run_web_plugin_policy": (1, 0),
+                "SELECT run_workers": (3, 0),
+                "SELECT runs": (29, 5),
+                "SELECT scheduler_events": (2, 2),
+                "SELECT sink_effect_attempts": (22, 0),
+                "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
-                "SELECT sink_effects": (51, 0),
-                "SELECT token_lineage_frames": (1, 1),
-                "SELECT token_outcomes": (4, 1),
-                "SELECT token_parents": (0, 1),
-                "SELECT token_work_items": (5, 7),
-                "SELECT tokens": (3, 4),
-                "SET <expression>": (28, 5),
+                "SELECT sink_effects": (57, 0),
+                "SELECT token_lineage_frames": (2, 0),
+                "SELECT token_outcomes": (5, 0),
+                "SELECT token_parents": (1, 0),
+                "SELECT token_work_items": (5, 8),
+                "SELECT tokens": (6, 1),
+                "SELECT validation_errors": (1, 0),
+                "SET <expression>": (58, 4),
                 "UPDATE node_states": (1, 2),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
-                "UPDATE run_coordination": (115, 10),
+                "UPDATE payload_namespaces": (1, 0),
+                "UPDATE run_coordination": (121, 3),
                 "UPDATE run_sources": (3, 0),
                 "UPDATE run_workers": (3, 6),
                 "UPDATE runs": (1, 0),
@@ -319,22 +390,23 @@ UPDATE token_work_items 1 11
                 "UPDATE sink_effect_streams": (2, 0),
                 "UPDATE sink_effects": (10, 0),
                 "UPDATE token_work_items": (1, 2),
+                "WITH <expression>": (1, 0),
             },
         },
         "fork": {
             "counters": {
-                "statements": (529, 263),
-                "commits": (70, 45),
-                "core.canonical.canonical_json": (24, 36),
-                "core.canonical.stable_hash": (20, 20),
-                "contracts.hashing.canonical_json": (114, 75),
-                "contracts.hashing.stable_hash": (33, 22),
+                "statements": (714, 355),
+                "commits": (106, 55),
+                "core.canonical.canonical_json": (27, 57),
+                "core.canonical.stable_hash": (19, 23),
+                "contracts.hashing.canonical_json": (138, 339),
+                "contracts.hashing.stable_hash": (44, 218),
             },
             "sql_buckets": {
                 "DELETE checkpoints": (1, 0),
                 "INSERT artifacts": (1, 0),
                 "INSERT calls": (3, 0),
-                "INSERT checkpoints": (1, 1),
+                "INSERT checkpoints": (2, 0),
                 "INSERT coalesce_effect_members": (0, 1),
                 "INSERT coalesce_effects": (0, 1),
                 "INSERT edges": (6, 0),
@@ -342,6 +414,9 @@ UPDATE token_work_items 1 11
                 "INSERT node_states": (1, 5),
                 "INSERT nodes": (6, 0),
                 "INSERT operations": (2, 0),
+                "INSERT payload_namespaces": (1, 0),
+                "INSERT payload_store_identity": (1, 0),
+                "INSERT payload_uses": (3, 4),
                 "INSERT routing_events": (0, 1),
                 "INSERT rows": (0, 1),
                 "INSERT run_coordination": (1, 0),
@@ -359,38 +434,52 @@ UPDATE token_work_items 1 11
                 "INSERT token_parents": (0, 2),
                 "INSERT token_work_items": (0, 3),
                 "INSERT tokens": (0, 3),
-                "SELECT <expression>": (157, 41),
+                "RELEASE <expression>": (0, 1),
+                "SAVEPOINT <expression>": (0, 1),
+                "SELECT <expression>": (180, 51),
                 "SELECT artifacts": (1, 0),
                 "SELECT calls": (3, 0),
-                "SELECT checkpoints": (1, 1),
+                "SELECT checkpoints": (2, 0),
                 "SELECT coalesce_effect_members": (0, 1),
-                "SELECT coalesce_effects": (0, 2),
+                "SELECT coalesce_effects": (0, 3),
                 "SELECT collector_group_failures": (1, 0),
-                "SELECT group_losses": (1, 6),
+                "SELECT group_losses": (2, 0),
                 "SELECT group_records": (0, 2),
-                "SELECT node_states": (7, 19),
-                "SELECT nodes": (5, 5),
-                "SELECT operations": (11, 0),
+                "SELECT node_states": (11, 14),
+                "SELECT nodes": (6, 5),
+                "SELECT operations": (15, 0),
+                "SELECT payload_namespaces": (7, 0),
+                "SELECT payload_store_identity": (7, 0),
+                "SELECT payload_uses": (15, 37),
+                "SELECT pg_catalog.current_setting": (5, 5),
                 "SELECT routing_events": (0, 4),
-                "SELECT rows": (0, 8),
-                "SELECT run_sources": (3, 0),
-                "SELECT run_workers": (1, 2),
-                "SELECT runs": (4, 0),
-                "SELECT sink_effect_attempts": (26, 0),
-                "SELECT sink_effect_members": (10, 0),
+                "SELECT rows": (1, 11),
+                "SELECT run_attributions": (4, 0),
+                "SELECT run_coordination": (1, 0),
+                "SELECT run_prompt_inputs": (1, 0),
+                "SELECT run_sources": (4, 0),
+                "SELECT run_start_admissions": (4, 0),
+                "SELECT run_web_plugin_policy": (1, 0),
+                "SELECT run_workers": (3, 2),
+                "SELECT runs": (29, 17),
+                "SELECT scheduler_events": (2, 19),
+                "SELECT sink_effect_attempts": (22, 0),
+                "SELECT sink_effect_members": (18, 0),
                 "SELECT sink_effect_streams": (11, 0),
-                "SELECT sink_effects": (51, 0),
-                "SELECT token_lineage_frames": (1, 8),
-                "SELECT token_outcomes": (4, 4),
-                "SELECT token_parents": (1, 4),
-                "SELECT token_work_items": (9, 26),
-                "SELECT tokens": (3, 20),
-                "SET <expression>": (28, 24),
+                "SELECT sink_effects": (57, 0),
+                "SELECT token_lineage_frames": (7, 14),
+                "SELECT token_outcomes": (5, 2),
+                "SELECT token_parents": (4, 1),
+                "SELECT token_work_items": (8, 32),
+                "SELECT tokens": (8, 16),
+                "SELECT validation_errors": (1, 0),
+                "SET <expression>": (64, 35),
                 "UPDATE coalesce_effects": (0, 1),
                 "UPDATE node_states": (1, 3),
                 "UPDATE nodes": (1, 0),
                 "UPDATE operations": (2, 0),
-                "UPDATE run_coordination": (124, 25),
+                "UPDATE payload_namespaces": (1, 0),
+                "UPDATE run_coordination": (130, 18),
                 "UPDATE run_sources": (3, 0),
                 "UPDATE run_workers": (3, 14),
                 "UPDATE runs": (1, 0),
@@ -399,6 +488,7 @@ UPDATE token_work_items 1 11
                 "UPDATE sink_effect_streams": (2, 0),
                 "UPDATE sink_effects": (10, 0),
                 "UPDATE token_work_items": (1, 11),
+                "WITH <expression>": (1, 0),
             },
         },
     },
@@ -407,25 +497,6 @@ UPDATE token_work_items 1 11
 # No known super-linear Python call sites remain. E-11 is a quadratic SQL
 # query plan, which this call-count oracle cannot detect.
 _KNOWN_SUPERLINEAR = frozenset()
-
-
-class _SharedContractListSource(ListSource):
-    """Reuse one contract as CSV, JSON, and Text sources do for stable fields.
-
-    See csv_source.py, json_source.py, and text_source.py. This models the
-    default source path only. With ``snapshot_for_resume`` enabled the engine
-    decodes a contract per row (source_snapshot.py), and a JSON source whose
-    later rows add fields changes its contract; these pins cover neither.
-    """
-
-    def load(self, ctx: Any) -> Iterator[SourceRow]:
-        if not self._data:
-            return
-        yield from self.wrap_rows(self._data[:1])
-        contract = self._schema_contract
-        assert contract is not None
-        for source_row_index, row in enumerate(self._data[1:], start=1):
-            yield SourceRow.valid(row, contract=contract, source_row_index=source_row_index)
 
 
 def _sql_bucket(statement: str) -> str:
@@ -446,8 +517,8 @@ def _sql_bucket(statement: str) -> str:
     return f"{verb} {target.group(1).strip(chr(34)) if target is not None else '<expression>'}"
 
 
-def _pipeline(shape: str, rows: int, db: LandscapeDB, root: Path) -> None:
-    source = _SharedContractListSource([{"value": index} for index in range(rows)], on_success="gate_in")
+def _pipeline(shape: str, rows: int, db: LandscapeDB, root: Path, *, blob_ref: str | None = None) -> None:
+    source = cost_source(rows, blob_ref=blob_ref)
     source_settings = SourceSettings(plugin="list_source", on_success="gate_in", options={})
     output = CollectSink(name="output")
     transform = PassTransform()
@@ -458,6 +529,7 @@ def _pipeline(shape: str, rows: int, db: LandscapeDB, root: Path) -> None:
             name="linear_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "transform_in", "false": "output"},
         )
         wired = wire_transforms([as_transform(transform)], source_connection="transform_in", final_sink="output")
@@ -485,6 +557,7 @@ def _pipeline(shape: str, rows: int, db: LandscapeDB, root: Path) -> None:
             name="fork_gate",
             input="gate_in",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["path_a", "path_b"],
         )
@@ -584,6 +657,12 @@ def _profiled_run(
         gc.collect()
         collector_was_enabled = gc.isenabled()
         gc.disable()
+        # The orchestrator emits progress every five seconds as well as by row count, and it
+        # reads time.perf_counter directly. The pipeline's own clock is a MockClock already.
+        # Hold the counter still, or a loaded host adds an event at whichever size runs long.
+        real_counter = time.perf_counter
+        window_start = real_counter()
+        time.perf_counter = lambda: window_start
         try:
             previous_profile = sys.getprofile()
             sys.setprofile(count_call)
@@ -593,6 +672,7 @@ def _profiled_run(
             finally:
                 sys.setprofile(previous_profile)
         finally:
+            time.perf_counter = real_counter
             if collector_was_enabled:
                 gc.enable()
         package_dir = Path(elspeth.__file__).resolve().parent
@@ -616,19 +696,23 @@ def _profiled_run(
     return counts, calls
 
 
-def _measure(shape: str, root: Path, postgres_url: str | None) -> dict[int, tuple[Counter[str], dict[str, int]]]:
+def _measure(shape: str, root: Path, *, postgres: bool) -> dict[int, tuple[Counter[str], dict[str, int]]]:
+    from tests.helpers.postgres_target import postgres_test_target
+
     worktree = Path(__file__).resolve().parents[3]
     assert Path(elspeth.__file__).resolve().is_relative_to(worktree), elspeth.__file__
     assert Path(elspeth_lints.__file__).resolve().is_relative_to(worktree), elspeth_lints.__file__
     measured: dict[int, tuple[Counter[str], dict[str, int]]] = {}
     for rows in (1, *_SIZES):
-        url = postgres_url if postgres_url is not None else f"sqlite:///{root / f'audit-{shape}-{rows}.db'}"
-        assert url is not None
-        db = LandscapeDB.from_url(url)
-        try:
-            sample = _profiled_run(shape, rows, db, root / f"payload-{shape}-{rows}")
-        finally:
-            db.close()
+        # Each fresh payload directory needs its own Landscape. Reusing a
+        # database would also mix cold provisioning and steady-state samples.
+        target = postgres_test_target(driver="psycopg") if postgres else nullcontext(f"sqlite:///{root / f'audit-{shape}-{rows}.db'}")
+        with target as url:
+            db = LandscapeDB.from_url(url)
+            try:
+                sample = _profiled_run(shape, rows, db, root / f"payload-{shape}-{rows}")
+            finally:
+                db.close()
         if rows in _SIZES:
             measured[rows] = sample
     assert set(measured) == set(_SIZES)
@@ -695,9 +779,11 @@ def _assert_measurement(shape: str, dialect: str, measured: Mapping[int, tuple[C
     assert sum(value[0] for value in buckets.values()) == counters["statements"][0], table
     assert sum(value[1] for value in buckets.values()) == counters["statements"][1], table
     _assert_oracle(profiles, table)
-    payload_store_key = f"core/payload_store.py:{FilesystemPayloadStore.store.__code__.co_firstlineno}:store"
-    payload_stores = {size: profiles[size].get(payload_store_key, 0) for size in _SIZES}
-    assert _fit(payload_stores) == ((1, 3) if shape == "linear" else (1, 4)), f"payload_store={payload_stores!r}\n{table}"
+    # Count files.install calls, including both installs of the same canonical row file at source ingestion and sink reservation.
+    installs = {size: profiles[size].get(_INSTALL, 0) for size in _SIZES}
+    assert _fit(installs) == ((1, 3) if shape == "linear" else (1, 4)), f"installs={installs!r}\n{table}"
+    output_writes = {size: profiles[size].get(_SINK_BATCH, 0) for size in _SIZES}
+    assert _fit(output_writes) == (1, 0), f"output_writes={output_writes!r}\n{table}"
     assert counters == pin["counters"] and buckets == pin["sql_buckets"], (
         f"{dialect}/{shape} row-cost pin mismatch; remeasure and pin these exact pairs:\n"
         f"counters={counters!r}\nsql_buckets={buckets!r}\n{table}"
@@ -706,7 +792,7 @@ def _assert_measurement(shape: str, dialect: str, measured: Mapping[int, tuple[C
 
 @pytest.mark.parametrize("shape", ("linear", "fork"))
 def test_sqlite_row_cost_pins(shape: str, tmp_path: Path) -> None:
-    measured = _measure(shape, tmp_path, None)
+    measured = _measure(shape, tmp_path, postgres=False)
     _assert_measurement(shape, "sqlite", measured)
 
 
@@ -730,19 +816,169 @@ def test_dialect_independent_counter_pins_agree_across_dialects(shape: str) -> N
     assert projected["sqlite"] == projected["postgres"], f"{shape}: move both dialect tables by the measured amount"
 
 
-@pytest.fixture(scope="module")
-def postgres_url() -> Iterator[str]:
+@pytest.mark.testcontainer
+@pytest.mark.parametrize("shape", ("linear", "fork"))
+def test_postgres_row_cost_pins(shape: str, tmp_path: Path) -> None:
+    measured = _measure(shape, tmp_path, postgres=True)
+    _assert_measurement(shape, "postgres", measured)
+
+
+def _assert_flat_row_cost(root: Path, monkeypatch: pytest.MonkeyPatch, *, postgres: bool) -> None:
+    """Compare equal windows early and late in a live run."""
+    from elspeth.engine.scheduler_drain import SCHEDULER_MAINTENANCE_INTERVAL, SchedulerDrainCoordinator
     from tests.helpers.postgres_target import postgres_test_target
 
-    with postgres_test_target(driver="psycopg") as url:
-        yield url
+    window, settled_rows = 60, 80
+    counts: Counter[str] = Counter()
+    marks: list[Counter[str]] = []
+    maintenance: dict[int, Counter[str]] = {}
+    main_thread = threading.get_ident()
+
+    def before_cursor_execute(
+        _connection: Connection, _cursor: Any, _statement: str, _parameters: Any, _context: Any, _executemany: bool
+    ) -> None:
+        counts["statements"] += threading.get_ident() == main_thread
+
+    def on_commit(_connection: Connection) -> None:
+        counts["commits"] += threading.get_ident() == main_thread
+
+    process = PassTransform.process
+
+    def marking(self: PassTransform, row: Any, ctx: Any) -> Any:
+        marks.append(Counter(counts))
+        return process(self, row, ctx)
+
+    run_maintenance = SchedulerDrainCoordinator.run_maintenance
+
+    def measured_maintenance(self: SchedulerDrainCoordinator) -> int:
+        start = counts.copy()
+        recovered = run_maintenance(self)
+        if 0 < len(marks) < settled_rows + window + 1:
+            # The drain runs before the next transform, between two marks.
+            row = len(marks) + 1
+            assert row not in maintenance
+            maintenance[row] = counts - start
+        return recovered
+
+    monkeypatch.setattr(SchedulerDrainCoordinator, "run_maintenance", measured_maintenance)
+    monkeypatch.setattr(PassTransform, "process", marking)
+    # Progress is reported by elapsed time too. Hold that clock, or a loaded host adds an event to a row.
+    started = time.perf_counter()
+    monkeypatch.setattr(time, "perf_counter", lambda: started)
+    target = postgres_test_target(driver="psycopg") if postgres else nullcontext(f"sqlite:///{root / 'audit.db'}")
+    with target as url:
+        db = LandscapeDB.from_url(url)
+        try:
+            event.listen(db.engine, "before_cursor_execute", before_cursor_execute)
+            event.listen(db.engine, "commit", on_commit)
+            _pipeline("linear", settled_rows + window + 1, db, root / "payloads")
+        finally:
+            db.close()
+    short, full = range(5, 5 + window), range(settled_rows, settled_rows + window)
+    assert len(marks) == settled_rows + window + 1
+    assert list(maintenance) == [SCHEDULER_MAINTENANCE_INTERVAL, 2 * SCHEDULER_MAINTENANCE_INTERVAL]
+    early, late = maintenance.values()
+    assert early == late
+    for name in ("statements", "commits"):
+        assert early[name] > 0
+        before = [marks[index + 1][name] - marks[index][name] for index in short]
+        after = [marks[index + 1][name] - marks[index][name] for index in full]
+        usual = before[0]
+        # A mark at index i starts row i+1. Progress follows row 100 and maintenance precedes row i+2.
+        for index, cost in zip((*short, *full), (*before, *after), strict=True):
+            expected = usual + (maintenance[index + 2][name] if index + 2 in maintenance else 0)
+            if index + 1 == 100:
+                assert cost >= expected
+            else:
+                assert cost == expected, (name, index, cost, expected)
+        # Include maintenance and progress in the per-row budget.
+        assert sum(after) - usual * window < window * (0.5 if name == "statements" else 0.1), (name, usual, after)
+
+
+def test_sqlite_row_cost_stays_flat_in_long_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_flat_row_cost(tmp_path, monkeypatch, postgres=False)
 
 
 @pytest.mark.testcontainer
-@pytest.mark.parametrize("shape", ("linear", "fork"))
-def test_postgres_row_cost_pins(shape: str, tmp_path: Path, postgres_url: str) -> None:
-    measured = _measure(shape, tmp_path, postgres_url)
-    _assert_measurement(shape, "postgres", measured)
+def test_postgres_row_cost_stays_flat_in_long_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _assert_flat_row_cost(tmp_path, monkeypatch, postgres=True)
+
+
+@pytest.mark.parametrize("postgres", [False, pytest.param(True, marks=pytest.mark.testcontainer)])
+@pytest.mark.parametrize("referenced", [False, True])
+def test_ingest_and_initial_claim_cost(tmp_path: Path, postgres: bool, referenced: bool) -> None:
+    """Repeat the ordinary 63378e4d18 workload, including accepted sites and the real file."""
+    from tests.helpers.postgres_target import postgres_test_target
+
+    target = postgres_test_target(driver="psycopg") if postgres else nullcontext(f"sqlite:///{tmp_path / 'ingest.db'}")
+    graph = ExecutionGraph()
+    nodes = (("source", NodeType.SOURCE, "csv"), ("reader", NodeType.TRANSFORM, "blob_text_expand" if referenced else "identity"))
+    for name, kind, plugin in nodes:
+        graph.add_node(name, node_type=kind, plugin_name=plugin)
+    graph.add_edge("source", "reader", label="continue")
+    with target as url, LandscapeDB.from_url(url) as db:
+        store = active_run_payload(db, tmp_path / "payload", "ingest", dependencies=PayloadDependencyPlan.from_graph(graph))
+        leader = store.authority.token
+        assert leader is not None
+        factory = make_factory(db, payload_store=store)
+        for name, kind, plugin in nodes:
+            factory.data_flow.register_node(
+                plugin,
+                kind,
+                "1.0",
+                {},
+                node_id=name,
+                determinism=Determinism.DETERMINISTIC,
+                schema_config=SchemaConfig.from_dict({"mode": "observed"}),
+                coordination_token=leader,
+            )
+        key = store.store(b"one reference") if referenced else None
+        samples = []
+        counts: Counter[str] = Counter()
+
+        def sent(_conn: Connection, _cursor: object, _sql: str, _params: object, _ctx: object, many: bool) -> None:
+            counts["statements"] += 1
+            counts["batches"] += int(many)
+
+        def committed(_conn: Connection) -> None:
+            counts["commits"] += 1
+
+        event.listen(db.engine, "before_cursor_execute", sent)
+        event.listen(db.engine, "commit", committed)
+        for i in range(4):
+            data: dict[str, object] = {"value": i}
+            if key is not None:
+                data["blob_ref"] = key
+            row = PipelineRow(data, SchemaContract(mode="OBSERVED", fields=(), locked=True))
+            counts.clear()
+            with patch.object(files, "read", wraps=files.read) as reads:
+                result, _, item = factory.scheduler.ingest_row_with_initial_claim(
+                    coordination_token=leader,
+                    source=SourceIngestSpec("source", i, i, i, f"row-{i}", f"token-{i}", data),
+                    data_flow=factory.data_flow,
+                    execution=factory.execution,
+                    node_id="reader",
+                    step_index=1,
+                    row_payload_json=factory.scheduler.serialize_row_payload(row),
+                    lease_owner=leader.worker_id,
+                    lease_seconds=60,
+                )
+                counts["reads"] = reads.call_count
+            samples.append(counts.copy())
+            assert result.source_data_ref == core_stable_hash(data) and item.row_id == result.row_id
+        event.remove(db.engine, "before_cursor_execute", sent)
+        event.remove(db.engine, "commit", committed)
+        evidence = owner_uses(db, "RUN", store.run_id)
+        if key is not None:
+            assert len({site for *_, site, digest in evidence if site and digest == key}) == 8
+        assert all(sample["statements"] > 0 and sample["commits"] > 0 for sample in samples)
+        assert all((sample["reads"] > 0) == referenced for sample in samples), samples
+        assert all(sample == samples[1] for sample in samples[2:]), samples
+        # The independent pre-cut ingest measurements are SQLite only.
+        if not postgres:
+            first, later = (68, 70) if referenced else (57, 53)
+            assert samples[0]["statements"] <= first and samples[1]["statements"] <= later, samples
+        print(db.engine.dialect.name, referenced, samples)
 
 
 def test_oracle_names_a_quadratic_function() -> None:
@@ -759,8 +995,7 @@ class _CycleNode:
 def _assert_counted_the_run(calls: Mapping[str, int]) -> None:
     # The run stores each row's payload on the main thread. (Orchestrator.run itself is
     # wrapped by a conftest fixture, so its code object is not elspeth's.)
-    key = f"core/payload_store.py:{FilesystemPayloadStore.store.__code__.co_firstlineno}:store"
-    assert calls.get(key, 0) >= 1, f"the profile window did not count {key}; the test proves nothing"
+    assert calls.get(_INSTALL, 0) >= 1, f"the profile window did not count {_INSTALL}; the test proves nothing"
 
 
 def _counted_readiness_close(calls: Mapping[str, int]) -> list[str]:
@@ -922,9 +1157,37 @@ def test_profile_window_counts_only_the_main_thread(tmp_path: Path, monkeypatch:
     assert _counted_readiness_close(calls) == []
 
 
+def test_profile_window_counts_no_event_that_elapsed_time_drives(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # A progress event is due every five seconds as well as by row count, so a
+    # loaded host would add calls at whichever size runs long.
+    def calls_on(name: str) -> dict[str, int]:
+        db = LandscapeDB.from_url(f"sqlite:///{tmp_path / f'{name}.db'}")
+        try:
+            _counts, calls = _profiled_run("linear", 4, db, tmp_path / name)
+        finally:
+            db.close()
+        return calls
+
+    calls_on("warm-up")
+    usual = calls_on("usual")
+    readings: list[float] = []
+
+    def ten_seconds_later() -> float:
+        readings.append(10.0 * len(readings))
+        return readings[-1]
+
+    monkeypatch.setattr(time, "perf_counter", ten_seconds_later)
+    slow = calls_on("slow")
+
+    _assert_counted_the_run(usual)
+    assert {
+        site: (usual.get(site, 0), slow.get(site, 0)) for site in usual.keys() | slow.keys() if usual.get(site, 0) != slow.get(site, 0)
+    } == {}
+
+
 @pytest.mark.parametrize("shape", ("linear", "fork"))
-def test_topology_hash_computed_once_for_fifty_checkpoints(shape: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A 50-row every-row run hashes its topology once and stores that digest 51 times.
+def test_topology_hash_computed_once_for_a_run_of_fifty_rows(shape: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 50-row run hashes its topology once and stores that digest at its start and at its output write.
 
     E-9a (maintainer ruling 2026-11-20: the checkpoint topology hash is fixed
     at run start). The expected digest is recomputed independently after the
@@ -956,7 +1219,7 @@ def test_topology_hash_computed_once_for_fifty_checkpoints(shape: str, tmp_path:
 
     assert graphs
     expected = compute_full_topology_hash(graphs[0])
-    assert len(stored) == 51
+    assert len(stored) == 2
     assert calls == [expected]
     assert set(stored) == {expected}
 

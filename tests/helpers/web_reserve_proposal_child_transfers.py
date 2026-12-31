@@ -13,6 +13,8 @@ import inspect
 import json
 import types
 
+from tests.helpers.web_reserve_reviewed_outlines import reviewed_outline_failures
+
 
 def copy_ast_fields(value):
     """Copy declared source fields without following parser parent metadata."""
@@ -232,7 +234,7 @@ WRAPPER = "settle_pipeline_proposal_under_compose_lock"
 INTERNAL = "_settle_pipeline_proposal_under_compose_lock"
 GRAMMARS = {
     WRAPPER: "7c7465be32aeab7821c08a1a511541f23bb394aa39cd756b2f2215cda3cde599",
-    INTERNAL: "41a7539d1c621b6fb72c02f1a0735049c330ceb7e1c8ac4b2ffe7727a6d42ea8",
+    INTERNAL: "24cbec43d7c3b679728337d79344e7decb4c51aef1d99209ac46e655d2cb4fe4",
 }
 PRODUCER_GRAMMARS = {
     "begin_proposal_child": "12e18ac0cd24c08443b2170d4961359f3dfc0933dfe4f15661d1592a3f6b0534",
@@ -413,6 +415,8 @@ def proposal_child_local_contracts(units):
             failures.append("proposal child transfer: unsupported complete finite whole-body grammar " + name)
         if not owned_origin(tree, name, fn):
             failures.append("proposal child transfer: owned callable module binding changed " + name)
+    if not failures:
+        failures.extend(reviewed_outline_failures("proposal child transfer", selected))
     if _executed_protected_loads(tree, protected):
         failures.append("proposal child transfer: evaluated module/class protected alias or effect unsupported")
     for builtin in ("type", "str"):
@@ -464,6 +468,8 @@ def proposal_child_local_contracts(units):
         if "RequiredWorkCoordinator" in code.co_varnames + code.co_cellvars + code.co_freevars:
             failures.append("proposal child transfer: whole-function child class origin localized " + member)
         supplier_members[member] = definition
+        if member in PRODUCER_GRAMMARS and not failures:
+            failures.extend(reviewed_outline_failures("proposal child transfer", {member: definition}))
         receipt["source_origins"].append(
             {
                 "binding": "RequiredWorkCoordinator." + member,

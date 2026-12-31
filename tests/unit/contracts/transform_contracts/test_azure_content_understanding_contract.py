@@ -9,22 +9,14 @@ enriched AND every input field is preserved.
 
 from __future__ import annotations
 
-from unittest.mock import Mock
-
 from elspeth.contracts import Determinism
 from elspeth.plugins.transforms.azure.content_understanding import AzureContentUnderstanding
 from elspeth.testing import make_pipeline_row
+from tests.fixtures.factories import make_context
 
 
 def _probe_transform() -> AzureContentUnderstanding:
     return AzureContentUnderstanding(AzureContentUnderstanding.probe_config())
-
-
-def _ctx() -> Mock:
-    ctx = Mock(spec_set=["state_id", "token"])
-    ctx.state_id = "probe-state"
-    ctx.token = None
-    return ctx
 
 
 def test_transform_declares_external_call_passthrough() -> None:
@@ -41,7 +33,7 @@ def test_forward_invariant_probe_enriches_and_passes_through() -> None:
     rows = t.forward_invariant_probe_rows(make_pipeline_row({"existing_field": "keep-me"}))
     assert len(rows) == 1
 
-    result = t.execute_forward_invariant_probe(rows, _ctx())
+    result = t.execute_forward_invariant_probe(rows, make_context(state_id="probe-state"))
 
     assert result.status == "success"
     out = result.row.to_dict()
@@ -55,6 +47,6 @@ def test_forward_invariant_probe_in_base64_mode() -> None:
     config = {**AzureContentUnderstanding.probe_config(), "source_mode": "base64"}
     t = AzureContentUnderstanding(config)
     rows = t.forward_invariant_probe_rows(make_pipeline_row({}))
-    result = t.execute_forward_invariant_probe(rows, _ctx())
+    result = t.execute_forward_invariant_probe(rows, make_context(state_id="probe-state"))
     assert result.status == "success"
     assert result.row.to_dict()["cu_markdown"] == "probe"

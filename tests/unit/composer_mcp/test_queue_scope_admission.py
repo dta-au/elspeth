@@ -11,7 +11,9 @@ import pytest
 
 from elspeth.composer_mcp import server as server_module
 from elspeth.composer_mcp.session import SessionManager
-from elspeth.contracts.composer_audit import ComposerToolStatus
+from elspeth.contracts.composer_audit import ComposerToolStatus, ToolArgumentErrorCategory
+from elspeth.contracts.hashing import canonical_json, stable_hash
+from elspeth.web.composer.tools import ToolResult
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.composer_mcp.test_call_tool_audit import _call_handler, _ProbeRecorder
 from tests.unit.web.composer.test_queue_scope_admission import (
@@ -49,8 +51,9 @@ async def test_sdk_scope_refusals_preserve_private_state_checkout_and_saved_byte
         count = len(probe.invocations)
         response = await _call_handler(server.request_handlers, name, arguments)
         assert len(probe.invocations) == count + 1
-        assert not response.root.isError
-        return json.loads(response.root.content[0].text)
+        payload = json.loads(response.root.content[0].text)
+        assert response.root.isError is (payload["success"] is False)
+        return payload
 
     created = await call("new_session", {"name": "Private queue"})
     session_id = created["data"]["session_id"]
@@ -75,7 +78,7 @@ async def test_sdk_scope_refusals_preserve_private_state_checkout_and_saved_byte
         assert error["message"] == scope_message(override)
         assert result["affected_nodes"] == [] and "validation_delta" not in result
         assert "applied_component" not in result
-        assert probe.invocations[-1].status == ComposerToolStatus.SUCCESS
+        assert probe.invocations[-1].status == ComposerToolStatus.FAILED
         _, dispatch_before, checkout, private_result = observed[-1]
         assert dispatch_before == before and checkout == saved
         assert private_result["state"] == before[0]
@@ -113,18 +116,45 @@ async def test_sdk_malformed_scope_is_audited_argument_error_before_dispatch(
         runtime_preflight_settings_hash=None,
     )
     await _call_handler(server.request_handlers, "new_session", {"name": "Malformed queue"})
-    real_dispatch = server_module._dispatch_tool
+    # The adapter now performs schema admission. No malformed scope can
+    # proceed from that boundary into tool execution.
+    real_execute = server_module.execute_tool
     dispatches = []
 
-    def observe(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    def observe(*args: Any, **kwargs: Any) -> ToolResult:
         dispatches.append(args[0])
-        return real_dispatch(*args, **kwargs)
+        return real_execute(*args, **kwargs)
 
-    monkeypatch.setattr(server_module, "_dispatch_tool", observe)
-    response = await _call_handler(server.request_handlers, "upsert_node", {**QUEUE, **override})
-    assert response.root.isError is True
-    assert response.root.content[0].text.startswith("Tool error: ")
-    assert len(probe.invocations) == 2 and probe.invocations[-1].status == ComposerToolStatus.ARG_ERROR
+    monkeypatch.setattr(server_module, "execute_tool", observe)
+    arguments = {**QUEUE, **override}
+    response = await _call_handler(server.request_handlers, "upsert_node", arguments)
+    ((field, value),) = override.items()
+    errors: list[dict[str, object]] = []
+    if field == "unknown_scope":
+        errors.append({"loc": [], "msg": "Unexpected value", "type": "unexpected"})
+    else:
+        if not isinstance(value, str):
+            errors.append({"loc": [field], "msg": "Value has invalid type", "type": "invalid_type"})
+        if field == "scope_policy":
+            errors.append({"loc": [field], "msg": "Value is not an allowed choice", "type": "invalid_choice"})
+    expected = {
+        "success": False,
+        "error_code": "schema_validation",
+        "error": "Tool 'upsert_node' arguments do not match the declared schema.",
+        "validation_errors": errors,
+    }
+    assert response.root.model_dump(by_alias=True, exclude_none=True) == {
+        "content": [{"type": "text", "text": json.dumps(expected)}],
+        "isError": True,
+    }
+    assert len(probe.invocations) == 2
+    invocation = probe.invocations[-1]
+    assert invocation.status is ComposerToolStatus.ARG_ERROR and invocation.version_after is None
+    assert invocation.error_category is ToolArgumentErrorCategory.SCHEMA_SHAPE
+    assert invocation.result_canonical == canonical_json(expected) and invocation.result_hash == stable_hash(expected)
+    redacted = {"_redaction_status": "invalid_tool_arguments", "error_class": "ToolArgumentError", "field_count": len(arguments)}
+    assert invocation.arguments_canonical == canonical_json(redacted) and invocation.arguments_hash == stable_hash(redacted)
     assert dispatches == []
     readback = await _call_handler(server.request_handlers, "get_pipeline_state", {})
     assert json.loads(readback.root.content[0].text)["state"]["nodes"] == []
+    assert dispatches == ["get_pipeline_state"]

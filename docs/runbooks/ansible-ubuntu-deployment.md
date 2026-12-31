@@ -22,9 +22,8 @@ processes never run concurrently.
 Azure production requires external Azure Database for PostgreSQL. Azure VM
 SQLite is supported only for explicitly non-production use on one persistent
 host, and operators must back up its local databases with the payload store.
-Azure Container Apps remains unsupported until the cross-instance fencing work
-in `elspeth-b5d7aa5655` lands; the runtime target value is reserved, not an
-alternative procedure in this runbook.
+For Azure Container Apps, use the separate
+[Container Apps deployment procedure](azure-container-apps-cold-install.md).
 
 The ELSPETH release image contains PostgreSQL clients, not a PostgreSQL server.
 Native installs include the same two drivers: `postgresql+psycopg://` selects
@@ -37,7 +36,8 @@ recovery point.
 
 ## Prerequisites
 
-- Root or sudo access to the VM.
+- Root or sudo access to the VM. The shell running `cd /opt/elspeth` needs
+  access to the checkout, which is mode 0750 and owned by `elspeth:elspeth`.
 - A dedicated `elspeth` system user and group.
 - `git`, `curl`, and `uv` installed from reviewed sources.
 - Node.js 24 with npm 11 installed from a reviewed source. If your organization
@@ -59,19 +59,23 @@ that topology.
 
 ## Release compatibility
 
-Every pre-1.0 schema-epoch crossing uses archive/export, service stop,
-recreation and forward repair. For a predecessor with identity administration,
-follow the [identity workflow cutover handoff](identity-workflow-cutover.md):
-export the stopped Sessions store's identity, grant and approver-edge cohort
-before dropping it; recreate both stale stores; initialize the final candidate
-schema; re-admit the eligible cohort; and send the notice after verifying
-admission. The SQLite path uses the
-[session DB reset runbook](staging-session-db-recreation.md) for file and
-sidecar custody. The external PostgreSQL path uses a database-owner
-archive/drop/recreate and then §Initialize external schemas once with
-schema-owner URLs, returning to runtime URLs before traffic. There is no
-in-place VM rebuild. Do not start the previous release against recreated
-stores.
+ELSPETH does not migrate stores before 1.0. A release refuses a store whose
+schema it does not support and leaves it unchanged. Keep that store, its
+sidecar files and its payload folder for the release that wrote them, and give
+the new release new, empty targets, as the
+[store compatibility runbook](staging-session-db-recreation.md#current-procedure)
+describes. For SQLite, follow
+[Upgrade validation: SQLite](#upgrade-validation-sqlite). For external
+PostgreSQL, the database owner provides two new databases; then use
+[Initialize external schemas once](#initialize-external-schemas-once) with
+schema-owner URLs and return to runtime URLs before traffic.
+
+If the old Sessions store has identity administration, export its identity,
+grant and approver-edge cohort from the stopped store, re-admit the eligible
+people in the new store, and send the notice after verifying admission. The
+[identity workflow cutover handoff](identity-workflow-cutover.md) has these
+steps. There is no in-place VM rebuild. Do not start the previous release
+against the new stores.
 
 ## Install the immutable release
 
@@ -87,7 +91,7 @@ if [ ! -d /opt/elspeth/.git ]; then
 fi
 sudo -u elspeth git -C /opt/elspeth fetch --tags --force
 sudo -u elspeth git -C /opt/elspeth checkout --detach "$ELSPETH_RELEASE_REF"
-test "$(git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"
+test "$(sudo -u elspeth git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"
 cd /opt/elspeth
 sudo --preserve-env=ELSPETH_JUDGE_METADATA_HMAC_KEY -u elspeth \
   uv run --frozen --extra dev elspeth-lints check --rules trust_tier.tier_model \
@@ -104,7 +108,7 @@ The supported gate payload is
 invoke it through the `uv run --frozen --extra dev` command above so its
 declared dependency is present.
 
-Record `git -C /opt/elspeth rev-parse HEAD` in the deployment log. Do not
+Record `sudo -u elspeth git -C /opt/elspeth rev-parse HEAD` in the deployment log. Do not
 deploy a moving branch. Supply `ELSPETH_JUDGE_METADATA_HMAC_KEY` from the
 operator's protected secret store before the gate; never print or retain it in
 the deployment log. The final exact `uv sync` removes the development-only
@@ -166,7 +170,8 @@ set `ELSPETH_WEB__COMPOSER_MODEL`, `ELSPETH_WEB__COMPOSER_ADVISOR_MODEL`,
 `ELSPETH_WEB__LLM_PROFILES`, and `ELSPETH_WEB__DEFAULT_LLM_PROFILE`, and
 supply the provider API key each choice requires, plus
 `ELSPETH_FINGERPRINT_KEY`, which server-scoped profile credentials need to
-resolve. Left unset, the service
+resolve. Configure both [Composer prompt guards](../reference/composer-prompt-guard.md)
+for authoring. With the example unchanged, the service
 boots with development-default Composer models whose OpenAI and Anthropic
 keys this file does not provide — the Composer stays unavailable — and with
 zero LLM profiles, so the web surface offers no `llm` nodes and no user gets
@@ -176,10 +181,14 @@ for the full contract.
 
 ## Initialize external schemas once
 
-Web startup never creates schemas. Before the first start, temporarily supply
-the database-operator-approved schema-owner URLs and run:
+Web startup never creates external schemas. Before the first start, temporarily
+supply the database-operator-approved schema-owner URLs. Create the configured
+directories before running doctor. For a fresh install with the default paths:
 
 ```bash
+sudo install -d -o elspeth -g elspeth -m 0700 \
+  /var/lib/elspeth /var/lib/elspeth/data \
+  /var/lib/elspeth/data/blobs /var/lib/elspeth/payloads
 sudo -u elspeth env -i PATH=/opt/elspeth/.venv/bin:/usr/bin:/bin \
   /bin/bash -c 'set -a; . /etc/elspeth/elspeth-web.env; exec elspeth doctor deployment --init-schema'
 ```
@@ -226,7 +235,8 @@ defined by [systemd.service](https://www.freedesktop.org/software/systemd/man/la
 Every upgrade has a deliberate availability interruption. Do not start the
 replacement until the old process is gone.
 
-1. **Drain the public origin.** If Azure Front Door is present, remove or
+1. [Finish work and export pipelines](../../CHANGELOG.md#before-stopping-0820).
+   **Drain the public origin.** If Azure Front Door is present, remove or
    disable the VM origin in its route, wait for existing requests to drain,
    and confirm the public endpoint no longer reaches this VM. For a direct VM,
    enable the reverse proxy's maintenance response and drain connections.
@@ -238,19 +248,26 @@ replacement until the old process is gone.
    ! pgrep -u elspeth -f '/opt/elspeth/.venv/bin/elspeth web'
    ```
 
-3. **Back up state.** Snapshot the two external databases or the stopped SQLite
-   files, then back up `/var/lib/elspeth/data` and
-   `/var/lib/elspeth/payloads`. Record one recovery-point identifier for both.
-4. **Install the reviewed release.** Set the approved immutable ref, then
-   check it out and rebuild both the Python environment and ignored frontend
-   output:
+3. **Back up state.** Stop all other clients. Back up both databases, change
+   journals and the configured data and payload directories together. Record
+   one recovery-point identifier. For local sign-in, take a self-contained
+   `auth.db` [backup](backup-and-recovery.md#sqlite-backup). If Sessions holds
+   admissions, [export them now](identity-workflow-cutover.md#export-the-people-from-the-stopped-old-store).
+   For managed SQLite continue with the [managed installation](../../deploy/linux-systemd/README.md)
+   on a fresh host instead of step 4.
+4. **Install the reviewed release.** Record the current commit for rollback
+   and set the approved immutable ref. Move the old environment aside so
+   `uv sync` creates a fresh Python 3.14 environment for 0.8.21.
+   Stop if `/opt/elspeth/.venv.previous` already exists.
 
    ```bash
    : "${ELSPETH_RELEASE_REF:?set the approved full 40-character Git commit SHA}"
    [[ "$ELSPETH_RELEASE_REF" =~ ^[0-9a-f]{40}$ ]]
+   sudo -u elspeth git -C /opt/elspeth rev-parse HEAD
    sudo -u elspeth git -C /opt/elspeth fetch --tags --force
+   sudo -u elspeth mv -T /opt/elspeth/.venv /opt/elspeth/.venv.previous
    sudo -u elspeth git -C /opt/elspeth checkout --detach "$ELSPETH_RELEASE_REF"
-   test "$(git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"
+   test "$(sudo -u elspeth git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"
    cd /opt/elspeth
    sudo -u elspeth uv sync --frozen --extra webui --extra azure --extra llm --extra aws --extra postgres
    sudo -u elspeth node --version  # must report v24.x
@@ -271,8 +288,11 @@ Choose exactly one validation branch from the configured state mode.
 
 ### Upgrade validation: external PostgreSQL
 
-Run the read-only external-state doctor. Do not initialize schemas during an
-ordinary upgrade.
+From 0.8.20, follow steps 1–4 of [SQLite validation](#upgrade-validation-sqlite)
+for the new directories and point both database URLs at distinct, empty
+PostgreSQL databases. Follow [Initialize external schemas once](#initialize-external-schemas-once)
+through the switch back to runtime URLs. Run the read-only doctor below and
+require exit 0 and `OK landscape_commit_route` before starting Web.
 
 ```bash
 sudo -u elspeth env -i PATH=/opt/elspeth/.venv/bin:/usr/bin:/bin \
@@ -285,26 +305,68 @@ curl -fsS http://127.0.0.1:8451/api/ready
 
 ### Upgrade validation: SQLite
 
-The provider-neutral external-state doctor rejects SQLite, so skip it. Verify
-the stopped databases and payload path directly, then start the replacement
-and require readiness:
+First compare the store versions named in the upgrade notes with your
+databases. This needs the `sqlite3` command:
 
 ```bash
-for path in \
-  /var/lib/elspeth/data/sessions.db \
-  /var/lib/elspeth/data/runs/audit.db \
-  /var/lib/elspeth/payloads; do
-  sudo -u elspeth test -r "$path"
-  sudo -u elspeth test -w "$path"
-  test "$(sudo stat -c '%U:%G' "$path")" = "elspeth:elspeth"
-done
+sudo -u elspeth sqlite3 -readonly /var/lib/elspeth/data/sessions.db 'PRAGMA user_version;'
+sudo -u elspeth sqlite3 -readonly /var/lib/elspeth/data/runs/audit.db 'PRAGMA user_version;'
+```
+
+If both match, continue with the checks below. If one differs, the new release
+refuses that store. Leave both databases and the payload folder in place and
+give the new release new folders:
+
+1. Keep a copy of `/etc/elspeth/elspeth-web.env` for a rollback.
+2. Create new data and payload folders below `/var/lib/elspeth`, where the
+   service may write. The service unit creates only the default folders. Choose
+   your own suffix; the payload folder must be empty:
+
+   ```bash
+   sudo install -d -o elspeth -g elspeth -m 0700 \
+     /var/lib/elspeth/data-new \
+     /var/lib/elspeth/data-new/blobs \
+     /var/lib/elspeth/payloads-new
+   ```
+
+3. Set `ELSPETH_WEB__DATA_DIR` and `ELSPETH_WEB__PAYLOAD_STORE_PATH` to the new
+   folders. If the file also sets `ELSPETH_WEB__SESSION_DB_URL` or
+   `ELSPETH_WEB__LANDSCAPE_URL`, point each at a new database.
+4. For local sign-in, set `BACKUP_DIR` to the directory containing the
+   `auth.db` backup. The release refuses an unsupported credential schema.
+
+   ```bash
+   sudo install -o elspeth -g elspeth -m 0600 \
+     "${BACKUP_DIR:?}/auth.db" /var/lib/elspeth/data-new/auth.db
+   ```
+
+5. Use the new paths in the checks below. `sessions.db` and `runs/audit.db`
+   exist only after the first start, so check these two after it.
+
+The provider-neutral external-state doctor rejects SQLite, so skip it. Start
+the replacement and wait for readiness before checking the configured paths.
+The example uses the new folders from step 2.
+
+```bash
 sudo systemctl start elspeth-web.service
 sudo systemctl is-active --quiet elspeth-web.service
 curl -fsS http://127.0.0.1:8451/api/health
 curl -fsS http://127.0.0.1:8451/api/ready
+for path in \
+  /var/lib/elspeth/data-new/sessions.db \
+  /var/lib/elspeth/data-new/runs/audit.db \
+  /var/lib/elspeth/payloads-new; do
+  sudo -u elspeth test -r "$path"
+  sudo -u elspeth test -w "$path"
+  test "$(sudo stat -c '%U:%G' "$path")" = "elspeth:elspeth"
+done
 ```
 
 ### Restore public service
+
+For either branch with new stores, [admit people again](identity-workflow-cutover.md#admit-people-again-in-the-new-store)
+after readiness and before restoring traffic. For SQLite name the new data
+folder with `--data-dir` when you run `elspeth composer users bootstrap-admin`.
 
 Only after the selected validation branch and `/api/ready` succeed, re-enable
 the reverse-proxy route or Front Door origin. Verify the public `/api/ready`
@@ -319,19 +381,25 @@ Rollback is also stop-before-start:
 
 1. Drain the origin.
 2. Stop the service and prove zero ELSPETH web processes.
-3. Check whether the previous release supports the current database schema.
-   If it does not, keep the service drained and repair forward.
+3. If the upgrade moved to new stores, put the previous
+   `/etc/elspeth/elspeth-web.env` back too, so that the previous release opens
+   its own databases and payload folder. Work done in the new stores stays
+   there. Then check whether the previous release supports the schema of the
+   databases that the file names. If it does not, keep the service drained and
+   repair forward.
 4. Restore the coordinated database and payload recovery point when required.
-5. Check out and build the previous immutable release. Replace the example ref
-   with the approved previous tag or commit:
+5. Check out the recorded commit and restore its Python environment.
+   Stop if `/opt/elspeth/.venv.failed` already exists.
 
    ```bash
    : "${ELSPETH_ROLLBACK_REF:?set the approved full 40-character rollback commit SHA}"
    [[ "$ELSPETH_ROLLBACK_REF" =~ ^[0-9a-f]{40}$ ]]
    sudo -u elspeth git -C /opt/elspeth fetch --tags --force
    sudo -u elspeth git -C /opt/elspeth checkout --detach "$ELSPETH_ROLLBACK_REF"
-   test "$(git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_ROLLBACK_REF"
+   test "$(sudo -u elspeth git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_ROLLBACK_REF"
    cd /opt/elspeth
+   if [ -d .venv ]; then sudo -u elspeth mv -T .venv .venv.failed; fi
+   sudo -u elspeth mv -T .venv.previous .venv
    sudo -u elspeth uv sync --frozen --extra webui --extra azure --extra llm --extra aws --extra postgres
    sudo -u elspeth node --version  # must report v24.x
    sudo -u elspeth npm --version   # must report 11.x
@@ -433,6 +501,8 @@ curl -fsS http://127.0.0.1:8451/api/ready
 - [ ] Deployment log records the availability interruption.
 
 ### SQLite completion
+
+If the upgrade moved to new folders, use their paths here and in the checklist.
 
 ```bash
 for path in \

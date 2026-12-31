@@ -43,7 +43,10 @@ from elspeth.core.landscape.schema import (
     scheduler_events_table,
     token_work_items_table,
 )
-from elspeth.core.payload_store import FilesystemPayloadStore
+from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+from elspeth.core.payload_ledger.member import member_payload_store
+from elspeth.core.payload_ledger.plugin_access import plugin_payload_port
+from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.engine.clock import MockClock
 from elspeth.engine.orchestrator import PipelineConfig
 from elspeth.engine.orchestrator.follower import build_follower_processor
@@ -203,11 +206,9 @@ def _run_follower_attempt(
     """Spawn target: run one production follower drain over its own DB handle."""
 
     db = LandscapeDB(db_url)
-    payload_store = FilesystemPayloadStore(Path(payload_path))
     transform: _LeaseStallTransform | None = None
     sink: CollectSink | None = None
     try:
-        factory = RecorderFactory(db, payload_store=payload_store)
         config, graph, transform, sink = _build_worker_pipeline(
             worker_label=worker_label,
             trace_path=Path(trace_path),
@@ -217,9 +218,17 @@ def _run_follower_attempt(
             late_outcome=late_outcome,
         )
         clock = _SharedFileClock(Path(clock_path))
+        member_token = member_token_for(db.engine, worker_id=worker_id, run_id=run_id)
+        payload_store = member_payload_store(
+            db,
+            binding=require_ready_payload_root(db, Path(payload_path)),
+            member_token=member_token,
+            dependencies=PayloadDependencyPlan.from_graph(graph),
+        )
+        factory = RecorderFactory(db, payload_store=payload_store)
         follower = build_follower_processor(
             factory=factory,
-            member_token=member_token_for(db.engine, worker_id=worker_id, run_id=run_id),
+            member_token=member_token,
             graph=graph,
             config=config,
             payload_store=payload_store,
@@ -230,10 +239,10 @@ def _run_follower_attempt(
         )
         ctx = PluginContext(
             run_id=run_id,
-            member_token=member_token_for(db.engine, worker_id=worker_id, run_id=run_id),
+            member_token=member_token,
             config={},
             landscape=factory.plugin_audit_writer(),
-            payload_store=payload_store,
+            payload_store=plugin_payload_port(payload_store),
         )
         transform.on_start(ctx)
         sink.on_start(ctx)
@@ -406,7 +415,7 @@ def _run_stall_scenario(tmp_path: Path, *, late_outcome: Literal["success", "fai
                 .values(leader_heartbeat_expires_at=far_future)
             )
 
-        recovered = crashed.repo.recover_expired_leases(
+        recovered = crashed.leader_factory(leader_token).scheduler.recover_expired_leases(
             coordination_token=leader_token,
             stall_budget_seconds=_STALL_BUDGET_SECONDS,
         )

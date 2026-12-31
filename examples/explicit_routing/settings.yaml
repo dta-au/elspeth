@@ -45,8 +45,16 @@ gates:
   routes:
     'true': high_value
     'false': standard
+  # Keep rows the gate cannot route for review.
+  on_error: gate_errors
 
 sinks:
+  gate_errors:
+    plugin: csv
+    on_write_failure: discard
+    options:
+      path: examples/explicit_routing/output/gate_errors.csv
+      schema: {mode: observed}
   high_value:
     plugin: csv
     on_write_failure: discard
@@ -76,3 +84,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/explicit_routing/runs/audit.db
+
+payload_store:
+  base_path: examples/explicit_routing/runs/payloads

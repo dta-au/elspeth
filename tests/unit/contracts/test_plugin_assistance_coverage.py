@@ -15,6 +15,7 @@ from collections.abc import Mapping
 
 import pytest
 
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.plugins.infrastructure.base import BaseSink, BaseSource, BaseTransform
 from elspeth.plugins.infrastructure.discovery import discover_all_plugins
 
@@ -48,9 +49,9 @@ def test_builtin_plugin_publishes_discovery_hints(plugin_type: str, plugin_cls: 
     assert isinstance(assistance.composer_hints, tuple)
     # Authoring discipline: each hint is a non-empty short imperative.
     for hint in assistance.composer_hints:
-        assert isinstance(hint, str), f"{label}: composer_hint is not a string: {hint!r}"
-        assert hint.strip(), f"{label}: composer_hint is blank"
-        assert len(hint) <= 280, f"{label}: composer_hint exceeds 280 chars: {hint!r}"
+        assert isinstance(hint, ComposerHint), f"{label}: composer_hint is not typed: {hint!r}"
+        assert hint.text.strip(), f"{label}: composer_hint is blank"
+        assert len(hint.text) <= 280, f"{label}: composer_hint exceeds 280 chars: {hint!r}"
 
 
 @pytest.mark.parametrize(("plugin_type", "plugin_cls"), _discovered_builtin_plugins(), ids=_plugin_param_id)

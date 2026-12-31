@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+from unittest.mock import patch
+
+import pytest
+from structlog.testing import capture_logs
+
+from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.web.sessions import telemetry as telemetry_module
 from elspeth.web.sessions.telemetry import (
     _FakeCounter,
     build_sessions_telemetry,
     observed_value,
+    record_fork_settled_close_failed,
+    record_import_archive_failed,
 )
 
 # Spec §1.4 NFR table plus Phase 3 audit-grade transcript access counters.
@@ -30,6 +39,10 @@ EXPECTED_METRIC_NAMES = {
     # 0.6.0 multi-worker: runs cancelled by startup / periodic orphan
     # cleanup (emitted from web/app.py orphan-cleanup sites).
     "execution.orphaned_runs_cancelled_total",
+    "web.session.import_archive_failed_total",
+    "web.session.fork_settled_close_failed_total",
+    "web.session.fork_settle_error_after_commit_total",
+    "web.session.fork_settle_reread_failed_total",
     # ── Phase 8 wire names ──
     # Per-session + tutorial + completion + B3 cohorts + B5.
     # NOTE: ``composer.tutorial.replayed_total`` is DELIBERATELY ABSENT
@@ -75,6 +88,10 @@ def test_telemetry_field_names_match_spec_exactly():
         "execution_loop_bridge_slow_total",
         # 0.6.0 multi-worker: orphan-run cleanup lifecycle counter.
         "orphaned_runs_cancelled_total",
+        "import_archive_failed_total",
+        "fork_settled_close_failed_total",
+        "fork_settle_error_after_commit_total",
+        "fork_settle_reread_failed_total",
         # ── Phase 8 fields ──
         # Tutorial-replayed slot DELIBERATELY ABSENT (Phase 9 / Decision 2).
         # Probe-failed counter DELIBERATELY ABSENT (W8-r2 module-local).
@@ -119,6 +136,78 @@ def test_counter_records_attributes_dict():
     assert fake.calls == [
         (1, {"reason": "commit_failure", "session_id": "s_test"}, None),
     ]
+
+
+def test_import_archive_counter_exporter_failure_is_best_effort():
+    telemetry = build_sessions_telemetry()
+    route = "/api/library/{entry_id}/fork"
+    with (
+        patch.object(telemetry.import_archive_failed_total, "add", side_effect=RuntimeError("private exporter error")) as emit,
+        capture_logs() as logs,
+    ):
+        record_import_archive_failed(telemetry, route=route, archive_error=OSError("archive failed"))
+
+    emit.assert_called_once_with(1, attributes={"route": route, "exc_class": "OSError"})
+    assert logs == [
+        {
+            "event": "sessions_telemetry_emit_failed",
+            "log_level": "error",
+            "counter": "import_archive_failed_total",
+            "exc_class": "RuntimeError",
+        }
+    ]
+
+
+def test_fork_settled_close_counter_exporter_failure_is_best_effort():
+    telemetry = build_sessions_telemetry()
+    with (
+        patch.object(telemetry.fork_settled_close_failed_total, "add", side_effect=RuntimeError("private exporter error")) as emit,
+        capture_logs() as logs,
+    ):
+        record_fork_settled_close_failed(telemetry, leaf=OSError("private close error"))
+
+    emit.assert_called_once_with(1, attributes={"exc_class": "OSError"})
+    assert logs == [
+        {
+            "event": "sessions_telemetry_emit_failed",
+            "log_level": "error",
+            "counter": "fork_settled_close_failed_total",
+            "exc_class": "RuntimeError",
+        }
+    ]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("logging backend failed"), AuditIntegrityError("logging integrity failure")])
+def test_sessions_counter_fallback_only_propagates_logging_integrity_failure(error):
+    telemetry = build_sessions_telemetry()
+    with (
+        patch.object(telemetry.fork_settled_close_failed_total, "add", side_effect=RuntimeError("exporter failed")),
+        patch.object(telemetry_module.structlog, "get_logger") as get_logger,
+    ):
+        log = get_logger.return_value.error
+        log.side_effect = error
+        if isinstance(error, AuditIntegrityError):
+            with pytest.raises(AuditIntegrityError) as raised:
+                record_fork_settled_close_failed(telemetry, leaf=OSError("close failed"))
+            assert raised.value is error
+        else:
+            record_fork_settled_close_failed(telemetry, leaf=OSError("close failed"))
+
+    log.assert_called_once_with("sessions_telemetry_emit_failed", counter="fork_settled_close_failed_total", exc_class="RuntimeError")
+
+
+def test_sessions_counter_emit_integrity_failure_propagates_unlogged():
+    telemetry = build_sessions_telemetry()
+    integrity = AuditIntegrityError("exporter integrity failure")
+    with (
+        patch.object(telemetry.fork_settled_close_failed_total, "add", side_effect=integrity),
+        capture_logs() as logs,
+        pytest.raises(AuditIntegrityError) as raised,
+    ):
+        record_fork_settled_close_failed(telemetry, leaf=OSError("close failed"))
+
+    assert raised.value is integrity
+    assert logs == []
 
 
 def test_production_meter_registers_named_metrics():

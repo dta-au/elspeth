@@ -59,5 +59,9 @@ gates:
   routes:
     'true': high_value
     'false': output
+  # The source requires a numeric amount_usd.
+  on_error: discard
 landscape:
   url: sqlite:///examples/schema_contracts_demo/runs/audit.db
+payload_store:
+  base_path: examples/schema_contracts_demo/runs/payloads

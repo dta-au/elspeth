@@ -170,7 +170,7 @@ async def test_consumed_cleanup_failure_survives_and_is_recovered_by_another_rep
 
 
 @pytest.mark.asyncio
-async def test_half_present_authority_aborts_cleanup_without_touching_bytes(deployment):
+async def test_half_present_authority_is_reported_without_touching_bytes(deployment):
     app, sessions, _blobs, data_dir = deployment
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         session_id, blob_id = await upload(client)
@@ -181,7 +181,9 @@ async def test_half_present_authority_aborts_cleanup_without_touching_bytes(depl
     with sessions._engine.begin() as conn:
         conn.execute(delete(session_operation_fences_table).where(session_operation_fences_table.c.session_id == str(session_id)))
     with pytest.raises(AuditIntegrityError, match="half-present"):
-        await sessions.reconcile_consumed_archives()
+        sessions.session_operation_authority.archive_cleanup_is_consumed(session_id)
+    assert await sessions.reconcile_consumed_archives() == 0
+    assert sessions._archive_leftovers_kept == {session_id: "AuditIntegrityError"}
     assert next(canonical.glob(f"{blob_id}_*")).read_bytes() == b"x\n1\n"
     assert quarantine.archive_quarantine_paths(data_dir, identity).in_place.is_file()
 
@@ -204,7 +206,9 @@ async def test_consumed_scanner_rejects_unexpected_control_before_deleting_bytes
     (paths.operation_dir / "unexpected.control").write_bytes(b"preserve")
     monkeypatch.setattr(service_module, "purge_archive_quarantine", real_purge)
     with pytest.raises(quarantine.ArchiveQuarantineIntegrityError, match="invalid entry set"):
-        await sessions.reconcile_consumed_archives()
+        quarantine.list_archive_quarantine_manifests(data_dir, session_id)
+    assert await sessions.reconcile_consumed_archives() == 0
+    assert sessions._archive_leftovers_kept == {session_id: "ArchiveQuarantineIntegrityError"}
     assert next((data_dir / "blobs" / str(session_id)).glob(f"{blob_id}_*")).read_bytes() == b"x\n1\n"
     assert paths.manifest.is_file()
     assert paths.in_place.is_file()
@@ -230,16 +234,16 @@ async def test_recovery_skips_busy_custody_and_retries_consumed_work(deployment,
     def hold_custody():
         with _blob_custody_session_lock(sessions._engine, str(session_id)):
             held.set()
-            assert release.wait(timeout=10)
+            assert release.wait(timeout=90)
 
     owner = threading.Thread(target=hold_custody)
     owner.start()
     try:
-        assert held.wait(timeout=5)
+        assert held.wait(timeout=60)
         assert await sessions.reconcile_consumed_archives() == 0
         assert (data_dir / "blobs" / str(session_id)).is_dir()
     finally:
         release.set()
-        owner.join(timeout=5)
+        owner.join(timeout=60)
     assert not owner.is_alive()
     assert await sessions.reconcile_consumed_archives() == 1

@@ -80,6 +80,7 @@ _INVENTORY: dict[tuple[str, str], dict[str, str]] = {
     },
     ("sessions", "blobs"): {"content_hash": "hex64", "creating_composer_skill_hash": "hex64", "creating_arguments_hash": "hex64"},
     ("sessions", "composer_completion_events"): {"payload_digest": "prefixed64"},
+    ("sessions", "composer_tool_effect_receipts"): {"arguments_hash": "hex64", "result_hash": "hex64"},
     ("sessions", "composition_proposals"): {"composer_skill_hash": "hex64", "tool_arguments_hash": "hex64"},
     ("sessions", "interpretation_events"): {
         "composer_skill_hash": "hex64",
@@ -114,6 +115,8 @@ _INVENTORY: dict[tuple[str, str], dict[str, str]] = {
     ("sessions", "composer_async_operations"): {"request_hash": "hex64", "result_sha256": "hex64"},
     ("sessions", "session_operation_receipt_events"): {"request_hash": "hex64", "terminal_hash": "hex64"},
     ("sessions", "session_operation_receipts"): {"request_hash": "hex64", "response_hash": "hex64"},
+    ("sessions", "shared_import_files"): {"sha256": "hex64"},
+    ("sessions", "shared_imports"): {"token_hash": "hex64", "grant_hash": "hex64", "manifest_hash": "hex64"},
     ("sessions", "skill_markdown_history"): {"hash": "hex64"},
     ("sessions", "sso_handoffs"): {"code_hash": "hex64"},
     ("sessions", "websocket_tickets"): {"ticket_digest": "hex64"},
@@ -138,6 +141,11 @@ _INVENTORY: dict[tuple[str, str], dict[str, str]] = {
     ("landscape", "node_states"): {"input_hash": "hex64", "output_hash": "hex64"},
     ("landscape", "nodes"): {"source_file_hash": "ref16", "config_hash": "hex64", "output_contract_hash": "hex32"},
     ("landscape", "operations"): {"input_data_hash": "hex64", "output_data_hash": "hex64"},
+    ("landscape", "payload_uses"): {"digest": "hex64"},
+    ("landscape", "payload_refusals"): {"digest": "hex64", "decision_key": "hex64"},
+    ("landscape", "payload_grants"): {"grant_hash": "hex64"},
+    ("landscape", "payload_imports"): {"manifest_hash": "hex64"},
+    ("landscape", "sidecar_journal_receipts"): {"payload_sha256": "hex64"},
     ("landscape", "routing_events"): {"reason_hash": "hex64"},
     ("landscape", "rows"): {"source_data_hash": "hex64"},
     ("landscape", "run_sources"): {"config_hash": "hex64", "schema_contract_hash": "hex32"},
@@ -149,7 +157,7 @@ _INVENTORY: dict[tuple[str, str], dict[str, str]] = {
         "binding_generation_fingerprint": "hex64",
         "admission_decision_hash": "hex64",
     },
-    ("landscape", "runs"): {"config_hash": "hex64", "openrouter_catalog_sha256": "hex64"},
+    ("landscape", "runs"): {"config_hash": "hex64", "openrouter_catalog_sha256": "hex64", "payload_admission_hash": "hex64"},
     ("landscape", "secret_resolutions"): {"fingerprint": "hex64"},
     ("landscape", "sink_effect_attempts"): {"request_hash": "hex64", "evidence_hash": "hex64"},
     ("landscape", "sink_effect_members"): {
@@ -233,7 +241,7 @@ def test_every_digest_named_column_is_inventoried_or_excluded() -> None:
         for store, metadata in _STORES.items()
         for table in metadata.tables.values()
         for column in table.columns
-        if _DIGEST_NAME.search(column.name)
+        if _DIGEST_NAME.search(column.name) or (store, table.name, column.name) == ("landscape", "payload_refusals", "decision_key")
     }
     declared = {(store, table, column) for store, table, column, _shape in _entries()} | set(_EXCLUDED)
     assert live - declared == set(), "new digest-named columns need a shape in _INVENTORY or a reason in _EXCLUDED"

@@ -17,6 +17,8 @@ import pytest
 
 from tests.integration.pipeline.mint_window_crash import (
     WINDOWS,
+    scenario_an_error_and_a_death_make_the_same_calls,
+    scenario_error_after_mint_resumes_to_the_clean_image,
     scenario_mint_window_death_resumes_to_the_clean_image,
     scenario_resume_death_after_lease_recovery_resumes_to_the_clean_image,
 )
@@ -26,6 +28,22 @@ from tests.integration.pipeline.mint_window_crash import (
 @pytest.mark.parametrize("window_name", sorted(WINDOWS))
 def test_mint_window_death_resumes_to_the_clean_image(tmp_path: Path, window_name: str) -> None:
     scenario_mint_window_death_resumes_to_the_clean_image(tmp_path, window_name=window_name, db_url=f"sqlite:///{tmp_path / 'audit.db'}")
+
+
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("window_name", sorted(WINDOWS))
+def test_an_error_after_a_mint_resumes_to_the_clean_image(tmp_path: Path, window_name: str) -> None:
+    scenario_error_after_mint_resumes_to_the_clean_image(tmp_path, window_name=window_name, db_url=f"sqlite:///{tmp_path / 'audit.db'}")
+
+
+@pytest.mark.timeout(600)
+@pytest.mark.parametrize("window_name", ["fork", "fork-after-transform", "expand"])
+def test_an_error_and_a_process_death_make_the_same_calls(tmp_path: Path, window_name: str) -> None:
+    scenario_an_error_and_a_death_make_the_same_calls(
+        tmp_path,
+        window_name=window_name,
+        db_urls={kind: f"sqlite:///{tmp_path / f'{kind}.db'}" for kind in ("clean", "death", "error")},
+    )
 
 
 @pytest.mark.timeout(600)

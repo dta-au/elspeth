@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from elspeth.contracts import NodeStateStatus
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT
 from elspeth.contracts.audit_evidence import AuditEvidenceBase
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.errors import AuditIntegrityError, ExecutionError
@@ -89,7 +90,7 @@ def _make_guard(execution: _ExecutionFake) -> NodeStateGuard:
         member_token=WorkerMembershipToken(run_id="run-1", worker_id="mock-worker"),
         step_index=0,
         input_data={},
-        attempt=0,
+        attempt=FIRST_NODE_ATTEMPT,
         auto_fail_phase="transform_execution",
     )
 

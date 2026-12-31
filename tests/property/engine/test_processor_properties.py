@@ -44,7 +44,6 @@ from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.processor import MAX_WORK_QUEUE_ITERATIONS
-from elspeth.plugins.transforms.batch_replicate import BatchReplicateConfig
 from tests.fixtures.base_classes import as_sink, as_source, as_transform
 from tests.fixtures.factories import wire_transforms
 from tests.fixtures.plugins import CollectSink, ConditionalErrorTransform, ListSource, PassTransform
@@ -384,6 +383,7 @@ class TestWorkQueueConservation:
                 name="fork_gate",
                 input="route_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "sink_b"},
                 fork_to=["sink_a", "sink_b"],
             )
@@ -557,27 +557,19 @@ class TestIterationGuardProperties:
         """Property: MAX_WORK_QUEUE_ITERATIONS is set to prevent runaway.
 
         The constant should be:
-        - High enough for legitimate deep pipelines (>= 1000)
+        - High enough that ordinary drains never read the journal for it (>= 1000)
         - Low enough to catch infinite loops quickly (<= 100,000)
         """
         assert MAX_WORK_QUEUE_ITERATIONS >= 1000, f"Guard too low for normal pipelines: {MAX_WORK_QUEUE_ITERATIONS}"
         assert MAX_WORK_QUEUE_ITERATIONS <= 100_000, f"Guard too high to catch bugs quickly: {MAX_WORK_QUEUE_ITERATIONS}"
-
-    def test_max_iterations_constant_exceeds_supported_batch_replicate_fanout(self) -> None:
-        """Property: the outer guard must exceed supported single-row expansion."""
-        max_supported_copies = BatchReplicateConfig.model_json_schema()["properties"]["max_copies"]["maximum"]
-        assert max_supported_copies < MAX_WORK_QUEUE_ITERATIONS, (
-            "MAX_WORK_QUEUE_ITERATIONS must exceed BatchReplicate max_copies so a legal "
-            "fan-out plus the original work item does not trip the outer guard."
-        )
 
     @given(num_rows=st.integers(min_value=1, max_value=100))
     @settings(max_examples=30, deadline=None)
     def test_normal_pipeline_stays_under_guard(self, num_rows: int) -> None:
         """Property: Normal pipelines don't trigger iteration guard.
 
-        Even with many rows and transforms, legitimate pipelines should
-        stay well under MAX_WORK_QUEUE_ITERATIONS.
+        Legal work of any size passes; the drain progress integration tests
+        cover work larger than MAX_WORK_QUEUE_ITERATIONS.
         """
         with _pipeline_db() as db:
             payload_store = MockPayloadStore()
@@ -620,6 +612,7 @@ class TestIterationGuardProperties:
                 name="fork_gate",
                 input="route_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "sink_b"},
                 fork_to=["sink_a", "sink_b"],
             )
@@ -709,6 +702,7 @@ class TestTokenIdentityProperties:
                 name="fork_gate",
                 input="route_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "sink_b"},
                 fork_to=["sink_a", "sink_b"],
             )
@@ -938,6 +932,7 @@ class TestWorkQueueEdgeCases:
                 name="fork_gate",
                 input="gate_in",
                 condition="True",
+                on_error="discard",
                 routes={"true": "fork", "false": "default"},
                 fork_to=["path_a", "path_b"],
             )

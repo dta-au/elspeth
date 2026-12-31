@@ -834,7 +834,10 @@ docker run --rm --entrypoint python \
   verify-api --state-file /acceptance/state.json
 ```
 
-Finally prove the task role's S3, Bedrock, and Textract capabilities. ECS Exec
+Full acceptance requires proof of the task role's S3, Bedrock, and Textract
+capabilities. In 0.8.21 the standalone `verify-bedrock` command exits 1
+before invoking the model. It cannot record the prompt guard check outside
+a Composer session, so the required receipt is unavailable. ECS Exec
 must already be enabled and its managed agent must be
 `RUNNING`; the Session Manager plugin is a prerequisite. Each in-task verifier
 must return an `ELSPETH_ACCEPTANCE_RECEIPT_V1` line and exit zero.
@@ -847,11 +850,12 @@ negative-space probes; no document is ever uploaded or processed.
 
 ### Optional non-gating Composer soak
 
-The live Composer request below exercises the stochastic LLM generation path
+The stock task omits the required primary and advisor Composer prompt guards.
+Check `composer_available` on `/api/system/status` before attempting this soak.
+The live Composer request exercises the stochastic LLM generation path
 and should return a non-empty assistant response. A failure in this optional
-soak does not invalidate the cold install; `verify-bedrock` remains the
-required deterministic proof of provider reachability and task-role
-authorization.
+soak does not invalidate the cold install. A successful soak cannot replace
+the required `verify-bedrock` receipt.
 
 ```sh
 LOGIN=$(curl --fail --silent --show-error --cacert "$acceptance_dir/ca.pem" \
@@ -862,12 +866,14 @@ TOKEN=$(printf '%s' "$LOGIN" | jq -er 'select(.token_type == "bearer") | .access
 COMPOSER_SESSION=$(curl --fail --silent --show-error --cacert "$acceptance_dir/ca.pem" \
   -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{}' "$PUBLIC_URL/api/sessions" | jq -er '.id')
-curl --fail --silent --show-error --max-time 180 --cacert "$acceptance_dir/ca.pem" \
-  -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
-  -d '{"content":"Create a pipeline that reads a CSV blob and writes JSON without an LLM transform."}' \
-  "$PUBLIC_URL/api/sessions/$COMPOSER_SESSION/messages" \
-  | jq -e '.message.role == "assistant" and (.message.content | length > 0)'
 ```
+
+Using the same bearer and CA, send `POST /api/sessions/{id}/messages` for
+`$COMPOSER_SESSION` with nonempty `content`, a fresh canonical UUID
+`operation_id` and `state_id: null`. Expect HTTP 202. Poll
+`GET /api/sessions/{id}/operations/{operation_id}` at the returned
+`poll_after_ms` interval. Require `completed` and a nonempty assistant
+message in `result.message`.
 
 Run the required in-task acceptance checks separately:
 
@@ -962,10 +968,11 @@ from doctor checks alone, from a stable service running a different task
 definition, or from host-side AWS credentials standing in for the ECS task
 role.
 
-The ECS task role is the only Bedrock credential source. The package does not
+The ECS task role is the only Bedrock credential source. The Bedrock backend does not
 accept static AWS keys, a profile, a custom endpoint, a model gateway, or an
 AgentCore setting. Composer model names are ordinary non-secret environment
-values. `bedrock:InvokeModel` is limited to the ARNs supplied in tfvars.
+values. `bedrock:InvokeModel` covers the ARNs supplied in tfvars and those
+derived from the configured models and pipeline profiles.
 Whichever of `composer_model`/`composer_advisor_model` is a cross-region
 geography profile also needs a wildcard-region foundation-model grant
 (`arn:aws:bedrock:*::foundation-model/<base-model-id>`) alongside the
@@ -1054,26 +1061,18 @@ there is no unhinted opt-out, and `none` is refused at settings load.
 
 **This measurement is specific to this module, and does not generalise to the
 other deployment surfaces.** It was taken on Bedrock Anthropic Sonnet 4.6 —
-`variables.tf` constrains `composer_model` to a `bedrock/` provider ID, so that
-is the only model class this module can run. The hint is also applied per
+`variables.tf` requires `bedrock/` model IDs for Scenarios A and B.
+Scenario C uses non-Bedrock models through the gateway. The hint is applied per
 provider prefix rather than uniformly: `composer/reasoning.py` sends Bedrock and
 Anthropic models, and bare or `openai/`-prefixed aliases such as the `gpt-5.5`
-default, a LiteLLM `reasoning_effort`, and sends some other prefixes a
+default, a LiteLLM `reasoning_effort`, and sends one other prefix a
 different form again. Every composer-plane call carries a hint; a model,
 provider or gateway that cannot honour it refuses the call rather than running
 it unhinted. Read that module for the branch table.
 
-<!-- "some other prefixes" is deliberately generic, not vague: this package is
-Bedrock-only, and test_bedrock_composer_uses_the_task_role_without_static_credentials
-asserts it contains no reference to certain other providers anywhere — including
-in this README, which that test reads. Naming them here fails that gate. -->
-
-The `deploy/compose` and `deploy/linux-systemd` bundles set no `composer_model`,
-so they boot on that `gpt-5.5` default, where the knob is live at the code
-defaults (`high` candidate) on a much shorter wall clock (85s), with no
-measurements on that provider at any effort. Measure before pinning it there. The related
-wall-clock-versus-turn-budget question on those surfaces is tracked on
-`elspeth-f159d2394b`.
+The `deploy/compose` and `deploy/linux-systemd` bundles leave `composer_model`
+at the `gpt-5.5` default with `high` candidate effort. Their Composer timeouts
+are 300s and 180s respectively. Measure before pinning the effort there.
 
 Both the value and the spelling of the key are enforced by
 `tests/unit/deployment/test_aws_ecs_terraform_package.py`. The spelling matters
@@ -1111,8 +1110,13 @@ before the web service is enabled:
 - `rds_trust_root`
 - `session_tls`
 - `landscape_tls`
+- `landscape_commit_route`
 - `session_schema`
 - `landscape_schema`
+
+`landscape_commit_route` applies the
+[commit requirements](../../../docs/runbooks/database-maintenance.md#commit-requirements) that every run applies.
+Aurora PostgreSQL needs `synchronous_commit=on` and a connection to the writer.
 
 `session_tls` and `landscape_tls` attest only the connection that inspected
 each schema: TLS is proven on the same connection the schema probe ran over,

@@ -22,6 +22,7 @@ from elspeth.core.landscape.schema import runs_table, token_outcomes_table
 from elspeth.engine._best_effort import best_effort
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.engine.orchestrator.ceremony import RunCeremony
+from elspeth.engine.orchestrator.run_finalization import RunFinalization
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.testing import make_pipeline_row
@@ -82,6 +83,10 @@ def test_run_ceremony_emits_terminal_run_events() -> None:
         rows_succeeded=result.rows_succeeded,
         rows_failed=result.rows_failed,
         rows_quarantined=result.rows_quarantined,
+        rows_sent_to_fallback=result.rows_sent_to_fallback,
+        rows_split_or_combined=result.rows_split_or_combined,
+        rows_discarded_by_source=0,
+        sources_cut_short=(),
         duration_seconds=1.25,
         exit_code=0,
         rows_routed_success=result.rows_routed_success,
@@ -139,6 +144,7 @@ def test_run_ceremony_emits_partial_summary_from_run_result(monkeypatch: pytest.
     ceremony.emit_partial_summary(
         run_id=result.run_id,
         result=result,
+        rows_discarded_by_source=4,
         start_time=40.0,
     )
 
@@ -153,6 +159,7 @@ def test_run_ceremony_emits_partial_summary_from_run_result(monkeypatch: pytest.
     assert summary.failed == 1
     assert summary.quarantined == 1
     assert summary.collector_groups_failed == 2
+    assert summary.discarded_by_source == 4
     assert summary.duration_seconds == 2.5
     assert summary.routed_success == 2
     assert summary.routed_failure == 1
@@ -171,6 +178,7 @@ def test_interrupted_summary_reads_durable_collector_failure_count() -> None:
                 setup.factory,
                 shutdown,
                 0.0,
+                finalization=RunFinalization(),
                 coordination_token=setup.coordination_token,
             )
 
@@ -180,6 +188,48 @@ def test_interrupted_summary_reads_durable_collector_failure_count() -> None:
         assert summary.status is RunCompletionStatus.INTERRUPTED
         assert summary.failed == 0
         assert summary.collector_groups_failed == 2
+    finally:
+        setup.db.close()
+
+
+def test_an_interrupted_run_whose_discarded_rows_cannot_be_read_announces_no_end_without_its_summary() -> None:
+    setup = make_diagnostic_recorder(run_id="run-interrupted-discards")
+    try:
+        event_bus, telemetry = RecordingEvents(), RecordingTelemetry()
+        with (
+            patch.object(setup.factory.run_status_projection, "count_rows_discarded_by_source", side_effect=RuntimeError("unreadable")),
+            pytest.raises(RuntimeError, match="unreadable"),
+        ):
+            RunCeremony(events=event_bus, telemetry=telemetry).emit_interrupted_ceremony(
+                setup.run_id,
+                setup.factory,
+                GracefulShutdownError(rows_processed=0, run_id=setup.run_id),
+                0.0,
+                finalization=RunFinalization(),
+                coordination_token=setup.coordination_token,
+            )
+
+        assert telemetry.events == []
+        assert event_bus.events == []
+        run = setup.factory.run_lifecycle.get_run(setup.run_id)
+        assert run is not None
+        assert run.status is RunStatus.INTERRUPTED
+    finally:
+        setup.db.close()
+
+
+def test_a_failed_run_names_the_rows_that_its_source_discarded() -> None:
+    setup = make_diagnostic_recorder(run_id="run-failed-discards")
+    try:
+        event_bus = RecordingEvents()
+        with patch.object(setup.factory.run_status_projection, "count_rows_discarded_by_source", return_value=3) as count_discarded:
+            RunCeremony(events=event_bus, telemetry=None).emit_failed_ceremony(
+                setup.run_id, setup.factory, 0.0, finalization=RunFinalization(), coordination_token=setup.coordination_token
+            )
+
+        count_discarded.assert_called_once_with(setup.run_id)
+        assert event_bus.events[-1].status is RunCompletionStatus.FAILED
+        assert event_bus.events[-1].discarded_by_source == 3
     finally:
         setup.db.close()
 
@@ -211,7 +261,12 @@ def test_failed_summary_derivation_failure_preserves_failed_stamp_and_reports_un
 
         with patch("elspeth.engine.orchestrator.ceremony.derive_terminal_status_from_audit", side_effect=fail_after_stamp):
             ceremony.emit_failed_ceremony(
-                setup.run_id, setup.factory, 0.0, _live_failed_result(setup.run_id), coordination_token=setup.coordination_token
+                setup.run_id,
+                setup.factory,
+                0.0,
+                _live_failed_result(setup.run_id),
+                finalization=RunFinalization(),
+                coordination_token=setup.coordination_token,
             )
 
         # The FAILED stamp was durable before the summary derive ran.
@@ -251,7 +306,12 @@ def test_failed_summary_derivation_audit_corruption_escapes_after_failed_stamp()
             best_effort("Generic failure ceremony on run failure", run_id=setup.run_id),
         ):
             ceremony.emit_failed_ceremony(
-                setup.run_id, setup.factory, 0.0, _live_failed_result(setup.run_id), coordination_token=setup.coordination_token
+                setup.run_id,
+                setup.factory,
+                0.0,
+                _live_failed_result(setup.run_id),
+                finalization=RunFinalization(),
+                coordination_token=setup.coordination_token,
             )
 
         run = setup.factory.run_lifecycle.get_run(setup.run_id)
@@ -275,7 +335,9 @@ def test_failed_summary_without_live_result_reports_rows_processed_unknown_when_
             "elspeth.engine.orchestrator.ceremony.derive_terminal_status_from_audit",
             side_effect=RuntimeError("injected audit projection failure"),
         ):
-            ceremony.emit_failed_ceremony(setup.run_id, setup.factory, 0.0, coordination_token=setup.coordination_token)
+            ceremony.emit_failed_ceremony(
+                setup.run_id, setup.factory, 0.0, finalization=RunFinalization(), coordination_token=setup.coordination_token
+            )
 
         run = setup.factory.run_lifecycle.get_run(setup.run_id)
         assert run is not None

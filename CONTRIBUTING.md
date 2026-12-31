@@ -4,7 +4,7 @@ Thanks for your interest in contributing to ELSPETH! This document covers the ba
 
 ## Development Setup
 
-Install Python 3.14 or newer, `uv`, Node.js 24, and npm 11. The repository's
+Install Python 3.14, `uv`, Node.js 24, and npm 11. The repository's
 `.node-version`, `package.json`, and lockfiles are the toolchain authority.
 
 ```bash
@@ -36,7 +36,11 @@ For the repository-specific Caddy/systemd development install, follow
 
 ## Running Quality Checks
 
-All of these must pass before submitting changes:
+Before a commit, run the checks your change can reach (the tests for the
+code you touched, ruff and mypy on the changed files, and every whole-tree
+gate whose inputs it could change; see AGENTS.md § Test Verification Policy)
+and let the pre-commit hooks pass. The full checks below run on the release
+branch before a release:
 
 ```bash
 # Tests
@@ -48,8 +52,8 @@ All of these must pass before submitting changes:
 # Linting
 .venv/bin/python -m ruff check src/
 
-# Config contracts verification
-.venv/bin/python -m scripts.check_contracts
+# Config contracts verification with the base CI uses for branch pushes
+.venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"
 ```
 
 The root suite is scoped to `testpaths = ["tests"]`, so it does **not** cover
@@ -57,21 +61,17 @@ The root suite is scoped to `testpaths = ["tests"]`, so it does **not** cover
 `pyproject.toml` and test suite; if you change it, run its tests from
 `gateway/` as well.
 
-GitHub Actions uses self-hosted runners for every workflow. Automated CI,
-release, website and mutation-testing jobs use the local labels
-`self-hosted, Linux, X64, nyx-ci, trusted`; there is no GitHub-hosted fallback.
-Manual live-provider acceptance retains its specialized self-hosted cloud
-runners because it proves ECS execution and managed-identity behavior.
-Pull requests from repository branches run locally. Fork pull requests skip
-jobs that check out code and fail the required `CI Success` check and the
-additional advisory `Judge gates success` status. A maintainer must
-review a fork's code and workflow changes before admitting them onto a
-repository branch. Repository Actions settings must require approval for
-all outside contributors (`all_external_contributors`): a fork can change
-its workflow and remove the YAML admission condition. Approval alone does
-not make fork code safe to execute on the persistent runner host.
+GitHub Actions runs CI, release builds, Pages and mutation testing on
+`ubuntu-24.04`. Manual live-provider acceptance uses temporary AWS runners
+to prove ECS execution and managed-identity behavior.
 
-Runner slots share one host, so jobs can queue behind other workflows.
+Fork pull requests skip jobs that check out code and fail the required
+`CI Success` check and the additional advisory `Judge gates success` status.
+A maintainer must review a fork's code and workflow changes before admitting
+them onto a repository branch. Repository Actions settings must require
+approval for all outside contributors (`all_external_contributors`).
+Review the workflow files of the pull request before approving a run.
+
 Report a runner or prerequisite failure to the maintainer with the failing
 Actions job URL. Manual live-provider acceptance still needs its GitHub
 environment credentials and remote service access.
@@ -95,24 +95,28 @@ Use the centralized test factories — do not construct framework objects direct
 ```python
 # WRONG - couples test to constructor signature
 from elspeth.contracts.plugin_context import PluginContext
-ctx = PluginContext(recorder=recorder, run_id="run-1", node_id="node-1", ...)
+ctx = PluginContext(landscape=recorder, run_id="run-1", node_id="node-1")
 
 # RIGHT - use factories
 from tests.fixtures.landscape import make_recorder_with_run
 from tests.fixtures.factories import make_context
-recorder, run_id = make_recorder_with_run()
-ctx = make_context(recorder=recorder, run_id=run_id)
+setup = make_recorder_with_run()
+ctx = make_context(
+    landscape=setup.factory.plugin_audit_writer(),
+    run_id=setup.run_id,
+    coordination_token=setup.coordination_token,
+)
 ```
 
 **Key factories:**
 
 | Factory | Location | Purpose |
 |---------|----------|---------|
-| `make_recorder_with_run()` | `tests.fixtures.landscape` | Create `LandscapeRecorder` with a registered run |
+| `make_recorder_with_run()` | `tests.fixtures.landscape` | Return `RecorderSetup` with a registered run and source node |
 | `make_context()` | `tests.fixtures.factories` | Create `PluginContext` with correct wiring |
 | `make_landscape_db()` | `tests.fixtures.landscape` | Create in-memory `LandscapeDB` |
 | `register_test_node()` | `tests.fixtures.landscape` | Register a node in the audit trail |
-| Shared plugins | `tests.fixtures.plugins` | `PassthroughTransform`, `FailingSink`, etc. |
+| Shared plugins | `tests.fixtures.plugins` | `PassTransform`, `FailingSink`, etc. |
 
 **Additional quality checks:**
 
@@ -124,15 +128,13 @@ ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
 
 ## Whole-tree gates and conventions you will hit
 
-This section is the durable, tool-neutral list of the checks and conventions
-that turn a branch red for a contributor who does not know them. Each rule
-below was learned from a real incident; the dated record of when and why —
-commit hashes, ticket ids, measured numbers — is kept in
-[docs/agents/recent-code-hints.md](docs/agents/recent-code-hints.md), which
-links back to the headings here. Read this section before writing code; read
-the appendix when you need the history behind a rule.
+The table in [AGENTS.md § Test Verification Policy](AGENTS.md#test-verification-policy)
+maps each kind of change to its gate. Use it to find the gates your change can
+reach, then read those gates' sections here before you change a pin.
 
 ### Whole-tree gates
+
+The sample connection surface gate under `tests/unit/architecture/` compares shipped connection examples with each registered plugin's admission set and checks that test deployment values remain distinct.
 
 A large share of the test suite asserts over the **entire tree with exact
 expected sets**: the set of dynamic-attribute sites, the set of unadjudicated
@@ -144,18 +146,18 @@ gate that catches it lives in a test file you did not run.
 - The default selection deselects the `testcontainer` marker. If you touched
   schema, SQL, session or Landscape persistence, or a lock, also run
   `pytest tests/ -m testcontainer -n 0` (Docker required; serial because the
-  web acceptance fixture shares one PostgreSQL container). CI runs that
-  selection in the required `Testcontainer (PostgreSQL contention proofs)`
-  job; a PostgreSQL-only defect is invisible to everything else.
+  web acceptance fixture shares one PostgreSQL container). CI runs four
+  whole-file shards on separate runners, up to three at once. All four must pass the required
+  `Testcontainer (PostgreSQL contention proofs)` check.
 - The default selection also deselects `timing_sensitive`; a green
   `pytest tests/` does NOT cover those tests. Run
-  `pytest tests/ -m timing_sensitive -n 0` serially, as the separate required
-  `timing-sensitive` CI job does. These tests assert wall-clock deadlines or
+  `pytest tests/ -m timing_sensitive -n 0` serially. The required
+  `timing-sensitive` CI job also excludes `slow`, `stress`, `performance`,
+  `testcontainer` and `live_provider`. These tests assert wall-clock deadlines or
   spawn and kill real processes and can fail under host contention.
-- Several gates run **only in CI** (`trust_boundary.tests`, the plugin
-  `source_file_hash` check): a green local suite and a green pre-commit hook
-  prove nothing about them. Run the CI command yourself; the commands are
-  given under each gate.
+- CI runs `trust_boundary.tests` and the plugin `source_file_hash` check.
+  The plugin contract hook only runs for changes to its policy or rules.
+  Run the CI commands yourself.
 - Whole-tree measurements are only evidence when the tree was frozen for the
   duration: on a shared checkout, record `git rev-parse HEAD` and a hash of
   the files you are measuring before and after the run, and discard any run
@@ -209,9 +211,12 @@ included) — against `config/cicd/soft-mapping-census.yaml`. It runs inside
 `scripts/check_contracts.py`, so the pre-commit `Check Contracts` hook and
 CI's `Enforce contract alignment` step both enforce it. The exact counting
 rule is `CENSUS_METHOD` in that script and is emitted verbatim into the pin.
+Use the same base CI uses for branch pushes.
+The contracts check refuses to run without a base choice, and `--no-census-base`
+skips the increase-reason ratchet (for example, with no `origin` remote).
 
 ```bash
-.venv/bin/python -m scripts.check_contracts                  # compare the live tree to the pin
+.venv/bin/python -m scripts.check_contracts --census-base "$(git merge-base HEAD refs/remotes/origin/main)"
 .venv/bin/python -m scripts.check_contracts --write-census   # re-pin, in the same commit that moved a site
 .venv/bin/python -m pytest tests/unit/scripts/test_check_contracts.py
 ```
@@ -286,6 +291,28 @@ resolver change — the evasion shapes are absent from a tree that passes — so
 the oracle is adversarial hand-written cases. `probe_shape` is computed from
 the AST node and kind and is invariant under resolver changes; land the digest
 comparison as a test before touching resolution.
+
+### Gate: plugin evidence producers
+
+**Pins:** for each file under `src/elspeth/plugins`, how many places hand a
+transform result evidence whose size the source does not bound. The engine
+enforces the byte limits at run time; this gate stops a new producer from
+relying on them. CI runs it with the other audit-evidence rules.
+
+A count shows new places only. It does not show more evidence added at a place
+that is already counted, or a dictionary passed to a parse exception that a
+counted place later hands over. Test the size of those yourself.
+
+```bash
+PYTHONPATH=elspeth-lints/src .venv/bin/python -m elspeth_lints.core.cli check \
+  --rules audit_evidence.bounded_transform --root src/elspeth
+```
+
+**Obligation.** Write the value out, count it with `len`, or pass it through a
+helper from `elspeth.contracts.evidence_excerpt`. When a file's count falls,
+lower it in `elspeth-lints/src/elspeth_lints/rules/audit_evidence/bounded_transform/baseline.py`.
+Raise a count only for a value that something else bounds, such as a
+validated option, and say what in the commit message.
 
 ### Gate: trust-tier lint corpus
 
@@ -388,6 +415,7 @@ attribute — moves it.
 ```bash
 # recompute AFTER `ruff format`; the hash line self-normalises
 .venv/bin/python -c "from pathlib import Path; from scripts.cicd.plugin_hash import compute_source_file_hash as h; print(h(Path('src/elspeth/plugins/<kind>/<name>.py')))"
+.venv/bin/python -m elspeth_lints.core.cli check --rules plugin_contract.component_type,plugin_contract.plugin_hashes --root src/elspeth
 .venv/bin/python -m pytest tests/integration/core/dag tests/unit/architecture
 ```
 
@@ -434,18 +462,18 @@ JSON-escaped, so grep the bare hex token), then any
   (`EXPECTED_COUNTS`, `EXPECTED_VARIANT_COUNT`),
   `tests/golden/state_engine/plugin_lifecycle_matrix.json`,
   `tests/unit/plugins/test_state_engine_plugin_matrix.py`, and the PB-09
-  cases in **both** `docs/architecture/state_engine/proof-catalog/v2` and
-  `v3` (`catalog.json`, `evidence_selectors.json`). The five matrix fields
+  cases in the maintained `docs/architecture/state_engine/proof-catalog/v3`
+  (`catalog.json`, `evidence_selectors.json`). The five matrix fields
   are derived field-by-field from the existing corpus, never guessed and
-  never clustered; the inventory edit is a mirror sweep across both
-  catalogs (surgical text edits — a `json.dumps` round-trip reflows v2),
-  then `CANONICAL_V2_LEGS_SHA256`, `CANONICAL_V2_EXECUTION_PROFILES_SHA256`
-  (`scripts/state_engine_assessment_lib/common.py`), the case-count pin, and
-  `tests/unit/architecture/test_state_engine_catalog_contract.py::V2_CATALOG_SHA256`
-  **last**.
+  never clustered. Update the current inventory, PB-09 cases, selectors and
+  `CANONICAL_V3_EXECUTION_PROFILES_SHA256`
+  (`scripts/state_engine_assessment_lib/common.py`), then
+  `tests/unit/architecture/test_state_engine_catalog_contract.py::V3_CATALOG_SHA256`
+  **last**. Frozen v1/v2 bytes, vocabulary, profiles and historical pins stay
+  unchanged. New profile-case identities require an explicit applicability
+  policy for their cells as well as the current support-policy amendment.
 - `src/elspeth/web/audit_readiness/boundary_expectations.py`
-  (`EXPECTED_TRANSFORM_DETERMINISMS`); editing it requires the commit trailer
-  `telemetry-backfill: audit-readiness`.
+  (`EXPECTED_TRANSFORM_DETERMINISMS`).
 - The frontend plugin-display acronym list lives in
   `src/elspeth/web/frontend/src/components/catalog/pluginDisplayName.ts::ACRONYMS`.
 - Pin `source_file_hash` last.
@@ -479,8 +507,9 @@ way fails unless a `try` on the path catches it without re-raising. The
 reviewed expected set is empty.
 
 **Does not see.** A class that inherits `process` from another module is never
-a root (6 of the 38 registered transforms: the Bedrock and Azure safety
-transforms, Azure AI Search and RAG retrieval). The gate does not follow a
+a root (7 of the 41 registered transforms: the Bedrock and Azure safety
+transforms, Azure AI Search, Azure Content Understanding and Azure Document
+Intelligence). The gate does not follow a
 composed helper object (`self._builder.build(...)`), anything imported from
 another module, or dispatch through a class/instance-attribute table or
 `getattr`, and it does not see implicit raises. The RAG query builder's
@@ -564,6 +593,24 @@ name and label rules by calling the runtime's own validators, so test fixture
 node ids and labels must be runtime-valid — fix the fixture, never relax the
 mirror.
 
+### Gate: scoped Literal copies
+
+`tests/unit/architecture/test_scoped_literal_copy_gate.py` parses
+`src/elspeth/web/composer`, `src/elspeth/web/sessions`, `src/elspeth/contracts`,
+`src/elspeth/composer_mcp`, and `scripts/cicd` without importing the scanned
+modules. It flags exact string sets, lists, tuples, and dict-key sets that
+repeat a string `Literal` or enum declared in those paths and owned by the
+same module or imported by name. It follows composed `Literal` definitions
+when every part resolves to strings through nested `Literal` expressions or
+by name, preferring a same-file definition over a uniquely defined imported
+one. Inline `Literal[...]` annotations that restate an owner are not copies.
+Use `literal_values` or enum iteration for membership. For an independently
+authored total mapping, pin its keys to the live owner in a two-sided test
+that fails for both missing and extra keys. Name that test in the baseline
+for a retained mapping and remove stale rows when a copy goes away. The gate
+does not catch subsets, single-member collections, owners neither local
+nor imported, copies that have already drifted, or non-string members.
+
 ### Gate: Landscape mutation fencing
 
 **Pins:** in `tests/unit/architecture/test_web_landscape_mutation_fencing.py`,
@@ -574,22 +621,31 @@ mutation construction. Five violation sets ride the same file: caller
 authority, coordination caller authority, API authority, transaction order,
 and escapes.
 
-Read the two halves differently. The violation sets are counters of the
-declared ADR-048 token-fencing burn-down and report outstanding sites as
-`xfail`, retiring themselves to a plain pass when a set reaches zero. **The
-inventory pins are hard failures**: a pin is a defect detector, and drift in
-one means something moved that nobody accounted for. Each test id asserts
-several checks in sequence, so a red id reports only the first failing check
-and hides the rest — score the whole gate with the maintainer tool rather
-than by re-running the id:
+Violations and inventory drift both fail the gate. A pin is a defect detector, and drift in
+one means something moved that nobody accounted for. An inventory test can
+stop at the first failing check. Use the maintainer tool to score the
+inventories and five violation sets together:
 
 ```bash
-.venv/bin/python scripts/fencing_inventory.py .                    # every check in one pass
+.venv/bin/python scripts/fencing_inventory.py .                    # inventories and violation sets
 .venv/bin/python scripts/fencing_inventory.py . --baseline <tree>  # unchanged / arrived / departed / moved
 ```
 
 An arrived row is re-derived, a departed row is a code change to read, and a
 moved fingerprint is a call whose arguments changed.
+
+### Gate: Web reserve proof
+
+**Pins:** digests of the reviewed method bodies in `tests/helpers/web_reserve_*.py`,
+and, for the same methods, a readable outline in
+`tests/helpers/web_reserve_reviewed_outlines.py`: the guards, writes and exits
+that must keep their content and order. A digest records that a body was
+reviewed; the outline still refuses after the digest is updated.
+
+When a reviewed method changes, read the change first, then update every
+digest that binds it. If the outline also fails, a guard, write or exit moved:
+change the outline only when that move is intended, and keep a mutation for the
+method in `tests/unit/architecture/test_web_reserve_reviewed_outlines.py`.
 
 ### Gate: Sessions database mutation authority
 
@@ -703,8 +759,9 @@ comments too.
   anywhere else under `tests/` is a gate input from the moment it exists, and
   deleting it during another run crashes that run.
 - `.pre-commit-config.yaml`'s lint hooks are pinned by
-  `tests/unit/elspeth_lints/test_pre_commit_triggers.py`; policy gates pass
-  `--fail-on-inert`, changed-file hooks must not.
+  `tests/unit/elspeth_lints/test_pre_commit_triggers.py`. For incremental
+  rules, `tests/unit/elspeth_lints/test_core_smoke.py` requires
+  `--fail-on-inert` on policy checks and forbids it with `--files`.
 
 ### Convention: trust-tier rules
 
@@ -803,13 +860,13 @@ type what ELSPETH owns, parse what it does not.
   `strict=True`, so a `dict[str, Any]` request field is not proof that its
   inner values are exact dicts. Dispatch on a discriminated union's own tag
   where one exists.
-- An exact key-set assertion (`if set(item) != expected: raise`) makes every
-  later `.get()` on that mapping an unreachable-`None` read; use subscripts
-  after it, and prefer `_exact_nested_mapping`-style helpers that check and
+- An exact key-set assertion (`if set(item) != expected: raise`) guarantees
+  the expected keys are present. Values can still be `None`. Use subscripts
+  after it, and prefer `_exact_mapping`-style helpers that check and
   return in one step.
-- A "does this literal name a row key?" question is
-  `normalize_field_name(x) == x`, never `x.isidentifier()`, and a config-time
-  name comparison compares canonical row keys, not config literals.
+- Use `is_normalized_field_name(x)` to check whether a header is already
+  normalised and `is_valid_field_name(x)` to validate an identifier.
+  A config-time name comparison compares canonical row keys, not config literals.
 
 ### Convention: composer invariants
 
@@ -895,8 +952,10 @@ promises are `preserves_input_values` (transform) and `observed_value_type`
 - Declaration tests pin *existence*, not truth: a test that asserts a finding
   set (`Counter`) turns red when a finding is honestly removed — update the
   pin, do not keep the finding.
-- Fixture node ids and labels must be runtime-valid (leading letter, at most
-  38 characters, not `fork`/`continue`/`on_success`, sinks lowercase); a
+- Fixture names must be runtime-valid. Processing node names start with a
+  letter. Sink names are lowercase and can also start with a digit or an
+  underscore. Both have a 38-character limit. Connection names allow 64.
+  Avoid reserved names (`fork`/`continue`/`on_success`) and the `__` prefix. A
   fixture with `on_validation_failure="quarantine"` must declare the
   quarantine sink.
 - The `tests/unit/docs` suite pins wording in public documents (SECURITY,
@@ -939,12 +998,14 @@ promises are `preserves_input_values` (transform) and `observed_value_type`
   state-bound, out-of-band 428 acknowledgement before run creation and fanout.
   LLM and composer-tool arguments never grant execution approval, while
   credentials lowered from server-authored operator profiles remain exempt.
-- Adding a field to `SourceSpec`/`NodeSpec`/`OutputSpec` or a composer tool
-  argument fires three pins: the `canonical-field-inventory` table in
-  `src/elspeth/web/composer/skills/pipeline_capabilities.md`, the redaction
-  snapshot (`scripts/cicd/bootstrap_redaction_snapshot.py --write`; only
+- When adding a field to `SourceSpec`/`NodeSpec`/`OutputSpec`, check the
+  `canonical-field-inventory` table in
+  `src/elspeth/web/composer/skills/pipeline_capabilities.md` and the frontend
+  API contracts that consume the spec fields. For composer tool arguments,
+  check the redaction snapshot
+  (`.venv/bin/python scripts/cicd/bootstrap_redaction_snapshot.py --write`). Only
   hashes may move, never `sensitive_path_count`, unless a sensitive path was
-  intended), and the frontend API contracts that consume the spec fields.
+  intended.
   Serialise
   optional spec fields as omitted-when-`None` so persisted
   `composition_content_hash` values stay byte-identical.
@@ -954,7 +1015,7 @@ promises are `preserves_input_values` (transform) and `observed_value_type`
 ### Convention: lints and tier-model tooling
 
 - Run the gate with an explicit `--rules` selection and `--root src/elspeth`;
-  a bare `check` exits 2, and a cwd root walks `.venv`. The
+  a bare `check` exits 2. The
   `ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing`
   prefix lets a contributor without the operator key run it; shape-only
   verification cannot detect forged judge metadata. CI never receives the
@@ -963,34 +1024,35 @@ promises are `preserves_input_values` (transform) and `observed_value_type`
   trusted verifier code before claiming that clearance.
 - The `trust_tier.tier_model` allowlist under `config/cicd/enforce_tier_model/*.yaml`
   seals each judged suppression with an operator-held HMAC signature. A
-  signed entry binds by `scope_fingerprint` of the enclosing function, not by
-  its `fp=` key or `ast_path` — drift in those two is normal after siblings
-  add statements. Judge coverage by running the real allowlist and diffing
+  v2 exact match checks both `ast_path` and `scope_fingerprint`. A relocated
+  site can still match if its enclosing scope fingerprint and position
+  within that scope are unchanged. Judge coverage by running the real allowlist and diffing
   against an allowlist-disabled run, never by comparing keys. Per-file
   `pattern:`/`max_hits:` ratchet blocks suppress without a ruling; driving a
   pattern to zero fails the gate with `Unused tier-model per-file rule`, so
   lower the ceiling in the same change.
-- A keyless run reports a signed site as a finding anyway (verification is
-  fail-closed without the key). If the right code change removes a finding at
+- A keyless run in shape-only mode still applies matching suppressions.
+  If the right code change removes a finding at
   a signed site, make it; the entry becomes `stale_delete` and the operator
   re-signs once. Do not write a rationale that restates a still-binding
   ruling for code you did not change. Contributors never hold the signing
   key, never hand-edit a signature, and stage signing work through the
   `elspeth-judge` workflow described in AGENTS.md.
-- `fp=` and `scope_fingerprint` are per enclosing scope: a docstring or
-  string-literal edit in a sibling function does not stale another
-  function's entry. A docstring added to the signed function shifts every
+- `fp=` includes the rule, module-rooted AST path and node dump.
+  `scope_fingerprint` covers the enclosing scope.
+  A docstring added to the signed function shifts every
   `body[N]` index in it.
 - The R5 exemption map `_R5_NAMED_BOUNDARY_CONTEXTS` is measured: every entry
   must resolve to exactly one live definition, and a moved function is not
   successor-included. `TierModelVisitor` is path-sensitive; computing a
   justify key by hand with the wrong relative path invents findings.
 - Allowlist YAML enumeration is one non-recursive authority
-  (`allowlist.iter_allowlist_yaml_paths`) that refuses nested documents; one
-  stale entry makes the loader refuse the whole file, so a real-allowlist run
-  can under-suppress.
-- The pre-commit mypy hook typechecks a changed file's dependents, so a
-  module others import through must re-export with the `X as X` form.
+  (`allowlist.iter_allowlist_yaml_paths`) that refuses nested documents.
+  When checking source bindings, the loader warns and skips a judged entry
+  for a deleted source file.
+- The pre-commit mypy hook receives changed Python files under `src/elspeth/`
+  and `elspeth-lints/src/`. A module others import through must re-export
+  with the `X as X` form.
 
 ### Convention: repository and process hygiene
 
@@ -1004,24 +1066,26 @@ promises are `preserves_input_values` (transform) and `observed_value_type`
   `PYTHONPATH=<worktree>/src:<worktree>/elspeth-lints/src <venv>/bin/python -m pytest ...`
   and verify both `elspeth.__file__` and `elspeth_lints.__file__` before
   trusting a result; `elspeth_lints` lives in a separate source root.
-- Do not use `git stash`; use a worktree or a commit. This is a convention, not
-  an enforced gate — nothing blocks it. (The old `.git/hooks/pre-stash` never
+- Do not use `git stash`; use a worktree or a commit. The agents' Bash guard
+  refuses it (except `list` and `show`) in the main checkout; elsewhere, and
+  for commands typed by hand, it is a convention that no git hook enforces.
+  (The old `.git/hooks/pre-stash` never
   ran: git has no `pre-stash` hook. Removed 2026-09-02.)
-- `.agents/skills/**/*.py` is production code to every whole-tree test gate
-  but is not under the `--root src/elspeth` tier gate; ruff `T20` is ignored
+- Whole-tree gates differ in whether they scan `.agents/skills/**/*.py`.
+  The `--root src/elspeth` tier gate excludes it. Ruff `T20` is ignored
   there, as under `scripts/`. `.claude/skills/` holds compatibility symlinks
   into that tree which the gate walker does not follow: it carries the same
-  `T20` ignore so a resolved path is treated alike, but is scanned by no
-  gate.
-- Keep this section current: when you land a new whole-tree gate or a new
-  standing convention, add the rule here and the dated entry to
-  `docs/agents/recent-code-hints.md` in the same commit.
+  `T20` ignore so a resolved path is treated alike.
+- When you add a whole-tree gate or standing convention, document the rule
+  here in the same commit.
 
 ## Commit Guidelines
 
 - Keep commits focused on a single logical change.
 - Write commit messages that explain *why*, not just *what*.
-- Ensure all quality checks pass before committing.
+- Before committing, run the checks your change can reach and let the
+  pre-commit hooks pass; the full suite runs on the release branch before a
+  release (see "Running Quality Checks").
 
 ## Reporting Issues
 

@@ -39,15 +39,14 @@ vacuously.
 
 from __future__ import annotations
 
-import inspect
 import re
 from pathlib import Path
 from typing import get_args
 
 import elspeth
 from elspeth.core.config import CoalesceSettings
-from elspeth.web.composer import state
 from elspeth.web.composer._producer_resolver import _IMPLICIT_SELF_PUBLISHING_NODE_TYPES
+from elspeth.web.composer.state import _FAN_IN_NODE_TYPES
 
 _PACKAGE_ROOT = Path(elspeth.__file__).parent
 _TOPOLOGY_PATH = _PACKAGE_ROOT / "web" / "frontend" / "src" / "lib" / "graphTopology.ts"
@@ -65,12 +64,6 @@ _FAN_IN_DECLARATION_RE = re.compile(
     r"const\s+FAN_IN_NODE_TYPES\s*:\s*ReadonlySet<string>\s*=\s*new\s+Set\(\s*\[(?P<body>[^\]]*)\]\s*\)\s*;",
 )
 _TUPLE_RE_TEMPLATE = r"const\s+{name}\s*=\s*\[(?P<body>[^\]]*)\]\s*as\s+const\s*;"
-
-# The fan-in arm in state._runtime_nodes_downstream_of_connection reads
-# branch inputs instead of scalar input for these node kinds.
-_CONSUMER_FAN_IN_ARM_RE = re.compile(
-    r"node\.node_type\s+in\s+\(\s*(?P<body>[^)]*?)\s*\)\s+else\s+\(node\.input,\)",
-)
 
 
 def _ts_members(pattern: re.Pattern[str], label: str) -> set[str]:
@@ -147,42 +140,30 @@ def test_topology_module_is_readable() -> None:
 
 
 def _py_fan_in_kinds() -> set[str]:
-    """Read the fan-in arm out of the composition state's reachability projection.
+    """Return the fan-in kinds from ``state._FAN_IN_NODE_TYPES``, the Python authority.
 
-    Derived from the imported function via ``inspect.getsource`` rather than a
-    hand-built path, so it cannot go stale if the module moves. The arm is an
-    inline tuple literal, not a module constant. This is the same read-from-source technique
-    ``_ts_members`` uses on the TypeScript side.
+    The constant is the one ``_runtime_node_input_connections`` reads, so the
+    parity check compares against the value the runtime projection uses rather
+    than parsing source text. A one-member tuple is legitimate and passes.
     """
-    source = inspect.getsource(state._runtime_nodes_downstream_of_connection)
-    matches = _CONSUMER_FAN_IN_ARM_RE.findall(source)
-    assert len(matches) == 1, (
-        f"Expected exactly one `node.node_type in (...)` fan-in arm in "
-        f"{state._runtime_nodes_downstream_of_connection.__name__}, matched {len(matches)}. The canonical consumer "
-        "projection was restructured — re-anchor this regex rather than hardcoding the expected "
-        "set, which would silently stop detecting Python-side drift."
-    )
-    kinds = set(_MEMBER_RE.findall(matches[0]))
+    kinds = set(_FAN_IN_NODE_TYPES)
     assert kinds, (
-        f"Parsed no kinds from the fan-in arm in {state._runtime_nodes_downstream_of_connection.__name__}, so the comparison "
-        "below would be vacuous. Either the regex matched something other than the tuple literal "
-        "(re-anchor it), or the arm is genuinely empty (which is a Python-side change worth "
-        "reading before adjusting this test). A one-member arm is legitimate and passes: the "
-        "previous `>= 2` floor reported it as a regex bug and sent the maintainer hunting one."
+        "state._FAN_IN_NODE_TYPES is empty, so the comparison below would be vacuous. That is a "
+        "Python-side change worth reading before adjusting this test."
     )
     return kinds
 
 
 def test_fan_in_node_types_matches_the_canonical_consumer_projection() -> None:
-    """`FAN_IN_NODE_TYPES` mirrors the state reachability fan-in arm.
+    """`FAN_IN_NODE_TYPES` mirrors ``state._FAN_IN_NODE_TYPES``.
 
-    That arm is the Python authority for "which node kinds declare their
+    That constant is the Python authority for "which node kinds declare their
     inbound wiring through `branches` rather than through the scalar `input`".
     Getting it wrong drew a coalesce with a single arm on a composition that
     validates green (elspeth-625e85c59b).
 
-    BOTH sides are read from source — the TS tuple out of ``graphTopology.ts``
-    and the Python tuple out of ``state.py`` — so this fails
+    BOTH sides are live — the TS set read out of ``graphTopology.ts`` and the
+    Python constant imported from ``state.py`` — so this fails
     whichever side drifts. An earlier version compared the TS members against a
     hardcoded ``{"coalesce", "row_union"}``, which was drift detection on the
     TypeScript side ONLY: a kind added in Python and not in TypeScript left it

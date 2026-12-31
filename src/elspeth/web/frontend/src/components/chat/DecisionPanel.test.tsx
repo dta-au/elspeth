@@ -11,6 +11,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 
+import { SUGGESTION_TOO_LONG } from "@/lib/messageLength";
 import type { CompositionProposal, ValidationEntryDTO } from "@/types/index";
 
 import { DecisionPanel, DecisionPanelLiveRegion, blockedVerbsSentence, decisionAnnounceText } from "./DecisionPanel";
@@ -217,6 +218,16 @@ describe("DecisionPanel", () => {
     expect(handlers.onApplySuggestion).not.toHaveBeenCalled();
   });
 
+  it.each([[9_000, false], [10_000, true]])("offers Apply only where its whole request can be sent (%s)", (length, closed) => {
+    const suggestion = { ...S1, message: "m".repeat(length) };
+    const { handlers } = renderPanel({ rows: [{ ...suggestionRow, suggestion }], count: 1 });
+    const apply = screen.getByRole("button", { name: /^Apply optional suggestion/ });
+    expect(apply).toHaveProperty("disabled", closed);
+    expect(screen.queryAllByText(SUGGESTION_TOO_LONG)).toHaveLength(closed ? 1 : 0);
+    fireEvent.click(apply);
+    expect(handlers.onApplySuggestion).toHaveBeenCalledTimes(closed ? 0 : 1);
+  });
+
   it("relabels only the Apply that started the compose (L10)", () => {
     const second: DecisionRow = {
       kind: "suggestion",
@@ -313,6 +324,21 @@ describe("DecisionPanel", () => {
     expect(handlers.onAcceptProposal).toHaveBeenCalledExactlyOnceWith("proposal-1");
     // Nothing is blocked, so no verb sentence.
     expect(screen.queryByText(/is blocked|are blocked/)).toBeNull();
+  });
+
+  it("lists every changed setting beside Accept and keeps the button names short", () => {
+    const route = 'Node "g", route "true": "main" becomes "discard".';
+    const condition = `Node "g", condition: "row['score'] >= 80" becomes "row['score'] >= 50".`;
+    renderPanel({
+      rows: [{ kind: "pending_proposal", id: "proposal:proposal-1", proposalId: "proposal-1" }],
+      blockedVerbs: [],
+      count: 1,
+      proposals: [{ ...proposal(), summary: ["Apply composer tool upsert_node.", route, condition].join("\n") }],
+    });
+    const changes = within(screen.getByRole("list", { name: "Changes if you accept" })).getAllByRole("listitem");
+    expect(changes.map((change) => change.textContent)).toEqual([route, condition]);
+    expect(screen.getByRole("button", { name: "Accept proposal: Apply composer tool upsert_node." })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Reject proposal: Apply composer tool upsert_node." })).toBeEnabled();
   });
 
   it("confirms rejection and preserves the row when cancelled", () => {

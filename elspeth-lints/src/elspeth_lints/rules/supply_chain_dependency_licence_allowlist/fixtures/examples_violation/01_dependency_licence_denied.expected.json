@@ -1,0 +1,12 @@
+[
+  {
+    "column": 0,
+    "file_path": "config/cicd/dependency_licences.yaml",
+    "fingerprint": "distribution:root:html2text",
+    "line": 1,
+    "message": "root: html2text 2025.4.15: SPDX expression 'GPL-3.0-or-later' is not allowed; current licence_metadata_sha256=6e31f3bb0bea87538ea434218c35024606bc14aaec2a8b0737c787eeca016302; licence metadata={\"Classifier\":[],\"License\":[],\"License-Expression\":[\"GPL-3.0-or-later\"],\"License-File\":[],\"licence_file\":null}",
+    "rule_id": "supply_chain.dependency-licence-allowlist",
+    "severity": "error",
+    "suggestion": null
+  }
+]

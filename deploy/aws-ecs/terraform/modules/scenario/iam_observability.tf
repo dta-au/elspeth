@@ -447,10 +447,11 @@ locals {
       stat = "Sum"
     },
     {
-      title = "External-call failures and latency"
+      title = "External-call failures, latency and limiter wait"
       metrics = [
         { name = "external_call.failure", dimensions = {} },
         { name = "external_call.latency", dimensions = {} },
+        { name = "external_call.limiter_wait", dimensions = {} },
       ]
       stat = "Sum"
     },

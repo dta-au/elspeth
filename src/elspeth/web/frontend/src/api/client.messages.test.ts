@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MockInstance } from "vitest";
 import type { ChatMessage } from "@/types/index";
 import { fetchMessages } from "./client";
+import { signThisPageIn } from "@/test/signedInPage";
 
 function message(sequence: number): ChatMessage {
   return {
@@ -84,7 +85,7 @@ describe("complete conversational history retrieval", () => {
   });
 
   it("authenticates every page", async () => {
-    localStorage.setItem("auth_token", "history-test-token");
+    signThisPageIn("history-test-token");
     fetchSpy.mockResolvedValueOnce(response(history(500))).mockResolvedValueOnce(response([message(501)]));
 
     await fetchMessages("session-1");

@@ -49,12 +49,16 @@
 import { type JSX, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 
 import { Button } from "@/components/ui";
+import { isMessageTooLong, SUGGESTION_TOO_LONG } from "@/lib/messageLength";
+import { applySuggestionPrompt } from "@/lib/suggestionPrompts";
 import { humaniseValidationSuggestion } from "@/lib/validationHumaniser";
 import type { CompositionProposal, ValidationEntryDTO } from "@/types/index";
 
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { actionableProposals } from "./actionableProposals";
+import { MessageLengthNotice } from "./MessageLengthNotice";
 import { proposalEffectLabel } from "./proposalEffectLabel";
+import { ProposalSummaryText, proposalSentence } from "./ProposalSummaryText";
 import type { BlockedVerb, DecisionRow } from "./decisionPanelRows";
 
 export interface DecisionPanelProps {
@@ -346,13 +350,13 @@ function ProposalItem({ proposal, isBusy, isStale, acceptDisabled, onAccept, onR
   return (
     <>
       <div className="decision-panel-item-text">
-        <p>{proposal.summary}</p>
+        <ProposalSummaryText summary={proposal.summary} />
         {isStale && <p>Ask the composer to rebase or revise this proposal before accepting it. You can still reject it.</p>}
         {proposal.affects.length > 0 && <p>Affects: {proposal.affects.map(proposalEffectLabel).join(", ")}</p>}
       </div>
       <div className="decision-panel-proposal-actions">
-        <Button variant="primary" disabled={isBusy || isStale || acceptDisabled} aria-label={`Accept proposal: ${proposal.summary}`} onClick={() => onAccept(proposal.id)}>Accept</Button>
-        <Button variant="danger" disabled={isBusy} aria-label={`Reject proposal: ${proposal.summary}`} onClick={() => onReject(proposal.id)}>Reject</Button>
+        <Button variant="primary" disabled={isBusy || isStale || acceptDisabled} aria-label={`Accept proposal: ${proposalSentence(proposal.summary)}`} onClick={() => onAccept(proposal.id)}>Accept</Button>
+        <Button variant="danger" disabled={isBusy} aria-label={`Reject proposal: ${proposalSentence(proposal.summary)}`} onClick={() => onReject(proposal.id)}>Reject</Button>
       </div>
     </>
   );
@@ -385,6 +389,8 @@ function SuggestionItem({
 }: SuggestionItemProps): JSX.Element {
   const finding = humaniseValidationSuggestion(suggestion, phraseFor, stepLabelFor);
   const phrase = phraseFor(suggestion.component);
+  const prompt = applySuggestionPrompt(suggestion);
+  const tooLong = isMessageTooLong(prompt);
   return (
     <>
       <span className="decision-panel-item-text">
@@ -395,16 +401,17 @@ function SuggestionItem({
         compact
         variant={prominent ? "primary" : "secondary"}
         className="decision-panel-apply-btn"
-        disabled={applyDisabled}
+        disabled={applyDisabled || tooLong}
         title={gateReason ?? undefined}
         aria-label={`Apply optional suggestion: ${phrase}: ${finding.headline}`}
         onClick={() => {
-          if (applyDisabled) return;
+          if (applyDisabled || tooLong) return;
           onApply(suggestion);
         }}
       >
         {applying ? "Applying..." : "Apply"}
       </Button>}
+      {onApply !== undefined && tooLong && <MessageLengthNotice text={prompt} advice={SUGGESTION_TOO_LONG} />}
     </>
   );
 }

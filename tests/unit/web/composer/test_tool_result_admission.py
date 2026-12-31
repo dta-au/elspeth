@@ -15,6 +15,7 @@ from types import MappingProxyType
 import pytest
 from pydantic import BaseModel
 
+from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.tools._common import ToolResult
 from tests.unit.web.composer._helpers import _empty_state
@@ -57,6 +58,12 @@ def test_refuses_validation_guidance_without_a_codes_mapping() -> None:
         _result(success=False, validation_guidance={"explain_tool": "x"})
     with pytest.raises(AuditIntegrityError, match="validation_guidance"):
         _result(success=False, validation_guidance={"codes": ["not", "a", "mapping"]})
+
+
+@pytest.mark.parametrize("data", [_DictLookalike(), _Model(), [], None])
+def test_argument_refusal_requires_an_exact_mapping(data: object) -> None:
+    with pytest.raises(ValueError, match="Inconsistent argument refusal"):
+        _result(success=False, data=data, argument_error_category=ToolArgumentErrorCategory.SCHEMA_SHAPE, _state_validation_withheld=True)
 
 
 def test_admits_validation_guidance_with_codes() -> None:

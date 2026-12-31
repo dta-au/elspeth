@@ -19,10 +19,13 @@ from elspeth.contracts.errors import FrameworkBugError
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.service import CatalogServiceImpl
-from elspeth.web.composer.state import CompositionState
-from elspeth.web.composer.tools._common import ToolResult, normalize_tool_result_validation
+from elspeth.web.composer.hint_projection import project_advisor_transcript, project_hatch_transcript
+from elspeth.web.composer.state import CompositionState, ValidationEntry, ValidationSummary
+from elspeth.web.composer.tools._common import ToolContext, ToolResult, normalize_tool_result_validation
+from elspeth.web.composer.tools.state_inspection import bounded_state_inspection
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.unit.web.composer._large_graph import large_graph_state
+from tests.unit.web.composer.test_discovery_only_hint_projection import _transcript
 from tests.unit.web.composer.test_tools import TestGetPipelineState as _StateFixture
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
@@ -61,10 +64,61 @@ def _assert_bounded_summary(result: ToolResult, preview: ToolResult) -> None:
     assert [(entry["component"], entry["error_code"]) for entry in shown["errors"]] == known[: len(shown["errors"])]
     assert all("contract" not in entry for entry in shown["errors"])
     assert shown["warnings"] == shown["suggestions"] == shown["semantic_contracts"] == shown["graph_repair_suggestions"] == []
-    (hint,) = wire["post_call_hints"]
-    assert f"{len(preview.validation.errors)} errors" in hint
-    assert f"{len(preview.validation.warnings)} warnings" in hint
-    assert "preview_pipeline" in hint
+    _assert_summary_delivery(result)
+
+
+def _assert_summary_delivery(result: ToolResult) -> None:
+    wire = result.to_dict()
+    transcript = _transcript("get_pipeline_state", wire)
+    advisor = project_advisor_transcript(transcript)
+    hatch = project_hatch_transcript(transcript, frozenset({"preview_pipeline"}))
+    without = json.loads(json.loads(advisor.provider_json)["events"][0]["content"])
+    offered = json.loads(json.loads(hatch.provider_json)["events"][0]["content"])
+    for page in (without, offered):
+        assert _wire_bytes(page) <= BUDGET
+        assert page["data"] == wire["data"]
+        assert page["validation"] == wire["validation"]
+    [notice] = without["post_call_hints"]
+    assert "summary only" in notice
+    assert f"{len(result.validation.errors)} error" in notice
+    assert f"{len(result.validation.warnings)} warning" in notice
+    assert f"lists {len(without['validation']['errors'])} of the errors" in notice
+    assert "preview_pipeline" not in notice
+    assert all("preview_pipeline" not in entry["message"] for entry in without["validation"]["errors"])
+    [same_notice, advice] = offered["post_call_hints"]
+    assert same_notice == notice
+    assert "preview_pipeline" in advice
+    assert wire["post_call_hints"] == [
+        {"text": notice, "requires_tools": []},
+        {"text": advice, "requires_tools": ["preview_pipeline"]},
+    ]
+
+
+def test_warnings_alone_still_report_totals_without_preview(catalog: CatalogServiceImpl) -> None:
+    # The wire summary contains no individual warnings. The notice is the
+    # only way a recipient can distinguish this page from a clean verdict.
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    view = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    state = _StateFixture()._build_populated_state()
+    full = execute_tool("get_pipeline_state", {"component": "t1"}, state, view, plugin_snapshot=snapshot)
+    warning = ValidationEntry("node:t1", "W" * BUDGET, "medium")
+    result = replace(full, validation=ValidationSummary(is_valid=True, errors=(), warnings=(warning,)))
+    assert _wire_bytes(result.to_dict()["validation"]) > BUDGET
+    page = bounded_state_inspection(
+        result,
+        ToolContext(catalog=view, plugin_snapshot=snapshot),
+        field_path="/node/input",
+        offset_chars=0,
+        expected_sha256=None,
+        since_start=False,
+        whole_graph=False,
+    )
+    assert page.success and page.validation == result.validation
+    wire = page.to_dict()
+    assert _wire_bytes(wire) <= BUDGET
+    assert wire["validation"]["is_valid"] is True
+    assert wire["validation"]["warnings"] == wire["validation"]["errors"] == []
+    _assert_summary_delivery(page)
 
 
 def test_one_field_read_returns_its_exact_value_under_large_validation(catalog: CatalogServiceImpl) -> None:

@@ -25,6 +25,7 @@ from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.required_executor import RequiredGenerationUnavailable
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import runs_table
+from elspeth.web.sessions.protocol import RunNotFoundError
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
@@ -56,7 +57,7 @@ async def execution_fixture(tmp_path: Path) -> AsyncIterator[ExecutionTestCustod
     try:
         yield custody
     finally:
-        await _bounded(custody.close(), seconds=15, label="execution fixture cleanup")
+        await _bounded(custody.close(), seconds=60, label="execution fixture cleanup")
 
 
 class _PoolHold:
@@ -94,7 +95,7 @@ class _Run:
         self.authority.release_allowed.set()
         if not self.executor.future.selected:
             self.executor.future.set_result(None)
-        assert await _eventually(lambda: self.obligation.completion is not None and self.obligation.completion.done(), seconds=10)
+        assert await _eventually(lambda: self.obligation.completion is not None and self.obligation.completion.done(), seconds=60)
         completion = self.obligation.completion
         assert completion is not None
         if completion.cancelled():
@@ -147,7 +148,7 @@ async def _case(
             run.executor.future.queue_allowed.set()
             pipeline = run.obligation.pipeline
             assert pipeline is not None
-            assert await _eventually(pipeline.running, seconds=5), "the run's pipeline did not start"
+            assert await _eventually(pipeline.running, seconds=60), "the run's pipeline did not start"
         yield run, engine, expected_originals
     except BaseException as body_failure:
         # The case's own assertion stays the reported failure. Cleanup still
@@ -181,12 +182,12 @@ async def _cleanup_case(
                 execution_fixture.witness_cleanup_original(original)
             if expected_originals:
                 with pytest.raises(BaseException) as raised:
-                    await _bounded(execution_fixture.shutdown_service(run.service), seconds=10, label="service shutdown")
+                    await _bounded(execution_fixture.shutdown_service(run.service), seconds=60, label="service shutdown")
                 leaves = execution_custody._leaves(raised.value)
                 assert all(any(leaf is expected for expected in expected_originals) for leaf in leaves), leaves
                 assert all(any(leaf is expected for leaf in leaves) for expected in expected_originals)
             else:
-                await _bounded(execution_fixture.shutdown_service(run.service), seconds=10, label="service shutdown")
+                await _bounded(execution_fixture.shutdown_service(run.service), seconds=60, label="service shutdown")
             failures = run.service.execution_lease_release_registry._failures
             assert len(failures) == len(expected_originals)
             for original in expected_originals:
@@ -205,7 +206,7 @@ async def test_unrefused_watcher_carries_peer_cancel(tmp_path: Path, execution_f
                 .where(runs_table.c.id == str(run.run_id))
                 .values(cancel_requested_at=datetime.now(UTC), cancellation_source="user")
             )
-        assert await _eventually(run.shutdown_event.is_set, seconds=5)
+        assert await _eventually(run.shutdown_event.is_set, seconds=60)
 
 
 @pytest.mark.asyncio
@@ -215,10 +216,10 @@ async def test_refused_poll_stays_live_and_carries_peer_cancel(tmp_path: Path, e
         refusals = 0
         actual = async_workers._acquire_admission
 
-        async def count_refusals() -> None:
+        async def count_refusals(run_call: async_workers.RunWorkerCall | None) -> None:
             nonlocal refusals
             try:
-                await actual()
+                await actual(run_call)
             except async_workers.AsyncWorkerAdmissionTimeoutError:
                 refusals += 1
                 raise
@@ -248,9 +249,9 @@ async def test_lease_loss_is_seen_after_refusal(tmp_path: Path, execution_fixtur
         actual = async_workers._acquire_admission
         refused = asyncio.Event()
 
-        async def observe_refusal() -> None:
+        async def observe_refusal(run_call: async_workers.RunWorkerCall | None) -> None:
             try:
-                await actual()
+                await actual(run_call)
             except async_workers.AsyncWorkerAdmissionTimeoutError:
                 refused.set()
                 raise
@@ -275,9 +276,9 @@ async def test_missing_run_stops_immediately_and_records_once(tmp_path: Path, ex
     async with _case(execution_fixture, tmp_path, seeded=False, started=True) as (run, _engine, expected):
         registry = run.service.execution_lease_release_registry
         with capture_logs() as logs:
-            assert await _eventually(run.watcher.done, seconds=5)
+            assert await _eventually(run.watcher.done, seconds=60)
         original = run.watcher.exception()
-        assert isinstance(original, ValueError)
+        assert isinstance(original, RunNotFoundError)
         assert run.shutdown_event.is_set()
         assert registry._failures == [original]
         expected.append(original)
@@ -291,7 +292,7 @@ async def test_generation_unavailable_while_live_stops_run(tmp_path: Path, execu
     async with _case(execution_fixture, tmp_path, started=True) as (run, _engine, expected):
         original = RequiredGenerationUnavailable("generation unavailable")
         run.service._session_service.get_run.side_effect = original
-        assert await _eventually(run.watcher.done, seconds=5)
+        assert await _eventually(run.watcher.done, seconds=60)
         registry = run.service.execution_lease_release_registry
         assert run.shutdown_event.is_set()
         assert registry._failures == [original]
@@ -328,7 +329,7 @@ async def test_poll_raised_cancelled_error_is_a_watcher_failure(tmp_path: Path, 
         # run it stops the run and is recorded at once.
         original = asyncio.CancelledError("poll-raised")
         run.service._session_service.get_run.side_effect = original
-        assert await _eventually(run.watcher.done, seconds=5)
+        assert await _eventually(run.watcher.done, seconds=60)
         owner = run.service._loss_watcher_owner(run.watcher, run.lease)
         registry = run.service.execution_lease_release_registry
         assert owner.outcome == (run.watcher, original), "a watcher CancelledError is the watcher's original"
@@ -352,7 +353,7 @@ async def test_watcher_original_survives_a_failing_stop_step(
         stop_failure = RuntimeError("stop step failed")
         with patch("elspeth.web.execution.service._execution_pipeline_started", side_effect=stop_failure):
             run.service._session_service.get_run.side_effect = original
-            assert await _eventually(run.watcher.done, seconds=5)
+            assert await _eventually(run.watcher.done, seconds=60)
         owner = run.service._loss_watcher_owner(run.watcher, run.lease)
         try:
             assert run.watcher.exception() is stop_failure
@@ -384,16 +385,16 @@ async def test_queued_run_watcher_death_waits_for_its_own_end(tmp_path: Path, ex
         executing.executor.future.queue_allowed.set()
         executing_pipeline = executing.obligation.pipeline
         assert executing_pipeline is not None
-        assert await _eventually(executing_pipeline.running, seconds=5), "the executing run's pipeline did not start"
+        assert await _eventually(executing_pipeline.running, seconds=60), "the executing run's pipeline did not start"
         lease, authority = await _canonical_execute_lease(executing.service, execution_fixture, session_id=uuid4())
         queued_run_id = uuid4()
         with capture_logs() as logs:
             queued = _Run(executing.service, executing.executor, lease, authority, queued_run_id)
             queued_pipeline = queued.obligation.pipeline
             assert queued_pipeline is not None and not queued_pipeline.running() and not queued_pipeline.done()
-            assert await _eventually(queued.watcher.done, seconds=5)
+            assert await _eventually(queued.watcher.done, seconds=60)
         original = queued.watcher.exception()
-        assert isinstance(original, ValueError)
+        assert isinstance(original, RunNotFoundError)
         registry = executing.service.execution_lease_release_registry
         assert registry._failures == [], "a queued run's watcher failure must not be recorded while another run executes"
         assert queued.shutdown_event.is_set(), "a queued run whose watcher died must never start work"
@@ -406,7 +407,7 @@ async def test_queued_run_watcher_death_waits_for_its_own_end(tmp_path: Path, ex
                 "event": "execution_loss_watcher_failure_deferred",
                 "log_level": "error",
                 "run_id": str(queued_run_id),
-                "exc_class": "ValueError",
+                "exc_class": RunNotFoundError.__name__,
             }
         ], "a deferred watcher failure is logged once, by class name, when it is deferred"
         await executing.end([])

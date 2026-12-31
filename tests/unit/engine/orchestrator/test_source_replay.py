@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -12,10 +13,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from elspeth.contracts import PluginSchema, SourceRow
-from elspeth.contracts.audit import NodeStateFailed, ValidationErrorRecord
+from elspeth.contracts.audit import Edge, NodeStateFailed, RoutingEvent, ValidationErrorRecord
 from elspeth.contracts.contract_records import ValidationErrorWithContract
 from elspeth.contracts.coordination import CoordinationToken
-from elspeth.contracts.enums import NodeStateStatus, NodeType, RunMode, TerminalPath
+from elspeth.contracts.enums import NodeStateStatus, NodeType, RoutingMode, RunMode, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     ContractViolation,
@@ -23,16 +24,24 @@ from elspeth.contracts.errors import (
     MissingFieldViolation,
     TypeMismatchViolation,
     VerificationMismatchError,
+    source_quarantine_reason,
 )
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.contracts.row_data import RowDataResult, RowDataState
 from elspeth.contracts.schema_contract import SchemaContract
+from elspeth.contracts.source_end import SourceReading
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.checkpoint.serialization import checkpoint_dumps
 from elspeth.core.landscape.data_flow.serialization import canonical_or_recorded_hash, canonical_or_recorded_json
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.row_data import RowDataResult, RowDataState
 from elspeth.engine.orchestrator.source_iteration import SourceIterationDriver
-from elspeth.engine.orchestrator.source_replay import _verified_rows, prepare_audited_sources, prepare_verified_sources, replay_source_rows
+from elspeth.engine.orchestrator.source_replay import (
+    _verified_reading,
+    prepare_audited_sources,
+    prepare_verified_sources,
+    replay_source_rows,
+)
+from tests.fixtures.stores import MockPayloadStore
 
 
 class _ReplaySchema(PluginSchema):
@@ -44,7 +53,9 @@ def _bound_source_load(_ctx: PluginContext) -> object:
     raise AssertionError("signature-only source load")
 
 
-def _source_audit(*, payload: dict[str, object] | None = None) -> tuple[MagicMock, SimpleNamespace, SimpleNamespace]:
+def _source_audit(
+    *, payload: dict[str, object] | None = None, quarantine_run: str | None = None
+) -> tuple[MagicMock, SimpleNamespace, SimpleNamespace]:
     payload = {"value": 7} if payload is None else payload
     factory = MagicMock(spec=RecorderFactory)
     source = SimpleNamespace(
@@ -83,6 +94,7 @@ def _source_audit(*, payload: dict[str, object] | None = None) -> tuple[MagicMoc
         row_id="row-1",
         source_node_id="source-old",
         source_row_index=5,
+        source_data_ref=None,
         source_data_hash=stable_hash(payload),
         source_contract_json=checkpoint_dumps(contract.to_checkpoint_format()),
     )
@@ -91,6 +103,16 @@ def _source_audit(*, payload: dict[str, object] | None = None) -> tuple[MagicMoc
     factory.query.get_tokens.return_value = []
     factory.data_flow.get_token_outcomes_for_row.return_value = []
     factory.data_flow.get_validation_errors_for_run.return_value = []
+    if quarantine_run is not None:
+        store = MockPayloadStore()
+        ref = store.store(canonical_json(source_quarantine_reason("bad value", ())).encode("utf-8"))
+        # Track the required read independently of calls to the rest of the store.
+        factory.payload_store.retrieve = MagicMock(name="retrieve", spec=store.retrieve, wraps=store.retrieve)
+        now = datetime.now(UTC)
+        edge = Edge("edge-q", quarantine_run, "source-old", "sink-q", "__quarantine__", RoutingMode.DIVERT, now)
+        event = RoutingEvent("event-1", "state-1", edge.edge_id, "group-1", 0, RoutingMode.DIVERT, now, reason_hash=ref, reason_ref=ref)
+        factory.query.get_routing_events.side_effect = {event.state_id: [event]}.__getitem__
+        factory.data_flow.get_edge.side_effect = {edge.edge_id: edge}.__getitem__
     return factory, source, row
 
 
@@ -131,11 +153,13 @@ def test_audited_source_detaches_field_resolution_mapping() -> None:
     assert frozen.field_resolution == {"input": "normalized"}
 
 
-def test_replay_refuses_missing_payload_before_loading_source() -> None:
-    factory, source, _row = _source_audit()
-    factory.query.get_row_data.return_value = RowDataResult(state=RowDataState.PURGED, data=None)
+@pytest.mark.parametrize("state", [RowDataState.MISSING, RowDataState.NEVER_STORED])
+def test_replay_refuses_missing_payload_before_loading_source(state: RowDataState) -> None:
+    factory, source, row = _source_audit()
+    row.source_data_ref = row.source_data_hash if state is RowDataState.MISSING else None
+    factory.query.get_row_data.return_value = RowDataResult(state=state, data=None)
 
-    with pytest.raises(AuditIntegrityError, match="payload is purged"):
+    with pytest.raises(AuditIntegrityError, match=f"payload is {state.value}"):
         prepare_audited_sources(factory, "previous-run", {"primary": source})
 
     source.load.assert_not_called()
@@ -205,6 +229,7 @@ def _failed_source_state() -> NodeStateFailed:
         node_id="source-old",
         step_index=0,
         attempt=0,
+        claim_first_attempt=0,
         status=NodeStateStatus.FAILED,
         input_hash="a" * 64,
         started_at=now,
@@ -230,7 +255,7 @@ def _validation_record(original: object, *, destination: str = "quarantine", err
 
 
 def test_replay_reconstructs_quarantined_row() -> None:
-    factory, source, row = _source_audit(payload={"_raw": "bad"})
+    factory, source, row = _source_audit(payload={"_raw": "bad"}, quarantine_run="previous-run")
     row.source_data_hash = stable_hash({"_raw": "bad"})
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
     factory.query.get_node_states_for_token.return_value = [_failed_source_state()]
@@ -253,7 +278,7 @@ def test_replay_reconstructs_quarantined_row() -> None:
 @pytest.mark.parametrize("original", [None, ["bad"], [{"key": ["nested"]}], {"_raw": ["bad"]}])
 def test_replay_reconstructs_original_json_quarantine_shape(original: object) -> None:
     stored = original if type(original) is dict else {"_raw": original}
-    factory, source, _row = _source_audit(payload=stored)
+    factory, source, _row = _source_audit(payload=stored, quarantine_run="previous-run")
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
     factory.query.get_node_states_for_token.return_value = [_failed_source_state()]
     factory.data_flow.get_token_outcomes_for_row.return_value = [
@@ -274,7 +299,7 @@ def test_replay_reconstructs_original_json_quarantine_shape(original: object) ->
 @pytest.mark.parametrize("original", [None, ["bad"], {"_raw": ["bad"]}])
 def test_replay_restores_complete_validation_ledger_with_new_error_ids(original: object) -> None:
     stored = original if type(original) is dict else {"_raw": original}
-    factory, source, _row = _source_audit(payload=stored)
+    factory, source, _row = _source_audit(payload=stored, quarantine_run="previous-run")
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
     factory.query.get_node_states_for_token.return_value = [_failed_source_state()]
     factory.data_flow.get_token_outcomes_for_row.return_value = [
@@ -315,7 +340,7 @@ def test_replay_restores_complete_validation_ledger_with_new_error_ids(original:
     ],
 )
 def test_replay_refuses_corrupt_quarantine_validation_ledger(corruption: dict[str, object], reason: str) -> None:
-    factory, source, _row = _source_audit(payload={"_raw": None})
+    factory, source, _row = _source_audit(payload={"_raw": None}, quarantine_run="previous-run")
     factory.query.get_tokens.return_value = [SimpleNamespace(token_id="source-token")]
     factory.query.get_node_states_for_token.return_value = [_failed_source_state()]
     factory.data_flow.get_token_outcomes_for_row.return_value = [
@@ -440,15 +465,24 @@ def test_verify_detects_source_row_drift_before_returning_snapshot() -> None:
     factory, source, _row = _source_audit()
     audited = prepare_audited_sources(factory, "previous-run", {"primary": source})["primary"]
     assert audited.schema_contract is not None
-    source.load = MagicMock(
-        spec=_bound_source_load, return_value=iter([SourceRow.valid({"value": 9}, contract=audited.schema_contract, source_row_index=5)])
-    )
+    stream_closed = False
+
+    def live_rows() -> Iterator[SourceRow]:
+        nonlocal stream_closed
+        assert audited.schema_contract is not None
+        try:
+            yield SourceRow.valid({"value": 9}, contract=audited.schema_contract, source_row_index=5)
+        finally:
+            stream_closed = True
+
+    source.load = MagicMock(spec=_bound_source_load, return_value=live_rows())
     ctx = PluginContext(run_id="verify-run", config={})
 
     with pytest.raises(VerificationMismatchError, match="differs from audited run"):
-        _verified_rows(source, ctx, audited)
+        _verified_reading(source, ctx, audited)
 
     source.load.assert_called_once_with(ctx)
+    assert stream_closed
 
 
 def test_verify_accepts_empty_and_quarantined_streams() -> None:
@@ -457,11 +491,11 @@ def test_verify_accepts_empty_and_quarantined_streams() -> None:
     ctx = PluginContext(run_id="verify-run", config={})
     source.load = MagicMock(spec=_bound_source_load, return_value=iter(()))
 
-    assert _verified_rows(source, ctx, replace(audited, rows=())) == ()
+    assert _verified_reading(source, ctx, replace(audited, rows=())) == SourceReading((), None)
 
     quarantined = SourceRow.quarantined({"value": "bad"}, "invalid", "quarantine", source_row_index=3)
     source.load = MagicMock(spec=_bound_source_load, return_value=iter([quarantined]))
-    assert _verified_rows(source, ctx, replace(audited, rows=(quarantined,))) == (quarantined,)
+    assert _verified_reading(source, ctx, replace(audited, rows=(quarantined,))) == SourceReading((quarantined,), None)
 
 
 def test_verify_snapshots_mutable_rows_before_source_reuses_buffer() -> None:
@@ -477,9 +511,9 @@ def test_verify_snapshots_mutable_rows_before_source_reuses_buffer() -> None:
     source.load = MagicMock(spec=_bound_source_load, side_effect=load_with_reused_buffer)
     ctx = PluginContext(run_id="verify-run", config={})
 
-    verified = _verified_rows(source, ctx, audited)
+    verified = _verified_reading(source, ctx, audited)
 
-    assert verified[0].row == {"value": 7}
+    assert verified.rows[0].row == {"value": 7}
     assert buffer == {"value": 999}
 
 
@@ -562,8 +596,8 @@ def test_verify_materializes_all_sources_once_with_source_operation_identity() -
         )
 
     assert list(verified) == ["primary", "secondary"]
-    assert verified["primary"] == audited_first.rows
-    assert verified["secondary"] == audited_first.rows
+    assert verified["primary"] == SourceReading(audited_first.rows, None)
+    assert verified["secondary"] == SourceReading(audited_first.rows, None)
     assert observed_operations == ["operation-source-1", "operation-source-2"]
     assert tracked.call_count == 2
     first.load.assert_called_once_with(ctx)
@@ -631,7 +665,7 @@ def test_verify_binds_identical_validation_decisions_to_their_source(move_discar
 def test_idle_timeout_context_preserves_verify_call_mode() -> None:
     session = SimpleNamespace(mode=RunMode.VERIFY)
     audited_sources: dict[str, object] = {}
-    verified_sources: dict[str, tuple[SourceRow, ...]] = {}
+    verified_sources: dict[str, SourceReading] = {}
     source_ctx = PluginContext(
         run_id="verify-run",
         config={},

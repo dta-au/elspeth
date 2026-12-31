@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import os
+
+from elspeth.contracts.prompt_guard import PromptGuardRole
+from elspeth.core.litellm_policy import configure_litellm_pricing
+from elspeth.core.provider_environment import require_provider_namespace
+
+configure_litellm_pricing()
+
 # One retry policy for Composer convergence and every planner surface.
 LLM_API_MAX_ATTEMPTS = 3
 LLM_API_RETRY_BASE_DELAY_SECONDS = 1.0
@@ -42,3 +50,56 @@ def infer_provider_from_unprefixed_model_name(model: str) -> str | None:
     if normalized.startswith("claude"):
         return "anthropic"
     return None
+
+
+class ProviderCredentialConflict(Exception):
+    """An Azure endpoint must have just one configured identity."""
+
+    def __init__(self, role: PromptGuardRole) -> None:
+        key = "ELSPETH_WEB__COMPOSER_ADVISOR_ENDPOINT_API_KEY" if role == "advisor" else "ELSPETH_WEB__COMPOSER_ENDPOINT_API_KEY"
+        super().__init__(f"Configure only one of {key} and AZURE_OPENAI_AD_TOKEN for Azure.")
+
+
+class ProviderRouteMismatch(Exception):
+    """The configured and resolved provider names must agree."""
+
+    def __init__(self, configured: str, resolved: str) -> None:
+        super().__init__(f"Configured provider {configured!r} differs from resolved provider {resolved!r}.")
+        self.configured = configured
+        self.resolved = resolved
+
+
+def _require_provider_route(provider: str, model: str, api_base: str | None) -> None:
+    import litellm
+    from litellm.exceptions import BadRequestError
+
+    try:
+        resolved = litellm.get_llm_provider(model=model, api_base=api_base)[1]
+    except BadRequestError:
+        # Leave unknown model handling to completion. The inferred route
+        # still requires the usual environment checks.
+        return
+    if type(resolved) is not str:
+        raise TypeError("LiteLLM must resolve a provider name")
+    if resolved != provider:
+        try:
+            raise ProviderRouteMismatch(provider, resolved) from None
+        except ProviderRouteMismatch as refusal:
+            refusal.__context__ = None
+            raise
+
+
+def require_provider_environment(model: str, *, api_base: str | None = None, explicit_key_role: PromptGuardRole | None = None) -> None:
+    """Admit configured provider namespaces. Empty values are valid header values."""
+    provider = infer_provider_from_model_name(model) or infer_provider_from_unprefixed_model_name(model)
+    if provider is None or provider not in PROVIDER_REQUIRED_ENV_KEYS:
+        return
+    _require_provider_route(provider, model, api_base)
+    require_provider_namespace(provider, has_explicit_key=explicit_key_role is not None)
+    # Azure's SDK can choose an ambient token even when a key was supplied.
+    if provider == "azure" and explicit_key_role is not None and "AZURE_OPENAI_AD_TOKEN" in os.environ:
+        try:
+            raise ProviderCredentialConflict(explicit_key_role) from None
+        except ProviderCredentialConflict as refusal:
+            refusal.__context__ = None
+            raise

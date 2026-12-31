@@ -154,7 +154,6 @@ async def run_admission_refusal(
     state_dict = state.to_dict()
     state_record = mock_session_service.get_current_state.return_value
     state_record.session_id = session_id
-    state_record.source = state_dict["sources"]["source"]
     state_record.sources = state_dict["sources"]
     state_record.nodes = state_dict["nodes"]
     state_record.edges = state_dict["edges"]

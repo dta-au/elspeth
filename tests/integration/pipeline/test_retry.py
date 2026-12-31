@@ -28,6 +28,7 @@ from elspeth.contracts import (
     TokenInfo,
     TransformResult,
 )
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.errors import MaxRetriesExceeded
@@ -605,7 +606,9 @@ class TestRetryAuditTrail:
 
         # Create transform executor
         step_resolver = lambda node_id: 1  # noqa: E731
-        transform_executor = TransformExecutor(factory.execution, span_factory, step_resolver, data_flow=factory.data_flow)
+        transform_executor = TransformExecutor(
+            factory.execution, span_factory, step_resolver, data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
+        )
 
         # Create retry manager with 3 attempts (enough to succeed)
         retry_manager = RetryManager(RuntimeRetryConfig(max_attempts=3, base_delay=0.01, max_delay=60.0, jitter=0.0, exponential_base=2.0))
@@ -626,7 +629,7 @@ class TestRetryAuditTrail:
                 transform=transform,
                 token=token,
                 ctx=ctx,
-                attempt=attempt,
+                attempt=NodeAttempt(number=attempt, claim_first=0),
             )
 
         def is_retryable(e: BaseException) -> bool:
@@ -636,6 +639,7 @@ class TestRetryAuditTrail:
         result, _out_token, _error_sink = retry_manager.execute_with_retry(
             operation=execute_attempt,
             is_retryable=is_retryable,
+            check_coordination_latch=None,
         )
 
         # Should have succeeded after 3 attempts
@@ -715,7 +719,9 @@ class TestRetryAuditTrail:
 
         # Create transform executor
         step_resolver = lambda node_id: 1  # noqa: E731
-        transform_executor = TransformExecutor(factory.execution, span_factory, step_resolver, data_flow=factory.data_flow)
+        transform_executor = TransformExecutor(
+            factory.execution, span_factory, step_resolver, data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
+        )
 
         # Create retry manager with only 2 attempts
         retry_manager = RetryManager(RuntimeRetryConfig(max_attempts=2, base_delay=0.01, max_delay=60.0, jitter=0.0, exponential_base=2.0))
@@ -735,7 +741,7 @@ class TestRetryAuditTrail:
                 transform=transform,
                 token=token,
                 ctx=ctx,
-                attempt=attempt,
+                attempt=NodeAttempt(number=attempt, claim_first=0),
             )
 
         def is_retryable(e: BaseException) -> bool:
@@ -746,6 +752,7 @@ class TestRetryAuditTrail:
             retry_manager.execute_with_retry(
                 operation=execute_attempt,
                 is_retryable=is_retryable,
+                check_coordination_latch=None,
             )
 
         # Verify exception contains correct attempt count
@@ -828,7 +835,9 @@ class TestRetryAuditTrail:
 
         # Create transform executor
         step_resolver = lambda node_id: 1  # noqa: E731
-        transform_executor = TransformExecutor(factory.execution, span_factory, step_resolver, data_flow=factory.data_flow)
+        transform_executor = TransformExecutor(
+            factory.execution, span_factory, step_resolver, data_flow=factory.data_flow, check_coordination_latch=None, stop_cause=None
+        )
 
         ctx = make_context(
             run_id=run_id, landscape=factory.plugin_audit_writer(), member_token=leader_coordination_token(factory, run_id).membership
@@ -840,7 +849,7 @@ class TestRetryAuditTrail:
             transform=transform,
             token=token,
             ctx=ctx,
-            attempt=0,
+            attempt=FIRST_NODE_ATTEMPT,
         )
 
         # Should succeed immediately
@@ -932,6 +941,7 @@ class TestRetryExponentialBackoff:
             result = manager.execute_with_retry(
                 flaky_op,
                 is_retryable=lambda e: isinstance(e, ValueError),
+                check_coordination_latch=None,
             )
 
             assert result == "success"
@@ -1042,7 +1052,7 @@ class TestExponentialBaseRegressionP2_2026_01_21:
                     raise ValueError("fail")
                 return "ok"
 
-            result = manager.execute_with_retry(flaky, is_retryable=lambda e: isinstance(e, ValueError))
+            result = manager.execute_with_retry(flaky, is_retryable=lambda e: isinstance(e, ValueError), check_coordination_latch=None)
             assert result == "ok"
 
         # Step 5: Verify tenacity received our exponential_base

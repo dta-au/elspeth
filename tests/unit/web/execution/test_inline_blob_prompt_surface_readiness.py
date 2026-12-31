@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 from uuid import UUID, uuid4
 
 import pytest
@@ -39,8 +39,10 @@ from elspeth.web.interpretation_state import (
 )
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import CompositionStateRecord
+from elspeth.web.sessions.service import SessionServiceImpl
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
+from tests.unit.web.execution.test_service import _worker_args
 
 execution_fixture = execution_custody.execution_fixture
 
@@ -386,8 +388,8 @@ def _run_admission(
         class ResumeBlobService(agreement._FakeBlobService):
             """The resume branch runs inside the run's output write admission."""
 
-            def run_output_write_admission(self, run_id: UUID, *, session_operation_context: Any) -> nullcontext[None]:
-                del run_id, session_operation_context
+            def run_output_write_admission(self, run_id: UUID, *, session_operation_context: Any, until_answered: Any) -> nullcontext[None]:
+                del run_id, session_operation_context, until_answered
                 return nullcontext()
 
         blob_service = ResumeBlobService(blob_record=record, content=_CONTENT)
@@ -402,10 +404,16 @@ def _run_admission(
     raised: BaseException | None = None
     with (
         ExitStack() as resume_patches,
+        patch.object(
+            type(session_service),
+            "list_user_blob_content_hashes",
+            AsyncMock(spec=SessionServiceImpl.list_user_blob_content_hashes, return_value=frozenset()),
+            create=True,
+        ),
         patch("elspeth.web.execution.service.Orchestrator") as mock_orchestrator,
         patch("elspeth.web.execution.service.load_settings_from_config_dict") as mock_load,
         patch("elspeth.web.execution.service.open_landscape_db") as mock_open_landscape,
-        patch("elspeth.web.execution.service.FilesystemPayloadStore"),
+        patch("elspeth.web.execution.service._stage_web_payloads"),
         patch("elspeth.web.execution.service.build_validated_runtime_graph") as mock_runtime_graph,
         patch("elspeth.web.execution.service.assemble_and_validate_pipeline_config") as mock_assemble,
     ):
@@ -440,7 +448,7 @@ def _run_admission(
                     str(run_id or uuid4()),
                     pipeline_yaml,
                     threading.Event(),
-                    session_operation_lease=lease,
+                    **_worker_args(lease),
                     resume_existing=resume_existing,
                 )
             except Exception as exc:
@@ -614,12 +622,14 @@ def test_resume_refuses_prompt_bytes_that_differ_from_run_start_evidence(
     from elspeth.contracts.errors import AuditIntegrityError
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.landscape.factory import RecorderFactory
+    from elspeth.core.payload_ledger.provisioning import provision_payload_root
     from elspeth.web.execution.service import _run_prompt_input_evidence
 
     run_id = uuid4()
     admitted: list[tuple[Any, ...]] = []
     orchestrators: list[Any] = []
     with LandscapeDB(f"sqlite:///{tmp_path / 'landscape.db'}") as db:
+        provision_payload_root(db, tmp_path / "payloads")
 
         def seed_run_start(snapshot: Any) -> None:
             current = _run_prompt_input_evidence((snapshot,))

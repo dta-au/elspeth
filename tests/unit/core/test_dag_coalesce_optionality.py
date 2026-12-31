@@ -1030,6 +1030,9 @@ class _BuilderMockSink:
         # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
         return frozenset(self.declared_required_fields)
 
+    def write_target(self) -> None:
+        return None
+
     name = "mock_sink"
     input_schema = None
     config: ClassVar[dict[str, Any]] = {}
@@ -1140,6 +1143,7 @@ class TestBuilderBranchExclusiveFieldDowngrade:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -1290,6 +1294,7 @@ class TestBuilderBranchExclusiveFieldDowngrade:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -1379,6 +1384,7 @@ class TestBuilderBranchExclusiveFieldDowngrade:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -1422,6 +1428,9 @@ class TestBuilderBranchExclusiveFieldDowngrade:
             def declared_read_fields(self) -> frozenset[str]:
                 # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
                 return frozenset(self.declared_required_fields)
+
+            def write_target(self) -> None:
+                return None
 
             input_schema = None
             config: ClassVar[dict[str, Any]] = {}
@@ -1479,6 +1488,7 @@ class TestBuilderBranchExclusiveFieldDowngrade:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -2666,6 +2676,7 @@ class TestBuilderCoalescePassThroughGuaranteePropagation:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "output"},
             fork_to=["branch_a", "branch_b"],
         )
@@ -2722,6 +2733,9 @@ class TestBuilderCoalescePassThroughGuaranteePropagation:
                 # SinkProtocol spelling surface: this fake declares no schema field names beyond its required fields.
                 return frozenset(self.declared_required_fields)
 
+            def write_target(self) -> None:
+                return None
+
             input_schema = None
             config: ClassVar[dict[str, Any]] = {}
             _on_write_failure: str = "discard"
@@ -2747,6 +2761,7 @@ class TestBuilderCoalescePassThroughGuaranteePropagation:
             name="splitter",
             input="source_out",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "fork"},
             fork_to=["branch_a", "branch_b"],
         )

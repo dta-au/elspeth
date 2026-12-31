@@ -79,6 +79,7 @@ gates:
   - name: page_gate
     input: page_in
     condition: "'keep'"
+    on_error: discard
     routes:
       keep: gated
 collectors:

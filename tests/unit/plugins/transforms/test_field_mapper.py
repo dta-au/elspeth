@@ -1515,7 +1515,7 @@ def test_select_only_assistance_requires_every_downstream_field() -> None:
 
     assistance = FieldMapper.get_agent_assistance()
     assert assistance is not None
-    rendered = " ".join(assistance.composer_hints)
+    rendered = " ".join(hint.text for hint in assistance.composer_hints)
 
     assert "every field required by the downstream sink" in rendered
 

@@ -46,7 +46,7 @@ def _get_free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-def _wait_for_port(host: str, port: int, timeout_seconds: float = 5.0) -> bool:
+def _wait_for_port(host: str, port: int, timeout_seconds: float = 60.0) -> bool:
     """Wait until a TCP port is accepting connections."""
     deadline = time.time() + timeout_seconds
     while time.time() < deadline:

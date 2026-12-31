@@ -1,10 +1,12 @@
 """Admission binds nominal HTTP authority to its sink and execution mode."""
 
+import json
 import threading
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 from typing import cast
 
 import httpx
@@ -12,10 +14,13 @@ import pytest
 import respx
 from sqlalchemy import update
 
-from elspeth.contracts.enums import CallType, RunMode
-from elspeth.contracts.errors import FrameworkBugError
+from elspeth.contracts import limiter_wait
+from elspeth.contracts.call_data import HTTPCallError
+from elspeth.contracts.enums import CallStatus, CallType, RunMode
+from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError, LimiterWaitExceeded, LimiterWaitInterrupted
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
+from elspeth.contracts.limiter_wait import bind_limiter_waits, limiter_cancellations, measuring_limiter_wait
 from elspeth.contracts.sink_effect_http import (
     HTTPSinkEffectCapability,
     SinkEffectHTTPBindContext,
@@ -25,6 +30,7 @@ from elspeth.contracts.sink_effect_http import (
     SinkEffectHTTPPostRequest,
     SinkEffectHTTPPostResponse,
 )
+from elspeth.contracts.sink_effect_timing import record_member_call_timing
 from elspeth.contracts.sink_effects import (
     SINK_EFFECT_COMMIT_RESULT_SCHEMA,
     SINK_EFFECT_RECONCILE_RESULT_SCHEMA_V1,
@@ -42,18 +48,19 @@ from elspeth.contracts.sink_effects import (
     SinkEffectRuntimeBinding,
 )
 from elspeth.core.landscape.errors import LandscapeRecordError
+from elspeth.core.landscape.execution import sink_effect_lifecycle
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import sink_effects_table
 from elspeth.core.security.web import SSRFSafeRequest
 from elspeth.engine.executors import sink_effects as sink_effects_module
-from elspeth.engine.executors.sink_effects import SinkEffectCoordinator
+from elspeth.engine.executors.sink_effects import SinkEffectCoordinator, SinkEffectExecutionSeam, SinkEffectInjectedFault
 from elspeth.engine.orchestrator.preflight import (
     SinkEffectCapabilityError,
     require_sink_effect_admission,
     validate_pipeline_sink_effect_capabilities,
 )
-from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
-from tests.fixtures.landscape import leader_token_for, make_factory, make_landscape_db
+from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient, ResponseParse
+from tests.fixtures.landscape import expire_sink_effect_lease, leader_token_for, make_factory, make_landscape_db
 from tests.unit.core.landscape.test_sink_effect_reservation import _pipeline_members
 from tests.unit.engine.test_sink_effect_executor import _CumulativeObservableSink, _CumulativeTarget, _execution_request
 from tests.unit.engine.test_sink_effect_post_return_failure import refusing_attempt_record
@@ -180,6 +187,7 @@ class _GuardedPost(SinkEffectHTTPPost):
 
     def post_json(self, request: SinkEffectHTTPPostRequest) -> SinkEffectHTTPPostResponse:
         assert isinstance(request, SinkEffectHTTPPostRequest)
+        self.context.before_send()
         self.before_dispatch()
         self.context.before_send()
         self.sends += 1
@@ -187,6 +195,7 @@ class _GuardedPost(SinkEffectHTTPPost):
             status_code=200,
             content_type="application/json",
             body=b"{}",
+            parsed=request.parse_response(b"{}"),
             call_id="controlled-call",
             request_ref="a" * 64,
             response_ref="b" * 64,
@@ -233,10 +242,10 @@ class _HTTPMemberSink(_CumulativeObservableSink, MemberSinkEffectCapability, HTT
             # The same effect lease remains valid while a new member callback
             # runs; the earlier callback's authority must nevertheless be dead.
             with pytest.raises(FrameworkBugError, match="authority was revoked"):
-                self.posts[-1].post_json(SinkEffectHTTPPostRequest({"retained": True}))
+                self.posts[-1].post_json(SinkEffectHTTPPostRequest({"retained": True}, parse_response=bytes))
             self.revoked_during_next_callback += 1
         self.posts.append(ctx.http_post)
-        ctx.http_post.post_json(SinkEffectHTTPPostRequest({"action": action}))
+        ctx.http_post.post_json(SinkEffectHTTPPostRequest({"action": action}, parse_response=bytes))
         if self.fail_action == action:
             raise RuntimeError("controlled callback failure")
 
@@ -294,10 +303,209 @@ def test_each_durable_member_attempt_gets_fresh_transport_and_revokes_previous_a
         ]
         for post in http_factory.posts:
             with pytest.raises(FrameworkBugError, match="authority was revoked"):
-                post.post_json(SinkEffectHTTPPostRequest({"retained": True}))
+                post.post_json(SinkEffectHTTPPostRequest({"retained": True}, parse_response=bytes))
         assert [post.sends for post in http_factory.posts] == [1, 1, 1, 1]
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("bound_http", [True, False])
+def test_each_member_gets_revocable_authority_and_scoped_lease_cancellation(bound_http: bool) -> None:
+    outer = threading.Event()
+    guards: list[Callable[[], None]] = []
+    initial = limiter_cancellations()
+
+    class MemberProbe(_HTTPMemberSink):
+        def _send(self, ctx: RestrictedSinkEffectContext, action: str) -> None:
+            assert ctx.before_send is not None
+            if guards:
+                with pytest.raises(FrameworkBugError, match="authority was revoked"):
+                    guards[-1]()
+            guards.append(ctx.before_send)
+            *enclosing, heartbeat = limiter_cancellations()
+            assert enclosing == [*initial, outer]
+            assert not heartbeat.is_set()
+            ctx.before_send()
+            if bound_http:
+                super()._send(ctx, action)
+            else:
+                assert ctx.http_post is None
+
+    with closing(make_landscape_db()) as db:
+        recorder = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(recorder, 1)
+        coordinator = SinkEffectCoordinator(
+            factory=recorder,
+            worker_id="worker-a",
+            coordination_token=leader_token_for(db, run_id),
+            http_post_factory=_AttemptFactory(recorder) if bound_http else None,
+            http_environment=SinkEffectHTTPEnvironment(lambda event: None) if bound_http else None,
+        )
+        execute = bind_limiter_waits(coordinator.execute, cancellations=(outer,))
+        execute(_execution_request(run_id, sink_id, members), MemberProbe())
+        assert len(guards) == 2
+        with pytest.raises(FrameworkBugError, match="authority was revoked"):
+            guards[-1]()
+        assert limiter_cancellations() == initial
+
+
+@pytest.mark.parametrize("refuse_on,action", [(1, "reconcile"), (2, "commit")])
+def test_member_limiter_refusal_records_no_send_and_recovers(monkeypatch: pytest.MonkeyPatch, refuse_on: int, action: str) -> None:
+    refusal = LimiterWaitExceeded("power_automate", 1.75)
+    acquisitions = 0
+    now = 0.0
+    clock = SimpleNamespace(monotonic=lambda: now)
+    monkeypatch.setattr(sink_effects_module, "time", clock)
+    monkeypatch.setattr(limiter_wait, "time", clock)
+
+    def acquire() -> None:
+        nonlocal acquisitions, now
+        with measuring_limiter_wait():
+            acquisitions += 1
+            if acquisitions == refuse_on:
+                now += refusal.wait_budget_seconds
+                record_member_call_timing(latency_ms=None, limiter_wait_ms=1750.0)
+                raise refusal
+            now += 1.25
+        now += 0.5
+        record_member_call_timing(latency_ms=125.0, limiter_wait_ms=1250.0, status_code=200)
+
+    with closing(make_landscape_db()) as db:
+        recorder = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(recorder, 1)
+        factory = _AttemptFactory(recorder, before_dispatch=acquire)
+        coordinator = SinkEffectCoordinator(
+            factory=recorder,
+            worker_id="worker-a",
+            coordination_token=leader_token_for(db, run_id),
+            http_post_factory=factory,
+            http_environment=SinkEffectHTTPEnvironment(lambda event: None),
+        )
+        request = _execution_request(run_id, sink_id, members)
+        sink = _HTTPMemberSink()
+        with pytest.raises(LimiterWaitExceeded) as caught:
+            coordinator.execute(request, sink)
+        assert caught.value is refusal
+        attempt = recorder.execution.sink_effects.get_attempts_for_run(run_id)[-1]
+        assert (attempt.action.value, attempt.state.value, attempt.latency_ms) == (action, "error", None)
+        assert attempt.evidence_json is not None
+        assert json.loads(attempt.evidence_json) == refusal.to_audit_dict()
+        assert attempt.evidence_hash == stable_hash(refusal.to_audit_dict())
+        with pytest.raises(AuditIntegrityError):
+            replace(attempt, latency_ms=0.0)
+        with pytest.raises(AuditIntegrityError):
+            replace(attempt, evidence_json='{"classification":"response_lost"}')
+        with pytest.raises(AuditIntegrityError):
+            replace(attempt, evidence_json='{"type":')
+        with pytest.raises(AuditIntegrityError):
+            replace(attempt, evidence_hash="a" * 64)
+        (operation,) = recorder.execution.get_operations_for_run(run_id)
+        calls = recorder.execution.get_operation_calls(operation.operation_id)
+        assert calls[0].limiter_wait_ms is None
+        if refuse_on == 2:
+            assert calls[1].status is CallStatus.SUCCESS
+            assert (calls[1].latency_ms, calls[1].limiter_wait_ms) == (125.0, 1250.0)
+        call = calls[-1]
+        assert call.status is CallStatus.ERROR and call.error_json == attempt.evidence_json
+        assert (call.latency_ms, call.limiter_wait_ms) == (None, 1750.0)
+        assert call.response_hash is None and call.response_ref is None
+        assert factory.posts[-1].sends == 0
+        with pytest.raises(FrameworkBugError, match="authority was revoked"):
+            factory.posts[-1].post_json(SinkEffectHTTPPostRequest({}, parse_response=bytes))
+        assert coordinator.execute(request, sink).effect.state.value == "finalized"
+        assert sum(post.sends for post in factory.posts) == 2
+        attempts = recorder.execution.sink_effects.get_attempts_for_run(run_id)
+        assert [item for item in attempts if item.state.value != "returned"] == [attempt]
+        assert all(item.latency_ms == 500.0 for item in attempts if item.state.value == "returned" and item.member_ordinal == 0)
+
+
+@pytest.mark.parametrize("admission", [True, False])
+def test_member_only_records_known_no_send_for_admission_interrupt(admission: bool) -> None:
+    def interrupt() -> None:
+        if admission:
+            with measuring_limiter_wait():
+                record_member_call_timing(latency_ms=None, limiter_wait_ms=0.0)
+                raise LimiterWaitInterrupted()
+
+    class InterruptedSink(_HTTPMemberSink):
+        def _send(self, ctx: RestrictedSinkEffectContext, action: str) -> None:
+            super()._send(ctx, action)
+            record_member_call_timing(latency_ms=50.0, limiter_wait_ms=0.0)
+            raise InterruptedError("connection interrupted after dispatch")
+
+    with closing(make_landscape_db()) as db:
+        recorder = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(recorder, 1)
+        factory = _AttemptFactory(recorder, before_dispatch=interrupt)
+        coordinator = SinkEffectCoordinator(
+            factory=recorder,
+            worker_id="worker-a",
+            coordination_token=leader_token_for(db, run_id),
+            http_post_factory=factory,
+            http_environment=SinkEffectHTTPEnvironment(lambda event: None),
+        )
+        with pytest.raises(InterruptedError):
+            coordinator.execute(_execution_request(run_id, sink_id, members), InterruptedSink())
+        attempt = recorder.execution.sink_effects.get_attempts_for_run(run_id)[-1]
+        (operation,) = recorder.execution.get_operations_for_run(run_id)
+        call = recorder.execution.get_operation_calls(operation.operation_id)[-1]
+        assert call.status is CallStatus.ERROR
+        assert call.error_json is not None and attempt.evidence_json == call.error_json
+        if admission:
+            assert attempt.state.value == "error" and attempt.latency_ms is None
+            assert call.limiter_wait_ms is not None and call.latency_ms is None
+            assert json.loads(call.error_json) == HTTPCallError.interrupted_before_send().to_dict()
+        else:
+            assert factory.posts[-1].sends == 1
+            assert call.latency_ms == 50.0
+            assert attempt.state.value == "response_lost"
+            assert json.loads(call.error_json) == {"classification": "response_lost"}
+
+
+def test_recovered_member_intent_keeps_downtime_out_of_provider_latency(monkeypatch: pytest.MonkeyPatch) -> None:
+    def abandon_commit(seam: SinkEffectExecutionSeam) -> None:
+        if seam is SinkEffectExecutionSeam.BEFORE_EFFECT:
+            raise SinkEffectInjectedFault(seam)
+
+    with closing(make_landscape_db()) as db:
+        recorder = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(recorder, 1)
+        request = _execution_request(run_id, sink_id, members)
+        factory = _AttemptFactory(recorder)
+        first = SinkEffectCoordinator(
+            factory=recorder,
+            worker_id="worker-a",
+            coordination_token=leader_token_for(db, run_id),
+            http_post_factory=factory,
+            http_environment=SinkEffectHTTPEnvironment(lambda event: None),
+            fault_hook=abandon_commit,
+        )
+        with pytest.raises(SinkEffectInjectedFault):
+            first.execute(request, _HTTPMemberSink())
+        abandoned = recorder.execution.sink_effects.get_attempts_for_run(run_id)[-1]
+        assert (abandoned.action.value, abandoned.state.value, abandoned.member_ordinal) == ("commit", "intent", 0)
+        # Advance the audit timestamp independently of the database's lease clock.
+        now = sink_effect_lifecycle.now
+        downtime = timedelta(hours=4)
+        monkeypatch.setattr(sink_effect_lifecycle, "now", lambda: now() + downtime)
+        expire_sink_effect_lease(db.engine, abandoned.effect_id)
+        resumed = SinkEffectCoordinator(
+            factory=recorder,
+            worker_id="worker-b",
+            coordination_token=leader_token_for(db, run_id),
+            http_post_factory=factory,
+            http_environment=SinkEffectHTTPEnvironment(lambda event: None),
+        )
+        assert resumed.execute(request, _HTTPMemberSink()).effect.state.value == "finalized"
+        history = recorder.execution.sink_effects.get_attempts_for_run(run_id)
+        recovered = next(item for item in history if item.attempt_id == abandoned.attempt_id)
+        assert recovered.state.value == "response_lost"
+        assert recovered.latency_ms is not None and recovered.latency_ms >= downtime.total_seconds() * 1000
+        (operation,) = recorder.execution.get_operations_for_run(run_id)
+        calls = recorder.execution.get_operation_calls(operation.operation_id)
+        (lost,) = [call for call in calls if call.status is CallStatus.ERROR]
+        assert lost.request_hash == abandoned.request_hash and lost.error_json == recovered.evidence_json
+        assert (lost.latency_ms, lost.limiter_wait_ms) == (None, None)
 
 
 @pytest.mark.parametrize("action", ["status", "commit"])
@@ -319,7 +527,7 @@ def test_callback_failure_revokes_capability_and_marks_durable_attempt_response_
         post = http_factory.posts[-1]
         assert post.sends == 1
         with pytest.raises(FrameworkBugError, match="authority was revoked"):
-            post.post_json(SinkEffectHTTPPostRequest({"retained": True}))
+            post.post_json(SinkEffectHTTPPostRequest({"retained": True}, parse_response=bytes))
         assert post.sends == 1
     finally:
         db.close()
@@ -328,6 +536,9 @@ def test_callback_failure_revokes_capability_and_marks_durable_attempt_response_
 @pytest.mark.parametrize(("action", "result_type"), [("reconcile", SinkEffectReconcileResult), ("commit", SinkEffectCommitResult)])
 def test_member_result_construction_failure_marks_attempt_response_lost(monkeypatch: pytest.MonkeyPatch, action, result_type):
     encode_returned_result = sink_effects_module.encode_sink_effect_returned_result
+
+    def record_timed_call() -> None:
+        record_member_call_timing(latency_ms=8.0, limiter_wait_ms=1234.0, status_code=200)
 
     def fail_after_return(result):
         if type(result) is result_type:
@@ -338,7 +549,7 @@ def test_member_result_construction_failure_marks_attempt_response_lost(monkeypa
     try:
         recorder = make_factory(db)
         run_id, sink_id, members = _pipeline_members(recorder, 1)
-        http_factory = _AttemptFactory(recorder)
+        http_factory = _AttemptFactory(recorder, before_dispatch=record_timed_call)
         monkeypatch.setattr(sink_effects_module, "encode_sink_effect_returned_result", fail_after_return, raising=True)
 
         with pytest.raises(RuntimeError, match="injected member result construction failure"):
@@ -358,6 +569,9 @@ def test_member_result_construction_failure_marks_attempt_response_lost(monkeypa
         assert matching == ["response_lost"]
         assert len(http_factory.posts) == (1 if action == "reconcile" else 2)
         assert http_factory.posts[-1].sends == 1
+        (operation,) = recorder.execution.get_operations_for_run(run_id)
+        call = recorder.execution.get_operation_calls(operation.operation_id)[-1]
+        assert (call.latency_ms, call.limiter_wait_ms) == (8.0, 1234.0)
     finally:
         db.close()
 
@@ -371,11 +585,15 @@ def test_member_result_construction_failure_marks_attempt_response_lost(monkeypa
 )
 def test_a_refused_member_attempt_record_marks_the_attempt_response_lost(monkeypatch: pytest.MonkeyPatch, action, schema):
     """The member attempt record's own construction refuses, after the provider returned."""
+
+    def record_timed_call() -> None:
+        record_member_call_timing(latency_ms=12.0, limiter_wait_ms=4000.0, status_code=200)
+
     db = make_landscape_db()
     try:
         recorder = make_factory(db)
         run_id, sink_id, members = _pipeline_members(recorder, 1)
-        http_factory = _AttemptFactory(recorder)
+        http_factory = _AttemptFactory(recorder, before_dispatch=record_timed_call)
         monkeypatch.setattr(
             sink_effects_module, "SinkEffectAttemptResult", refusing_attempt_record(member_scoped=True, schema=schema), raising=True
         )
@@ -393,8 +611,61 @@ def test_a_refused_member_attempt_record_marks_the_attempt_response_lost(monkeyp
         assert [(attempt.member_ordinal, attempt.state.value) for attempt in refused] == [(0, "response_lost")]
         assert refused[0].evidence_json == '{"cause":"result_refused","classification":"response_lost","refusal_type":"ValueError"}'
         assert http_factory.posts[-1].sends == 1
+        (operation,) = recorder.execution.get_operations_for_run(run_id)
+        call = recorder.execution.get_operation_calls(operation.operation_id)[-1]
+        assert (call.latency_ms, call.limiter_wait_ms) == (12.0, 4000.0)
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("diverted", [True, False], ids=["record-refused", "contradictory-acceptance"])
+def test_member_record_failure_retains_only_a_valid_diversion_refusal(monkeypatch: pytest.MonkeyPatch, diverted: bool) -> None:
+    refusal = LimiterWaitExceeded("dataverse_sink", 0.5)
+
+    class RefusalSink(_HTTPMemberSink):
+        def commit_member_effect(
+            self,
+            plan: SinkEffectPlan,
+            member: SinkEffectMember,
+            effect_input: SinkEffectPipelineMembersInput,
+            ctx: RestrictedSinkEffectContext,
+        ) -> SinkEffectCommitResult:
+            assert plan.expected_descriptor is not None
+            record_member_call_timing(latency_ms=None, limiter_wait_ms=500.0)
+            return SinkEffectCommitResult(
+                descriptor=plan.expected_descriptor,
+                evidence={"limiter_refusal": refusal.to_audit_dict()},
+                accepted_ordinals=() if diverted else (member.ordinal,),
+                diverted_ordinals=(member.ordinal,) if diverted else (),
+            )
+
+    with closing(make_landscape_db()) as db:
+        recorder = make_factory(db)
+        run_id, sink_id, members = _pipeline_members(recorder, 1)
+        factory = _AttemptFactory(recorder)
+        monkeypatch.setattr(
+            sink_effects_module,
+            "SinkEffectAttemptResult",
+            refusing_attempt_record(member_scoped=True, schema=SINK_EFFECT_COMMIT_RESULT_SCHEMA),
+        )
+        coordinator = SinkEffectCoordinator(
+            factory=recorder,
+            worker_id="worker-a",
+            coordination_token=leader_token_for(db, run_id),
+            http_post_factory=factory,
+            http_environment=SinkEffectHTTPEnvironment(lambda event: None),
+        )
+        with pytest.raises(ValueError, match="injected attempt record refusal" if diverted else "requires a diverted ordinal"):
+            coordinator.execute(_execution_request(run_id, sink_id, members), RefusalSink())
+        attempt = recorder.execution.sink_effects.get_attempts_for_run(run_id)[-1]
+        assert attempt.action.value == "commit"
+        assert attempt.state.value == ("error" if diverted else "response_lost")
+        (operation,) = recorder.execution.get_operations_for_run(run_id)
+        call = recorder.execution.get_operation_calls(operation.operation_id)[-1]
+        assert (call.status, call.latency_ms, call.limiter_wait_ms) == (CallStatus.ERROR, None, 500.0)
+        assert call.response_hash is None and call.response_ref is None
+        assert call.error_json is not None and call.error_json == attempt.evidence_json
+        assert json.loads(call.error_json) == (refusal.to_audit_dict() if diverted else {"classification": "response_lost"})
 
 
 @pytest.mark.parametrize("interrupt", ["shutdown", "lease_takeover", "coordination_latch"])
@@ -491,9 +762,11 @@ class _AuditedPost(SinkEffectHTTPPost):
                 max_response_body_bytes=1024,
             )
         ) as client:
+            parse = ResponseParse(lambda candidate: request.parse_response(candidate.content))
             response, _, call = client.request_ssrf_safe(
                 "POST",
                 target,
+                response_classifier=parse.classify,
                 json=deep_thaw(request.json_body),
                 before_send=self.context.before_send,
             )
@@ -504,6 +777,7 @@ class _AuditedPost(SinkEffectHTTPPost):
             status_code=response.status_code,
             content_type=response.headers["content-type"],
             body=response.content,
+            parsed=parse(response),
             call_id=call.call_id,
             request_ref=call.request_ref,
             response_ref=call.response_ref,

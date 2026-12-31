@@ -17,8 +17,16 @@ import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
+from elspeth.plugins.infrastructure import templates as template_infrastructure
 from elspeth.plugins.infrastructure.templates import TemplateError
 from elspeth.plugins.transforms.llm.templates import PromptTemplate
+
+
+@pytest.fixture(autouse=True)
+def _wait_for_a_busy_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A render has five seconds of wall clock and a run repeats a lost one; these tests call it once."""
+    monkeypatch.setattr(template_infrastructure, "_WORKER_TIMEOUT_SECONDS", 60.0)
+
 
 # =============================================================================
 # Strategies
@@ -105,7 +113,7 @@ class TestRenderDeterminismProperties:
         row = {"x": value}
         r1 = t.render(row)
         r2 = t.render(row)
-        assert r1 == r2
+        assert r1 == r2 == f"Value: {value}"
 
     @given(value=string_values)
     @settings(max_examples=100)

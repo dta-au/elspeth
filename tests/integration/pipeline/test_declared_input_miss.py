@@ -34,6 +34,7 @@ from typing import Any
 import pytest
 import yaml
 
+from elspeth.contracts.audit import NodeAttempt
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.engine.executors.transform import TransformExecutor
 
@@ -295,7 +296,16 @@ def _lost_branch_settings(tmp_path: Path, pa_transform: dict[str, Any], *, sourc
             }
         },
         "concurrency": {"max_workers": 1},
-        "gates": [{"name": "g", "input": "rows", "condition": "True", "routes": {"true": "fork", "false": "out"}, "fork_to": ["pa", "pb"]}],
+        "gates": [
+            {
+                "name": "g",
+                "input": "rows",
+                "condition": "True",
+                "on_error": "discard",
+                "routes": {"true": "fork", "false": "out"},
+                "fork_to": ["pa", "pb"],
+            }
+        ],
         "transforms": [
             pa_transform,
             {
@@ -407,7 +417,7 @@ def _inject_before_transform(monkeypatch: pytest.MonkeyPatch, rewrite: Callable[
     """Stand in for an engine defect that hands the transform a row other than the one upstream produced."""
     original = TransformExecutor.execute_transform
 
-    def execute_transform(self: TransformExecutor, transform: Any, token: Any, ctx: Any, *, attempt: int) -> Any:
+    def execute_transform(self: TransformExecutor, transform: Any, token: Any, ctx: Any, *, attempt: NodeAttempt) -> Any:
         return original(self, transform, dataclasses.replace(token, row_data=rewrite(token.row_data)), ctx, attempt=attempt)
 
     monkeypatch.setattr(TransformExecutor, "execute_transform", execute_transform)

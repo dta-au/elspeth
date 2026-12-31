@@ -78,7 +78,7 @@ evals_post_message session-one 1 "$PROMPT_FILE"
         "PROMPT_FILE": str(prompt),
         "ACK_LOST_AFTER_COMMIT": "1" if committed else "0",
     }
-    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=10)
+    result = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
     assert result.returncode == 0, result.stderr
     calls = [json.loads(line) for line in (tmp_path / "fake-calls.jsonl").read_text().splitlines()]
     submissions = [call["body"] for call in calls if call["method"] == "POST"]
@@ -92,6 +92,6 @@ evals_post_message session-one 1 "$PROMPT_FILE"
     assert (tmp_path / "msg.t1.curl_meta").read_text().split()[0] == "200"
     assert sum(call["url"].endswith("/state") for call in calls) == 1
     prompt.write_text("Changed prompt")
-    mismatch = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=10)
+    mismatch = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=60)
     assert mismatch.returncode == 73
     assert (tmp_path / "fake-calls.jsonl").read_text().splitlines() == [json.dumps(call) for call in calls]

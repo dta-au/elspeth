@@ -389,6 +389,7 @@ class TestQuarantinedRowsAdvanceCoalesceDeadlines:
             name="fork_gate",
             input="fork_input",
             condition="True",
+            on_error="discard",
             routes={"true": "fork", "false": "fork"},
             fork_to=["held_branch", "direct_branch"],
         )
@@ -585,6 +586,7 @@ class TestQuarantinedRowsAdvanceCoalesceDeadlines:
                 active_source=source,
                 flush_end_of_input=False,
                 coordination_token=authority_setup.coordination_token,
+                check_coordination_latch=None,
             )
 
         assert resolutions == [False, True, False], (

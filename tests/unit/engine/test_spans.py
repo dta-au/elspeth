@@ -917,8 +917,24 @@ class TestSinkSpan:
         from elspeth.engine.spans import NoOpSpan, SpanFactory
 
         factory = SpanFactory()
-        with factory.sink_span("csv_sink") as span:
+        context = factory.sink_span("csv_sink", token_ids=["token-001"])
+        assert context is factory.sink_span("another_sink")
+        with context as span:
             assert isinstance(span, NoOpSpan)
+
+    def test_sink_span_captures_token_ids_at_entry(self) -> None:
+        from elspeth.engine.spans import SpanFactory
+
+        events = []
+        factory = SpanFactory(telemetry_emit=events.append)
+        token_ids = ["token-001"]
+        with factory.run_span("run-001", trace_started_at=datetime.now(UTC)):
+            context = factory.sink_span("csv_sink", token_ids=token_ids)
+            token_ids.append("token-002")
+            with context:
+                token_ids.append("token-003")
+
+        assert events[0].attributes["token.ids"] == ("token-001", "token-002")
 
     def test_sink_span_with_tracer(self) -> None:
         from opentelemetry.sdk.trace import TracerProvider

@@ -6,23 +6,29 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from sqlalchemy import and_, func, select
-from sqlalchemy.engine.url import make_url
 
 from elspeth.contracts import NodeStateStatus, NodeType
 from elspeth.contracts.audit import DISCARD_SINK_NAME
+from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.enums import TerminalPath
 from elspeth.core.landscape.database import LandscapeDB
+from elspeth.core.landscape.rejected_rows import discarded_by_source
 from elspeth.core.landscape.schema import (
     node_states_table,
     nodes_table,
     token_outcomes_table,
     validation_errors_table,
 )
-from elspeth.core.landscape.terminal_transform_failures import deciding_transform_errors
+from elspeth.core.landscape.transform_failure_summary import TRANSFORM_REASON_TEXT, read_transform_failures
 from elspeth.web.config import WebSettings
-from elspeth.web.execution.schemas import DiscardStageSummary, DiscardSummary
-
-DISCARD_DESTINATION = "discard"
+from elspeth.web.execution.schemas import (
+    DiscardedTransformRow,
+    DiscardStage,
+    DiscardStageSummary,
+    DiscardSummary,
+    TransformDetailsError,
+    TransformDiscardStageSummary,
+)
 
 
 def load_discard_summaries_for_settings(
@@ -71,7 +77,7 @@ def load_discard_summaries_from_db(
         }
         for run_id in run_ids
     }
-    stages: dict[str, list[DiscardStageSummary]] = {run_id: [] for run_id in run_ids}
+    stages: dict[str, list[DiscardStage]] = {run_id: [] for run_id in run_ids}
 
     with db.read_only_connection() as conn:
         validation_query = (
@@ -80,8 +86,7 @@ def load_discard_summaries_from_db(
                 validation_errors_table.c.node_id,
                 func.count().label("count"),
             )
-            .where(validation_errors_table.c.run_id.in_(run_ids))
-            .where(validation_errors_table.c.destination == DISCARD_DESTINATION)
+            .where(discarded_by_source(run_ids))
             .group_by(validation_errors_table.c.run_id, validation_errors_table.c.node_id)
             .order_by(validation_errors_table.c.run_id.asc(), validation_errors_table.c.node_id.asc())
         )
@@ -104,42 +109,35 @@ def load_discard_summaries_from_db(
         # twice or at all. deciding_transform_errors keeps one row per
         # terminally failed token; a routed token (on_error names a sink)
         # failed but was not discarded, and its deciding row names that sink.
-        deciding = deciding_transform_errors(run_ids).subquery()
-        transform_query = (
-            select(
-                deciding.c.run_id,
-                deciding.c.transform_id,
-                func.count(func.distinct(deciding.c.token_id)).label("count"),
-            )
-            .where(deciding.c.destination == DISCARD_DESTINATION)
-            .group_by(deciding.c.run_id, deciding.c.transform_id)
-            .order_by(deciding.c.run_id.asc(), deciding.c.transform_id.asc())
-        )
-        for run_id, transform_id, count in conn.execute(transform_query):
-            count_value = int(count)
-            counts[run_id]["transform_errors"] += count_value
-            stages[run_id].append(
-                DiscardStageSummary(
-                    stage="transform_validation",
-                    node_id=transform_id,
-                    count=count_value,
+        transform_failures = read_transform_failures(conn, run_ids)
+        for run_id, failures in transform_failures.items():
+            counts[run_id]["transform_errors"] = failures.total
+            for (transform_id, reason), count in sorted(failures.counts.items()):
+                stages[run_id].append(
+                    TransformDiscardStageSummary(
+                        stage="transform_validation",
+                        node_id=transform_id,
+                        count=count,
+                        reason=reason,
+                        reason_text=TRANSFORM_REASON_TEXT[reason],
+                        rows=tuple(
+                            DiscardedTransformRow(row_id=row.row_id, source_row_index=row.source_row_index, token_id=row.token_id)
+                            for row in failures.rows
+                            if row.node_id == transform_id and row.reason == reason
+                        ),
+                    )
                 )
-            )
 
-        gate_error_query = (
-            select(
-                token_outcomes_table.c.run_id,
-                node_states_table.c.node_id,
-                func.count(func.distinct(token_outcomes_table.c.token_id)).label("count"),
-            )
+        # One gate per discarded token. Every attempt is a state of its own,
+        # and a row that was processed again can hold failed attempts at more
+        # than one gate. It was discarded once, by the newest of them, and is
+        # counted there. As for the sinks below, a join would count it once per
+        # gate, and a discard with no failed gate state is counted without a
+        # node.
+        gate_node_id = (
+            select(node_states_table.c.node_id)
             .select_from(
-                token_outcomes_table.join(
-                    node_states_table,
-                    and_(
-                        token_outcomes_table.c.run_id == node_states_table.c.run_id,
-                        token_outcomes_table.c.token_id == node_states_table.c.token_id,
-                    ),
-                ).join(
+                node_states_table.join(
                     nodes_table,
                     and_(
                         node_states_table.c.run_id == nodes_table.c.run_id,
@@ -147,24 +145,53 @@ def load_discard_summaries_from_db(
                     ),
                 )
             )
+            # The token alone names its states (a token belongs to one run), so
+            # the lookup reads one token's states and nothing that grows with
+            # the run.
+            .where(node_states_table.c.token_id == token_outcomes_table.c.token_id)
+            .where(node_states_table.c.status == NodeStateStatus.FAILED)
+            .where(nodes_table.c.node_type == NodeType.GATE)
+            .order_by(
+                node_states_table.c.completed_at.desc(),
+                node_states_table.c.attempt.desc(),
+                node_states_table.c.step_index.desc(),
+                node_states_table.c.node_id.asc(),
+            )
+            .limit(1)
+            .scalar_subquery()
+            .label("node_id")
+        )
+        attributed_gate_errors = (
+            select(
+                token_outcomes_table.c.run_id.label("run_id"),
+                token_outcomes_table.c.token_id.label("token_id"),
+                gate_node_id,
+            )
             .where(token_outcomes_table.c.run_id.in_(run_ids))
             .where(token_outcomes_table.c.path == TerminalPath.GATE_ERROR_DISCARDED)
             .where(token_outcomes_table.c.completed == 1)
-            .where(node_states_table.c.status == NodeStateStatus.FAILED)
-            .where(nodes_table.c.node_type == NodeType.GATE)
-            .group_by(token_outcomes_table.c.run_id, node_states_table.c.node_id)
-            .order_by(token_outcomes_table.c.run_id.asc(), node_states_table.c.node_id.asc())
+            .subquery()
         )
+        gate_error_query = select(
+            attributed_gate_errors.c.run_id,
+            attributed_gate_errors.c.node_id,
+            func.count(func.distinct(attributed_gate_errors.c.token_id)).label("count"),
+        ).group_by(attributed_gate_errors.c.run_id, attributed_gate_errors.c.node_id)
+        gate_stages: dict[str, list[DiscardStageSummary]] = {run_id: [] for run_id in run_ids}
         for run_id, node_id, count in conn.execute(gate_error_query):
             count_value = int(count)
             counts[run_id]["gate_errors"] += count_value
-            stages[run_id].append(
+            gate_stages[run_id].append(
                 DiscardStageSummary(
                     stage="gate_evaluation",
                     node_id=node_id,
                     count=count_value,
                 )
             )
+        # Ordered here, as the sink stages are: the node can be absent.
+        for run_id, run_gate_stages in gate_stages.items():
+            run_gate_stages.sort(key=lambda stage: (stage.node_id is None, stage.node_id or ""))
+            stages[run_id].extend(run_gate_stages)
 
         # Attribute each sink discard to the sink that refused the row, as every
         # other stage above does (elspeth-9595abb7b0: the only stage entry named
@@ -238,8 +265,14 @@ def load_discard_summaries_from_db(
     summaries: dict[str, DiscardSummary] = {}
     for run_id, run_counts in counts.items():
         total = run_counts["validation_errors"] + run_counts["transform_errors"] + run_counts["gate_errors"] + run_counts["sink_discards"]
-        if total > 0:
-            summaries[run_id] = DiscardSummary(total=total, stages=tuple(stages[run_id]), **run_counts)
+        problem = transform_failures[run_id].error
+        if total > 0 or problem is not None:
+            summaries[run_id] = DiscardSummary(
+                total=total,
+                stages=tuple(stages[run_id]),
+                transform_details_error=TransformDetailsError(error_type=problem.error_type, message=problem.message) if problem else None,
+                **run_counts,
+            )
     return summaries
 
 
@@ -248,7 +281,7 @@ def _unique_run_ids(landscape_run_ids: Iterable[str | None]) -> tuple[str, ...]:
 
 
 def _sqlite_database_file_missing(landscape_url: str) -> bool:
-    parsed = make_url(landscape_url)
+    parsed = parse_database_url(landscape_url)
     if not parsed.drivername.startswith("sqlite"):
         return False
     database = parsed.database

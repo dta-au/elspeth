@@ -24,7 +24,6 @@ const DECISION_NAMES: Readonly<Record<string, string>> = {
   prompt_injection_shield_recommendation: "Prompt injection protection",
   drop_raw_html_fields: "Remove raw HTML before saving",
   web_scrape_http_identity: "Website request identity",
-  required_control_auto_wired: "Required protection added",
   gate_condition_authored: "Row routing condition",
 };
 

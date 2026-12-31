@@ -9,17 +9,23 @@ The current guidance below supersedes every legacy reset procedure later in
 this document. Those procedures are historical reference only and do not
 apply to the current candidate. They do not authorize a deployment or a reset.
 
-## Current Cutover: 0.8.15 candidate (session epoch 79, Landscape epoch 51)
+## Current Cutover: 0.8.21 candidate (session epoch 85, Landscape epoch 57)
 
-The candidate uses session epoch 79, which adds `prompt_review_snapshots` and
-`prompt_file_approvals`: a file-backed LLM prompt is reviewed and admitted only
-on the approved bytes. Landscape epoch 51 adds `run_prompt_inputs`, recording
-the hash of each approved prompt file a Web run read. The tables are additive;
-everything epoch 78 and Landscape epoch 50 carry remains.
-Preserve epoch-78 and older Sessions stores, epoch-50 and older Landscape stores
-and prior compatible application access; use explicitly new epoch-79 Sessions and
-epoch-51 Landscape targets. Drain and isolate old/new deployments: they must not
-share either store, and compatibility keys do not automatically evict existing replicas.
+Sessions epoch 85 records the version of the credential check as 3 and stores
+advisor checkpoint records without `email_redactions`. Epoch 84 records the
+operation that every completed web Composer tool call was admitted as. Epoch 83 records the tools required
+by each post-call hint and omits hints from source and sink inventories.
+Epoch 82 records shared pipeline
+imports, their files and publication attempts. It retains the Composer tool
+effect receipts from epoch 80 and the private replay indexes from epoch 81.
+Finish pending exports and imports with the earlier application. Preserve
+it with its databases and files. Provision a new epoch-85 Sessions store,
+epoch-57 Landscape database and empty payload directory together. Replace
+Sessions stores from earlier epoch-85 builds too, as `shared_imports` changed.
+There is no migration. Reissue review links in version 3.
+Drain and isolate old and new deployments.
+They must not share either store, and compatibility keys do not automatically
+evict existing replicas.
 A run interrupted before upgrading cannot be resumed after it.
 The ambiguous session epoch 73 is retired. Existing compatible stores
 may reopen after exact schema admission. Unsupported stores remain unchanged;
@@ -33,6 +39,11 @@ existing session, Landscape, authentication, blob, and payload data intact.
 Creation is allowed only for an object-free, unstamped target. PostgreSQL
 requires an empty, supported target namespace. This is not an upgrade of the
 preserved store, and it does not make predecessor rows readable by this code.
+
+Stop every worker and reader before a restore. Restore the database, matching
+payload store and grant state from one verified backup set. Keep all replicas
+offline until the entire set has been restored and verified. A matching store
+identity alone cannot establish that the components come from the same backup.
 
 SQLite read-only admission preserves committed database content while using
 normal WAL coordination. A reader can create an empty WAL and create or update
@@ -55,30 +66,40 @@ store automatically.
 1. Identify the configured session and Landscape targets without printing
    credentials. Preserve existing stores and their sidecars; do not run any
    historical reset procedure below.
-2. If either target is unsupported, stop admission and leave it unchanged.
-   Keep the compatible prior application available for existing users, or
-   configure a separately allocated new target for the candidate. Do not
-   restamp, repair missing schema objects, or run migrations on the old store.
+2. From 0.8.20, [finish work and export pipelines](../../CHANGELOG.md#before-stopping-0820)
+   before shutdown. Stop all clients and back up both databases, payloads,
+   change journals and Web data together. Keep them with the old application.
+   Move from Sessions 79 to 85 and Landscape 51 to 57 on fresh targets.
+   Choose a new Web data directory and a separate empty or absent payload
+   directory per Landscape. For [managed SQLite](../../deploy/linux-systemd/README.md)
+   enrol with database files and sidecars absent before writes, account setup or startup.
+   For external PostgreSQL [initialize the schemas and run the runtime doctor](../../CHANGELOG.md#web-and-composer).
 3. After separately authorized initialization of new targets or successful
    admission of existing compatible stores, verify their schema identities.
    For existing SQLite files, use read-only probes so an incorrect path cannot
    create a database:
 
 ```bash
-sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 79 (== SESSION_SCHEMA_EPOCH)
-sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 51 (== SQLITE_SCHEMA_EPOCH)
+sqlite3 -readonly "$DB_PATH" 'PRAGMA user_version;'         # expect 85 (== SESSION_SCHEMA_EPOCH)
+sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 57 (== SQLITE_SCHEMA_EPOCH)
 ```
 
 These epoch probes supplement exact shape admission; they do not replace it.
-Record the session-epoch-79/Landscape-epoch-51 result for the candidate. On a
+Record the session-epoch-85/Landscape-epoch-57 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After separately authorized startup, a fresh test session can complete the
 freeform Build step, run the pipeline, and inspect its recorded audit story.
 Do not reset an existing user's tutorial or data to perform this verification.
 
-All remaining cutovers and procedures below are historical reference. Their
-reset, deletion, and recreation instructions are not applicable to this
-candidate or to existing/user stores under the current preservation policy.
+The procedures of earlier releases below are kept as a record and must not be
+run for this upgrade — their reset, deletion, and recreation instructions are not applicable.
+
+## Prior Cutover: 0.8.15 candidate (session epoch 79, Landscape epoch 51)
+
+Session epoch 79 added `prompt_review_snapshots` and `prompt_file_approvals`
+to bind file-backed LLM prompt review to the approved bytes. Landscape epoch 51
+added `run_prompt_inputs` to record the hash of each approved prompt file a
+Web run read.
 
 ## Prior Cutover: 0.8.9 candidate (session epoch 78, Landscape epoch 50)
 
@@ -87,17 +108,15 @@ graph-review facts and strengthening quota custody, aggregate container storage
 and shared rate-limit policy binding, with Landscape epoch 50 recording durable
 provider-attempt identity on run calls. Epoch-75 readers ignore effective
 completion blockers; neither distinct epoch-76 predecessor nor epoch 77 has the
-combined contract. That historical boundary remains; the current candidate
-additionally requires Sessions epoch 79 and Landscape epoch 51. This history
-does not authorize restamping, resetting or converting any predecessor.
+combined contract. This history does not authorize restamping, resetting or
+converting any predecessor.
 
 ## Prior Cutover: 0.8.6 candidate (session epoch 76, Landscape epoch 49)
 
 The .6 candidate made committed terminal graph-review facts authoritative over
 immutable snapshots. Epoch-75 readers ignore those facts and cannot preserve
-effective completion blockers. That historical boundary remains; the current
-candidate additionally requires Sessions epoch 79 and Landscape epoch 51. This history
-does not authorize restamping, resetting or converting either predecessor.
+effective completion blockers. This history does not authorize restamping,
+resetting or converting either predecessor.
 
 ## Prior Cutover: 0.8.3 candidate (session epoch 72, Landscape epoch 49)
 
@@ -334,9 +353,9 @@ decisions.
 
 For a later candidate that has used identity administration, the window also
 needs the [identity workflow cutover handoff](identity-workflow-cutover.md):
-export the stopped store's identity, grant and approver-edge cohort before the
-drop; re-admit eligible people after initialization; and issue the notice only
-after that re-admission succeeds. Measure the candidate's final epochs at its
+export the identity, grant and approver-edge cohort from the stopped store,
+which stays unchanged; re-admit eligible people in the new store; and issue the
+notice only after that re-admission succeeds. Measure the candidate's final epochs at its
 exact commit rather than carrying forward the 0.8.1 values above.
 
 Deployments crossing the 0.7.0 boundary from an older release must also account
@@ -352,8 +371,9 @@ then resolves the identity row whose `identity_id` becomes the session token's
 `sub`, and `_build_local_auth_provider` creates that row `active` only when
 `registration_mode` is `open`. On a deployment running `closed` or
 `email_verified`, every returning user therefore authenticates with the correct
-password and is refused at issuance with HTTP 401 `Account is pending —
-awaiting administrator approval`. The account named by `dev_admin_user` is
+password and is refused at issuance with HTTP 401 `Invalid credentials`, the
+same answer as for every refused password sign-in. The recorded sign-in failure
+has the category `access_pending`. The account named by `dev_admin_user` is
 refused identically, and the dev-admin surface could not clear it even if it
 were reachable: it manages `auth.db` credentials, not identities.
 
@@ -391,15 +411,14 @@ create missing identity policy rows when both issuance defaults are
 configured. Do not widen registration to admit the cohort or bypass these
 paths with the historical SQL workaround.
 
-**Token admission is fail-closed.** A configured
-`quota_default_tokens_per_day` requires an active identity policy; a configured
+**Daily token limits.** A configured
+`quota_default_tokens_per_day` requires an active identity policy. A configured
 `quota_container_tokens_per_day` requires an active container policy. A
 missing required slot refuses chargeable work with `quota_policy_missing`.
-For an applicable active identity or container policy, admission compares
-the measured UTC-day total with each limit. A known empty day is zero; a
-pending attempt, unknown reported usage, or an accounting-query failure
-refuses with `token_accounting_unavailable`. Exhaustion refuses with
-`quota_exceeded`. Explicit policy rows apply even without boot defaults.
+Admission sums reported prompt and completion counts for the UTC day.
+Open calls and missing figures add nothing. Once the personal or container
+total reaches its limit, new calls are refused with `quota_exceeded`.
+Explicit policy rows apply even without boot defaults.
 Only an active identity with no configured token-policy requirements and no
 applicable active policies receives the explicit no-quota allowance. Keep
 the deployment's intended policy posture; do not remove policies as a
@@ -407,7 +426,7 @@ recovery shortcut.
 
 Verify that an admitted account can log in again, and separately verify the
 expected chargeable-admission result before reopening ordinary traffic.
-Successful login does not prove token-accounting availability.
+Successful login does not prove that model calls are admitted.
 
 ### What the derived keys change across this boundary
 
@@ -459,7 +478,7 @@ includes `compartment_id` before declaring compatibility.
 
 0.7.0 advances **both** schema epochs: `SESSION_SCHEMA_EPOCH` is now 26 and
 the Landscape audit DB `SQLITE_SCHEMA_EPOCH` is now 22. This is a
-**two-DB reset**: follow the [Staging Reset](#staging-reset-for-elspethfoundrysidedev)
+**two-DB reset**: follow the [Staging Reset](#staging-reset-for-elspethexamplegovau)
 procedure and the [Phase 5b: Two-DB Reset](#phase-5b-two-db-reset) procedure
 inside the same service-stop window. Do not run 0.7.0 against a stale
 Landscape audit DB from epoch 21.
@@ -586,6 +605,9 @@ Never print secret values from `deploy/elspeth-web.env`. It is acceptable to pri
 
 ## Local Or Dev Reset
 
+**Historical procedure only; not applicable to the current candidate.**
+Follow the [Current Procedure](#current-procedure) to preserve existing stores.
+
 1. Stop the local web process or ensure no process is using the session DB.
 2. Confirm the path is the session DB, not Landscape:
 
@@ -611,13 +633,13 @@ Never print secret values from `deploy/elspeth-web.env`. It is acceptable to pri
 
 ## Phase 5b: Two-DB Reset
 
-This destructive procedure applies whenever the configured Landscape store is
-older than the running pre-1.0 release. There is no supported in-place path for
-SQLite or PostgreSQL predecessor schemas. Archive or export required evidence,
-delete/recreate the store, and reinstall/initialize the current release.
-Read-only and `create_tables=False` inspection opens report incompatibility
-without mutation. PostgreSQL recreation is performed by the schema owner; the
-runtime role remains DML-only.
+**Historical procedure only; not applicable to the current candidate.**
+A Landscape store that the running release does not support is refused and
+stays unchanged. Follow the [Current Procedure](#current-procedure): keep the
+store and configure a new target. There is no supported in-place path for
+SQLite or PostgreSQL predecessor schemas. Read-only and `create_tables=False`
+inspection opens report incompatibility without mutation. The PostgreSQL schema
+owner initializes a new target; the runtime role remains DML-only.
 
 Historical rationale remains unchanged: Phase 4 changed both epochs for
 tutorial completion and run/audit-story replay. Phase 5b also required deleting
@@ -757,14 +779,14 @@ After restart, verify by composing a new session and confirming the new guidance
 Follow the Current Procedure above to preserve existing/user stores. The
 commands below describe an earlier, explicitly destructive staging reset.
 
-The staging site is a source-checkout systemd/Caddy deployment from `/srv/elspeth`, not the generic VM/Docker flow. When a pre-release plan changes the session DB schema (e.g. composer-progress-persistence Phase 1A and later schema-changing phases), the schema validator at startup will refuse a stale DB; the only accepted cutover path is archive + delete + recreate. Row-level `DELETE FROM chat_messages` / `DELETE FROM composition_states` is incorrect: it leaves the old table shape behind and startup rejects the stale DB.
+The staging site is a source-checkout systemd/Caddy deployment from `/srv/elspeth`, not the generic VM/Docker flow. When a pre-release plan changes the session DB schema (e.g. composer-progress-persistence Phase 1A and later schema-changing phases), the schema validator at startup refuses a stale DB. The cutovers described here archived, deleted and recreated it; the Current Procedure keeps it and configures a new target. Row-level `DELETE FROM chat_messages` / `DELETE FROM composition_states` is incorrect: it leaves the old table shape behind and startup rejects the stale DB.
 
 For an ordinary frontend rebuild and backend restart that does not require a
 schema reset, use
 [Caddy development install refresh](caddy-development-refresh.md). Do not run
 this destructive reset procedure merely to refresh application code or assets.
 
-This procedure destroys staging session rows, chat history, composition states, audit access log rows, runs, run events, blob/blob-link database records, and encrypted `user_secrets` stored in the web session DB. It does not delete blob payload files under the data directory, payload storage, legacy issue tracker state, or source files. **If the deploy changes only the session DB schema, do not touch a current Landscape audit DB. If the Landscape schema is stale, archive/export required evidence and recreate it with the current release; no predecessor schema is transformed in place.** **Do not run any of this outside staging.**
+This procedure destroys staging session rows, chat history, composition states, audit access log rows, runs, run events, blob/blob-link database records, and encrypted `user_secrets` stored in the web session DB. It does not delete blob payload files under the data directory, payload storage, legacy issue tracker state, or source files. **If the deploy changes only the session DB schema, do not touch a current Landscape audit DB. No predecessor schema is transformed in place.** **Do not run any of this outside staging.**
 
 For SQLite, `sessions.db`, `sessions.db-wal`, `sessions.db-shm`, and `sessions.db-journal` are handled as one matched artifact set for archive, deletion, and recreation.
 
@@ -946,9 +968,9 @@ sqlite3 "$DB_PATH" 'PRAGMA user_version;'         # expect 72 (== SESSION_SCHEMA
 sqlite3 "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 49 (== SQLITE_SCHEMA_EPOCH)
 ```
 
-Any predecessor schema epoch is not repairable in place. Keep the service
-drained and recreate each stale store with the current candidate. Keep a
-Landscape store already at epoch 49, then rerun the probes. Create a new
+Any predecessor schema epoch is not repairable in place. If a probe shows one,
+keep the service drained, leave that store unchanged and follow the Current
+Procedure. Keep a Landscape store already at epoch 49. Create a new
 session through the API or UI and confirm no
 `SessionSchemaError` appears in the service journal.
 
@@ -984,7 +1006,7 @@ HTTP 500, and no `UnresolvedInterpretationPlaceholderError`. Any of these in
 the journal means the deploy is not clean — stop and inspect before handing
 staging back to users.
 
-Before handing staging back to users, verify the `user_secrets` outcome the operator chose in the preconditions. Confirm the affected composer/provider flow reports the expected missing-secret state and that the operator has re-entered or reseeded any required staging secrets. Never reopen the predecessor archive in the current release. On the 0.8.0 cutover, every local account is `pending` until an operator activates it, per [Every local account lands `pending` after this reset](#every-local-account-lands-pending-after-this-reset). On a later identity-workflow cutover, finish the [cohort re-admission and notice](identity-workflow-cutover.md#recreate-and-re-admit-within-the-window) before handing the service back.
+Before handing staging back to users, verify the `user_secrets` outcome the operator chose in the preconditions. Confirm the affected composer/provider flow reports the expected missing-secret state and that the operator has re-entered or reseeded any required staging secrets. Never reopen the predecessor archive in the current release. On the 0.8.0 cutover, every local account is `pending` until an operator activates it, per [Every local account lands `pending` after this reset](#every-local-account-lands-pending-after-this-reset). On a later identity-workflow cutover, finish the [cohort re-admission and notice](identity-workflow-cutover.md#admit-people-again-in-the-new-store) before handing the service back.
 
 At the **end of the deploy window**, destroy or secure the archive directories created above. Each is a long-lived copy of live encrypted secret material. It is only inert if `settings.secret_key` was **rotated** during this deploy; if the key was reused, the archive is decryptable with the running app's key, so an unattended snapshot directory is equivalent to leaving a readable copy of every staging secret on disk. Deriving the encryption key from `settings.secret_key` rather than using it raw does not change that conclusion: the derivation is deterministic and unsalted, so holding `settings.secret_key` still yields the key the archived rows were written under. If evidence retention requires keeping an archive, rotate `settings.secret_key` or move the archive to access-controlled storage.
 
@@ -997,7 +1019,7 @@ or databases as the repair path.
 
 ### Why DELETE Is Forbidden For Schema-Changing Phases
 
-Row deletion does not add columns, CHECK constraints, FKs, or indexes. For schema-changing Phase plans (Phase 1A introduces NOT NULL `chat_messages.sequence_no`, NOT NULL `chat_messages.writer_principal`, NOT NULL `composition_states.provenance`, and the new `audit_access_log` table), row deletion leaves a stale DB shape that the startup schema validator correctly rejects. The validator is primarily a name/shape guard for expected tables, columns, CHECK names, and index names; it is not a compatibility migration engine and must not be treated as proof that stale CHECK expressions, partial-index predicates, or old table layouts are safe. Archive/delete/recreate is the only accepted cutover path for schema-changing phases. Archive and deletion must handle the SQLite main DB plus `-wal`, `-shm`, and `-journal` sidecars as a single artifact set; mixing a new main file with stale sidecars is not a valid reset.
+Row deletion does not add columns, CHECK constraints, FKs, or indexes. For schema-changing Phase plans (Phase 1A introduces NOT NULL `chat_messages.sequence_no`, NOT NULL `chat_messages.writer_principal`, NOT NULL `composition_states.provenance`, and the new `audit_access_log` table), row deletion leaves a stale DB shape that the startup schema validator correctly rejects. The validator is primarily a name/shape guard for expected tables, columns, CHECK names, and index names; it is not a compatibility migration engine and must not be treated as proof that stale CHECK expressions, partial-index predicates, or old table layouts are safe. Those phases used archive/delete/recreate. Under the Current Procedure an unsupported store is kept and a new target is configured. In the historical reset, archive and deletion had to handle the SQLite main DB plus `-wal`, `-shm`, and `-journal` sidecars as a single artifact set; mixing a new main file with stale sidecars is not a valid reset.
 
 ## Failure Handling
 

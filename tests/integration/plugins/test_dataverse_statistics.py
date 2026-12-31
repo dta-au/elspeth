@@ -1,18 +1,22 @@
-"""Dataverse statistics cross the real orchestrator and JSON telemetry exporter."""
+"""Dataverse source statistics and quarantine evidence through the real orchestrator."""
 
 from __future__ import annotations
 
 import json
 import threading
 from collections.abc import Iterator
+from types import MappingProxyType
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy import select
 
 from elspeth.contracts.config.runtime import RuntimeTelemetryConfig
 from elspeth.contracts.enums import BackpressureMode, RunStatus, TelemetryGranularity
 from elspeth.contracts.errors import GracefulShutdownError
+from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.schema import rows_table, validation_errors_table
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine.orchestrator import Orchestrator, PipelineConfig
 from elspeth.plugins.infrastructure.clients.dataverse import DataverseClientError, DataversePageResponse
@@ -36,6 +40,64 @@ def _page(rows: list[dict[str, object]]) -> DataversePageResponse:
         paging_cookie=None,
         more_records=False,
     )
+
+
+@pytest.mark.parametrize(
+    ("mode", "fields"),
+    [
+        ("odata_strip", {"name__formatted": "existing", "name@OData.Community.Display.V1.FormattedValue": "label"}),
+        ("field_normalization", {"!!!": "invalid header"}),
+        ("validation", {"count": "wrong type"}),
+        ("observed", {"count": "violates inferred type"}),
+    ],
+)
+def test_dataverse_quarantine_preserves_nested_page_content(
+    landscape_db: LandscapeDB, payload_store: FilesystemPayloadStore, mode: str, fields: dict[str, object]
+) -> None:
+    source = DataverseSource(
+        {
+            "environment_url": "https://test.crm.dynamics.com",
+            "auth": {"method": "managed_identity"},
+            "entity": "contact",
+            "include_formatted_values": True,
+            "schema": {"mode": "observed"} if mode == "observed" else {"mode": "fixed", "fields": ["count: int"]},
+            "on_validation_failure": "bad",
+        }
+    )
+    source.on_success = "good"
+    good, bad = CollectSink("good"), CollectSink("bad")
+    config = PipelineConfig(sources={"primary": as_source(source)}, transforms=[], sinks={"good": as_sink(good), "bad": as_sink(bad)})
+    rejected = {**fields, "details": {"tags": ["first", {"nested": [1, None, False]}]}}
+    accepted: dict[str, object] = {"count": 1}
+    if mode == "observed":
+        accepted.update({"DisplayName": "Alice", "details": {"tags": [{"valid": True}, 2]}})
+    page = _page([accepted, rejected])
+    assert isinstance(page.rows[1], MappingProxyType)
+    assert isinstance(page.rows[1]["details"], MappingProxyType)
+    with (
+        patch("azure.identity.ManagedIdentityCredential", autospec=True),
+        patch("elspeth.plugins.sources.dataverse.DataverseClient", autospec=True) as client_class,
+    ):
+        client_class.return_value.get_page.return_value = _page([{"LogicalName": "contact", "EntitySetName": "contacts"}])
+        client_class.return_value.paginate_odata.return_value = iter([page])
+        run = Orchestrator(landscape_db).run(config, graph=build_production_graph(config), payload_store=payload_store)
+
+    assert run.status is RunStatus.COMPLETED_WITH_FAILURES
+    if mode == "observed":
+        assert good.results == [{"count": 1, "displayname": "Alice", "details": {"tags": [{"valid": True}, 2]}}]
+        assert isinstance(good.results[0]["details"]["tags"], list)
+        assert isinstance(good.results[0]["details"]["tags"][0], dict)
+    else:
+        assert good.results == [{"count": 1}]
+    with landscape_db.connection() as conn:
+        error = conn.execute(select(validation_errors_table).where(validation_errors_table.c.run_id == run.run_id)).one()
+        row = conn.execute(select(rows_table).where(rows_table.c.run_id == run.run_id, rows_table.c.source_row_index == 1)).one()
+    assert (error.schema_mode, error.destination, error.row_id) == (mode, "bad", row.row_id)
+    assert error.row_data_json == canonical_json(rejected)
+    assert error.row_hash == stable_hash(rejected)
+    assert payload_store.retrieve(row.source_data_ref) == canonical_json(rejected).encode("utf-8")
+    assert row.source_data_hash == error.row_hash
+    assert bad.results == [rejected]
 
 
 @pytest.mark.parametrize("outcome", ["exhausted", "failed", "partial"])

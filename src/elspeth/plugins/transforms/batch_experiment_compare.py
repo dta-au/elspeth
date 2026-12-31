@@ -18,14 +18,15 @@ from pydantic import Field, field_validator, model_validator
 
 from elspeth.contracts import Determinism
 from elspeth.contracts.contexts import TransformContext
-from elspeth.contracts.errors import RowErrorEntry, TransformErrorReason
-from elspeth.contracts.plugin_assistance import PluginAssistance
+from elspeth.contracts.errors import TransformErrorReason
+from elspeth.contracts.evidence_excerpt import evidence_count, evidence_field, evidence_type, excerpt_text
+from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.config_base import TransformDataConfig
 from elspeth.plugins.infrastructure.results import TransformResult
-from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, require_scalar_group_key
+from elspeth.plugins.transforms._batch_row_types import BatchRowTypeError, attach_row_errors, batch_key_error, require_scalar_group_key
 from elspeth.plugins.transforms._scalar_buckets import (
     ConfiguredScalarLabel,
     require_matchable_configured_label,
@@ -143,11 +144,12 @@ class BatchExperimentCompare(BaseTransform):
     name = "batch_experiment_compare"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:476873ce48a4ee4c"
+    source_file_hash: str | None = "sha256:c7da3d03f896e312"
     config_model = BatchExperimentCompareConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
     flush_emits_one_row_per_buffered_row = False
+    flush_may_emit_multiple_rows = True
     usage_when_to_use: str = (
         "Use for an unpaired mean, lift, z-score, and normal-bound comparison of numeric experiment variants within one flushed batch."
     )
@@ -180,12 +182,27 @@ class BatchExperimentCompare(BaseTransform):
                 issue_code=None,
                 summary="Compares treatment or prompt variants by mean score over an aggregation batch.",
                 composer_hints=(
-                    "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
-                    "Use batch_experiment_compare under aggregations with a trigger; it emits one row per non-baseline variant.",
-                    "variant_field and score_field must differ; baseline_variant defaults to the first-seen variant.",
-                    "score_field must be numeric; rows with missing or non-finite scores are counted in the comparison metadata, "
-                    "and a present non-numeric score fails the whole batch.",
-                    "Output fields are experiment metrics such as mean_delta, relative_lift, and confidence bounds.",
+                    ComposerHint(
+                        "Use output_mode: transform; passthrough requires one emitted row per buffered row. A failed batch applies on_error to every buffered input; discard records quarantine outcomes.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Use batch_experiment_compare under aggregations with a trigger; it emits one row per non-baseline variant.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "variant_field and score_field must differ; baseline_variant defaults to the first-seen variant.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "score_field must be numeric; rows with missing or non-finite scores are counted in the comparison metadata, "
+                        "and a present non-numeric score fails the whole batch.",
+                        requires_tools=frozenset(),
+                    ),
+                    ComposerHint(
+                        "Output fields are experiment metrics such as mean_delta, relative_lift, and confidence bounds.",
+                        requires_tools=frozenset(),
+                    ),
                 ),
             )
         return None
@@ -277,19 +294,12 @@ class BatchExperimentCompare(BaseTransform):
 
     def _non_finite_variant_error(self, rows: list[PipelineRow]) -> TransformResult | None:
         """Return an error if any row carries a non-finite variant key (B4.5-d)."""
-        row_errors: list[RowErrorEntry] = []
-        for row_index, row in enumerate(rows):
-            if self._is_non_finite_variant(row[self._variant_field]):
-                row_errors.append({"row_index": row_index, "reason": "non_finite_variant"})
-        if not row_errors:
-            return None
-        reason: TransformErrorReason = {
-            "reason": "validation_failed",
-            "cause": "non_finite_variant",
-            "field": self._variant_field,
-            "row_errors": row_errors,
-        }
-        return TransformResult.error(reason, retryable=False)
+        field = self._variant_field
+        return batch_key_error(
+            field=field,
+            cause="non_finite_variant",
+            indices=(i for i, row in enumerate(rows) if self._is_non_finite_variant(row[field])),
+        )
 
     def _group_rows(self, rows: list[PipelineRow]) -> list[tuple[Any, list[tuple[int, PipelineRow]]]]:
         """Partition rows by variant while preserving first-seen order."""
@@ -323,12 +333,12 @@ class BatchExperimentCompare(BaseTransform):
             # skip-and-report (elspeth-d5034647f0). This helper returns values,
             # so it raises and `process` converts the error once. `row_index`
             # is the BATCH index (`_group_rows` carries it), not a group-local one.
-            if type(raw_value) not in (int, float):
+            if type(raw_value) is not int and type(raw_value) is not float:
                 raise BatchRowTypeError(
                     field=self._score_field,
                     row_index=row_index,
                     expected="numeric (int or float)",
-                    found=type(raw_value).__name__,
+                    found=evidence_type(raw_value),
                 )
 
             if type(raw_value) is float and not math.isfinite(raw_value):
@@ -346,24 +356,19 @@ class BatchExperimentCompare(BaseTransform):
         )
 
     def _no_finite_score_error(self, stats: _VariantStats, *, baseline: bool) -> TransformResult:
-        row_errors: list[RowErrorEntry] = []
-        for row_index in stats.missing_indices:
-            row_errors.append({"row_index": row_index, "reason": "missing_value"})
-        for row_index in stats.non_finite_indices:
-            row_errors.append({"row_index": row_index, "reason": "non_finite_value"})
         # The variant label is row content, so the reason names the grouping
         # and score FIELDS; `row_errors` carries the batch indices that
         # identify the group.
         reason: TransformErrorReason = {
             "reason": "validation_failed",
             "cause": "baseline_has_no_finite_scores" if baseline else "variant_has_no_finite_scores",
-            "group_by": self._variant_field,
-            "field": self._score_field,
-            "total_count": stats.total_count,
+            "group_by": evidence_field(self._variant_field),
+            "field": evidence_field(self._score_field),
+            "total_count": evidence_count(stats.total_count),
             "valid_count": 0,
-            "skipped_count": stats.missing_count + stats.non_finite_count,
-            "row_errors": row_errors,
+            "skipped_count": evidence_count(stats.missing_count + stats.non_finite_count),
         }
+        attach_row_errors(reason, ("missing_value", stats.missing_indices), ("non_finite_value", stats.non_finite_indices))
         return TransformResult.error(reason, retryable=False)
 
     @staticmethod
@@ -433,8 +438,8 @@ class BatchExperimentCompare(BaseTransform):
             reason: TransformErrorReason = {
                 "reason": "float_overflow",
                 "operation": str(exc) or "experiment_compare",
-                "group_by": self._variant_field,
-                "field": self._score_field,
+                "group_by": evidence_field(self._variant_field),
+                "field": evidence_field(self._score_field),
             }
             return {}, TransformResult.error(reason, retryable=False)
 
@@ -513,13 +518,18 @@ class BatchExperimentCompare(BaseTransform):
             if configured_baseline is None:
                 # `expected` is the CONFIGURED label; the labels the batch did
                 # carry are row content and stay out of the reason.
+                expected = excerpt_text(str(self._baseline_variant))
+                label = repr(expected) if type(self._baseline_variant) is str else expected
+                message = f"Baseline variant {label} was not present in the batch."
+                if excerpt_text(message) != message:
+                    message = "The configured baseline variant was not present in the batch."
                 return TransformResult.error(
                     {
                         "reason": "validation_failed",
                         "cause": "baseline_variant_missing",
-                        "group_by": self._variant_field,
-                        "expected": str(self._baseline_variant),
-                        "message": f"Baseline variant {self._baseline_variant!r} was not present in the batch.",
+                        "group_by": evidence_field(self._variant_field),
+                        "expected": expected,
+                        "message": message,
                     },
                     retryable=False,
                 )
@@ -530,7 +540,7 @@ class BatchExperimentCompare(BaseTransform):
                 {
                     "reason": "validation_failed",
                     "cause": "insufficient_variants",
-                    "count": len(grouped),
+                    "count": evidence_count(len(grouped)),
                 },
                 retryable=False,
             )

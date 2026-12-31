@@ -3,8 +3,8 @@
 import pytest
 from pydantic import ValidationError
 
+from elspeth.contracts.audited_url import fingerprint_url
 from elspeth.core.canonical import stable_hash
-from elspeth.plugins.infrastructure.clients.fingerprinting import fingerprint_url
 from elspeth.plugins.transforms.web_scrape_json_extraction import (
     JSONRecordColumn,
     JSONRecordsConfig,

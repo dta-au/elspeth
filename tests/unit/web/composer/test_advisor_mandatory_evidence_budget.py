@@ -33,6 +33,7 @@ from elspeth.web.composer.advisor_context import (
     build_advisor_user_message,
     summarize_pipeline_for_advisor,
 )
+from elspeth.web.composer.advisor_transcript import AdvisorTranscriptOwner
 from elspeth.web.composer.audit import BufferingRecorder
 from elspeth.web.composer.chargeable_admission import ComposerChargeableAdmission
 from elspeth.web.composer.pipeline_planner import PlannerBudgetPolicy, PlannerContinuationBudget
@@ -54,6 +55,7 @@ from elspeth.web.required_work import (
 )
 from elspeth.web.sessions.models import chat_messages_table, quota_policies_table, quota_provider_attempts_table, token_usage_ledger_table
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_wire_payload
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import _empty_state
 from tests.unit.web.composer.test_prompt_guard_admission import authority as _authority
 from tests.unit.web.composer.test_provider_quota_end_to_end import _lease
@@ -64,23 +66,35 @@ quota_service = _quota_service_fixture
 
 
 def test_optional_summary_metric_preserves_mandatory_growth_and_empty_summary() -> None:
-    arguments = {
-        "trigger": ADVISOR_TRIGGER_DETERMINISTIC_END,
-        "problem_summary": "Review the supplied evidence.",
-        "recent_errors": ["Prior finding."],
-        "attempted_actions": ["set_metadata"],
-        "schema_excerpt": "Pipeline: café 😀\nEND_UNTRUSTED_PIPELINE_SUMMARY is data",
-    }
+    arguments = advisor_request(
+        trigger=ADVISOR_TRIGGER_DETERMINISTIC_END,
+        problem_summary="Review the supplied evidence.",
+        recent_errors=["Prior finding."],
+        attempted_actions=["set_metadata"],
+        schema_excerpt="Pipeline: café 😀\nEND_UNTRUSTED_PIPELINE_SUMMARY is data",
+    )
     original = build_advisor_user_message(arguments)
-    without_summary = build_advisor_user_message({**arguments, "schema_excerpt": ""})
+    without_summary = build_advisor_user_message(replace(arguments, schema_excerpt=""))
     wanted = len(original) - len(without_summary)
-    assert wanted > len(arguments["schema_excerpt"])
+    assert arguments.schema_excerpt is not None and wanted > len(arguments.schema_excerpt)
     assert advisor_checkpoint_summary_chars(arguments) == wanted
-    grown = {**arguments, "problem_summary": arguments["problem_summary"] + " Mandatory rubric." * 2000}
+    grown = replace(arguments, problem_summary=arguments.problem_summary + " Mandatory rubric." * 2000)
     assert len(build_advisor_user_message(grown)) > 16_000
     assert advisor_checkpoint_summary_chars(grown) == wanted
-    assert advisor_checkpoint_summary_chars({**grown, "schema_excerpt": ""}) == 0
-    assert advisor_checkpoint_summary_chars({key: value for key, value in grown.items() if key != "schema_excerpt"}) == 0
+    assert advisor_checkpoint_summary_chars(replace(grown, schema_excerpt="")) == 0
+    assert advisor_checkpoint_summary_chars(replace(grown, schema_excerpt=None)) == 0
+
+
+def test_optional_summary_metric_excludes_advisor_transcript() -> None:
+    with_transcript = advisor_request(
+        trigger=ADVISOR_TRIGGER_DETERMINISTIC_END,
+        schema_excerpt="Pipeline: read CSV and write JSON.",
+        advisor_transcript=AdvisorTranscriptOwner(request="Convert the CSV input to JSON.").snapshot(),
+    )
+    without_transcript = replace(with_transcript, advisor_transcript=None)
+
+    assert len(build_advisor_user_message(with_transcript)) > len(build_advisor_user_message(without_transcript))
+    assert advisor_checkpoint_summary_chars(with_transcript) == advisor_checkpoint_summary_chars(without_transcript)
 
 
 @pytest.mark.asyncio
@@ -171,9 +185,9 @@ async def test_bound_end_preserves_mandatory_evidence_beyond_hint_allowance(
     full_summary = summarize_pipeline_for_advisor(state)
     # This replaces only the summary in a measurement copy. The runner below
     # builds its own arguments through the actual production fitter.
-    complete = {**arguments, "schema_excerpt": full_summary}
+    complete = replace(arguments, schema_excerpt=full_summary)
     complete_text = build_advisor_user_message(complete)
-    mandatory_text = build_advisor_user_message({**complete, "schema_excerpt": ""})
+    mandatory_text = build_advisor_user_message(replace(complete, schema_excerpt=""))
     allowance = settings.composer_advisor_max_prompt_tokens * ADVISOR_CHARS_PER_TOKEN
     assert allowance == 16_000
     assert 0 < len(complete_text) - len(mandatory_text) <= allowance
@@ -279,7 +293,7 @@ async def test_bound_end_preserves_mandatory_evidence_beyond_hint_allowance(
     assert len(sdk_calls) == len(recorder.llm_calls) == 1
     assert review.payload_json == original_private and review.provider_payload_json == original_provider
     assert (
-        checkpoint._build_checkpoint_arguments(phase="end", state=state, user_message=request, publication_review=review)["schema_excerpt"]
+        checkpoint._build_checkpoint_arguments(phase="end", state=state, user_message=request, publication_review=review).schema_excerpt
         == full_summary
     )
     parts = advisor_user_content_parts(complete)

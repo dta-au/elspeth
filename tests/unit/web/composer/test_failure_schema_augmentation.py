@@ -30,6 +30,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService, PluginKind
@@ -47,15 +48,12 @@ from elspeth.web.composer.state import (
     SourceSpec,
 )
 from elspeth.web.composer.tools import _common as common_tools
-from elspeth.web.composer.tools import _execute_create_blob, _execute_set_source_from_blob
-from elspeth.web.composer.tools import execute_tool as _strict_execute_tool
 from elspeth.web.composer.tools import outputs as outputs_tools
 from elspeth.web.composer.tools import sessions as sessions_tools
 from elspeth.web.composer.tools import sources as sources_tools
 from elspeth.web.composer.tools import transforms as transforms_tools
 from elspeth.web.composer.tools._common import ToolContext, build_plugin_schemas_for_failure
 from elspeth.web.composer.tools.generation import explain_validation_code
-from elspeth.web.composer.tools.sources import _execute_set_source_from_blobs
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import (
@@ -65,7 +63,9 @@ from elspeth.web.plugin_policy.models import (
     PluginUnavailableReason,
 )
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
+from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
+from tests.helpers.tool_calls import execute_tool as _strict_execute_tool
 
 from .test_promote_set_source_from_blob import _session_engine_with_user_message
 from .test_set_source_from_blobs import _PNG, _create_ready_blob
@@ -180,7 +180,7 @@ class _CatalogWithSchemas:
         plugin_name: str,
         tool_name: str,
         config_snapshot: Mapping[str, object],
-    ) -> tuple[str, ...]:
+    ) -> tuple[ComposerHint, ...]:
         return ()
 
     def _schemas_for(self, plugin_type: PluginKind) -> dict[str, PluginSchemaInfo]:
@@ -1282,7 +1282,8 @@ class TestFailureSchemaAugmentationBlobBinders:
         context, view, _harness = _blob_bound_context(tmp_path)
         engine, _blob_service, session_id = _harness
         with fenced_operation_context(engine, session_id) as operation:
-            created = _execute_create_blob(
+            created = call_declared_tool(
+                "create_blob",
                 {"filename": "seed.txt", "mime_type": "text/plain", "content": "hello"},
                 _empty_state(),
                 replace(
@@ -1292,7 +1293,8 @@ class TestFailureSchemaAugmentationBlobBinders:
         assert created.success is True, created.to_dict()
 
         with fenced_operation_context(engine, session_id) as operation:
-            result = _execute_set_source_from_blob(
+            result = call_declared_tool(
+                "set_source_from_blob",
                 {
                     "blob_id": created.data["blob_id"],
                     "on_success": "out",
@@ -1318,7 +1320,8 @@ class TestFailureSchemaAugmentationBlobBinders:
         context, view, harness = _blob_bound_context(tmp_path)
         blob_id = _create_ready_blob(harness, content=_PNG, filename="page.png", mime_type="image/png")
 
-        result = _execute_set_source_from_blobs(
+        result = call_declared_tool(
+            "set_source_from_blobs",
             {
                 "blob_ids": [blob_id],
                 "on_success": "docs",
@@ -1338,14 +1341,20 @@ class TestFailureSchemaAugmentationBlobBinders:
 
 
 def _prevalidation_message_local(message: ast.expr) -> str | None:
-    local = message.value if isinstance(message, ast.Subscript) else message
-    return local.id if isinstance(local, ast.Name) and "prevalidation" in local.id else None
+    """The prevalidation local a message is built from, in whatever form it stands there."""
+    for node in ast.walk(message):
+        if isinstance(node, ast.Name) and "prevalidation" in node.id:
+            return node.id
+    return None
 
 
 def _prevalidation_code_matches(message: ast.expr, code: ast.expr | None) -> bool:
     local = _prevalidation_message_local(message)
     if local is None or code is None:
         return False
+    # Advice may follow the helper's own text; the text itself stays whole and first.
+    if isinstance(message, ast.BinOp) and isinstance(message.op, ast.Add):
+        message = message.left
     if isinstance(message, ast.Name):
         return isinstance(code, ast.Constant) and code.value == "plugin_options_invalid"
     return ast.unparse(message) == f"{local}[0]" and ast.unparse(code) == f"{local}[1]"
@@ -1360,6 +1369,10 @@ def _prevalidation_code_matches(message: ast.expr, code: ast.expr | None) -> boo
         ("prevalidation_error[0]", "other_prevalidation[1]", "prevalidation_error", False),
         ("prevalidation_error[1]", "prevalidation_error[1]", "prevalidation_error", False),
         ("prevalidation_error[0]", "None", "prevalidation_error", False),
+        ("prevalidation_error[0] + advice", "prevalidation_error[1]", "prevalidation_error", True),
+        ("prevalidation_error[0] + advice(options)", "'plugin_options_invalid'", "prevalidation_error", False),
+        ("advice + prevalidation_error[0]", "prevalidation_error[1]", "prevalidation_error", False),
+        ("f'{prevalidation_error[0]} {advice}'", "prevalidation_error[1]", "prevalidation_error", False),
         ("unrelated_message", "'plugin_options_invalid'", None, False),
     ],
 )
@@ -1394,14 +1407,15 @@ def test_rejection_builder_instrument_recognizes_only_the_owned_direct_operation
 
 
 def _prevalidation_rejection_calls() -> list[tuple[str, ast.Call]]:
-    """Every rejection whose message is a prevalidation local or its tuple item.
+    """Every rejection whose message is built from a prevalidation local.
 
     Walks the four tool modules that call a ``_prevalidate_*`` helper and
     returns ``(module, call)`` for each rejection built from its result. The
     local's name is the join point: every producer binds the helper's return
     to a name containing ``prevalidation`` before rejecting on it, so a
-    rejection whose message is such a Name or its ``[0]`` item carries the
-    corresponding schema error or structured policy rejection.
+    rejection whose message names such a local carries the corresponding
+    schema error or structured policy rejection. A message in an unknown
+    form is counted too, and then fails the check of its code.
     """
     calls: list[tuple[str, ast.Call]] = []
     for module in (sources_tools, outputs_tools, transforms_tools, sessions_tools):
@@ -1428,7 +1442,7 @@ def test_every_prevalidation_rejection_stamps_its_plugin_identity_and_code() -> 
     literal; a structured rejection must forward its OWN paired code.
     """
     calls = _prevalidation_rejection_calls()
-    assert len(calls) >= 12, f"expected every prevalidation rejection site, found {len(calls)}"
+    assert len(calls) >= 13, f"expected every prevalidation rejection site, found {len(calls)}"
     wrong: list[str] = []
     for module, call in calls:
         keywords = {keyword.arg: keyword.value for keyword in call.keywords if keyword.arg is not None}

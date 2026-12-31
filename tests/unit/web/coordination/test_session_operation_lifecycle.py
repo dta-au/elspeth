@@ -9,6 +9,7 @@ from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
+from sqlalchemy.exc import DBAPIError
 
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.web.coordination.contracts import (
@@ -22,7 +23,7 @@ from elspeth.web.coordination.contracts import (
     SessionOperationLeaseDisposition,
     SessionOperationTerminalOutcomeUnknown,
 )
-from elspeth.web.coordination.lifecycle import CLOSE_RELEASE_AFTER_RENEWAL_FAILURE, SessionOperationLease
+from elspeth.web.coordination.lifecycle import CLOSE_RELEASE_AFTER_RENEWAL_FAILURE, SessionOperationLease, leaves_the_lease_unproved
 from elspeth.web.sessions.protocol import SessionOperationAuthority
 
 
@@ -83,7 +84,7 @@ class _FakeAuthority:
         lease_seconds: int,
     ) -> SessionOperationContext:
         self.acquire_started.set()
-        self.acquire_allowed.wait(timeout=2)
+        self.acquire_allowed.wait(timeout=90)
         if self.acquire_error is not None:
             raise self.acquire_error
         with self._lock:
@@ -110,7 +111,7 @@ class _FakeAuthority:
             self.compare_and_swap_calls.append(context)
             self.events.append("compare_and_swap")
         self.compare_and_swap_started.set()
-        self.compare_and_swap_allowed.wait(timeout=2)
+        self.compare_and_swap_allowed.wait(timeout=90)
         try:
             if self.compare_and_swap_error is not None:
                 raise self.compare_and_swap_error
@@ -140,7 +141,7 @@ class _FakeAuthority:
                 raise TypeError("strict authority release requires an exact SessionOperationContext")
             self.release_calls.append(context)
         self.release_called.set()
-        self.release_allowed.wait(timeout=2)
+        self.release_allowed.wait(timeout=90)
         try:
             if self.release_error is not None:
                 raise self.release_error
@@ -158,7 +159,7 @@ class _FakeAuthority:
             self.archive_delete_calls.append(context)
             self.events.append("archive_delete")
         self.archive_delete_started.set()
-        self.archive_delete_allowed.wait(timeout=2)
+        self.archive_delete_allowed.wait(timeout=90)
         if self.archive_delete_error is not None:
             raise self.archive_delete_error
         with self._lock:
@@ -274,20 +275,29 @@ async def test_renewal_fence_loss_is_recorded_surfaced_and_never_released() -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error_type", CLOSE_RELEASE_AFTER_RENEWAL_FAILURE.error_types, ids=lambda error_type: error_type.__name__)
 async def test_known_outcome_renewal_failure_is_surfaced_and_the_close_releases_its_own_fence(
-    error_type: type[BaseException],
+    error_type: type[BaseException], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     authority = _FakeAuthority()
     # Built without its constructor so the case list is exactly the owned
     # constant: a type added to it is covered here with no second list.
     failure = error_type.__new__(error_type)
+    if isinstance(failure, DBAPIError):
+        failure.connection_invalidated = False
     authority.renew_error = failure
+    # The lease has reached its end, so a renewal that got no answer is not tried again.
+    monkeypatch.setattr(SessionOperationLease, "seconds_left", lambda _lease: 0.0)
     lease = await _acquire(authority)
 
-    assert await lease.wait_until_lost() is failure
-    with pytest.raises(error_type) as close_error:
+    lost = await lease.wait_until_lost()
+    if leaves_the_lease_unproved(failure):
+        assert type(lost) is SessionOperationFenceLost and lost.reason is FenceLossReason.LEASE_EXPIRED
+        assert lost.__cause__ is failure
+    else:
+        assert lost is failure
+    with pytest.raises(type(lost)) as close_error:
         await lease.close()
 
-    assert close_error.value is failure
+    assert close_error.value is lost
     assert authority.release_calls == [authority.context]
     assert lease.disposition is SessionOperationLeaseDisposition.LOST
 

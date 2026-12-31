@@ -1,6 +1,6 @@
 // Disposable acceptance stack (plan §10, one resource group per run).
-// The acceptance runbook overrides resourceGroupName, acceptanceRunId, the
-// operator IP and the registry id on the command line.
+// Supply the operator IP and registry id in the resolved parameters.
+// The driver overrides resourceGroupName and acceptanceRunId on the command line.
 using 'main.bicep'
 
 param resourceGroupName = 'elspeth-acc-RUN-ID'

@@ -11,11 +11,11 @@ from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import CallStatus, CallType, NodeType, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError, VerificationMismatchError
 from elspeth.contracts.payload_store import PayloadStore
+from elspeth.contracts.row_data import CallDataResult, CallDataState
 from elspeth.contracts.source_read_verification import CanonicalJSONSourceReadCapability, SourceReadVerificationPolicy
 from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.landscape.factory import RecorderFactory
-from elspeth.core.landscape.row_data import CallDataResult, CallDataState
 from elspeth.engine.orchestrator.call_mode_session import AuditedCallModeSession
 from elspeth.engine.orchestrator.source_read_verification import (
     canonical_source_read_response,
@@ -53,6 +53,7 @@ def _session_fixture() -> tuple[AuditedCallModeSession, Mock, object, dict]:
     )
     factory = Mock(spec=RecorderFactory)
     factory.query.get_all_calls_for_run.return_value = []
+    factory.execution.superseded_call_ids.return_value = frozenset()
     factory.execution.get_all_operation_calls_for_run.return_value = [call]
     factory.execution.find_call_for_current_parent.return_value = call
     factory.execution.list_source_calls_for_current_parent.return_value = [call]
@@ -125,6 +126,17 @@ def test_policy_cannot_authorize_transform_or_write(operation: str) -> None:
         session.source_read_scope(source=source, current_operation_id="op-current"),
     ):
         raise AssertionError("must refuse before source SDK or DNS")
+
+
+def test_source_read_requires_a_recorded_method() -> None:
+    session, factory, source, request = _session_fixture()
+    del request["method"]
+    factory.execution.get_call_request_data.return_value = CallDataResult(state=CallDataState.AVAILABLE, data=request)
+    with (
+        pytest.raises(AuditIntegrityError, match="requires exact source reads"),
+        session.source_read_scope(source=source, current_operation_id="op-current"),
+    ):
+        pytest.fail("incomplete source read")
 
 
 def test_scope_unregisters_even_after_failure_and_generic_comparison_stays_strict() -> None:
@@ -348,6 +360,7 @@ def test_forged_marker_policy_cannot_pass_nonlive_runtime_class_admission() -> N
 def test_scope_refuses_unreviewed_source_before_any_archive_access() -> None:
     factory = Mock(spec=RecorderFactory)
     factory.query.get_all_calls_for_run.return_value = []
+    factory.execution.superseded_call_ids.return_value = frozenset()
     factory.execution.get_all_operation_calls_for_run.return_value = []
     session = AuditedCallModeSession(
         factory,

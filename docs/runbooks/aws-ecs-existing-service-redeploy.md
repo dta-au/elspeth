@@ -4,7 +4,7 @@ Build, scan, and deploy one immutable ELSPETH image to an existing
 ECS/Fargate service. This is the everyday image/config replacement path. It
 does not create or destroy AWS infrastructure.
 
-For the release-specific, two-scenario provisioning and teardown program, use
+For the release-specific fresh-store provisioning and teardown program, use
 [Full disposable AWS ECS acceptance environment](aws-ecs-deployment.md).
 
 ## Safety contract
@@ -39,11 +39,10 @@ still exists. Otherwise keep traffic drained and repair forward.
   for an explicitly approved fresh database reported as `MISSING`; `STALE` is
   a stop.
 
-An epoch-crossing identity release uses the database-owner archive/recreate
-path in the [identity workflow cutover handoff](identity-workflow-cutover.md)
-before this image/config procedure. The stopped store's cohort export and
-post-initialization re-admission are part of that window; this redeploy does
-not perform them.
+For an upgrade to 0.8.21, stop and leave both databases unchanged. Use a
+[fresh deployment with new databases](aws-ecs-cold-install.md). The
+[identity workflow cutover handoff](identity-workflow-cutover.md) describes how
+to export the people from the old store and admit them again in the new one.
 
 Set only operator-selected, non-secret inputs:
 

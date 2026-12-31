@@ -1,0 +1,58 @@
+"""LLM exception contracts shared by clients and retry loops."""
+
+from typing import Literal, cast, get_args
+
+from elspeth.contracts.call_data import LLMErrorCategory
+from elspeth.contracts.errors import PluginRetryableError, RejectedAttempt, TransformErrorCategory, TransformErrorReason
+
+GenerationReason = Literal[
+    "json_parse_failed",
+    "invalid_json_type",
+    "missing_output_field",
+    "field_type_mismatch",
+    "response_truncated",
+    "empty_completion",
+    "unexpected_tool_calls",
+    "malformed_response",
+]
+
+
+# TIER-2: Provider failures are scoped to the calling query.
+class LLMClientError(PluginRetryableError):
+    """Provider failure with an optional recorded semantic call identity."""
+
+    category: LLMErrorCategory = "client"
+    call_id: str | None = None
+
+    def __init__(self, message: str, *, retryable: bool = False) -> None:
+        super().__init__(message, retryable=retryable)
+
+
+# TIER-2: Another generation can satisfy the same request.
+class MalformedGenerationError(LLMClientError):
+    """A rejected reply can be requested again without signalling overload."""
+
+    category: LLMErrorCategory = "response_processing"
+
+    def __init__(
+        self,
+        reason: TransformErrorCategory,
+        *,
+        call_id: str | None = None,
+        details: TransformErrorReason | None = None,
+        message: str | None = None,
+    ) -> None:
+        if reason not in get_args(GenerationReason):
+            raise ValueError("Unknown generation failure")
+        super().__init__(message or reason, retryable=True)
+        self.reason = cast(GenerationReason, reason)
+        self.call_id = call_id
+        self.details: TransformErrorReason = details if details is not None else {"reason": self.reason}
+
+    def rejection(self) -> RejectedAttempt:
+        if not self.call_id:
+            raise RuntimeError("A rejected generation requires a recorded semantic call")
+        return {"call_id": self.call_id, "reason": self.reason}
+
+    def exhausted(self, attempts: int = 1) -> TransformErrorReason:
+        return {**self.details, "attempts": attempts}

@@ -17,6 +17,7 @@ import { RunOutputsPanel } from "@/components/inspector/RunOutputsPanel";
 import { NarrativeResults } from "@/components/composer/NarrativeResults";
 import { useNarrativeMode } from "@/hooks/useNarrativeMode";
 import {
+  damagedRunMessage,
   isTerminalRunStatus,
   isLiveRunStatus,
   type DiscardStageSummary,
@@ -25,10 +26,12 @@ import {
   type RunDiagnosticDiscard,
   type RunProgress,
   type RunStatus,
+  type TransformDiscardStageSummary,
 } from "@/types/index";
 import { plural } from "@/utils/plural";
 import { REQUEST_RUN_EVENT } from "@/lib/composer-events";
 import { RunsHistoryDrawer } from "./RunsHistoryDrawer";
+import { terminalRunPhrase } from "./runTerminalPhrases";
 
 function statusLabel(status: RunStatus | null): string {
   if (!status) return "No run";
@@ -61,94 +64,51 @@ function runSummaryParts(
   const succeeded =
     progress?.tokens_succeeded ?? accounting?.tokens.succeeded ?? null;
   const failed = progress?.tokens_failed ?? accounting?.tokens.failed ?? null;
-  const parts = [statusLabel(status)];
-  if (rows !== null) parts.push(`${rows} ${rows === 1 ? "row" : "rows"}`);
-  if (succeeded !== null) {
-    parts.push(`${succeeded} succeeded`);
-  }
-  if (failed !== null) {
-    parts.push(`${failed} failed`);
-  }
-  const discardTotal = run?.discard_summary?.total ?? 0;
-  if (discardTotal > 0) {
-    parts.push(`${discardTotal} discarded`);
+  const parts = [run !== null && damagedRunMessage(run) !== null ? "Record damaged" : statusLabel(status)];
+  if (rows !== null) parts.push(plural(rows, "row"));
+  if (succeeded !== null) parts.push(`${succeeded} succeeded`);
+  if (failed !== null) parts.push(`${failed} failed`);
+  const summary = run?.discard_summary;
+  // Routing groups processing discards with source quarantines. Only the
+  // discard summary can give a total across all stages.
+  if (summary) {
+    const rejected = summary.validation_errors;
+    const later = summary.total - rejected;
+    if (rejected > 0) parts.push(`${plural(rejected, "row")} discarded at the source`);
+    if (later > 0) parts.push(`${later} discarded${rejected > 0 ? " later" : ""}`);
   }
   return parts;
 }
 
-function sourceValidationFallbackStage(summary: DiscardSummary): DiscardStageSummary | null {
-  if (summary.validation_errors <= 0) return null;
-  return {
-    stage: "source_validation",
-    node_id: null,
-    count: summary.validation_errors,
-  };
+function hasDiscardWarning(run: Run): boolean {
+  if (run.discard_summary) {
+    return run.discard_summary.total > 0 || run.discard_summary.transform_details_error != null;
+  }
+  return (run.accounting?.source.rows_rejected ?? 0) > 0 ||
+    (run.accounting?.routing.discarded ?? 0) > 0;
 }
 
-function transformValidationFallbackStage(summary: DiscardSummary): DiscardStageSummary | null {
-  if (summary.transform_errors <= 0) return null;
-  return {
-    stage: "transform_validation",
-    node_id: null,
-    count: summary.transform_errors,
-  };
-}
-
-function gateEvaluationFallbackStage(summary: DiscardSummary): DiscardStageSummary | null {
-  if (summary.gate_errors <= 0) return null;
-  return {
-    stage: "gate_evaluation",
-    node_id: null,
-    count: summary.gate_errors,
-  };
-}
-
-function sinkDiscardFallbackStage(summary: DiscardSummary): DiscardStageSummary | null {
-  if (summary.sink_discards <= 0) return null;
-  return {
-    stage: "sink_discard",
-    node_id: null,
-    count: summary.sink_discards,
-  };
-}
-
-function primaryDiscardStage(summary: DiscardSummary): DiscardStageSummary | null {
-  const stages = summary.stages ?? [];
-  return (
-    stages.find((stage) => stage.stage === "source_validation") ??
-    stages.find((stage) => stage.stage === "transform_validation") ??
-    stages.find((stage) => stage.stage === "gate_evaluation") ??
-    stages.find((stage) => stage.stage === "sink_discard") ??
-    sourceValidationFallbackStage(summary) ??
-    transformValidationFallbackStage(summary) ??
-    gateEvaluationFallbackStage(summary) ??
-    sinkDiscardFallbackStage(summary)
-  );
+function nonTransformStages(summary: DiscardSummary): DiscardStageSummary[] {
+  if (summary.stages?.length) {
+    return summary.stages.filter((stage): stage is DiscardStageSummary => stage.stage !== "transform_validation");
+  }
+  // The response can carry category totals without node attribution.
+  const totals: DiscardStageSummary[] = [
+    { stage: "source_validation", node_id: null, count: summary.validation_errors },
+    { stage: "gate_evaluation", node_id: null, count: summary.gate_errors },
+    { stage: "sink_discard", node_id: null, count: summary.sink_discards },
+  ];
+  return totals.filter(({ count }) => count > 0);
 }
 
 function discardStageLabel(stage: DiscardStageSummary): string {
   switch (stage.stage) {
     case "source_validation":
       return "source validation";
-    case "transform_validation":
-      return "transform validation";
     case "gate_evaluation":
-      return "gate evaluation";
+      return "a gate";
     case "sink_discard":
-      return "sink discard handling";
-  }
-}
-
-function discardCauseText(stage: DiscardStageSummary): string {
-  switch (stage.stage) {
-    case "source_validation":
-      return "Common causes: source schema declares fields the input data does not contain; CSV header mismatch; on_validation_failure: \"discard\" is dropping rows.";
-    case "transform_validation":
-      return "Common causes: transform output did not match its declared schema; error routing sends invalid rows to discard; upstream fields changed shape.";
-    case "gate_evaluation":
-      return "Common causes: a gate expression compared incompatible runtime types or accessed a missing key; on_error: \"discard\" handled the failed row.";
-    case "sink_discard":
-      return "Common causes: sink write failure handling routed rows to discard before an output artifact was produced.";
+      return "an output";
   }
 }
 
@@ -168,15 +128,68 @@ function uniqueDiscardReasons(discards: RunDiagnosticDiscard[]): string[] {
   return reasons;
 }
 
-function DiscardSummaryWarning({ run }: { run: Run | null }): JSX.Element | null {
+// Match Landscape's TRANSFORM_FAILURE_LIMIT across all nodes and categories.
+const MAX_TRANSFORM_ROWS = 5;
+
+function TransformDiscards({ summary }: { summary: DiscardSummary }): JSX.Element | null {
+  if (summary.transform_details_error) {
+    return (
+      <>
+        {summary.transform_errors > 0 && (
+          <strong>{summary.transform_errors} discarded during processing.</strong>
+        )}
+        <span>Failure details could not be read. {summary.transform_details_error.message}</span>
+      </>
+    );
+  }
+  if (summary.transform_errors === 0) return null;
+  const stages = (summary.stages ?? []).filter(
+    (stage): stage is TransformDiscardStageSummary => stage.stage === "transform_validation",
+  );
+  const rows = stages
+    .flatMap((stage) => stage.rows.map((row) => ({ ...row, stage })))
+    .sort((a, b) =>
+      a.source_row_index - b.source_row_index ||
+      a.stage.node_id.localeCompare(b.stage.node_id) ||
+      a.row_id.localeCompare(b.row_id) ||
+      a.token_id.localeCompare(b.token_id),
+    )
+    .slice(0, MAX_TRANSFORM_ROWS);
+  return (
+    <>
+      <strong>{summary.transform_errors} discarded during processing.</strong>
+      {rows.length < summary.transform_errors && (
+        <span>Showing {rows.length} of {summary.transform_errors} transform failures.</span>
+      )}
+      {rows.length > 0 && (
+        <ul>
+          {rows.map(({ source_row_index, row_id, token_id, stage }) => (
+            <li key={token_id}>
+              Source row index {source_row_index} ({row_id}) at {stage.node_id} — {stage.reason_text}
+            </li>
+          ))}
+        </ul>
+      )}
+      {stages.filter((stage) => !rows.some((row) => row.stage === stage)).map((stage) => (
+        <span key={`${stage.node_id}:${stage.reason}`}>
+          {stage.count} at {stage.node_id} — {stage.reason_text}
+        </span>
+      ))}
+    </>
+  );
+}
+
+function DiscardSummaryWarning({ run, headlineAnnounced }: {
+  run: Run | null;
+  headlineAnnounced: boolean;
+}): JSX.Element | null {
   const summary = run?.discard_summary ?? null;
-  const stage = summary && summary.total > 0 ? primaryDiscardStage(summary) : null;
-  const wantRecordedReasons = run !== null && stage?.stage === "source_validation";
+  const wantRecordedReasons = (summary?.validation_errors ?? 0) > 0;
   const diagnostics = useExecutionStore((s) =>
     run ? (s.diagnosticsByRunId[run.id] ?? null) : null,
   );
-  const diagnosticsError = useExecutionStore((s) =>
-    run ? (s.diagnosticsErrorByRunId[run.id] ?? null) : null,
+  const loadingReasons = useExecutionStore((s) =>
+    run !== null && s.diagnosticsLoadingByRunId[run.id] === true,
   );
   const loadRunDiagnostics = useExecutionStore((s) => s.loadRunDiagnostics);
 
@@ -185,21 +198,35 @@ function DiscardSummaryWarning({ run }: { run: Run | null }): JSX.Element | null
     void loadRunDiagnostics(run.id);
   }, [wantRecordedReasons, run, diagnostics, loadRunDiagnostics]);
 
-  if (!run || !summary || summary.total <= 0 || !stage) return null;
-  const nodeSuffix = stage.node_id ? ` (${stage.node_id})` : "";
-  const terminalNote =
-    run.status === "empty"
-      ? "Run terminated empty."
-      : "Run completed with discarded rows.";
+  if (!run || !hasDiscardWarning(run)) return null;
+  const headline = isTerminalRunStatus(run.status) ? (
+    <strong aria-hidden={headlineAnnounced || undefined}>{terminalRunPhrase(run.status)}</strong>
+  ) : null;
+  if (!summary) {
+    // Completion can precede the run list with its node-level breakdown.
+    const rejected = run.accounting?.source.rows_rejected ?? 0;
+    const discarded = run.accounting?.routing.discarded ?? 0;
+    return (
+      <div role="alert" aria-atomic="false" className="discard-summary-warning">
+        {headline}
+        {rejected > 0 && <span>{plural(rejected, "row")} rejected at the source.</span>}
+        {discarded > 0 && <span>{discarded} discarded at a gate or an output.</span>}
+      </div>
+    );
+  }
+  const stages = nonTransformStages(summary);
   const allReasons = wantRecordedReasons ? uniqueDiscardReasons(diagnostics?.discards ?? []) : [];
   const shownReasons = allReasons.slice(0, MAX_RECORDED_REASONS);
   const hiddenReasonCount = allReasons.length - shownReasons.length;
   return (
-    <div role="alert" className="discard-summary-warning">
-      <strong>
-        {plural(stage.count, "row")} discarded at {discardStageLabel(stage)}
-        {nodeSuffix}. {terminalNote}
-      </strong>
+    <div role="alert" aria-atomic="false" className="discard-summary-warning">
+      {headline}
+      {stages.map((stage) => (
+        <span key={`${stage.stage}:${stage.node_id}`}>
+          {stage.stage === "source_validation" ? plural(stage.count, "row") : stage.count} discarded at{" "}
+          {discardStageLabel(stage)}{stage.node_id ? ` (${stage.node_id})` : ""}.
+        </span>
+      ))}
       {shownReasons.length > 0 ? (
         <span className="discard-summary-reasons">
           Recorded rejection {shownReasons.length === 1 ? "reason" : "reasons"}:{" "}
@@ -208,14 +235,32 @@ function DiscardSummaryWarning({ run }: { run: Run | null }): JSX.Element | null
         </span>
       ) : wantRecordedReasons ? (
         <span>
-          {discardCauseText(stage)}{" "}
-          {diagnosticsError !== null
-            ? "See run diagnostics for the recorded rejection reasons."
-            : "Loading recorded rejection reasons…"}
+          {loadingReasons
+            ? "Loading recorded rejection reasons…"
+            : "See run diagnostics for the recorded rejection reasons."}
         </span>
-      ) : (
-        <span>{discardCauseText(stage)} View diagnostics for the first failed row's error message.</span>
+      ) : null}
+      {summary.gate_errors > 0 && (
+        <span>A gate could not evaluate its condition for these. See the run diagnostics for the reason.</span>
       )}
+      {summary.sink_discards > 0 && (
+        <span>An output refused these. See the run diagnostics for the reason.</span>
+      )}
+      <TransformDiscards summary={summary} />
+    </div>
+  );
+}
+
+/** The rows after the stop are in no count, so the counts alone read as a whole run. */
+function SourcesCutShortWarning({ run }: { run: Run | null }): JSX.Element | null {
+  const sentences = run?.accounting?.sources_cut_short ?? [];
+  if (sentences.length === 0) return null;
+  return (
+    <div role="alert" className="discard-summary-warning" data-testid="run-sources-cut-short">
+      <strong>Not all of the input was read.</strong>
+      {sentences.map((sentence) => (
+        <span key={sentence}>{sentence.charAt(0).toUpperCase() + sentence.slice(1)}</span>
+      ))}
     </div>
   );
 }
@@ -236,6 +281,25 @@ export interface InlineRunResultsProps {
 interface InitialRunLoadState {
   sessionId: string | null;
   status: Exclude<RunHistoryLoadOutcome, "stale"> | "loading";
+}
+
+const RUN_POLL_MS = 3000;
+const FINAL_COUNTS_WINDOW_MS = 5 * 60_000;
+
+function runPollMode(
+  state: ReturnType<typeof useExecutionStore.getState>,
+  sessionId: string | null,
+): "live" | "final" | null {
+  if (!sessionId) return null;
+  const { activeRunId, activeRunSessionId, progress, runs } = state;
+  if (progress && isLiveRunStatus(progress.status)) return "live";
+  if (activeRunId && activeRunSessionId === sessionId && progress && !progress.accounting) {
+    const row = runs.find((run) => run.id === activeRunId);
+    if (!row?.accounting && !row?.accounting_corruption) return "final";
+  }
+  return runs.some((run) => (!run.session_id || run.session_id === sessionId) && isLiveRunStatus(run.status))
+    ? "live"
+    : null;
 }
 
 export function InlineRunResults({
@@ -289,23 +353,42 @@ export function InlineRunResults({
   const visibleRuns = activeSessionId
     ? runs.filter((run) => !run.session_id || run.session_id === activeSessionId)
     : runs;
-  const hasActiveOrPendingRun =
-    visibleRuns.some((run) => isLiveRunStatus(run.status)) ||
-    (progress !== null && !isTerminalRunStatus(progress.status));
+  const pollMode = useExecutionStore((state) => runPollMode(state, activeSessionId));
+  const [expiredRunId, setExpiredRunId] = useState<string | null>(null);
 
   useEffect(() => {
-    if (!activeSessionId || !hasActiveOrPendingRun) return;
-    const timer = window.setInterval(() => {
+    if (!activeSessionId || !pollMode) return;
+    // A run can end before it reaches the audit store. Bound retries for
+    // missing final counts, but keep checking live runs every three seconds.
+    const deadline = pollMode === "final" ? performance.now() + FINAL_COUNTS_WINDOW_MS : Infinity;
+    let delay = RUN_POLL_MS;
+    const poll = () => {
+      // A list response can update the store before React retires this timer.
+      const current = useExecutionStore.getState();
+      if (
+        useSessionStore.getState().activeSessionId !== activeSessionId ||
+        current.activeRunId !== activeRunId ||
+        runPollMode(current, activeSessionId) !== pollMode
+      ) return;
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) {
+        setExpiredRunId(activeRunId);
+        return;
+      }
+      if (pollMode === "final") delay = Math.min(delay * 2, 60_000);
+      timer = window.setTimeout(poll, Math.min(delay, remaining));
       void loadRuns(activeSessionId);
-    }, 3000);
-    return () => window.clearInterval(timer);
-  }, [activeSessionId, hasActiveOrPendingRun, loadRuns]);
+    };
+    let timer = window.setTimeout(poll, delay);
+    return () => window.clearTimeout(timer);
+  }, [activeSessionId, activeRunId, pollMode, loadRuns]);
 
   const activeRun = activeRunId
     ? (visibleRuns.find((run) => run.id === activeRunId) ?? null)
     : null;
   const mostRecentRun = !activeRunId ? (visibleRuns[0] ?? null) : null;
   const displayRun = activeRun ?? mostRecentRun;
+  const damagedMessage = displayRun !== null ? damagedRunMessage(displayRun) : null;
   // Drawer contents: all terminal runs, including the one already displayed,
   // PLUS any live (pending/running) run this browser tab is NOT attached to.
   // An attached live run already exposes Cancel through ProgressView in the
@@ -323,6 +406,20 @@ export function InlineRunResults({
   const progressBelongsToActiveRun = activeRunId !== null && progress !== null;
   const displayStatus = progressBelongsToActiveRun ? progress.status : displayRun?.status ?? null;
   const showProgress = progressBelongsToActiveRun;
+  // Only an alert present at the transition can own the headline. Later
+  // discard details must not repeat an outcome already spoken by progress.
+  const outcome = showProgress && isTerminalRunStatus(progress.status)
+    ? `${activeRunId}:${progress.status}`
+    : null;
+  const [announcement, setAnnouncement] = useState<{ outcome: string | null; inAlert: boolean }>({
+    outcome: null, inAlert: false,
+  });
+  if (announcement.outcome !== outcome) {
+    setAnnouncement({
+      outcome,
+      inAlert: outcome !== null && !isCollapsed && displayRun !== null && hasDiscardWarning(displayRun),
+    });
+  }
   const outputRunId =
     activeRunId && progress && isTerminalRunStatus(progress.status)
       ? activeRunId
@@ -426,6 +523,12 @@ export function InlineRunResults({
               {summaryParts.join(" · ")}
             </span>
           )}
+          {!isCollapsed && !showProgress && displayRun && isTerminalRunStatus(displayRun.status) &&
+            !hasDiscardWarning(displayRun) && (
+              <span role="status" className="inline-run-results-summary">
+                {terminalRunPhrase(displayRun.status)}
+              </span>
+            )}
         </div>
         <div className="inline-run-results-actions">
           <Button
@@ -452,7 +555,17 @@ export function InlineRunResults({
         </div>
       </div>
 
-      {!isCollapsed && <DiscardSummaryWarning run={displayRun} />}
+      {!isCollapsed && <SourcesCutShortWarning run={displayRun} />}
+      {pollMode === "final" && (
+        <p>
+          {expiredRunId === activeRunId
+            ? "Final counts could not be loaded. Open the Run tab again to retry."
+            : "Final counts are not loaded yet."}
+        </p>
+      )}
+      {!isCollapsed && (
+        <DiscardSummaryWarning run={displayRun} headlineAnnounced={outcome !== null && !announcement.inAlert} />
+      )}
       {/* A run the server settled while this tab was not attached (reload,
           another tab) has no live progress, so ProgressView is not mounted.
           Show its settlement message here; keyed only on the typed settlement. */}
@@ -465,7 +578,12 @@ export function InlineRunResults({
             {displayRun.error}
           </div>
         )}
-      {!isCollapsed && showProgress && <ProgressView />}
+      {!isCollapsed && damagedMessage !== null && (
+        <div className="progress-cancelled-msg" role="alert" data-testid="run-damaged-message">
+          {damagedMessage}
+        </div>
+      )}
+      {showProgress && <ProgressView collapsed={isCollapsed} announcementInAlert={announcement.inAlert} />}
       {!isCollapsed && outputRunId && <NarrativeResultsBranch runId={outputRunId} />}
 
       {showHistory && (

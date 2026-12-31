@@ -72,6 +72,7 @@ from typing import Literal
 
 from opentelemetry import metrics
 
+from elspeth.contracts.literal_values import literal_values
 from elspeth.web.sessions.telemetry import _SessionsTelemetry as SessionsTelemetry
 
 __all__ = [
@@ -110,7 +111,7 @@ _PHASE_8_PROBE_FAILED_COUNTER = _meter.create_counter(
 # (see ``src/elspeth/web/sessions/models.py``). Do not add account-level mode
 # or fabricated values the column does not admit.
 _SessionTrustMode = Literal["explicit_approve", "auto_commit"]
-_KNOWN_SESSION_TRUST_MODES: frozenset[str] = frozenset({"explicit_approve", "auto_commit"})
+_KNOWN_SESSION_TRUST_MODES: frozenset[str] = frozenset(literal_values(_SessionTrustMode))
 
 
 # ── Completion verb vocabulary (Phase 6) ────────────────────────────────
@@ -136,7 +137,7 @@ _KNOWN_SESSION_TRUST_MODES: frozenset[str] = frozenset({"explicit_approve", "aut
 # aggregate must define a SEPARATE counter (e.g.
 # ``composer.run.started_total``) over the runs table.
 _CompletionVerb = Literal["mark_ready_for_review", "export_yaml"]
-_KNOWN_COMPLETION_VERBS: frozenset[str] = frozenset({"mark_ready_for_review", "export_yaml"})
+_KNOWN_COMPLETION_VERBS: frozenset[str] = frozenset(literal_values(_CompletionVerb))
 
 
 def _assert_session_trust_mode(name: str, value: str) -> None:

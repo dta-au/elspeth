@@ -12,11 +12,12 @@ import pytest
 import respx
 
 import elspeth.plugins.transforms.azure.analyze_lro as analyze_lro_module
-from elspeth.contracts import CallType, Determinism
+from elspeth.contracts import CallStatus, CallType, Determinism
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine.executors.declared_output_types import verify_produced_output_types
+from elspeth.plugins.infrastructure.clients.http import ResponseClassifier
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
 from elspeth.plugins.transforms.azure.content_understanding import (
     AzureContentUnderstanding,
@@ -192,18 +193,11 @@ def test_analyze_url_and_query_params() -> None:
 # ── Fake-client harness ────────────────────────────────────────────────────
 
 
-class _Resp:
+class _Resp(httpx.Response):
     def __init__(self, status_code: int, *, headers: dict[str, str] | None = None, body: Any = None) -> None:
-        self.status_code = status_code
-        self.headers = httpx.Headers(headers or {})
-        self.text = json.dumps(body if body is not None else {})
-        self.content = self.text.encode()
-
-    def raise_for_status(self) -> None:
-        if self.status_code >= 400:
-            request = httpx.Request("POST", "https://x")
-            response = httpx.Response(self.status_code, request=request, headers=self.headers, text=self.text)
-            raise httpx.HTTPStatusError("err", request=request, response=response)
+        super().__init__(
+            status_code, headers=headers, content=json.dumps(body if body is not None else {}), request=httpx.Request("GET", OP)
+        )
 
 
 class _FakeClient:
@@ -213,13 +207,15 @@ class _FakeClient:
         self.posts: list[tuple[Any, Any, str]] = []
         self.gets: list[str] = []
 
-    def post(self, url: str, *, json: Any = None, audit_json: Any = None, timeout: float | None = None) -> Any:
-        del timeout
+    def post(
+        self, url: str, *, response_classifier: ResponseClassifier, json: Any = None, audit_json: Any = None, timeout: float | None = None
+    ) -> Any:
+        del timeout, response_classifier
         self.posts.append((json, audit_json, url))
         return self._post_resps.pop(0)
 
-    def get(self, url: str, *, timeout: float | None = None) -> Any:
-        del timeout
+    def get(self, url: str, *, response_classifier: ResponseClassifier, timeout: float | None = None) -> Any:
+        del timeout, response_classifier
         self.gets.append(url)
         return self._get_resps.pop(0)
 
@@ -681,3 +677,75 @@ def test_real_client_lro_round_trip() -> None:
             client = t._http_clients.pop("s-real", None)
         if client is not None:
             client.close()
+
+
+@pytest.mark.parametrize(
+    ("submit_status", "location", "poll_bodies", "reason", "row_status"),
+    [
+        pytest.param(200, OP, [], "lro.submit_status", "error", id="submit-status"),
+        pytest.param(202, None, [], "lro.operation_location_missing", "error", id="submit-location"),
+        pytest.param(202, "https://other.example/jobs/1", [], "lro.operation_location_untrusted", "error", id="untrusted-location"),
+        pytest.param(202, OP, [{}], "lro.poll_status", "error", id="poll-envelope"),
+        pytest.param(202, OP, [{"status": "Succeeded", "result": {}}], "cu.contents_missing", "error", id="poll-result"),
+        pytest.param(
+            202, OP, [{"status": "Succeeded", "result": {"contents": None}}], "cu.contents_not_list", "error", id="poll-contents-type"
+        ),
+        pytest.param(
+            202, OP, [{"status": "Succeeded", "result": {"contents": [False]}}], "cu.content_not_object", "error", id="poll-content-type"
+        ),
+        pytest.param(
+            202, OP, [_succeeded({"kind": "audioVisual", "markdown": 5})], "cu.markdown_not_str", "error", id="poll-markdown-type"
+        ),
+        pytest.param(202, OP, [_succeeded({})], "cu.kind_missing", "error", id="poll-kind-missing"),
+        pytest.param(202, OP, [_succeeded({"kind": 5})], "cu.kind_not_str", "error", id="poll-kind-type"),
+        pytest.param(202, OP, [_succeeded({"kind": "image"})], "cu.kind_unknown", "error", id="poll-kind-value"),
+        pytest.param(
+            202,
+            OP,
+            [_succeeded({"kind": "document", "startPageNumber": 2, "endPageNumber": 1})],
+            "cu.page_range_invalid",
+            "error",
+            id="poll-page-range",
+        ),
+        pytest.param(202, OP, [{"status": "Canceled"}], "job.canceled", "error", id="provider-canceled"),
+        pytest.param(202, OP, [{"status": "Running"}, _succeeded(_DOC)], None, "success", id="running-then-succeeded"),
+    ],
+)
+@respx.mock
+def test_content_understanding_classifies_each_lro_response(submit_status, location, poll_bodies, reason, row_status) -> None:
+    transform = _transform(fields_field="cu_fields")
+    from tests.unit.plugins.clients.test_http import recorded_row
+
+    transform._telemetry_emit = lambda _event: None
+    transform._poll_interval_seconds = 0.0
+    transform._poll_max_interval_seconds = 0.0
+    respx.post(url__regex=r".*/contentunderstanding/analyzers/prebuilt-invoice:analyze.*").respond(
+        submit_status, headers={} if location is None else {"operation-location": location}
+    )
+    if poll_bodies:
+        respx.get(OP).mock(side_effect=[httpx.Response(200, json=body) for body in poll_bodies])
+
+    with recorded_row() as (ctx, factory):
+        transform._recorder = ctx.landscape
+        transform._run_id = ctx.run_id
+        try:
+            result = transform._process_single_with_state(_row(), "state-1", ctx=ctx, token_id="tok-1")
+        finally:
+            for client in transform._http_clients.values():
+                client.close()
+        calls = sorted(factory.execution.get_all_calls_for_run(ctx.run_id), key=lambda call: call.call_index)
+    assert result.status == row_status
+    assert len(calls) == 1 + len(poll_bodies)
+    assert all(call.status is CallStatus.SUCCESS and call.error_json is None for call in calls[:-1])
+    final = calls[-1]
+    assert final.status is (CallStatus.SUCCESS if reason is None else CallStatus.ERROR)
+    if reason is not None:
+        assert final.error_json is not None
+        error = json.loads(final.error_json)
+        assert error["reason"] == reason
+        assert error["status_code"] == (200 if poll_bodies else submit_status)
+        if reason.startswith("job."):
+            assert error["type"] == "ServiceReportedFailureError"
+            expected_cause = "canceled"
+            assert error["cause"] == expected_cause
+            assert result.reason == {"reason": "analysis_failed", "error_type": "canceled", "cause": expected_cause}

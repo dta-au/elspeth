@@ -8,9 +8,11 @@ from typing import Any
 
 import pytest
 from pydantic import SecretBytes
+from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from structlog.testing import capture_logs
 
+from elspeth.contracts.database_url import parse_database_url
 from elspeth.core.landscape.database import SchemaCompatibilityError
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.web import aws_ecs_startup as startup
@@ -609,9 +611,9 @@ def test_validate_only_probes_session_then_landscape_on_connections(tmp_path: Pa
     session_engine = _DisposableEngine("session")
     landscape_engine = _DisposableEngine("landscape")
     order: list[str] = []
-    created: list[tuple[str, dict[str, object]]] = []
+    created: list[tuple[URL, dict[str, object]]] = []
 
-    def make_engine(url: str, **kwargs: object) -> _DisposableEngine:
+    def make_engine(url: URL, **kwargs: object) -> _DisposableEngine:
         created.append((url, kwargs))
         return landscape_engine
 
@@ -622,15 +624,16 @@ def test_validate_only_probes_session_then_landscape_on_connections(tmp_path: Pa
         assert engine is (session_engine if label == "session_schema" else landscape_engine)
         return SchemaState.CURRENT
 
-    monkeypatch.setattr(startup, "create_engine", make_engine)
+    monkeypatch.setattr(external_startup, "create_engine", make_engine)
     monkeypatch.setattr(startup, "_probe_with_connection_budget", probe)
 
     startup.validate_only_schema_or_raise(settings, session_engine)  # type: ignore[arg-type]
 
     assert order == ["session_schema", "landscape_schema"]
+    assert settings.landscape_url is not None
     assert created == [
         (
-            settings.landscape_url,
+            parse_database_url(settings.landscape_url),
             {"connect_args": {"connect_timeout": 10}, "pool_size": 5, "max_overflow": 5, "pool_pre_ping": True},
         )
     ]
@@ -643,7 +646,7 @@ def test_session_noncurrent_stops_before_landscape(tmp_path: Path, monkeypatch: 
     settings = _settings(tmp_path)
     monkeypatch.setattr(startup, "_probe_with_connection_budget", lambda *_args, **_kwargs: state)
     monkeypatch.setattr(
-        startup,
+        external_startup,
         "create_engine",
         lambda *_args, **_kwargs: pytest.fail("Landscape engine must not be built"),
     )
@@ -658,7 +661,7 @@ def test_landscape_noncurrent_fails_and_disposes(tmp_path: Path, monkeypatch: py
     landscape_engine = _DisposableEngine("landscape")
     states = iter([SchemaState.CURRENT, state])
     monkeypatch.setattr(startup, "_probe_with_connection_budget", lambda *_args, **_kwargs: next(states))
-    monkeypatch.setattr(startup, "create_engine", lambda *_args, **_kwargs: landscape_engine)
+    monkeypatch.setattr(external_startup, "create_engine", lambda *_args, **_kwargs: landscape_engine)
 
     with pytest.raises(startup.AwsEcsSchemaNotReadyError, match="landscape_schema"):
         startup.validate_only_schema_or_raise(settings, _DisposableEngine("session"))  # type: ignore[arg-type]
@@ -666,7 +669,7 @@ def test_landscape_noncurrent_fails_and_disposes(tmp_path: Path, monkeypatch: py
     assert landscape_engine.dispose_calls == 1
 
 
-@pytest.mark.parametrize("error", [startup.AwsEcsSchemaNotReadyError("static"), KeyboardInterrupt()])
+@pytest.mark.parametrize("error", [startup.AwsEcsSchemaNotReadyError("static", label="landscape_schema"), KeyboardInterrupt()])
 def test_landscape_engine_disposed_for_probe_failures(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -684,7 +687,7 @@ def test_landscape_engine_disposed_for_probe_failures(
         raise error
 
     monkeypatch.setattr(startup, "_probe_with_connection_budget", probe)
-    monkeypatch.setattr(startup, "create_engine", lambda *_args, **_kwargs: landscape_engine)
+    monkeypatch.setattr(external_startup, "create_engine", lambda *_args, **_kwargs: landscape_engine)
 
     with pytest.raises(type(error)):
         startup.validate_only_schema_or_raise(settings, _DisposableEngine("session"))  # type: ignore[arg-type]
@@ -721,7 +724,8 @@ def test_aws_validate_only_wrapper_translates_generic_schema_error(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     error = external_startup.ExternalStateSchemaNotReadyError(
-        "External-state session_schema is not ready and startup repair is disabled. Run 'elspeth doctor deployment' for full diagnostics."
+        "External-state session_schema is not ready and startup repair is disabled. Run 'elspeth doctor deployment' for full diagnostics.",
+        label="session_schema",
     )
     monkeypatch.setattr(
         external_startup,
@@ -745,7 +749,7 @@ def test_aws_standalone_dispose_failure_is_translated_and_redacted(
     settings = _settings(tmp_path)
     landscape_engine = _DisposableEngine("landscape", dispose_error=RuntimeError(_SENTINEL))
     monkeypatch.setattr(startup, "_probe_with_connection_budget", lambda *_args, **_kwargs: SchemaState.CURRENT)
-    monkeypatch.setattr(startup, "create_engine", lambda *_args, **_kwargs: landscape_engine)
+    monkeypatch.setattr(external_startup, "create_engine", lambda *_args, **_kwargs: landscape_engine)
 
     with capture_logs() as logs, pytest.raises(startup.AwsEcsSchemaNotReadyError) as exc_info:
         startup.validate_only_schema_or_raise(settings, _DisposableEngine("session"))  # type: ignore[arg-type]
@@ -760,7 +764,7 @@ def test_aws_standalone_dispose_failure_is_translated_and_redacted(
 
 @pytest.mark.parametrize(
     "primary",
-    [KeyboardInterrupt(), SystemExit(3), startup.AwsEcsSchemaNotReadyError("static primary")],
+    [KeyboardInterrupt(), SystemExit(3), startup.AwsEcsSchemaNotReadyError("static primary", label="landscape_schema")],
 )
 def test_aws_dispose_failure_preserves_primary_base_exception(
     tmp_path: Path,
@@ -778,7 +782,7 @@ def test_aws_dispose_failure_preserves_primary_base_exception(
         return outcome
 
     monkeypatch.setattr(startup, "_probe_with_connection_budget", probe)
-    monkeypatch.setattr(startup, "create_engine", lambda *_args, **_kwargs: landscape_engine)
+    monkeypatch.setattr(external_startup, "create_engine", lambda *_args, **_kwargs: landscape_engine)
 
     with capture_logs() as logs, pytest.raises(type(primary)) as exc_info:
         startup.validate_only_schema_or_raise(settings, _DisposableEngine("session"))  # type: ignore[arg-type]
@@ -808,7 +812,6 @@ def test_aws_validate_only_routes_through_aws_probe_compatibility_seam(
     monkeypatch.setattr(startup, "_probe_with_connection_budget", aws_probe)
     monkeypatch.setattr(external_startup, "_probe_with_connection_budget", generic_probe)
     monkeypatch.setattr(external_startup, "create_engine", lambda *_args, **_kwargs: landscape_engine)
-    monkeypatch.setattr(startup, "create_engine", lambda *_args, **_kwargs: landscape_engine)
 
     startup.validate_only_schema_or_raise(settings, session_engine)  # type: ignore[arg-type]
 

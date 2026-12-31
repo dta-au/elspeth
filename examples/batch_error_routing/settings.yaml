@@ -71,3 +71,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/batch_error_routing/runs/audit.db
+
+payload_store:
+  base_path: examples/batch_error_routing/runs/payloads/audit

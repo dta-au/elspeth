@@ -16,7 +16,7 @@ from decimal import Decimal
 from enum import Enum
 from uuid import UUID
 
-from sqlalchemy import exists, or_, select
+from sqlalchemy import and_, exists, or_, select, true
 from sqlalchemy.engine import Connection
 from sqlalchemy.sql.elements import ColumnElement
 
@@ -48,6 +48,8 @@ EXCLUDED_STATE_ENGINE_TABLES: tuple[str, ...] = (
     "auth_events",
     "elspeth_schema_identity",
     "sidecar_journal_outbox",
+    # A receipt acknowledges an entire journal batch at one destination.
+    "sidecar_journal_receipts",
 )
 
 # Explicit inventory: adding a run-owned table is a deliberate test-harness
@@ -76,6 +78,12 @@ STATE_ENGINE_TABLES: tuple[str, ...] = (
     "node_states",
     "nodes",
     "operations",
+    "payload_grants",
+    "payload_imports",
+    "payload_namespaces",
+    "payload_refusals",
+    "payload_store_identity",
+    "payload_uses",
     "preflight_results",
     "routing_events",
     "rows",
@@ -104,11 +112,15 @@ STATE_ENGINE_TABLES: tuple[str, ...] = (
     "validation_errors",
 )
 
+# Pairing and the review namespace are shared. A run never owns another run's uses.
+_STORE_TABLES = frozenset({"payload_store_identity", "payload_namespaces", "payload_grants", "payload_imports"})
 _INDIRECT_TABLES = frozenset(
     {
+        *_STORE_TABLES,
         "audit_export_snapshot_chunks",
         "batch_outputs",
         "calls",
+        "payload_uses",
         "sink_effect_attempts",
         "sink_effect_export_snapshots",
     }
@@ -206,6 +218,10 @@ class StateEngineImage:
 
 def _run_predicate(table_name: str, run_id: str) -> ColumnElement[bool]:
     table = metadata.tables[table_name]
+    if table_name in _STORE_TABLES:
+        return true()
+    if table_name == "payload_uses":
+        return or_(table.c.owner_kind.in_(("GRANT", "IMPORT")), and_(table.c.owner_kind == "RUN", table.c.owner_id == run_id))
     if table_name == "call_verifications":
         return call_verifications_table.c.current_run_id == run_id
     if table_name == "audit_export_snapshots":

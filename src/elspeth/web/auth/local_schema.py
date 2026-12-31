@@ -52,6 +52,7 @@ def admit_local_auth_schema(connection: sqlite3.Connection) -> bool:
         return True
     reference = sqlite3.connect(":memory:")
     try:
+        reference.execute("PRAGMA synchronous=FULL")
         create_local_auth_schema(reference)
         expected = _catalog(reference)
     finally:

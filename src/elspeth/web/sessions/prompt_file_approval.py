@@ -17,9 +17,11 @@ from sqlalchemy import Connection, insert, select, update
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.blobs_inline import WidenedBlobRefShape, is_widened_blob_ref
 from elspeth.contracts.enums import CreationModality
+from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.web.blobs.service import _inline_custody_directory_fds
+from elspeth.web.interpretation_state import multi_query_prompt_surface_from_options, prompt_request_items_from_options
 from elspeth.web.sessions.models import (
     blobs_table,
     composition_states_table,
@@ -30,14 +32,16 @@ from elspeth.web.sessions.models import (
 )
 from elspeth.web.sessions.prompt_file_review import (
     PromptFileBinding,
+    PromptFileReviewHttpCode,
     PromptFileReviewStale,
     PromptReviewSnapshot,
+    _replace_surface_slot,
     _surface_slots,
     prompt_file_binding_paths,
     resolve_prompt_review_snapshot,
 )
 from elspeth.web.sessions.protocol import CompositionStateRecord
-from elspeth.web.sessions.state_envelope import unwrap_state_column
+from elspeth.web.sessions.state_envelope import require_empty_source_column, unwrap_state_column
 
 
 class PromptApprovalTrigger(StrEnum):
@@ -75,7 +79,7 @@ class PromptFileApprovalRecord:
 class PromptFileApprovalStale(PromptFileReviewStale):
     """A binding, byte version, event or snapshot changed before approval."""
 
-    error_code = "prompt_file_approval_stale"
+    error_code: PromptFileReviewHttpCode = "prompt_file_approval_stale"
 
 
 class PromptFileUnreadable(PromptFileApprovalStale):
@@ -121,37 +125,41 @@ def _blob_record(conn: Connection, session_id: UUID, blob_id: UUID) -> BlobRecor
     ).one_or_none()
     if row is None:
         raise PromptFileApprovalStale()
-    return BlobRecord(
-        id=blob_id,
-        session_id=session_id,
-        filename=row.filename,
-        mime_type=row.mime_type,
-        size_bytes=row.size_bytes,
-        content_hash=row.content_hash,
-        storage_path=row.storage_path,
-        created_at=row.created_at,
-        created_by=row.created_by,
-        source_description=row.source_description,
-        status=row.status,
-        creation_modality=CreationModality(row.creation_modality),
-        created_from_message_id=row.created_from_message_id,
-        creating_model_identifier=row.creating_model_identifier,
-        creating_model_version=row.creating_model_version,
-        creating_provider=row.creating_provider,
-        creating_composer_skill_hash=row.creating_composer_skill_hash,
-        creating_arguments_hash=row.creating_arguments_hash,
-    )
+    try:
+        return BlobRecord(
+            id=blob_id,
+            session_id=session_id,
+            filename=row.filename,
+            mime_type=row.mime_type,
+            size_bytes=row.size_bytes,
+            content_hash=row.content_hash,
+            storage_path=row.storage_path,
+            created_at=row.created_at,
+            created_by=row.created_by,
+            source_description=row.source_description,
+            status=row.status,
+            creation_modality=CreationModality(row.creation_modality),
+            created_from_message_id=row.created_from_message_id,
+            creating_model_identifier=row.creating_model_identifier,
+            creating_model_version=row.creating_model_version,
+            creating_provider=row.creating_provider,
+            creating_composer_skill_hash=row.creating_composer_skill_hash,
+            creating_arguments_hash=row.creating_arguments_hash,
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AuditIntegrityError("stored prompt blob row failed hydration") from exc
 
 
 def _current_node_options(conn: Connection, request: PromptFileApprovalRequest) -> Mapping[str, Any]:
     row = conn.execute(
-        select(composition_states_table.c.nodes)
+        select(composition_states_table.c.source, composition_states_table.c.nodes)
         .where(composition_states_table.c.session_id == str(request.session_id))
         .order_by(composition_states_table.c.version.desc())
         .limit(1)
     ).one_or_none()
     if row is None:
         raise PromptFileApprovalStale()
+    require_empty_source_column(row.source)
     nodes = unwrap_state_column(row.nodes)
     for node in nodes:
         if node["id"] == request.node_id and node["node_type"] == "transform" and node["plugin"] == "llm":
@@ -292,11 +300,7 @@ def record_prompt_file_approval(
             .limit(1)
         ).scalar_one_or_none()
         if pending_card is not None:
-            requirements = options["interpretation_requirements"] if "interpretation_requirements" in options else ()
-            if any(requirement["status"] == "pending" and requirement["kind"] == "vague_term" for requirement in requirements) or any(
-                path != request.field_path and value is not None for path, value in _surface_slots(options)
-            ):
-                raise PromptFileApprovalStale()
+            _require_file_only_review(options, request.field_path, selected.text)
     approval_id = uuid4()
     conn.execute(
         insert(prompt_file_approvals_table).values(
@@ -587,7 +591,27 @@ class PromptFileReviewCardPending(PromptFileApprovalStale):
         self.only_inline_text = only_inline_text
 
 
-def editor_save_settles_pending_card(conn: Connection, *, state: CompositionStateRecord, node_id: str, field_path: str) -> bool:
+def _require_file_only_review(options: Mapping[str, Any], field_path: str, text: str) -> None:
+    """The file editor can settle only the request it shows in full."""
+    unseen = [value for path, value in _surface_slots(options) if path != field_path and value is not None]
+    if unseen:
+        raise PromptFileReviewCardPending(only_inline_text=all(type(value) is str for value in unseen))
+    requirements = options["interpretation_requirements"] if "interpretation_requirements" in options else ()
+    if any(row["status"] == "pending" and row["kind"] == "vague_term" for row in requirements):
+        raise PromptFileReviewCardPending(only_inline_text=True)
+    surface = multi_query_prompt_surface_from_options(options)
+    if surface is not None and (surface.ordered or len(surface.queries) != 1 or surface.query_settings[0].input_fields != ()):
+        raise PromptFileReviewCardPending(only_inline_text=True)
+    # A file marker alone cannot tell whether the text reads the whole row.
+    # With no named fields, judge the actual text the editor is saving.
+    reviewed = deep_thaw(dict(options))
+    if "required_input_fields" in reviewed and reviewed["required_input_fields"] == []:
+        _replace_surface_slot(reviewed, field_path, text)
+    if prompt_request_items_from_options(reviewed):
+        raise PromptFileReviewCardPending(only_inline_text=True)
+
+
+def editor_save_settles_pending_card(conn: Connection, *, state: CompositionStateRecord, node_id: str, field_path: str, text: str) -> bool:
     """Whether a prompt card is pending on the node and this save may settle it.
 
     The editor shows one file. With a card pending, the save stands in for the
@@ -610,9 +634,7 @@ def editor_save_settles_pending_card(conn: Connection, *, state: CompositionStat
     if pending_card is None:
         return False
     options = next(node["options"] for node in state.nodes or () if node["id"] == node_id)
-    unseen = [value for path, value in _surface_slots(options) if path != field_path and value is not None]
-    if unseen:
-        raise PromptFileReviewCardPending(only_inline_text=all(type(value) is str for value in unseen))
+    _require_file_only_review(options, field_path, text)
     return True
 
 

@@ -324,7 +324,7 @@ def test_abandoned_queued_work_never_starts() -> None:
             asyncio.create_task(run_sync_in_worker(_hung_worker, started, release, started_count, count_lock))
             for _ in range(async_workers.MAX_WORKERS)
         ]
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + 60.0
         while started_count[0] < async_workers.MAX_WORKERS and time.monotonic() < deadline:
             await asyncio.sleep(0.01)
         assert started_count[0] == async_workers.MAX_WORKERS

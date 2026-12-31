@@ -24,7 +24,7 @@ from sqlalchemy import select, update
 from elspeth.contracts import NodeType, RunStatus
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.checkpoint import CheckpointDraft
-from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS, CoordinationToken, mint_worker_id
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, OrchestrationInvariantError
 from elspeth.contracts.sink_effects import SinkEffectMemberCandidate
@@ -51,12 +51,23 @@ def _setup_run_with_tokens(
 ) -> tuple[RecorderSetup, list[str]]:
     """Run + registered source + ``token_count`` undecided tokens."""
     setup = make_recorder_with_run(run_id="run-adr038", leader_worker_id=_LEADER_WORKER_ID)
+    refusal = None
+    if lifecycle_state is RunSourceLifecycleState.CUT_SHORT:
+        refusal = setup.factory.data_flow.record_validation_error(
+            coordination_token=setup.coordination_token,
+            node_id=setup.source_node_id,
+            row_data={"line": 3},
+            error="a quote is open",
+            schema_mode="parse",
+            destination="discard",
+        )
     setup.factory.run_lifecycle.record_run_source(
         source_node_id=setup.source_node_id,
         source_name="primary",
         plugin_name="source",
         config_hash="c" * 64,
         lifecycle_state=lifecycle_state,
+        cut_short_error_id=refusal,
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
     )
     if with_checkpoint:
@@ -207,10 +218,15 @@ class TestAbandonmentSweepFires:
         setup.factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=_leader_token(setup))
         assert len(_abandoned_rows(setup)) == len(token_ids)
 
-        setup.factory.run_lifecycle.update_run_status(
-            RunStatus.RUNNING, coordination_token=leader_coordination_token(setup.factory, setup.run_id)
+        setup.factory.run_coordination.release_seat(token=_leader_token(setup))
+        resumed = setup.factory.run_coordination.acquire_run_leadership(
+            run_id=setup.run_id,
+            worker_id=mint_worker_id(setup.run_id),
+            window_seconds=DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
+            entry_point="resume",
         )
-        setup.factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=_leader_token(setup))
+        assert resumed.leader_epoch == _leader_token(setup).leader_epoch + 1
+        setup.factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=resumed)
 
         assert len(_abandoned_rows(setup)) == len(token_ids)
 
@@ -350,8 +366,8 @@ class TestAbandonmentSweepStaysSilent:
         operation = setup.factory.execution.get_operation(operation_id)
         assert operation is not None and operation.status == "open"
 
-    def test_loaded_lifecycle_also_counts_complete(self) -> None:
-        setup, _token_ids = _setup_run_with_tokens(lifecycle_state=RunSourceLifecycleState.LOADED, with_checkpoint=True)
+    def test_a_source_that_was_cut_short_delivers_no_more(self) -> None:
+        setup, _token_ids = _setup_run_with_tokens(lifecycle_state=RunSourceLifecycleState.CUT_SHORT, with_checkpoint=True)
 
         setup.factory.run_lifecycle.finalize_run(RunStatus.FAILED, coordination_token=_leader_token(setup))
 

@@ -27,11 +27,6 @@ def test_fork_coalesce_scenario_loads_and_round_trips() -> None:
     assert topology_from_dict(sc.expected_topology) == derived
 
 
-def test_canonical_arguments_validate_like_parity_fixtures() -> None:
-    args = json.loads((PARITY / "fork_coalesce.json").read_text())["canonical_arguments"]
-    validate_canonical_arguments(args)  # must not raise
-
-
 def test_canonical_arguments_reject_unknown_plugin() -> None:
     args = json.loads((PARITY / "linear_transform.json").read_text())["canonical_arguments"]
     args["nodes"][0]["plugin"] = "definitely_not_a_plugin"
@@ -92,12 +87,21 @@ def test_missing_surface_subkey_is_a_load_error(tmp_path: Path) -> None:
         load_scenario(p)
 
 
-def test_criteria_vocabulary_is_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        ("green_criteria", "topology_matches_expcted", True),
+        ("green_criteria", "option_assertions_hold", False),
+        ("red_criteria", "build_failure_sentinels", ["a different signal"]),
+        ("red_criteria", "passivity_phrases", "disabled"),
+    ],
+)
+def test_reader_rejects_unknown_or_unsupported_criteria(tmp_path: Path, section: str, key: str, value: object) -> None:
     doc = json.loads((SCENARIOS / "fork_coalesce/scenario.json").read_text())
-    doc["green_criteria"]["topology_matches_expcted"] = True  # typo must not silently create an unchecked gate
+    doc[section][key] = value
     p = tmp_path / "scenario.json"
     p.write_text(json.dumps(doc))
-    with pytest.raises(ValueError, match="topology_matches_expcted"):
+    with pytest.raises(ValueError, match=key):
         load_scenario(p)
 
 

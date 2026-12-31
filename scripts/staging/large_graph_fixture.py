@@ -476,6 +476,7 @@ def _acceptance(spec: FixtureSpec) -> Fixture:
                 "name": "moderation_gate",
                 "input": gate_route,
                 "condition": f"row['{first}'] >= 50",
+                "on_error": "discard",
                 "routes": {"true": route, "false": "moderation_queue"},
             }
             names_in_order.append("moderation_gate")
@@ -709,7 +710,7 @@ def scan_values_of_state(state: CompositionState) -> int:
     tree = credential_material_tool_arguments_projection("set_pipeline", state.to_dict())
 
     def fits(limit: int) -> bool:
-        finding = find_credential_material(tree, CredentialTraversalPolicy(max_nodes=limit), purpose="admission")
+        finding = find_credential_material(tree, CredentialTraversalPolicy(max_nodes=limit))
         if finding is None:
             return True
         if finding.category == "traversal_limit" and limit < SCAN_CEILING:

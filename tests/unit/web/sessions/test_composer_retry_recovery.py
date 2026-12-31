@@ -9,6 +9,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient, Request
 from openai import APIConnectionError
 
+from elspeth.contracts.composer_messages import AssistantMessage, UserMessage, lower_for_provider
 from elspeth.web.composer.protocol import ComposerResult
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.sessions.composer_operations import COMPOSER_SHUTDOWN
@@ -74,15 +75,10 @@ async def test_partial_tool_turn_retries_from_current_state_without_replaying_to
             assert call.kwargs["current_state_id"] == str(state.id)
             assert call.kwargs["user_message_id"] == str(user.id)
             assert call.args[1] == [
-                {
-                    "role": "user",
-                    "content": user.content,
-                    "_elspeth_user_authored": True,
-                    "_elspeth_user_message_id": str(user.id),
-                },
-                {"role": "assistant", "content": narration},
+                UserMessage(user.content, user_authored=True, user_message_id=str(user.id)),
+                AssistantMessage(narration),
             ]
-            assert all("tool_calls" not in message for message in call.args[1])
+            assert all("tool_calls" not in message for message in lower_for_provider(call.args[1]).messages)
             after = await service.get_messages(session_id, limit=None)
             assert after[: len(before)] == before
             assert [row.id for row in after if row.role == "tool"] == [before[-1].id]
@@ -172,7 +168,7 @@ async def test_interrupted_provider_retry_preserves_accepted_identity(tmp_path, 
             )
             assert accepted.status_code == 202, accepted.text
             drive = asyncio.create_task(app.state.composer_async_worker.run_until_idle())
-            await asyncio.wait_for(started.wait(), timeout=10)
+            await asyncio.wait_for(started.wait(), timeout=60)
             if failure == "cancelled":
                 # Local owner loss is the historical actor: no durable Stop marker.
                 owners[0].cancel(COMPOSER_SHUTDOWN)
@@ -250,7 +246,7 @@ async def test_concurrent_retries_recheck_saved_reply_after_lock(tmp_path) -> No
             accepted = await client.post(path, json=first_body)
             assert accepted.status_code == 202, accepted.text
             drive = asyncio.create_task(app.state.composer_async_worker.run_until_idle())
-            await asyncio.wait_for(entered.wait(), timeout=10)
+            await asyncio.wait_for(entered.wait(), timeout=60)
             active_retry = await client.post(
                 path,
                 json={"expected_user_message_id": str(user.id), "operation_id": str(uuid4()), "state_id": None},

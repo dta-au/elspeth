@@ -1,6 +1,6 @@
 # Azure Composer and LLM cost failures
 
-This runbook covers the Azure interfaces on `release/0.8.1`.
+This runbook covers the Azure interfaces in 0.8.21.
 
 ## Composer cost admission
 
@@ -75,7 +75,7 @@ prevents an unconfigured pricing-catalog request to GitHub. A standalone
 standalone calculation therefore does not prove that the web worker has the
 same model entry or prices.
 
-The release dependency now requires LiteLLM 1.102.0 or newer, with 1.102.0
+The release dependency requires `litellm>=1.102.0,<2`, with 1.102.2
 locked for reproducible installation. Its bundled catalog contains the exact
 `gpt-5.6-terra` and `azure/gpt-5.6-terra` entries, so this deployment model no
 longer requires a remote pricing fetch. Build from the updated lockfile and

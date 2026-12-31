@@ -11,7 +11,8 @@ from typing import Any, Literal
 from pydantic import JsonValue
 
 from elspeth.contracts.freeze import deep_thaw
-from elspeth.core.canonical import canonical_json
+from elspeth.contracts.hashing import declared_json
+from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.web.composer.state import ValidationEntry, ValidationSummary
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, _failure_result, normalize_tool_result_validation
 from elspeth.web.composer.tools.state_responses import StateInspectionPage, state_inspection_page_payload
@@ -20,11 +21,10 @@ STATE_INSPECTION_MAX_BYTES = 32_768
 # A page whose full validation block leaves it no room carries this bounded
 # summary instead: the validation verdict and the first error codes and
 # components, with no per-entry detail. Fixed caps, so nothing the summary adds
-# grows with the graph; the totals and the pointer to preview_pipeline ride in
-# one post_call_hints line.
+# grows with the graph. Totals remain visible even without a preview tool.
 VALIDATION_SUMMARY_MAX_ENTRIES = 3
 VALIDATION_SUMMARY_MAX_BYTES = 1_024
-_VALIDATION_SUMMARY_ENTRY_MESSAGE = "Detail omitted on this page; preview_pipeline returns it."
+_VALIDATION_SUMMARY_ENTRY_MESSAGE = "Detail omitted on this page."
 
 
 def _disclosure_bytes(result: ToolResult) -> int:
@@ -38,8 +38,8 @@ def _plural(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
-def _summarized_validation(result: ToolResult) -> tuple[ValidationSummary, str]:
-    """Return the bounded wire summary of ``result.validation`` and the hint that states its totals."""
+def _summarized_validation(result: ToolResult) -> tuple[ValidationSummary, tuple[ComposerHint, ...]]:
+    """Return the bounded summary, unconditional totals and offer-dependent preview advice."""
     validation = result.validation
     shown: tuple[ValidationEntry, ...] = ()
     for entry in validation.errors[:VALIDATION_SUMMARY_MAX_ENTRIES]:
@@ -52,12 +52,16 @@ def _summarized_validation(result: ToolResult) -> tuple[ValidationSummary, str]:
         if len(json.dumps(json.dumps(block, ensure_ascii=True), ensure_ascii=True).encode("utf-8")) > VALIDATION_SUMMARY_MAX_BYTES:
             break
         shown = candidate
-    hint = (
-        f"Validation summary only: the pipeline has {_plural(len(validation.errors), 'error')} and "
-        f"{_plural(len(validation.warnings), 'warning')}. This page lists the first {len(shown)} error codes and "
-        "components without detail, to leave room for the content. Call preview_pipeline for the full diagnostics."
+    totals = ComposerHint(
+        f"Validation summary only. The pipeline has {_plural(len(validation.errors), 'error')} and "
+        f"{_plural(len(validation.warnings), 'warning')}. This page lists {len(shown)} of the errors without details.",
+        requires_tools=frozenset(),
     )
-    return ValidationSummary(is_valid=validation.is_valid, errors=shown), hint
+    advice = ComposerHint(
+        "Call preview_pipeline for the full diagnostics.",
+        requires_tools=frozenset({"preview_pipeline"}),
+    )
+    return ValidationSummary(is_valid=validation.is_valid, errors=shown), (totals, advice)
 
 
 def _structure(data: dict[str, JsonValue]) -> dict[str, JsonValue]:
@@ -151,7 +155,8 @@ def bounded_state_inspection(
     except ValueError as exc:
         return _failure_result(state, str(exc), error_code="argument_error", with_state_validation=False)
     encoding: Literal["text", "json"] = "text" if type(selected) is str else "json"
-    content = selected if type(selected) is str else canonical_json(selected)
+    # The model sends this text back as a pipeline, so it holds the declared order.
+    content = selected if type(selected) is str else declared_json(selected)
     digest = sha256(content.encode("utf-8")).hexdigest()
     if (offset_chars > 0 and expected_sha256 is None) or (expected_sha256 is not None and expected_sha256 != digest):
         return _failure_result(
@@ -197,8 +202,8 @@ def bounded_state_inspection(
         # The full validation block leaves this page no room. A field, changes
         # or named-component page carries the bounded summary instead; a
         # whole-graph structural read is still refused.
-        summary, hint = _summarized_validation(result)
-        bounded = _largest_page(replace(result, _wire_validation=summary, post_call_hints=(*result.post_call_hints, hint)))
+        summary, hints = _summarized_validation(result)
+        bounded = _largest_page(replace(result, _wire_validation=summary, post_call_hints=(*result.post_call_hints, *hints)))
     if bounded is None:
         return _failure_result(
             state,

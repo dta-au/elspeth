@@ -11,6 +11,7 @@ from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.canonical import stable_hash
 from elspeth.core.landscape import LandscapeDB
+from elspeth.core.landscape.data_flow.serialization import record_transform_reason
 from elspeth.core.landscape.factory import RecorderFactory
 from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db, make_recorder_with_run, register_test_node
 
@@ -954,8 +955,51 @@ class TestGetTransformErrorsForRun:
 class TestRecordTransformErrorNaNFallback:
     """Bug 7.4: NaN in error_details must not crash record_transform_error()."""
 
+    def test_rejects_another_recorded_reason_even_with_the_same_category(self) -> None:
+        _db, factory, work_item = _setup_with_token()
+        other = record_transform_reason({"reason": "validation_failed", "field": "price"})
+        with pytest.raises(AuditIntegrityError):
+            factory.data_flow.record_transform_error(
+                member_token=leader_coordination_token(factory, "run-1").membership,
+                work_item=work_item,
+                ref=TokenRef(token_id="tok-1", run_id="run-1"),
+                transform_id="transform-1",
+                row_data={"name": "test"},
+                error_details={"reason": "validation_failed", "field": "ratio"},
+                destination="quarantine",
+                recorded_reason=other,
+            )
+        assert not factory.data_flow.get_transform_errors_for_run("run-1")
+
+    def test_fallback_does_not_format_the_serialization_exception(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.core.landscape.data_flow import serialization
+
+        class UnprintableError(ValueError):
+            def __str__(self) -> str:
+                raise RuntimeError("cannot render exception")
+
+        def reject(_value: object) -> str:
+            raise UnprintableError()
+
+        monkeypatch.setattr(serialization, "canonical_json", reject)
+        recorded = record_transform_reason({"reason": "invalid_input"})
+        assert json.loads(recorded.text)["serialization_error"] == "SerializationError: detail withheld"
+
+    def test_fallback_does_not_format_the_plugin_float(self) -> None:
+        class UnprintableNaN(float):
+            def __format__(self, spec: str) -> str:
+                raise AssertionError("must read the base float")
+
+        recorded = record_transform_reason({"reason": "invalid_input", "response": {"n": UnprintableNaN("nan")}})
+        assert json.loads(recorded.text) == {
+            "__non_canonical__": True,
+            "representation": "unavailable",
+            "serialization_error": "ValueError: value outside JSON range",
+            "reason": "invalid_input",
+        }
+
     def test_nan_in_error_details_does_not_crash(self):
-        """error_details containing NaN should use repr-based fallback."""
+        """The fallback must not render the row."""
         _db, factory, work_item = _setup_with_token()
         error_id = factory.data_flow.record_transform_error(
             member_token=leader_coordination_token(factory, "run-1").membership,
@@ -974,10 +1018,11 @@ class TestRecordTransformErrorNaNFallback:
         # The error_details_json should contain the fallback metadata
         details = json.loads(errors[0].error_details_json)
         assert details["__non_canonical__"] is True
-        assert "repr" in details
+        assert "repr" not in details
+        assert details["representation"] == "unavailable"
 
     def test_infinity_in_error_details_does_not_crash(self):
-        """error_details containing Infinity should use repr-based fallback."""
+        """The fallback also handles Infinity."""
         _db, factory, work_item = _setup_with_token()
         error_id = factory.data_flow.record_transform_error(
             member_token=leader_coordination_token(factory, "run-1").membership,

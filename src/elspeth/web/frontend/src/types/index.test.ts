@@ -14,9 +14,11 @@ describe("PluginSummary type extension (Phase 7B)", () => {
       example_use: "source:\n  plugin: csv",
       capability_tags: ["csv", "file"],
       audit_characteristics: ["io_read", "quarantine", "coerce"],
+      composer_hints: ["Use a CSV source for an existing CSV file."],
     };
     expectTypeOf(summary.usage_when_to_use).toEqualTypeOf<string | null>();
     expectTypeOf(summary.capability_tags).toEqualTypeOf<string[]>();
+    expectTypeOf(summary.composer_hints).toEqualTypeOf<string[]>();
     // audit_characteristics is the closed-vocabulary union, not bare
     // string[]: a typo'd flag in an internal call site (test mock,
     // hand-constructed PluginSummary) is rejected at compile time.
@@ -36,6 +38,7 @@ describe("PluginSummary type extension (Phase 7B)", () => {
       example_use: null,
       capability_tags: [],
       audit_characteristics: ["io_read"],
+      composer_hints: [],
     };
     expect(summary.usage_when_to_use).toBeNull();
   });

@@ -491,7 +491,7 @@ def test_runbook_pins_core_runtime_and_identity_contracts() -> None:
         "AllowedOAuthFlows",
         "AllowedOAuthScopes",
         "CallbackURLs",
-        "elspeth:ecs-0.8.0-closeout",
+        "elspeth:ecs-0.8.21-closeout",
         "TARGET_PLATFORM",
         "runtimePlatform",
         "linux/amd64",
@@ -859,7 +859,10 @@ def test_rollback_image_packages_baseline_source_with_candidate_docker_contract(
     ]
     assert "'{{.Os}}/{{.Architecture}}'" in publication
     assert 'git archive "$ROLLBACK_BASELINE_SHA" | docker buildx build' not in publication
-    assert "The image still contains the exact rollback source tree" in publication
+    assert "The rollback build takes only `Dockerfile` and `.dockerignore` from the\ncandidate." in publication
+    assert "Check the baseline archive before building. Stop if it lacks\nany required input" in publication
+    for required_input in ("deploy/third-party-licences/", "deploy/compiled-licences/", "gateway/compiled_notices/"):
+        assert f"`{required_input}`" in publication
 
 
 def test_scenario_plan_noop_and_destroy_keep_the_provider_account_binding() -> None:
@@ -1174,6 +1177,17 @@ def test_runbook_requires_immutable_rds_trust_before_release_promotion() -> None
     assert "c5e65357b7470cf1a702eeb084e865f0f5e0e43ab9741b76e872fa7568029700" in text
     assert text.index("session_tls") < text.index("0.8.0-RC-290726")
     assert text.index("landscape_tls") < text.index("0.8.0-RC-290726")
+
+
+def test_commit_route_check_is_named_wherever_the_doctor_checks_are_required() -> None:
+    maintenance = REPO_ROOT / "docs" / "runbooks" / "database-maintenance.md"
+    assert "\n## Commit requirements\n" in maintenance.read_text(encoding="utf-8")
+    for guide in (RUNBOOK, COLD_INSTALL_RUNBOOK, TERRAFORM_README):
+        text = guide.read_text(encoding="utf-8")
+        required = text[text.index("`landscape_tls`") :]
+        assert required.index("`landscape_commit_route`") < required.index("`session_schema`") < required.index("`landscape_schema`")
+        (link,) = re.findall(r"\(([^)\s]*database-maintenance\.md)#commit-requirements\)", text)
+        assert (guide.parent / link).resolve() == maintenance
 
 
 def test_terraform_readme_one_shot_verifier_fails_closed_per_step() -> None:

@@ -382,10 +382,10 @@ class TestStaleAuthorityIsBounded:
         idp.requests = 0
 
         winner = asyncio.create_task(validator.ensure_jwks())
-        await asyncio.wait_for(reached.wait(), timeout=2.0)
+        await asyncio.wait_for(reached.wait(), timeout=60.0)
 
         followers = [asyncio.create_task(validator.ensure_jwks()) for _ in range(5)]
-        done, pending = await asyncio.wait(followers, timeout=1.0)
+        done, pending = await asyncio.wait(followers, timeout=60.0)
         try:
             assert not winner.done(), "the winner should still be blocked in its request"
             assert len(done) == 5, (

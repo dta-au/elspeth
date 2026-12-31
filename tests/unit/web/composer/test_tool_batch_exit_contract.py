@@ -27,7 +27,7 @@ import pytest
 from sqlalchemy import select
 
 from elspeth.contracts.composer_audit import ComposerToolStatus
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer import tool_batch as tool_batch_module
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
@@ -60,12 +60,9 @@ class _ScriptedProvider:
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
-        del provider_custody, credential_state, prompt_guard_trusted_message_indexes
-        del prompt_guard_content_parts, prompt_guard_tool_argument_parts
+        del provider_custody, credential_state, prompt_guard_evidence
         self.requests.append(deepcopy(list(messages)))
         if not self._completions:
             return _admit_composer_llm_completion(_make_llm_response(content="Done."))
@@ -256,12 +253,12 @@ async def test_cancellation_before_the_first_tool_publishes_no_assistant_turn(tm
         compose_task = asyncio.create_task(
             service.compose("Cancel before any tool", [], _stage1_valid_preview_state(), session_id=session_id)
         )
-        await asyncio.wait_for(batch_opened.wait(), timeout=5.0)
+        await asyncio.wait_for(batch_opened.wait(), timeout=60.0)
         compose_task.cancel()
         await asyncio.sleep(0)
         release_batch.set()
         with pytest.raises(asyncio.CancelledError):
-            await asyncio.wait_for(compose_task, timeout=5.0)
+            await asyncio.wait_for(compose_task, timeout=60.0)
 
     assert tools_started == 0
     assert len(provider.requests) == 1

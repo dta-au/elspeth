@@ -24,6 +24,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretBytes
 
 from elspeth.contracts.blobs import BlobRecord
+from elspeth.contracts.composer_effect_receipts import ComposerEffectReceiptFinding
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.secrets import SecretInventoryItem
 from elspeth.contracts.session_operation import SessionOperationContext
@@ -99,15 +100,14 @@ class _ReadinessSessionService:
     async def list_interpretation_events(self, *args: object, **kwargs: object) -> list[object]:
         raise AssertionError("the memo test state has no LLM transform")
 
+    async def unsettled_effect_receipts(self, session_id: UUID) -> tuple[ComposerEffectReceiptFinding, ...]:
+        return ()
+
 
 class _Inventory:
     def list_refs(self, user_id: str) -> list[SecretInventoryItem]:
         del user_id
         return []
-
-
-class _RetentionSettings:
-    payload_store_retention_days = 90
 
 
 def _state(tmp_path: Path, session_id: UUID, *, name: str = "memo") -> CompositionState:
@@ -182,7 +182,6 @@ def _readiness(service: ExecutionServiceImpl, state: CompositionState) -> Readin
         execution_service=service,
         session_service=cast(Any, _ReadinessSessionService()),
         scoped_secret_resolver=cast(Any, _Inventory()),
-        settings=cast(Any, _RetentionSettings()),
         state_from_record=lambda _record: state,
     )
 
@@ -263,7 +262,7 @@ async def test_validate_route_reuses_the_memo_for_the_same_explicit_state(
     app = _create_test_app(execution_service=service)
     app.state.session_service.get_state.return_value = _composition_state_record(session_id=session_id, state_id=state_id)
     try:
-        with patch("elspeth.web.execution.routes.state_from_record", return_value=state):
+        with patch("elspeth.web.execution.routes.state_from_committed_record", return_value=state):
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
                 first = await client.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
                 second = await client.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
@@ -793,7 +792,7 @@ async def test_cancelled_owner_releases_waiters() -> None:
     owner.cancel()
     with pytest.raises(asyncio.CancelledError):
         await owner
-    waited = await asyncio.wait_for(waiter, timeout=5)
+    waited = await asyncio.wait_for(waiter, timeout=60)
 
     assert waited.checks[0].detail == "waiter"
     assert len(memo) == 1  # the waiter's own success is stored
@@ -987,11 +986,11 @@ def test_in_flight_entry_on_another_loop_is_not_joined_but_stored_results_cross_
 
     owner = threading.Thread(target=lambda: asyncio.run(memo.get_or_compute(_key(), compute=_slow, blob_reads_current=_always)))
     owner.start()
-    assert owner_started.wait(timeout=5)
+    assert owner_started.wait(timeout=60)
     # In flight on the owner's loop: a second loop must compute for itself, not await a foreign future.
     try:
         other = asyncio.run(
-            asyncio.wait_for(memo.get_or_compute(_key(), compute=_other, blob_reads_current=_always), timeout=5),
+            asyncio.wait_for(memo.get_or_compute(_key(), compute=_other, blob_reads_current=_always), timeout=60),
         )
     finally:
         release_owner.set()

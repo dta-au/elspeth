@@ -81,8 +81,9 @@ class _RowcountResult:
     rowcount: int
 
 
-class _RecordingPayloadStore:
+class _RecordingPayloadStore(MockPayloadStore):
     def __init__(self, payload_ref: str) -> None:
+        super().__init__()
         self._payload_ref = payload_ref
         self.stored_payloads: list[bytes] = []
 

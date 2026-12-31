@@ -35,7 +35,6 @@ def test_enclosing_branch_does_not_override_explicit_scope_cursor(entry: str) ->
                 current_node_id=NodeID("coalesce::merge"),
                 coalesce_node_id=None,
                 coalesce_name=None,
-                child_items=[],
             ) == (False, None)
         elif entry == "union":
             assert processor._maybe_row_union_token(

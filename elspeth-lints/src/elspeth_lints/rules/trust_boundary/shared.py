@@ -36,7 +36,7 @@ from importlib.util import resolve_name
 from pathlib import Path
 
 from elspeth_lints.core.allowlist import Allowlist, AllowlistEntry, FindingKey, load_allowlist, verify_entry_binding_against_finding
-from elspeth_lints.core.allowlist_governance import allowlist_governance_findings
+from elspeth_lints.core.allowlist_governance import allowlist_governance_findings, repo_relative_governance_paths
 from elspeth_lints.core.boundary_aliases import (
     BoundaryDecoratorKind,
     ImportAliasEffect,
@@ -717,20 +717,26 @@ def filter_allowlisted_findings(
     allowlist_dir: Path | None = None,
     governance_emitted_dirs: set[str] | None = None,
     emit_allowlist_governance: bool = True,
+    root: Path | None = None,
+    repo_root: Path | None = None,
 ) -> list[Finding]:
-    """Return findings not covered by the trust-boundary allowlist."""
+    """Return findings not covered by the trust-boundary allowlist.
+
+    With ``root`` (the scan root, and ``repo_root`` when the rule knows it), governance findings report the
+    allowlist path relative to the repository.
+    """
     active = [finding for finding in findings if _allowlist_match(allowlist, finding) is None]
     if allowlist_dir is None:
         return active
-    return [
-        *active,
-        *allowlist_governance_findings(
-            allowlist,
-            allowlist_dir,
-            emitted_dirs=governance_emitted_dirs,
-            enabled=emit_allowlist_governance,
-        ),
-    ]
+    governance = allowlist_governance_findings(
+        allowlist,
+        allowlist_dir,
+        emitted_dirs=governance_emitted_dirs,
+        enabled=emit_allowlist_governance,
+    )
+    if root is not None:
+        governance = repo_relative_governance_paths(governance, root=root, allowlist_dir=allowlist_dir, repo_root=repo_root)
+    return [*active, *governance]
 
 
 def _validate_honesty_gate_allowlist(allowlist: Allowlist, *, valid_rule_ids: frozenset[str]) -> None:

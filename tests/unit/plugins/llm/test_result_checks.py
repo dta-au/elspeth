@@ -98,8 +98,11 @@ def test_extraction_failure_is_not_replaced_by_result_check_failure() -> None:
     provider.execute_query.return_value = LLMQueryResult(
         content="{}", usage=TokenUsage.known(1, 1), model="approved-model", finish_reason=FinishReason.STOP
     )
-    result = transform._process_row(_make_row(), _make_ctx())
-    assert result.status == "error" and result.reason == {"reason": "missing_output_field", "field": "answer"}
+    from elspeth.contracts.generation import MalformedGenerationError
+
+    with pytest.raises(MalformedGenerationError) as caught:
+        transform._process_row(_make_row(), _make_ctx())
+    assert caught.value.details == {"reason": "missing_output_field", "field": "answer"}
 
 
 @pytest.mark.parametrize(

@@ -14,12 +14,13 @@ from typer.testing import CliRunner
 from elspeth.cli import app
 from elspeth.core.landscape import LandscapeDB
 from elspeth.core.landscape.schema import nodes_table, rows_table
-from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.plugins.infrastructure.rasterize.renderer import PoolRenderer
 from elspeth.plugins.sinks.json_sink import JSONSink
 from elspeth.plugins.sources.csv_source import CSVSource
 from elspeth.plugins.sources.json_source import JSONSource
 from tests.fixtures.pdf_documents import MALFORMED_PDF, minimal_pdf
+from tests.fixtures.run_payload_admission import active_run_payload
+from tests.helpers.payload_writes import owner_uses
 from tests.integration.pipeline.test_run_mode_end_to_end import _settings
 
 
@@ -126,9 +127,14 @@ def test_sparse_source_row_contracts_survive_replay_and_verify(tmp_path: Path, s
 
 def test_mixed_pdf_success_and_refusal_replay_and_verify(tmp_path: Path) -> None:
     settings = _settings(tmp_path)
-    store = FilesystemPayloadStore(tmp_path / "payloads")
-    good_ref = store.store(minimal_pdf())
-    refused_ref = store.store(MALFORMED_PDF)
+    with LandscapeDB.from_url(f"sqlite:///{tmp_path / 'landscape.db'}") as db:
+        store = active_run_payload(db, tmp_path / "payloads", "pdf-producer")
+        good_ref = store.store(minimal_pdf())
+        refused_ref = store.store(MALFORMED_PDF)
+        # Standalone stores publish each input as soon as it is written.
+        assert owner_uses(db, "RUN", store.run_id) == {
+            (store.binding.namespace, "RUN", store.run_id, "CONTENT", "", ref) for ref in (good_ref, refused_ref)
+        }
     (tmp_path / "input.csv").write_text(f"blob_ref\n{good_ref}\n{refused_ref}\n", encoding="utf-8")
     settings["transforms"] = [
         {

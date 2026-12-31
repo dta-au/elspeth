@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.engine import Engine
 
 from elspeth.web.catalog.schemas import PluginSchemaInfo
-from elspeth.web.composer.audit import BufferingRecorder, begin_dispatch, dispatch_with_audit
+from elspeth.web.composer.audit import BufferingRecorder, dispatch_with_audit
 from elspeth.web.composer.audit_storage import redacted_tool_invocation_content_and_envelope
 from elspeth.web.composer.diagnostic_evidence import DIAGNOSTIC_EVIDENCE_KIND, ComposerDiagnosticEvidence
 from elspeth.web.composer.redaction import redact_tool_call_response
@@ -21,6 +21,7 @@ from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.routes._helpers import _persist_tool_invocations
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.tool_calls import begin_dispatch
 from tests.unit.web.composer.test_tools import _empty_state, _mock_catalog, execute_tool
 from tests.unit.web.sessions import test_service as session_service_tests
 

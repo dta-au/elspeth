@@ -19,7 +19,7 @@ def test_csv_catalog_exposes_required_pipeline_row_policy() -> None:
     assert option["default"] is False
     assert "pipeline rows" in option["description"]
     assert "before publication" in option["description"]
-    assert any("require_all_rows=true" in hint for hint in schema.composer_hints)
+    assert any("require_all_rows=true" in hint.text for hint in schema.composer_hints)
     context_option = schema.json_schema["properties"]["include_audit_context"]
     assert context_option["type"] == "boolean"
     assert context_option["default"] is False

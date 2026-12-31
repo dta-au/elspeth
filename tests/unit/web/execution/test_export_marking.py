@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from elspeth.core.config import LandscapeExportSettings
 from elspeth.web.config import WebSettings
 from tests.unit.core.test_audit_export_config import _enabled_config
+
+
+@pytest.fixture(autouse=True)
+def _own_working_folder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The export settings look at the relative spool folder, so it must not be the developer's."""
+    monkeypatch.chdir(tmp_path)
 
 
 def test_operator_marking_overrides_authored_export_marking() -> None:

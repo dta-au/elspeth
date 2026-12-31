@@ -85,7 +85,7 @@ The precedent for `hmac.compare_digest` at boundary verifiers is `core/payload_s
 
 ### D4. Store the save-for-review snapshot in a dedicated payload namespace
 
-**Decision:** The frozen snapshot is a content-addressable blob in a `FilesystemPayloadStore` rooted at `<web payload store base>/shares`. The `payload_digest` (sha256 hex of the canonical-JSON bytes) is the blob's address; it also rides in the signed token envelope so tamper detection covers both the token AND the blob. This uses the already mounted payload volume without a new setting. Run purge deletes only hash-addressed objects under the store it is pointed at; pointed at the parent store (the supported configuration), identical run bytes cannot delete a new share. Pointing purge's `--payload-dir` at `shares/` itself would defeat this, and the database-maintenance runbook says not to.
+**Decision:** The frozen snapshot is a content-addressable blob in a `FilesystemPayloadStore` rooted at `<web payload store base>/shares`. The `payload_digest` (sha256 hex of the JSON bytes, which keep the declared order of the pipeline) is the blob's address; it also rides in the signed token envelope so tamper detection covers both the token AND the blob. This uses the already mounted payload volume without a new setting. Run purge deletes only hash-addressed objects under the store it is pointed at; pointed at the parent store (the supported configuration), identical run bytes cannot delete a new share. Pointing purge's `--payload-dir` at `shares/` itself would defeat this, and the database-maintenance runbook says not to.
 
 **Why payload store, not a new table:**
 
@@ -102,12 +102,12 @@ The precedent for `hmac.compare_digest` at boundary verifiers is `core/payload_s
 
 ### D4a. Pin `audit_readiness.checked_at` to `state_record.created_at`
 
-**Decision:** Inside `_build_snapshot` (`web/shareable_reviews/service.py:215`), the `audit_readiness.checked_at` field is **normalised** before the blob is canonical-JSON-serialised: it is overwritten with `state_record.created_at.isoformat()` rather than carrying the live `datetime.now()` that `ReadinessService.compute_snapshot` stamps on each call.
+**Decision:** Inside `_build_snapshot` (`web/shareable_reviews/service.py:215`), the `audit_readiness.checked_at` field is **normalised** before the blob is serialised: it is overwritten with `state_record.created_at.isoformat()` rather than carrying the live `datetime.now()` that `ReadinessService.compute_snapshot` stamps on each call.
 
 **Why this pin is load-bearing for the content-addressing claim in D4:**
 
 * `ReadinessService.compute_snapshot` stamps a fresh `datetime.now()` UTC timestamp on every call — by design, because the readiness panel in normal UI flow describes "as of right now."
-* Without normalisation, the canonical-JSON bytes that feed `sha256(...)` would include a wall-clock timestamp that changes per call. Two `get_shareable_link` requests over an unchanged composition would produce **different** `payload_digest` values, breaking the content-addressing dedupe claim in D4 and undermining the evidential completeness claim in the Frozen-at-mark-time discipline note.
+* Without normalisation, the JSON bytes that feed `sha256(...)` would include a wall-clock timestamp that changes per call. Two `get_shareable_link` requests over an unchanged composition would produce **different** `payload_digest` values, breaking the content-addressing dedupe claim in D4 and undermining the evidential completeness claim in the Frozen-at-mark-time discipline note.
 * `state_record.created_at` is the semantically defensible pin. The readiness panel inside the blob describes "what readiness signal accompanied the state when it was committed," not "when was this readiness query run." That framing matches what a reviewer needs to see: the readiness signal at the moment the composition was marked, frozen alongside the composition itself.
 
 **Why this lives in the service, not in `ReadinessService`:** Bare `compute_snapshot` callers (the live UI panel, audit-readiness CLI) want the wall-clock timestamp. Only the share-mint path needs the pin. Pushing the normalisation up into `ReadinessService` would conflate "what time is it now" with "what time was the state committed," which is exactly the question this pin answers.
@@ -171,7 +171,7 @@ The capability resolves its snapshot from the share namespace with the D4 legacy
 
 **Amends D4's retention bullet:** nothing in the web app reclaims share content, so snapshots and frozen files stay stored after a link expires. Reclamation is tracked in [#356](https://github.com/dta-au/elspeth/issues/356).
 
-**Design record:** [docs/superpowers/specs/2026-11-09-shared-graph-import-design.md](../../superpowers/specs/2026-11-09-shared-graph-import-design.md).
+**Design record:** [Shared graph import design](https://github.com/dta-au/elspeth/blob/02c8f9a6305347f837e6c067f6a53b99292c7b01/docs/superpowers/specs/2026-11-09-shared-graph-import-design.md).
 
 ## Consequences
 

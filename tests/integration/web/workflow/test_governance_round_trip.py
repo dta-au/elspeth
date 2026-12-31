@@ -89,7 +89,7 @@ async def governed_app(tmp_path: Path) -> AsyncIterator[GovernedApp]:
     for identity_id in ("alice", "bob", "carol", "dave", "milo"):
         app.state.auth_provider.create_user(identity_id, "password123", display_name=identity_id)
     async with (
-        LifespanManager(app, startup_timeout=15, shutdown_timeout=30) as manager,
+        LifespanManager(app, startup_timeout=60, shutdown_timeout=30) as manager,
         AsyncClient(transport=ASGITransport(app=manager.app), base_url="http://test") as client,
     ):
         yield GovernedApp(client, app, settings)

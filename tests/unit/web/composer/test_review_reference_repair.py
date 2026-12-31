@@ -9,7 +9,6 @@ import pytest
 
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.composer.tools._common import (
     REVIEW_RECONCILIATION_FAILURE_PREFIX,
     _authored_interpretation_requirement_id,
@@ -24,6 +23,7 @@ from elspeth.web.interpretation_state import (
     _render_prompt_parts,
     reconcile_authoritative_reviews,
 )
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_authoring_reconciliation import (
     _exact_arguments,
     _node,
@@ -174,7 +174,7 @@ def test_unknown_ref_in_saved_review_keeps_existing_review_repair_semantics() ->
     previous = replace(previous, nodes=(replace(node, options=options),))
 
     with pytest.raises(InterpretationReviewIntegrityError) as caught:
-        reconcile_authoritative_reviews(previous, proposed)
+        reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     assert caught.value.component_id == node.id
     message = review_reconciliation_failure_message(caught.value, retry_hint="Re-inspect the pipeline and retry.")

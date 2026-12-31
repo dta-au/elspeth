@@ -5,6 +5,7 @@ import { ReadinessRowDetail } from "./ReadinessRowDetail";
 import { OPEN_GRAPH_MODAL_EVENT } from "@/lib/composer-events";
 import { useSessionStore } from "../../stores/sessionStore";
 import { makeComposition } from "@/test/composerFixtures";
+import { decodeCompositionState } from "@/api/compositionDecoder";
 import type { ReadinessRow } from "../../types/api";
 
 // CANONICAL FIXTURE — `makeComposition` lives at
@@ -238,6 +239,36 @@ describe("ReadinessRowDetail", () => {
     detail: "Add an output step so your pipeline has somewhere to send its results.",
     component_ids: [],
   };
+
+  it("names the missing query in Checks from a reloaded draft while execution reports only review", () => {
+    const draft = makeComposition(4, {
+      is_valid: false,
+      sources: { source: { plugin: "csv", options: {}, on_success: "reviews", on_validation_failure: "discard" } },
+      validation_errors: [{ component: "node:rate", error_code: "llm_user_prompt_missing", message: "Planner guidance" }],
+      nodes: [
+        {
+          id: "classify", node_type: "transform", plugin: "llm", input: "reviews", on_success: "rated", on_error: "discard",
+          options: { prompt_template: "Shared", queries: { q02: {} } },
+        },
+        {
+          id: "rate", node_type: "transform", plugin: "llm", input: "rated", on_success: "main", on_error: "discard",
+          options: { queries: { q01: { template: "Rate it" }, q02: {} } },
+        },
+      ],
+    });
+    useSessionStore.setState({ compositionState: decodeCompositionState(JSON.parse(JSON.stringify(draft))) });
+    render(<ReadinessRowDetail row={VALIDATION_ROW} onClose={vi.fn()} validationErrors={
+      ["classify", "rate"].map((component_id) => ({
+        component_id, component_type: "transform", error_code: "interpretation_review_pending",
+        message: `llm_prompt_template review pending for transform '${component_id}'`, suggestion: null,
+      }))
+    } />);
+    const [complete, finding] = screen.getAllByRole("listitem");
+    expect(complete).toHaveTextContent("The Classify step is waiting for your review.");
+    expect(complete).not.toHaveTextContent(/q02|missing prompt/);
+    expect(finding).toHaveTextContent("The Rate step has no prompt for query “q02”. Provide the missing prompt in chat.");
+    expect(finding).not.toHaveTextContent(/q01|Planner guidance/);
+  });
 
   it("renders a reframed settings finding as a plain line — no pydantic leak, no Technical-details disclosure", () => {
     render(

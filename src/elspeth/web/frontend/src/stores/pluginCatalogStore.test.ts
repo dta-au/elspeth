@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 import * as api from "@/api/client";
-import type { PluginPolicyResponse, PluginSummary } from "@/types/index";
+import type { PluginPolicyResponse, PluginSchemaInfo, PluginSummary } from "@/types/index";
 import pluginPolicyMatrixFixture from "./__fixtures__/pluginPolicyMatrix.json";
 import {
   createPluginCatalogStore,
@@ -26,6 +26,16 @@ const SOURCE = {
   example_use: null,
   capability_tags: [],
   audit_characteristics: [],
+  composer_hints: [],
+};
+
+const CSV_SCHEMA: PluginSchemaInfo = {
+  name: "csv",
+  plugin_type: "source",
+  description: "CSV source",
+  json_schema: { type: "object" },
+  knob_schema: { fields: [] },
+  composer_hints: [],
 };
 
 interface PluginPolicyMatrixCase extends PluginPolicyResponse {
@@ -129,13 +139,7 @@ describe("pluginCatalogStore", () => {
     vi.mocked(api.listSources).mockResolvedValue(snapshot([SOURCE], "a"));
     vi.mocked(api.listTransforms).mockResolvedValue(snapshot([], "a"));
     vi.mocked(api.listSinks).mockResolvedValue(snapshot([], "a"));
-    vi.mocked(api.getPluginSchema).mockResolvedValue(snapshot({
-      name: "csv",
-      plugin_type: "source",
-      description: "CSV source",
-      json_schema: { type: "object" },
-      knob_schema: { fields: [] },
-    }, "a"));
+    vi.mocked(api.getPluginSchema).mockResolvedValue(snapshot(CSV_SCHEMA, "a"));
   });
 
   it("defines the complete five-case UI policy contract", () => {
@@ -313,13 +317,7 @@ describe("pluginCatalogStore", () => {
     vi.mocked(api.listSinks)
       .mockResolvedValueOnce(snapshot([], "a"))
       .mockResolvedValueOnce(snapshot([], "b"));
-    vi.mocked(api.getPluginSchema).mockResolvedValueOnce(snapshot({
-      name: "csv",
-      plugin_type: "source",
-      description: "CSV source",
-      json_schema: { type: "object" },
-      knob_schema: { fields: [] },
-    }, "a"));
+    vi.mocked(api.getPluginSchema).mockResolvedValueOnce(snapshot(CSV_SCHEMA, "a"));
     const store = createPluginCatalogStore();
     await store.getState().load({ principal: "local:alice", fingerprint: "a" });
     await store.getState().loadSchema("source", "csv");
@@ -411,13 +409,7 @@ describe("pluginCatalogStore", () => {
     vi.mocked(api.listSinks)
       .mockResolvedValueOnce(snapshot([], "a") as never)
       .mockResolvedValueOnce(snapshot([], "b") as never);
-    vi.mocked(api.getPluginSchema).mockResolvedValueOnce(snapshot({
-      name: "csv",
-      plugin_type: "source",
-      description: "CSV source",
-      json_schema: { type: "object" },
-      knob_schema: { fields: [] },
-    }, "b") as never);
+    vi.mocked(api.getPluginSchema).mockResolvedValueOnce(snapshot(CSV_SCHEMA, "b"));
     const store = createPluginCatalogStore();
     await store.getState().load({ principal: "bootstrap:alice" });
 

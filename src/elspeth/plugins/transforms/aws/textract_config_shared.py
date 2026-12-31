@@ -14,6 +14,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from elspeth.contracts.http_header_values import require_http_header_value
 from elspeth.contracts.schema import FieldDefinition
 
 FeatureType = Literal["TABLES", "FORMS", "QUERIES", "SIGNATURES", "LAYOUT"]
@@ -48,6 +49,10 @@ def validate_textract_credential_fields(
     requires the access/secret pair and admits the session token only
     alongside it. Raises ``ValueError`` with a field-precise message.
     """
+    if aws_access_key_id is not None:
+        require_http_header_value(aws_access_key_id, "Authorization", config_field="aws_access_key_id")
+    if aws_session_token is not None:
+        require_http_header_value(aws_session_token, "X-Amz-Security-Token", config_field="aws_session_token")
     access_present = aws_access_key_id is not None
     secret_present = aws_secret_access_key is not None
     session_present = aws_session_token is not None

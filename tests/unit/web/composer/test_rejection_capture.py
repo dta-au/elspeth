@@ -22,13 +22,15 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import text
 
-from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardToolArgumentParts
+from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata, ValidationEntry, ValidationSummary
+from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import ToolResult
-from elspeth.web.composer.tools.generation import _execute_explain_validation_error
+from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import admit_stand_in
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
 
@@ -123,16 +125,15 @@ async def test_failed_mutation_persists_unredacted_rejection_row(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
-    with patch(
-        "elspeth.web.composer.tool_batch.execute_tool",
-        side_effect=lambda *a, **k: _failed_mutation_result(_empty_state()),
-    ):
+    def failed_mutation(*_args: Any, admission: AdmissionCapture, **_kwargs: Any) -> ToolResult:
+        admit_stand_in(admission)
+        return _failed_mutation_result(_empty_state())
+
+    with patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=failed_mutation):
         await _run_one_turn(service, llm=_fake_llm, session_id=result_session_id)
 
     rows = _rejection_rows(service, result_session_id)
@@ -167,13 +168,11 @@ async def test_argument_error_persists_rejection_row_with_raw_message(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
-    arg_error = ToolArgumentError(argument="patch", expected="valid metadata patch", actual_type="int")
+    arg_error = ToolArgumentError(argument="patch", expected="valid metadata patch", actual_type="int", code="semantic_rule")
     with patch("elspeth.web.composer.tool_batch.execute_tool", side_effect=arg_error):
         await _run_one_turn(service, llm=_fake_llm, session_id=result_session_id)
 
@@ -204,9 +203,7 @@ async def test_successful_mutation_persists_no_rejection_row(
         *,
         provider_custody: object | None = None,
         credential_state: object | None = None,
-        prompt_guard_trusted_message_indexes: frozenset[int] = frozenset(),
-        prompt_guard_content_parts: tuple[tuple[PromptGuardContentPart, ...] | None, ...] | None = None,
-        prompt_guard_tool_argument_parts: tuple[tuple[PromptGuardToolArgumentParts, ...] | None, ...] | None = None,
+        prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
 
@@ -220,7 +217,8 @@ class TestExplainNoMatchProjection:
         """The no-match branch must fit the persisted projection: the
         known_codes array (117 wide > 64 cap) is dropped; the codes still
         reach the planner inside suggested_fix."""
-        result = _execute_explain_validation_error(
+        result = call_declared_tool(
+            "explain_validation_error",
             {"error_text": "complete gibberish that matches nothing zzqx"},
             _empty_state(),
             tool_context,

@@ -17,11 +17,13 @@ from elspeth.web.composer.pipeline_proposal import (
 )
 from elspeth.web.composer.redaction import redact_tool_call_arguments
 from elspeth.web.composer.redaction_telemetry import NoopRedactionTelemetry
-from elspeth.web.composer.tools import execute_tool
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.routes._helpers import _initial_composition_state
 from tests.fixtures import composer_operation_store
+from tests.helpers.composer_effect_origins import effect_binder
+from tests.helpers.proposal_admission import current_staged_admission
+from tests.helpers.tool_calls import execute_tool
 from tests.integration.web.composer.test_pipeline_proposal_lifecycle import _runnable_pipeline
 from tests.unit.web.coordination.test_composer_operation_authority import start
 from tests.unit.web.sessions.test_pipeline_rejection_callers import mounted_app
@@ -59,6 +61,7 @@ async def test_accepting_pipeline_proposal_opens_candidate_interpretation_cards(
         session_engine=engine,
         session_operation_context=running.session_operation_context,
         session_operation_authority=service.session_operation_authority,
+        effect_origin=effect_binder(engine, running.session_operation_context, "set_pipeline", str(user.message.id)),
         user_id="alice",
         user_message_id=str(user.message.id),
         user_message_content=user.message.content,
@@ -80,6 +83,7 @@ async def test_accepting_pipeline_proposal_opens_candidate_interpretation_cards(
         model_identifier="model",
         model_version="v1",
         provider="test",
+        admission=await current_staged_admission(service, "set_pipeline", proposal.pipeline, session_id=sid),
     )
     row = await service.create_pipeline_composition_proposal(
         session_id=sid,

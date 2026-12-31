@@ -151,14 +151,35 @@ describe("RunsHistoryDrawer", () => {
 
     render(<RunsHistoryDrawer onClose={vi.fn()} />);
 
-    const marker = screen.getByText("⚠ audit accounting corrupt");
-    expect(marker).toBeInTheDocument();
+    const marker = screen.getByText("audit accounting corrupt");
+    expect(marker).toHaveAttribute("role", "alert");
+    expect(marker.querySelector('[data-icon="status-error"]')).toHaveAttribute("aria-hidden", "true");
     expect(marker).toHaveAttribute(
       "title",
       "2 token(s) with duplicate completed terminal outcomes",
     );
-    expect(screen.getAllByText("⚠ audit accounting corrupt")).toHaveLength(1);
+    expect(screen.getAllByText("audit accounting corrupt")).toHaveLength(1);
     expect(screen.getByText(/r1/)).toBeInTheDocument();
+  });
+
+  it("shows a damaged unfinished run's message in place of its last status and Cancel", () => {
+    const message = "This run's record is damaged. An administrator has to repair the record.";
+    useExecutionStore.setState({
+      runs: [
+        {
+          id: "r1",
+          status: "running",
+          accounting: null,
+          accounting_corruption: { landscape_run_id: "r1", violations: [message] },
+        } as never,
+      ],
+    } as never);
+
+    render(<RunsHistoryDrawer onClose={vi.fn()} />);
+
+    expect(screen.getByRole("alert")).toHaveTextContent(message);
+    expect(screen.queryByText("running")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /cancel/i })).not.toBeInTheDocument();
   });
 
   it("labels runs by stable ordinal and local start time, newest first", () => {
@@ -205,10 +226,7 @@ describe("RunsHistoryDrawer", () => {
     expect(items[1]).toHaveTextContent(firstId);
   });
 
-  // elspeth-e1c5ad0b53: run status renders through ui/StatusBadge so the
-  // completed_with_failures / empty distinction carries the ⚠ / ∅ glyphs
-  // rather than colour alone, and underscores read as spaces.
-  it("renders run status as a StatusBadge with the a11y glyph map", () => {
+  it("renders run status badges with distinct icons and readable labels", () => {
     useExecutionStore.setState({
       runs: [
         { id: "r1", status: "completed_with_failures" } as never,
@@ -225,11 +243,11 @@ describe("RunsHistoryDrawer", () => {
       "status-badge",
       "status-badge-completed_with_failures",
     );
-    expect(withFailures).toHaveTextContent("⚠");
+    expect(withFailures.querySelector('[data-icon="status-warning"]')).toBeInTheDocument();
 
     const empty = screen.getByText("empty");
     expect(empty).toHaveClass("status-badge", "status-badge-empty");
-    expect(empty).toHaveTextContent("∅");
+    expect(empty.querySelector('[data-icon="status-empty"]')).toBeInTheDocument();
   });
 
   it("calls onClose when the Close button is clicked", async () => {
@@ -700,7 +718,7 @@ describe("detail level (elspeth-34e810312c)", () => {
   beforeEach(() => resetStore(usePreferencesStore));
 
   it("shows only typed settlement messages in the normal run list", async () => {
-    const message = "This run was interrupted while reading its input; run it again.";
+    const message = "This run was interrupted while reading its input. Its output is missing or incomplete. Run it again.";
     usePreferencesStore.setState({ showAdvanced: true });
     render(
       <RunsHistoryDrawer
@@ -809,6 +827,7 @@ describe("detail level (elspeth-34e810312c)", () => {
         runsOverride={[uuidRun("completed", { accounting_corruption: { violations: ["duplicate terminal outcome"] } })]}
       />,
     );
-    expect(screen.getByText("⚠ audit accounting corrupt")).toBeInTheDocument();
+    const marker = screen.getByText("audit accounting corrupt");
+    expect(marker.querySelector('[data-icon="status-error"]')).toBeInTheDocument();
   });
 });

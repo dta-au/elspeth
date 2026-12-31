@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
+from typing import Any
 
 import pytest
 from sqlalchemy.engine import Connection
@@ -74,9 +75,9 @@ def test_invalid_context_opens_no_owned_transaction(writer: OutcomeWriter, monke
     opened: list[bool] = []
     original_begin = run_coordination_repository.begin_write
 
-    def track_begin(engine: Tier1Engine):
+    def track_begin(engine: Tier1Engine, **options: Any):
         opened.append(True)
-        return original_begin(engine)
+        return original_begin(engine, **options)
 
     monkeypatch.setattr(run_coordination_repository, "begin_write", track_begin)
     with pytest.raises(ValueError, match="Cannot canonicalize non-finite float"):
@@ -90,9 +91,9 @@ def test_context_is_prepared_before_transaction_and_not_read_again(writer: Outco
     original_begin = run_coordination_repository.begin_write
 
     @contextmanager
-    def mutate_context_at_begin(engine: Tier1Engine) -> Iterator[Connection]:
+    def mutate_context_at_begin(engine: Tier1Engine, **options: Any) -> Iterator[Connection]:
         context["value"] = 2
-        with original_begin(engine) as conn:
+        with original_begin(engine, **options) as conn:
             yield conn
 
     monkeypatch.setattr(run_coordination_repository, "begin_write", mutate_context_at_begin)
@@ -112,10 +113,10 @@ def test_owned_boundary_failure_is_translated_and_rolls_back(
     failure = OperationalError(boundary.upper(), {}, RuntimeError("injected transaction failure"))
 
     @contextmanager
-    def fail_boundary(engine: Tier1Engine) -> Iterator[Connection]:
+    def fail_boundary(engine: Tier1Engine, **options: Any) -> Iterator[Connection]:
         if boundary == "begin":
             raise failure
-        with original_begin(engine) as conn:
+        with original_begin(engine, **options) as conn:
             yield conn
             raise failure
 
@@ -133,7 +134,7 @@ def test_non_database_refusals_are_not_translated(
     failure: Exception,
 ) -> None:
     @contextmanager
-    def refuse_boundary(engine: Tier1Engine) -> Iterator[Connection]:
+    def refuse_boundary(engine: Tier1Engine, **options: Any) -> Iterator[Connection]:
         raise failure
         yield  # pragma: no cover - contextmanager shape only
 

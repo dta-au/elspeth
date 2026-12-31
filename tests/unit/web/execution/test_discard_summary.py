@@ -2,15 +2,17 @@
 
 from datetime import UTC, datetime
 
+import pytest
 from sqlalchemy import select
 
 from elspeth.contracts import ExecutionError, NodeStateStatus, NodeType
-from elspeth.contracts.audit import DISCARD_SINK_NAME, TokenRef
+from elspeth.contracts.audit import DISCARD_SINK_NAME, FIRST_NODE_ATTEMPT, NodeAttempt, TokenRef
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.schema import transform_errors_table, validation_errors_table
 from elspeth.web.execution.discard_summary import load_discard_summaries_from_db
 from tests.fixtures.audit_hashing import fake_sha256
-from tests.fixtures.landscape import claim_test_work_item, leader_member_token, make_recorder_with_run, register_test_node
+from tests.fixtures.landscape import RecorderSetup, claim_test_work_item, leader_member_token, make_recorder_with_run, register_test_node
 
 
 def test_discard_summary_counts_discard_path_with_no_sink_state_unattributed() -> None:
@@ -218,6 +220,91 @@ def test_discard_summary_counts_gate_evaluation_error_discard_by_gate_node() -> 
     ]
 
 
+def a_token_discarded_by_a_gate_error(
+    run_id: str, attempts: list[tuple[str, int, NodeAttempt, NodeStateStatus]], *, db: LandscapeDB | None = None
+) -> RecorderSetup:
+    """One token whose gate attempts are recorded in the given order: (gate, step, attempt, status)."""
+    setup = make_recorder_with_run(run_id=run_id, source_node_id="source-0", db=db)
+    for gate in dict.fromkeys(gate for gate, _step, _attempt, _status in attempts):
+        register_test_node(setup.data_flow, setup.run_id, gate, node_type=NodeType.GATE, plugin_name="config_gate")
+    _row, token = setup.data_flow.create_row_with_token(
+        coordination_token=setup.coordination_token,
+        source_node_id=setup.source_node_id,
+        row_index=0,
+        data={"amount": "250.00"},
+        source_row_index=0,
+        ingest_sequence=0,
+    )
+    member = setup.coordination_token.membership
+    for gate, step, attempt, status in attempts:
+        state = setup.execution.begin_node_state(token.token_id, gate, step, {"amount": "250.00"}, member_token=member, attempt=attempt)
+        if status is NodeStateStatus.COMPLETED:
+            setup.execution.complete_node_state(
+                state.state_id, NodeStateStatus.COMPLETED, output_data={"amount": "250.00"}, duration_ms=1.0, member_token=member
+            )
+        else:
+            setup.execution.complete_node_state(
+                state.state_id,
+                NodeStateStatus.FAILED,
+                member_token=member,
+                duration_ms=1.0,
+                error=ExecutionError(exception="gate expression evaluation failed", exception_type="ExpressionEvaluationError"),
+            )
+    setup.data_flow.record_token_outcome_leader(
+        coordination_token=setup.coordination_token,
+        ref=TokenRef(token_id=token.token_id, run_id=setup.run_id),
+        outcome=TerminalOutcome.FAILURE,
+        path=TerminalPath.GATE_ERROR_DISCARDED,
+        error_hash="b" * 16,
+    )
+    return setup
+
+
+_FAILED = NodeStateStatus.FAILED
+_COMPLETED = NodeStateStatus.COMPLETED
+# A claim that takes the row up again numbers its attempts above every recorded one.
+_NEXT_CLAIM = NodeAttempt.begins_claim(1)
+
+
+FAILED_AT_TWO_GATES = [
+    pytest.param(
+        [("first", 1, FIRST_NODE_ATTEMPT, _FAILED), ("first", 1, _NEXT_CLAIM, _COMPLETED), ("second", 2, _NEXT_CLAIM, _FAILED)],
+        "second",
+        id="an_earlier_gate_failed_once_and_passed_when_the_row_was_processed_again",
+    ),
+    pytest.param(
+        [("first", 1, FIRST_NODE_ATTEMPT, _COMPLETED), ("second", 2, FIRST_NODE_ATTEMPT, _FAILED), ("first", 1, _NEXT_CLAIM, _FAILED)],
+        "first",
+        id="a_later_gate_failed_once_and_the_row_was_discarded_earlier_when_processed_again",
+    ),
+    pytest.param(
+        [
+            ("first", 1, FIRST_NODE_ATTEMPT, _FAILED),
+            ("first", 1, NodeAttempt(number=1, claim_first=0), _FAILED),
+            ("first", 1, NodeAttempt(number=2, claim_first=0), _COMPLETED),
+            ("second", 2, FIRST_NODE_ATTEMPT, _FAILED),
+        ],
+        "second",
+        id="an_earlier_gate_failed_twice_and_passed_the_third_time",
+    ),
+]
+"""Gate attempts of one discarded token, in the order they were recorded, and the gate that discarded it."""
+
+
+@pytest.mark.parametrize(("attempts", "discarded_at"), FAILED_AT_TWO_GATES)
+def test_discard_summary_counts_a_row_once_at_the_gate_whose_error_discarded_it(
+    attempts: list[tuple[str, int, NodeAttempt, NodeStateStatus]], discarded_at: str
+) -> None:
+    """A row that was processed again can hold failed attempts at two gates. It was discarded once, by the last of them."""
+    setup = a_token_discarded_by_a_gate_error("gate-error-two-gates-run", attempts)
+
+    summary = load_discard_summaries_from_db(setup.db, [setup.run_id])[setup.run_id]
+
+    assert summary.gate_errors == 1
+    assert summary.total == 1
+    assert [stage.model_dump() for stage in summary.stages] == [{"stage": "gate_evaluation", "node_id": discarded_at, "count": 1}]
+
+
 def test_discard_summary_carries_stage_attribution_for_validation_and_transform_discards() -> None:
     setup = make_recorder_with_run(run_id="discard-stage-run", source_node_id="source_csv")
     transform_id = register_test_node(
@@ -303,6 +390,9 @@ def test_discard_summary_carries_stage_attribution_for_validation_and_transform_
             "stage": "transform_validation",
             "node_id": "normalize_url",
             "count": 1,
+            "reason": "validation_failed",
+            "reason_text": "The row failed validation.",
+            "rows": ({"row_id": row.row_id, "source_row_index": 0, "token_id": token.token_id},),
         },
     ]
 
@@ -318,8 +408,9 @@ def test_discard_summary_counts_each_token_once_when_a_resumed_attempt_rewrote_i
     setup = make_recorder_with_run(run_id="discard-two-attempts-run", source_node_id="source-0")
     transform_id = register_test_node(setup.data_flow, setup.run_id, "batch_sum", node_type=NodeType.TRANSFORM, plugin_name="batch_sum")
     member = leader_member_token(setup.factory, setup.run_id)
+    expected_rows = []
     for index in range(3):
-        _row, token = setup.data_flow.create_row_with_token(
+        row, token = setup.data_flow.create_row_with_token(
             coordination_token=setup.coordination_token,
             source_node_id=setup.source_node_id,
             row_index=index,
@@ -327,6 +418,7 @@ def test_discard_summary_counts_each_token_once_when_a_resumed_attempt_rewrote_i
             source_row_index=index,
             ingest_sequence=index,
         )
+        expected_rows.append({"row_id": row.row_id, "source_row_index": index, "token_id": token.token_id})
         work_item = claim_test_work_item(setup.factory, member_token=member, token_id=token.token_id, node_id=transform_id)
         for _attempt in range(2):
             setup.data_flow.record_transform_error(
@@ -354,7 +446,14 @@ def test_discard_summary_counts_each_token_once_when_a_resumed_attempt_rewrote_i
     assert summary.transform_errors == 3
     assert summary.total == 3
     assert [stage.model_dump() for stage in summary.stages] == [
-        {"stage": "transform_validation", "node_id": transform_id, "count": 3},
+        {
+            "stage": "transform_validation",
+            "node_id": transform_id,
+            "count": 3,
+            "reason": "validation_failed",
+            "reason_text": "The row failed validation.",
+            "rows": tuple(expected_rows),
+        },
     ]
 
 

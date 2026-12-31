@@ -20,9 +20,9 @@ if curl -fsS "http://127.0.0.1:$PORT/health" > /dev/null 2>&1; then
     echo "Refusing to use an existing server on port $PORT" >&2
     exit 2
 fi
-for artifact in "$RUNS" "$OUTPUT"; do
-    if [ -e "$artifact" ]; then
-        echo "Refusing to overwrite existing $artifact" >&2
+for folder in "$RUNS" "$OUTPUT"; do
+    if [ -n "$(find "$folder" -mindepth 1 ! -name .gitkeep -print -quit 2>/dev/null)" ]; then
+        echo "Refusing to overwrite the existing files in $folder" >&2
         exit 2
     fi
 done

@@ -386,6 +386,12 @@ def test_encoding_option_selects_the_codec() -> None:
     assert [row.to_dict()["line"] for row in result.rows] == ["café", "naïve"]
 
 
+def test_mark_with_explicit_byte_order_is_consumed_only_at_the_start() -> None:
+    _, result = _run("\ufeffalpha\n\ufeffbeta\n".encode("utf-32-be"), encoding="utf-32-be")
+    assert result.rows is not None
+    assert [row.to_dict()["line"] for row in result.rows] == ["alpha", "\ufeffbeta"]
+
+
 def test_utf8_bom_is_consumed_not_emitted_into_the_first_row() -> None:
     """PROVES a leading UTF-8 BOM never enters row data, as in every other reader."""
     body = "\ufeffalpha\nbeta\n".encode()

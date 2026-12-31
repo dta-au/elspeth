@@ -1,9 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiErrorFromBody, cancelComposerOperation, fetchComposerOperation, fetchComposerOperationFailures, fetchComposerOperationStream, submitComposerOperation } from "./client";
 import type { SubmittedCustody } from "@/types/composerOperations";
+import { signThisPageIn } from "@/test/signedInPage";
 const sid = "11111111-1111-4111-8111-111111111111", id = "22222222-2222-4222-8222-222222222222";
 const descriptor: SubmittedCustody = { mode: "submitted", scope: { principalId: "principal", authProvider: "local" }, sessionId: sid, operationId: id, kind: "compose_message", createdAt: Date.now(), body: { operation_id: id, content: "hello", state_id: null } };
-beforeEach(() => { localStorage.setItem("auth_token", "operation-test-token"); });
+beforeEach(() => { signThisPageIn("operation-test-token"); });
 afterEach(() => { vi.unstubAllGlobals(); localStorage.clear(); });
 describe("authenticated composer operation wire", () => {
   it("authenticates and bounds every retained page and exact operation read", async () => {

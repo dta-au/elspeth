@@ -80,3 +80,35 @@ def test_matches_ast_dump_over_the_whole_tree_on_the_supported_interpreter() -> 
                     mismatches.append(f"{parsed.path.relative_to(REPO_ROOT)} annotate_fields={annotate_fields}")
     assert checked > 1000, checked
     assert mismatches == []
+
+
+# A message about one rejected expression; it is never stored or compared.
+MESSAGE_ONLY_DUMPS = ("elspeth-lints/src/elspeth_lints/rules/audit_evidence/tier_1_decoration/rule.py",)
+
+
+def _raw_dump_references(tree: ast.AST) -> int:
+    modules = {
+        alias.asname or alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names if alias.name == "ast"
+    }
+    return sum(
+        (isinstance(node, ast.Attribute) and node.attr == "dump" and isinstance(node.value, ast.Name) and node.value.id in modules)
+        or (isinstance(node, ast.ImportFrom) and node.module == "ast" and any(alias.name in {"dump", "*"} for alias in node.names))
+        for node in ast.walk(tree)
+    )
+
+
+def test_lint_rules_serialise_nodes_only_through_the_stable_dump() -> None:
+    raw = {
+        parsed.path.relative_to(REPO_ROOT).as_posix(): count
+        for parsed in walk_python_files(REPO_ROOT / "elspeth-lints/src")
+        if isinstance(parsed, ParsedPythonFile) and (count := _raw_dump_references(parsed.tree))
+    }
+    assert raw == dict.fromkeys(MESSAGE_ONLY_DUMPS, 1)
+
+
+@pytest.mark.parametrize(
+    "source",
+    ["import ast\nx = ast.dump(n)", "import ast as a\nf = a.dump", "from ast import dump as d\nx = d(n)"],
+)
+def test_raw_dump_spellings_are_recognised(source: str) -> None:
+    assert _raw_dump_references(ast.parse(source)) == 1

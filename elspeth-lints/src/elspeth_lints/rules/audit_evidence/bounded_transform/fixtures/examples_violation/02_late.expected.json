@@ -1,0 +1,12 @@
+[
+  {
+    "column": 4,
+    "file_path": "plugins/bad.py",
+    "fingerprint": "568dde7f51b0354d",
+    "line": 6,
+    "message": "mutation evidence: mutable evidence method (1 unproved sites in this file, baseline 0)",
+    "rule_id": "audit_evidence.bounded_transform",
+    "severity": "error",
+    "suggestion": "Excerpt or count the value (elspeth.contracts.evidence_excerpt) before handoff."
+  }
+]

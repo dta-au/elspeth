@@ -442,6 +442,7 @@ class TestRunSummaryIntValidation:
             {"routed_failure": 1},
             {"routed_destinations": (("out", 1),)},
             {"collector_groups_failed": 1},
+            {"discarded_by_source": 1},
         ],
     )
     def test_unknown_outcome_counts_reject_any_count(self, counts: dict[str, Any]) -> None:

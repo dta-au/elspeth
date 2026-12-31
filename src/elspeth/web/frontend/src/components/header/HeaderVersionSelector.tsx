@@ -9,7 +9,7 @@ import {
   type KeyboardEvent,
 } from "react";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
-import { Button } from "@/components/ui";
+import { Button, Icon } from "@/components/ui";
 import {
   buildVersionRows,
   type VersionListRow,
@@ -22,9 +22,42 @@ import {
 } from "@/components/header/versionLabels";
 import { useShowAdvanced } from "@/stores/preferencesStore";
 import { useSessionStore } from "@/stores/sessionStore";
-import type { CompositionStateVersion } from "@/types/index";
+import type { CompositionHistoryEntry, CompositionStateVersion } from "@/types/index";
 import { plural } from "@/utils/plural";
 import { relativeTime } from "@/utils/time";
+
+function RecoverDraft(): JSX.Element | null {
+  const head = useSessionStore((s) => s.unavailableCompositionHead);
+  const activeSessionId = useSessionStore((s) => s.activeSessionId);
+  const available = useSessionStore((s) => s.compositionStateLoaded && !s.isComposing && s.earlierReleaseConversation === null);
+  const [confirmedHead, setConfirmedHead] = useState<typeof head>(null);
+  useEffect(() => setConfirmedHead(null), [head, activeSessionId, available]);
+  if (!available || !head || head.sessionId !== activeSessionId) return null;
+
+  const target = head.revert_target;
+  const action = target === "empty" ? "Start empty draft" : `Restore version ${target.version}`;
+  const replacement = target === "empty" ? "an empty draft" : `version ${target.version}`;
+  return (
+    <>
+      <Button onClick={() => setConfirmedHead(head)}>Recover draft</Button>
+      {confirmedHead === head && (
+        <ConfirmDialog
+          title="Recover draft"
+          message={`Replace unavailable version ${head.version} with ${replacement}? Your session history will be kept.`}
+          confirmLabel={action}
+          variant="danger"
+          onCancel={() => setConfirmedHead(null)}
+          onConfirm={() => {
+            setConfirmedHead(null);
+            const store = useSessionStore.getState();
+            if (store.activeSessionId !== activeSessionId || store.unavailableCompositionHead !== head) return;
+            void store.revertToVersion(target === "empty" ? "empty" : target.state_id, head.state_id);
+          }}
+        />
+      )}
+    </>
+  );
+}
 
 export function HeaderVersionSelector(): JSX.Element | null {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
@@ -88,14 +121,15 @@ export function HeaderVersionSelector(): JSX.Element | null {
   // never the filtered one, or every row after a hidden snapshot would be
   // classified against the wrong neighbour. With >50 versions the window's
   // oldest row has no predecessor and isSnapshotOnly honestly returns false.
+  const readableVersions = stateVersions.filter((version) => !("error_type" in version));
   const findPredecessor = (
     version: CompositionStateVersion,
   ): CompositionStateVersion | undefined =>
-    stateVersions.find(
+    readableVersions.find(
       (candidate) => candidate.version === version.version - 1,
     );
 
-  const sortedVersions: CompositionStateVersion[] = [];
+  const sortedVersions: CompositionHistoryEntry[] = [];
   if (currentVersion !== null) {
     const currentEntry = stateVersions.find(
       (version) => version.version === currentVersion,
@@ -117,7 +151,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
       // prove unchanged stays visible. Version numbers keep honest gaps —
       // they must agree with the chat revert message and the audit trail.
       // Milestones preserve saved validation verdicts; current anchors the trigger.
-      .filter((version) => version.is_milestone || !isSnapshotOnly(version, findPredecessor(version)))
+      .filter((version) => "error_type" in version || version.is_milestone || !isSnapshotOnly(version, findPredecessor(version)))
       .sort((left, right) => right.version - left.version)
       .forEach((version) => sortedVersions.push(version));
   }
@@ -131,7 +165,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
       ? ("milestone" as const)
       : isSnapshotOnly(version, findPredecessor(version))
         ? ("snapshot" as const)
-        : versionLabelKind(version, stateVersions, messages);
+        : versionLabelKind(version, readableVersions, messages);
   const rows = buildVersionRows(
     sortedVersions,
     kindFor,
@@ -177,14 +211,14 @@ export function HeaderVersionSelector(): JSX.Element | null {
     if (entry.member !== undefined) {
       return entry.member;
     }
-    return entry.row.kind === "version" ? entry.row.version : null;
+    return entry.row.kind === "version" && !("error_type" in entry.row.version) ? entry.row.version : null;
   };
 
   const selectedVersion =
     selectedVersionNumber === null
       ? null
       : (sortedVersions.find(
-          (version) => version.version === selectedVersionNumber,
+          (version): version is CompositionStateVersion => !("error_type" in version) && version.version === selectedVersionNumber,
         ) ?? null);
   const canRevertSelected =
     selectedVersion !== null && selectedVersion.version !== currentVersion;
@@ -193,6 +227,10 @@ export function HeaderVersionSelector(): JSX.Element | null {
   const focusCount = focusOrder.length;
   const selectionIsStale =
     selectedVersionNumber !== null && selectedVersion === null;
+  const targetIsCurrent = revertTarget !== null && canRevertSelected && selectedVersion.id === revertTarget.id;
+  useEffect(() => {
+    if (!targetIsCurrent) setRevertTarget(null);
+  }, [targetIsCurrent]);
 
   const toggle = useCallback(() => {
     setIsOpen((prev) => {
@@ -278,9 +316,8 @@ export function HeaderVersionSelector(): JSX.Element | null {
     }
   }, [selectionIsStale, currentVersion]);
 
-  if (!activeSessionId || currentVersion === null) {
-    return null;
-  }
+  if (!activeSessionId) return null;
+  if (currentVersion === null) return <RecoverDraft />;
 
   function handleTriggerKeyDown(e: KeyboardEvent<HTMLButtonElement>) {
     if (e.key === "ArrowDown" || e.key === "Enter" || e.key === " ") {
@@ -372,7 +409,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
   }
 
   function confirmRevert() {
-    if (!revertTarget) return;
+    if (!targetIsCurrent) return;
     void revertToVersion(revertTarget.id);
     setRevertTarget(null);
     close();
@@ -394,11 +431,33 @@ export function HeaderVersionSelector(): JSX.Element | null {
   /** One version row — identical markup at the top level and nested inside
    *  an expanded group; `index` is its slot in the flattened focus order. */
   function renderVersionItem(
-    version: CompositionStateVersion,
+    version: CompositionHistoryEntry,
     index: number,
   ): JSX.Element {
     const isCurrent = version.version === currentVersion;
     const isFocused = focusedIndex === index;
+    if ("error_type" in version) {
+      const reason = version.error_type === "session_conversation_earlier_release"
+        ? "Saved in an earlier release" : "Saved graph unavailable";
+      return (
+        <li
+          key={version.version}
+          id={`${treeId}-option-${version.version}`}
+          role="treeitem"
+          aria-disabled="true"
+          aria-selected="false"
+          aria-label={`Version ${version.version} — ${reason}`}
+          className={`version-selector-item${isFocused ? " version-selector-item--focused" : ""}`}
+          onMouseEnter={() => setFocusedIndex(index)}
+        >
+          <span className="version-selector-item-info">
+            <span className="version-selector-item-label">v{version.version}</span>
+            <span className="version-selector-item-meta">{reason}</span>
+            <span className="version-selector-item-meta">{relativeTime(version.created_at)}</span>
+          </span>
+        </li>
+      );
+    }
     const nodeCount = version.nodes?.length ?? version.node_count ?? 0;
     // Current and milestone rows remain visible even when snapshot-only.
     const snapshotOnly = isSnapshotOnly(version, findPredecessor(version));
@@ -416,7 +475,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
       ? `Validated version — passed validation when saved${snapshotOnly ? "; no visible change since the previous version" : ""}`
       : snapshotOnly
         ? "no visible change"
-        : deriveVersionLabel(version, stateVersions, messages);
+        : deriveVersionLabel(version, readableVersions, messages);
     const operationTitle = snapshotOnly
       ? undefined
       : (versionOperationIdentifier(version, messages) ?? undefined);
@@ -492,7 +551,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
         // literal min-height on .version-selector-trigger.
         className="version-selector-trigger"
       >
-        v{currentVersion} <span aria-hidden="true">▾</span>
+        v{currentVersion} <Icon name="chevron-down" width="1em" height="1em" />
       </Button>
 
       {isOpen && (
@@ -551,7 +610,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
                     <span className="version-selector-item-meta">
                       {relativeTime(row.versions[0].created_at)}
                     </span>
-                    <span aria-hidden="true">{row.expanded ? "▾" : "▸"}</span>
+                    <Icon name={row.expanded ? "chevron-down" : "chevron-right"} width="1em" height="1em" />
                   </span>
                   {row.expanded && (
                     <ul role="group" className="version-selector-group-members">
@@ -588,7 +647,7 @@ export function HeaderVersionSelector(): JSX.Element | null {
         </div>
       )}
 
-      {revertTarget && (
+      {targetIsCurrent && (
         <ConfirmDialog
           title="Revert pipeline"
           message={`Revert pipeline to version ${revertTarget.version}? This will replace the current composition.`}

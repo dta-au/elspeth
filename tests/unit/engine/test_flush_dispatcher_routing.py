@@ -38,6 +38,7 @@ from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.schema_contract import PipelineRow, SchemaContract
 from elspeth.contracts.types import NodeID
 from elspeth.core.config import AggregationSettings, TriggerConfig
+from elspeth.core.dag.group_bindings import GroupBindingRegistry
 from elspeth.engine.processor import _FlushContext
 from elspeth.testing import make_contract, make_token_info
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run
@@ -184,9 +185,12 @@ def _make_processor() -> Any:
         run_id="test-run",
         source_node_id=NodeID("source-0"),
         source_on_success="default",
+        group_bindings=GroupBindingRegistry(bindings=()),
         traversal=traversal,
         scheduler=setup.factory.scheduler,
         coordination_token=leader_coordination_token(setup.factory, setup.run_id),
+        check_coordination_latch=None,
+        stop_cause=None,
     )
 
 

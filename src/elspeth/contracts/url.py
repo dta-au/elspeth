@@ -2,7 +2,7 @@
 
 These types prevent supported URL credential forms from entering the audit
 trail. Callers must explicitly sanitize using the factory methods. Database
-URLs remove passwords plus sensitive query and fragment parameters; webhook URLs
+URLs remove passwords and sensitive query parameters. Webhook URLs
 remove userinfo, sensitive query parameters, sensitive fragments, and known
 Slack incoming-webhook path tokens.
 
@@ -26,11 +26,21 @@ Usage:
 """
 
 import json as json_module
+from collections.abc import Mapping
 from dataclasses import dataclass
-from urllib.parse import ParseResult, parse_qs, quote_plus, unquote, unquote_plus, urlparse, urlunparse
+from importlib.util import find_spec
+from urllib.parse import ParseResult, parse_qs, unquote, unquote_plus, urlparse, urlunparse
 
+from sqlalchemy.engine import URL
+from sqlalchemy.engine.interfaces import ConnectArgsType
+from sqlalchemy.exc import ArgumentError
+
+from elspeth.contracts.database_dialect import DATABASE_DRIVERS
+from elspeth.contracts.database_url import DatabaseURLRejection, InvalidDatabaseURL, parse_database_url
+from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.security import (
     SecretFingerprintError,
+    fingerprint_key_available,
     get_fingerprint_key,
     secret_fingerprint,
 )
@@ -39,10 +49,7 @@ from elspeth.contracts.security import (
 def _extract_raw_port(netloc: str) -> str:
     """Extract raw port string (including colon) from a URL netloc.
 
-    Unlike ``urlparse().port`` — which calls ``int()`` and raises
-    ``ValueError`` on non-numeric ports — this function returns the raw
-    string.  This handles templated ports like ``${PORT}`` and malformed
-    DSNs that should be passed through unchanged.
+    Keep the original port spelling for webhook authorities.
 
     Returns empty string if no port is present.
     """
@@ -127,8 +134,25 @@ SENSITIVE_PARAMS = frozenset(
 
 _SLACK_WEBHOOK_HOSTS = frozenset({"hooks.slack.com", "hooks.slack-gov.com"})
 _KNOWN_WEBHOOK_PATH_SECRET_REDACTION = "REDACTED"
-_ODBC_CONNECT_PARAM = "odbc_connect"
-_ODBC_PASSWORD_KEYS = frozenset({"pwd", "password"})
+
+
+def _libpq_keywords() -> tuple[frozenset[str], frozenset[str]]:
+    """Retain names alone. The PostgreSQL extra supplies psycopg for both drivers."""
+    if find_spec("psycopg") is None:
+        return frozenset(), frozenset()
+    from psycopg.pq import Conninfo
+
+    defaults = Conninfo.get_defaults()
+    public = frozenset(option.keyword.decode("ascii") for option in defaults if option.dispchar not in {b"*", b"D"})
+    private = frozenset(option.keyword.decode("ascii") for option in defaults if option.dispchar in {b"*", b"D"})
+    return public, private
+
+
+_POSTGRESQL_PUBLIC_PARAMS, _LIBPQ_PRIVATE = _libpq_keywords()
+_FINGERPRINT_PARAMS = SENSITIVE_PARAMS | _LIBPQ_PRIVATE | {"dsn", "conninfo"}
+# SQLite URI Filenames §3.3 and SQLAlchemy SQLiteDialect_pysqlite.create_connect_args.
+_SQLITE_URI_PARAMS = frozenset({"cache", "immutable", "mode", "modeof", "nolock", "psow", "vfs"})
+SQLITE_CONNECT_PARAMS = frozenset({"uri", "timeout", "isolation_level", "detect_types", "check_same_thread", "cached_statements"})
 
 
 def _strip_sensitive_param_parts(raw_params: str) -> str:
@@ -145,128 +169,139 @@ def _strip_sensitive_param_parts(raw_params: str) -> str:
     return "&".join(kept_parts)
 
 
-def _extract_odbc_connect_passwords(decoded_value: str) -> list[str]:
-    """Return PWD/Password values embedded in a decoded ODBC connect string."""
-    return _scrub_odbc_connect_value(decoded_value)[1]
+@dataclass(frozen=True, slots=True, repr=False)
+class SQLiteArguments:
+    filename: str | None
+    kwargs: Mapping[str, str | float | int]
+
+    def __post_init__(self) -> None:
+        freeze_fields(self, "kwargs")
 
 
-def _iter_odbc_connect_parts(decoded_value: str) -> list[str]:
-    """Split an ODBC connect string on semicolons outside braced values."""
-    parts: list[str] = []
-    start = 0
-    in_braces = False
-    seen_equals = False
-    value_has_non_space = False
-    i = 0
-    while i < len(decoded_value):
-        char = decoded_value[i]
-        if in_braces:
-            if char == "}" and i + 1 < len(decoded_value) and decoded_value[i + 1] == "}":
-                i += 2
+def _sqlite_query(parsed: URL, arguments: SQLiteArguments, *, landscape_cipher: bool) -> dict[str, str]:
+    """Project connect options and URI parameters from their respective channels."""
+    public: dict[str, str] = {}
+    kwargs = arguments.kwargs
+    # A record is read back through the ordinary sqlite compiler, so a
+    # SQLCipher record keeps only the options that compiler also passes on.
+    compiled = _driver_arguments(parsed)[1] if landscape_cipher else kwargs
+    for key in SQLITE_CONNECT_PARAMS.intersection(kwargs):
+        if key != "uri" and key not in compiled:
+            continue
+        if key in parsed.query or (landscape_cipher and key == "uri"):
+            value = kwargs[key]
+            # coerce_kw_type can stringify a tuple but skip the resulting
+            # scalar on readback. Such a kwarg has no stable URL spelling.
+            if isinstance(value, str) and key in parsed.query and isinstance(parsed.query[key], tuple):
                 continue
-            if char == "}":
-                in_braces = False
-        elif char == ";":
-            parts.append(decoded_value[start:i])
-            start = i + 1
-            seen_equals = False
-            value_has_non_space = False
-        elif char == "=" and not seen_equals:
-            seen_equals = True
-            value_has_non_space = False
-        elif char == "{" and seen_equals and not value_has_non_space:
-            in_braces = True
-            value_has_non_space = True
-        elif seen_equals and not char.isspace():
-            value_has_non_space = True
-        i += 1
-    if in_braces:
-        # Recover later password keys hidden by a malformed public attribute,
-        # but never split a braced password's ambiguous suffix into public
-        # attributes. This also covers a second unmatched brace in recovery.
-        tail = decoded_value[start:]
-        offset = 0
-        for part in tail.split(";"):
-            key, sep, value = part.partition("=")
-            if sep and key.strip().lower() in _ODBC_PASSWORD_KEYS and value.lstrip().startswith("{"):
-                parts.append(tail[offset:])
-                break
-            parts.append(part)
-            offset += len(part) + 1
+            public[key] = str(value).lower() if isinstance(value, bool) else str(value)
+
+    # SQLite splits URI parameters only from a name that starts with "file:";
+    # any other name is opened literally, so its "?" part was not applied.
+    if "uri" in kwargs and kwargs["uri"] and arguments.filename is not None and arguments.filename.startswith("file:"):
+        # SQLite URI Filenames §3. Fragments end the URI, '+' is literal.
+        # Split before decoding. Omit decoded ampersands that would create
+        # another parameter on replay, and protect literal percent and hash.
+        query = arguments.filename.partition("#")[0].partition("?")[2]
+        seen: set[str] = set()
+        for part in query.split("&"):
+            name, _, encoded = part.partition("=")
+            name = unquote(name).partition("\x00")[0]
+            if name not in _SQLITE_URI_PARAMS:
+                continue
+            value = unquote(encoded).partition("\x00")[0]
+            if name in seen:
+                # A repeated URL key compiles to one tuple string. Omit an
+                # ambiguous URI pair that cannot round-trip through that form.
+                if name in public:
+                    del public[name]
+            elif value and "&" not in value:
+                public[name] = value.replace("%", "%25").replace("#", "%23")
+            seen.add(name)
+
+    return public
+
+
+def _driver_arguments(parsed: URL) -> ConnectArgsType:
+    try:
+        return parsed.get_dialect()().create_connect_args(parsed)
+    except (ArgumentError, ValueError, TypeError, OverflowError):
+        # Raise outside the handler so the input-bearing error is not retained.
+        reason = DatabaseURLRejection.MALFORMED
+    raise InvalidDatabaseURL(reason)
+
+
+class SQLiteFilenameError(ValueError):
+    """SQLite URI mode requires an explicit, unambiguous filename."""
+
+
+def require_sqlite_filename(parsed: URL) -> None:
+    """Require pysqlite to open the named target, including the :memory: sentinel."""
+    if parsed.get_backend_name() != "sqlite" or "uri" not in parsed.query:
+        return
+    if parsed.database is None:
+        # In URI mode pysqlite leaves the filename unset instead of defaulting
+        # to :memory:. Ask it to coerce the flag alone, before it can try to
+        # append URI parameters to the missing filename.
+        _, options = _driver_arguments(parsed.set(query={"uri": parsed.query["uri"]}))
+        if options["uri"]:
+            raise SQLiteFilenameError("SQLite uri=true requires a database filename. Omit uri=true to use the in-memory default.")
+        return
+    if parsed.database.startswith("file:"):
+        return
+    # SQLite splits a query only on a file: URI. Compare the actual driver
+    # filename so connection kwargs such as timeout remain valid on plain paths.
+    args, kwargs = _driver_arguments(parsed)
+    if "uri" in kwargs and kwargs["uri"] and args[0] != parsed.database:
+        raise SQLiteFilenameError("Remove SQLite URI parameters from a plain filename or use a file: URI with uri=true where supported.")
+
+
+def _scrub_database_query(parsed: URL, *, cipher: SQLiteArguments | None = None) -> tuple[URL, list[str]]:
+    """Render only driver arguments with a public classification."""
+    if parsed.drivername not in DATABASE_DRIVERS:
+        raise InvalidDatabaseURL(DatabaseURLRejection.UNSUPPORTED_DRIVER)
+    secrets: list[str] = []
+    if cipher is None:
+        args, kwargs = _driver_arguments(parsed)
+        if DATABASE_DRIVERS[parsed.drivername] == "postgresql":
+            public: dict[str, str | tuple[str, ...]] = {}
+            # SQLAlchemy omits an explicitly empty authority password. Its
+            # presence still counts for audit unless a query value replaced it.
+            if parsed.password == "" and "password" not in kwargs:
+                secrets.append(parsed.password)
+            for key, value in kwargs.items():
+                if key in _POSTGRESQL_PUBLIC_PARAMS:
+                    if key in parsed.query or (key == "port" and "host" in parsed.query and isinstance(value, str)):
+                        public[key] = value if isinstance(value, tuple) else str(value)
+                elif _base_param_name(key.lower()) in _FINGERPRINT_PARAMS:
+                    secrets.extend(value if isinstance(value, tuple) else [str(value)])
+            # Query arguments take precedence over authority and path fields.
+            target = parsed._replace(
+                username=kwargs["user"] if "user" in kwargs and "user" not in parsed.query else None,
+                password=None,
+                host=kwargs["host"] if "host" in kwargs and "host" not in parsed.query else None,
+                port=kwargs["port"] if "port" in kwargs and isinstance(kwargs["port"], int) else None,
+                database=kwargs["dbname"] if "dbname" in kwargs and "dbname" not in parsed.query else None,
+            )
+            return target.set(query=public), secrets
+        arguments = SQLiteArguments(args[0], kwargs)
     else:
-        parts.append(decoded_value[start:])
-    return parts
+        arguments = cipher
 
-
-def _odbc_value_for_fingerprint(raw_value: str) -> str:
-    """Return the logical ODBC attribute value used for secret fingerprinting."""
-    stripped = raw_value.strip()
-    if not stripped.startswith("{"):
-        return stripped
-
-    value_chars: list[str] = []
-    i = 1
-    while i < len(stripped):
-        char = stripped[i]
-        if char == "}" and i + 1 < len(stripped) and stripped[i + 1] == "}":
-            value_chars.append("}")
-            i += 2
-            continue
-        if char == "}":
-            return "".join(value_chars)
-        value_chars.append(char)
-        i += 1
-    return stripped
-
-
-def _scrub_odbc_connect_value(decoded_value: str) -> tuple[str, list[str]]:
-    """Remove PWD/Password attributes from a decoded ODBC connect string."""
-    kept_parts: list[str] = []
-    passwords: list[str] = []
-    for part in _iter_odbc_connect_parts(decoded_value):
-        if not part:
-            continue
-        key, sep, value = part.partition("=")
-        if sep and key.strip().lower() in _ODBC_PASSWORD_KEYS:
-            passwords.append(_odbc_value_for_fingerprint(value))
-            continue
-        kept_parts.append(part)
-    return ";".join(kept_parts), passwords
-
-
-def _strip_sensitive_database_param_parts(raw_params: str) -> tuple[str, list[str]]:
-    """Remove database query secrets, including PWD inside odbc_connect values."""
-    if not raw_params:
-        return "", []
-
-    kept_parts: list[str] = []
-    odbc_passwords: list[str] = []
-    for part in raw_params.split("&"):
-        raw_key, sep, raw_value = part.partition("=")
-        decoded_key = unquote_plus(raw_key)
-        base_key = _base_param_name(decoded_key.lower())
-        if base_key in SENSITIVE_PARAMS:
-            continue
-        if base_key == _ODBC_CONNECT_PARAM and sep:
-            decoded_value = unquote_plus(raw_value)
-            scrubbed_value, embedded_passwords = _scrub_odbc_connect_value(decoded_value)
-            if embedded_passwords:
-                odbc_passwords.extend(embedded_passwords)
-                kept_parts.append(f"{raw_key}={quote_plus(scrubbed_value)}")
-                continue
-        kept_parts.append(part)
-    return "&".join(kept_parts), odbc_passwords
-
-
-def _odbc_connect_sensitive_param_keys(params: dict[str, list[str]]) -> list[str]:
-    """Return odbc_connect keys whose decoded values still contain credentials."""
-    sensitive_keys: list[str] = []
-    for key, values in params.items():
-        if _base_param_name(key.lower()) != _ODBC_CONNECT_PARAM:
-            continue
-        if any(_extract_odbc_connect_passwords(value) for value in values):
-            sensitive_keys.append(key)
-    return sensitive_keys
+    # Credential selection affects only the existing keyed fingerprint.
+    if parsed.password is not None:
+        secrets.append(parsed.password)
+    for name, values in parsed.normalized_query.items():
+        if _base_param_name(name.lower()) in SENSITIVE_PARAMS - {"key"}:
+            secrets.extend(values)
+    query = _sqlite_query(parsed, arguments, landscape_cipher=cipher is not None)
+    # SQLite consumes a filename without an authority. SQLCipher uses
+    # password only during its connection callback.
+    target = parsed._replace(username=None, password=None, host=None, port=None)
+    if cipher is not None and cipher.filename is not None and cipher.filename.startswith("file:"):
+        # Record the "file:" name SQLCipher opens, so its URI parameters read back as applied.
+        target = target._replace(database=cipher.filename.partition("?")[0])
+    return target.set(query=query), secrets
 
 
 def _extract_known_webhook_path_secret(parsed: ParseResult, *, redacted_is_safe: bool = True) -> str | None:
@@ -309,29 +344,20 @@ class SanitizedDatabaseUrl:
 
     def __post_init__(self) -> None:
         """Enforce invariant: sanitized_url must not contain credentials."""
-        parsed = urlparse(self.sanitized_url)
+        if self.sanitized_url in {reason.marker for reason in DatabaseURLRejection}:
+            return
+        parsed = parse_database_url(self.sanitized_url)
         if parsed.password is not None:
             raise ValueError(
                 "SanitizedDatabaseUrl cannot contain a password in the URL. Use SanitizedDatabaseUrl.from_raw_url() to sanitize first."
             )
-        query_params = parse_qs(parsed.query, keep_blank_values=True)
-        sensitive_in_query = [k for k in query_params if _base_param_name(k.lower()) in SENSITIVE_PARAMS]
-        sensitive_in_query.extend(_odbc_connect_sensitive_param_keys(query_params))
-        if sensitive_in_query:
+        public, _ = _scrub_database_query(parsed)
+        if public.render_as_string() != parsed.render_as_string():
             raise ValueError(
-                f"SanitizedDatabaseUrl cannot contain sensitive query parameters: "
-                f"{sensitive_in_query}. "
-                f"Use SanitizedDatabaseUrl.from_raw_url() to sanitize first."
+                "SanitizedDatabaseUrl cannot contain sensitive query parameters. Use SanitizedDatabaseUrl.from_raw_url() to sanitize first."
             )
-        fragment_params = parse_qs(parsed.fragment, keep_blank_values=True)
-        sensitive_in_fragment = [k for k in fragment_params if _base_param_name(k.lower()) in SENSITIVE_PARAMS]
-        sensitive_in_fragment.extend(_odbc_connect_sensitive_param_keys(fragment_params))
-        if sensitive_in_fragment:
-            raise ValueError(
-                f"SanitizedDatabaseUrl cannot contain sensitive fragment parameters: "
-                f"{sensitive_in_fragment}. "
-                f"Use SanitizedDatabaseUrl.from_raw_url() to sanitize first."
-            )
+        if self.sanitized_url != parsed.render_as_string():
+            raise ValueError("SanitizedDatabaseUrl requires the canonical database URL spelling")
 
     @classmethod
     def from_raw_url(
@@ -342,9 +368,7 @@ class SanitizedDatabaseUrl:
     ) -> "SanitizedDatabaseUrl":
         """Create sanitized URL from raw database connection URL.
 
-        Uses stdlib ``urlparse`` to extract and remove passwords from database
-        connection URLs. Handles SQLAlchemy-style URLs like
-        ``postgresql+psycopg2://user:pass@host:5432/db``.
+        Uses the configured database parser. Rejected inputs yield a category marker.
 
         Args:
             url: Raw database connection URL (SQLAlchemy format)
@@ -359,44 +383,32 @@ class SanitizedDatabaseUrl:
             SecretFingerprintError: If password found, no key available,
                                     and fail_if_no_key=True
         """
-        parsed = urlparse(url)
-        query_params = parse_qs(parsed.query, keep_blank_values=True)
-        fragment_params = parse_qs(parsed.fragment, keep_blank_values=True)
-        sanitized_query, odbc_query_values = _strip_sensitive_database_param_parts(parsed.query)
-        sanitized_fragment, odbc_fragment_values = _strip_sensitive_database_param_parts(parsed.fragment)
-        has_sensitive_query_keys = any(_base_param_name(k.lower()) in SENSITIVE_PARAMS for k in query_params) or bool(odbc_query_values)
-        has_sensitive_fragment_keys = any(_base_param_name(k.lower()) in SENSITIVE_PARAMS for k in fragment_params) or bool(
-            odbc_fragment_values
-        )
+        try:
+            parsed = parse_database_url(url)
+        except InvalidDatabaseURL as error:
+            return cls(sanitized_url=error.reason.marker, fingerprint=None)
+        try:
+            record, _ = cls.from_parsed_url(parsed, fail_if_no_key=fail_if_no_key)
+        except InvalidDatabaseURL as error:
+            # A URL the driver cannot use is recorded like a parse refusal.
+            return cls(sanitized_url=error.reason.marker, fingerprint=None)
+        return record
 
-        if parsed.password is None and not has_sensitive_query_keys and not has_sensitive_fragment_keys:
-            return cls(sanitized_url=url, fingerprint=None)
+    @classmethod
+    def from_parsed_url(cls, parsed: URL, *, fail_if_no_key: bool) -> tuple["SanitizedDatabaseUrl", bool]:
+        """Return the record and whether any parsed credentials were removed."""
+        sanitized, fingerprint, removed = cls.record_fields(parsed, fail_if_no_key=fail_if_no_key)
+        return cls(sanitized_url=sanitized, fingerprint=fingerprint), removed
 
-        sensitive_values: list[str] = []
-        if parsed.password is not None:
-            # Decode percent-encoding before fingerprinting so the fingerprint
-            # represents the actual secret value, not the URL encoding.
-            # urlparse().password preserves percent-encoding (e.g., "p%40ss" for "p@ss").
-            sensitive_values.append(unquote(parsed.password))
-        for key, values in query_params.items():
-            if _base_param_name(key.lower()) in SENSITIVE_PARAMS:
-                sensitive_values.extend(v for v in values if v)
-        sensitive_values.extend(odbc_query_values)
-        for key, values in fragment_params.items():
-            if _base_param_name(key.lower()) in SENSITIVE_PARAMS:
-                sensitive_values.extend(v for v in values if v)
-        sensitive_values.extend(odbc_fragment_values)
+    @staticmethod
+    def record_fields(parsed: URL, *, fail_if_no_key: bool, cipher: SQLiteArguments | None = None) -> tuple[str, str | None, bool]:
+        """Compile audit fields with the engine's argument convention."""
+        target, sensitive_values = _scrub_database_query(parsed, cipher=cipher)
 
         # Compute fingerprint if we have a key
         fingerprint: str | None = None
         if sensitive_values:
-            try:
-                get_fingerprint_key()
-                have_key = True
-            except ValueError:
-                have_key = False
-
-            if have_key:
+            if fingerprint_key_available():
                 if len(sensitive_values) == 1:
                     fingerprint = secret_fingerprint(sensitive_values[0])
                 else:
@@ -410,53 +422,7 @@ class SanitizedDatabaseUrl:
                     "(not recommended for production)."
                 )
             # else: dev mode - just remove password without fingerprint
-        # else: only empty sensitive values (e.g., ?password=) - no fingerprint needed
-
-        # Reconstruct netloc without password.
-        # hostname can be None for Unix-socket DSNs with userinfo passwords.
-        host_part = ""
-        if parsed.hostname:
-            if ":" in parsed.hostname:
-                # IPv6 addresses need brackets
-                host_part = f"[{parsed.hostname}]"
-            else:
-                host_part = parsed.hostname
-
-        port_str = _extract_raw_port(parsed.netloc)
-
-        if parsed.username:
-            netloc = f"{parsed.username}@{host_part}{port_str}"
-        else:
-            netloc = f"{host_part}{port_str}"
-
-        # ``urlunparse`` drops the ``//`` authority introducer for schemes
-        # outside urllib's ``uses_netloc`` set (sqlite, postgresql, ...) whenever
-        # the netloc is empty — collapsing no-host DSNs like
-        # ``sqlite:///:memory:`` to ``sqlite:/:memory:`` and even the absolute
-        # ``sqlite:////abs.db`` to the relative ``sqlite://abs.db``. ``urlparse``
-        # cannot distinguish an empty authority (``//``) from no authority, so we
-        # detect the introducer from the raw URL and rebuild the authority
-        # explicitly when it was present, preserving the exact DSN shape for the
-        # audit record. ``url.partition(":")`` isolates everything after the
-        # scheme and handles compound schemes (``postgresql+psycopg2://...``).
-        if url.partition(":")[2].startswith("//"):
-            # Assemble the tail by hand: ``urlunparse`` with an empty netloc
-            # prepends its own ``//`` whenever the path itself starts with
-            # ``//`` (the absolute-path sqlite form ``sqlite:////abs.db``
-            # parses to path ``//abs.db``), which would double the authority
-            # introducer we add below and inflate the slash count.
-            tail = parsed.path
-            if parsed.params:
-                tail = f"{tail};{parsed.params}"
-            if sanitized_query:
-                tail = f"{tail}?{sanitized_query}"
-            if sanitized_fragment:
-                tail = f"{tail}#{sanitized_fragment}"
-            sanitized = f"{parsed.scheme}://{netloc}{tail}"
-        else:
-            sanitized = urlunparse((parsed.scheme, netloc, parsed.path, parsed.params, sanitized_query, sanitized_fragment))
-
-        return cls(sanitized_url=sanitized, fingerprint=fingerprint)
+        return target.render_as_string(), fingerprint, bool(sensitive_values)
 
 
 @dataclass(frozen=True, slots=True)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import csv
 import io
 import json
 import os
@@ -261,6 +262,114 @@ def _expected_diversion_attribution(sink: AWSS3Sink | AzureBlobSink) -> tuple[di
     )
 
 
+_FLEXIBLE = {"mode": "flexible", "fields": ["id: str", "name: str"]}
+
+
+@pytest.mark.parametrize("factory", [_s3, _azure])
+@pytest.mark.parametrize("fmt", ["csv", "json", "jsonl"])
+@pytest.mark.parametrize("schema", [_SCHEMA, _FLEXIBLE])
+@pytest.mark.parametrize("bad", [(0,), (1,), (0, 1, 2)])
+def test_object_excludes_only_rows_missing_custom_headers(factory: Any, fmt: str, schema: dict[str, Any], bad: tuple[int, ...]) -> None:
+    store = _S3Store() if factory is _s3 else _AzureStore()
+    sink = factory(store, format=fmt, schema=schema, headers={"id": "ID", "name": "NAME"})
+    rows: list[dict[str, object]] = [{"id": str(i), "name": "Ada"} for i in range(3)]
+    for i in bad:
+        rows[i]["note"] = "private"
+    members = tuple(_member(i, row) for i, row in enumerate(rows))
+    plan = _prepare(sink, effect_id="4" * 64, current=members, target_snapshot=members)
+    accepted = tuple(i for i in range(3) if i not in bad)
+    assert plan.safe_evidence["accepted_ordinals"] == accepted
+    assert plan.safe_evidence["diverted_ordinals"] == bad
+    assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(sink)
+    assert tuple(d.row_index for d in sink._get_diversions()) == bad
+    for refusal in sink._get_diversions():
+        assert refusal.kind.value == "output_schema_mismatch"
+        assert refusal.reason == "Row has fields without a custom header: note. Add them to `headers`, or remove them before this output."
+    if not accepted:
+        assert plan.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION
+        assert store.value is None
+        return
+    sink.commit_effect(plan, _CTX)
+    assert store.value is not None
+    body = store.value.body.decode()
+    if fmt == "csv":
+        written = list(csv.DictReader(io.StringIO(body)))
+    else:
+        written = json.loads(body) if fmt == "json" else [json.loads(line) for line in body.splitlines()]
+    assert written == [{"ID": str(i), "NAME": "Ada"} for i in accepted]
+
+
+@pytest.mark.parametrize("factory", [_s3, _azure])
+@pytest.mark.parametrize("fmt", ["csv", "json", "jsonl"])
+def test_custom_headers_preserve_predecessor_when_next_batch_adds_a_field(factory: Any, fmt: str) -> None:
+    store = _S3Store() if factory is _s3 else _AzureStore()
+    headers = {"id": "ID"}
+    first = factory(store, format=fmt, headers=headers)
+    prior = _member(0, {"id": "1"})
+    plan = _prepare(first, effect_id="a" * 64, current=(prior,), target_snapshot=(prior,))
+    result = first.commit_effect(plan, _CTX)
+    sink = factory(store, format=fmt, headers=headers)
+    bad = _member(0, {"id": "2", "note": "private"}, identity=1)
+    good = _member(1, {"id": "3"}, identity=2)
+    successor = _prepare(
+        sink,
+        effect_id="b" * 64,
+        current=(bad, good),
+        predecessor=result.descriptor,
+        target_snapshot=(prior, replace(bad, ordinal=1), replace(good, ordinal=2)),
+    )
+    assert sink.commit_effect(successor, _CTX).diverted_ordinals == (0,)
+    assert store.value is not None
+    body = store.value.body.decode()
+    if fmt == "csv":
+        written = list(csv.DictReader(io.StringIO(body)))
+    else:
+        written = json.loads(body) if fmt == "json" else [json.loads(line) for line in body.splitlines()]
+    assert written == [{"ID": "1"}, {"ID": "3"}]
+
+
+@pytest.mark.parametrize("factory", [_s3, _azure])
+@pytest.mark.parametrize("fmt", ["csv", "json", "jsonl"])
+@pytest.mark.parametrize(
+    ("schema", "field"),
+    [
+        (_FLEXIBLE, "name"),
+        ({"mode": "observed", "required_fields": ["name"]}, "name"),
+        ({"mode": "flexible", "fields": ["id: str", "_1st: str"]}, "_1st"),
+        ({"mode": "flexible", "fields": ["id: str", "_1st: str?"]}, "_1st"),
+    ],
+)
+def test_object_missing_declared_header_stops_before_upload(factory: Any, fmt: str, schema: dict[str, Any], field: str) -> None:
+    store = _S3Store() if factory is _s3 else _AzureStore()
+    sink = factory(store, format=fmt, schema=schema, headers={"id": "ID"})
+    members = (_member(0, {"id": "1", field: "Ada"}),)
+    message = "must map every S3 output field" if factory is _s3 and fmt == "csv" else f"has no mapping for field '{field}'"
+    with pytest.raises(ValueError, match="CUSTOM header mode " + message):
+        _prepare(sink, effect_id="4" * 64, current=members, target_snapshot=members)
+    assert not sink._get_diversions()
+    assert store.value is None
+
+
+@pytest.mark.parametrize("factory", [_s3, _azure])
+@pytest.mark.parametrize("fmt", ["json", "jsonl"])
+@pytest.mark.parametrize("present", [False, True])
+def test_json_object_requires_only_present_optional_headers(factory: Any, fmt: str, present: bool) -> None:
+    store = _S3Store() if factory is _s3 else _AzureStore()
+    schema = {"mode": "flexible", "fields": ["id: str", "name: str?"]}
+    sink = factory(store, format=fmt, schema=schema, headers={"id": "ID"})
+    members = (_member(0, {"id": "1", "name": "Ada"} if present else {"id": "1"}),)
+    if present:
+        with pytest.raises(ValueError, match="CUSTOM header mode has no mapping for field 'name'"):
+            _prepare(sink, effect_id="4" * 64, current=members, target_snapshot=members)
+        assert store.value is None
+    else:
+        plan = _prepare(sink, effect_id="4" * 64, current=members, target_snapshot=members)
+        sink.commit_effect(plan, _CTX)
+        assert store.value is not None
+        assert json.loads(store.value.body) == ([{"ID": "1"}] if fmt == "json" else {"ID": "1"})
+    assert not sink._get_diversions()
+
+
 @pytest.mark.parametrize("factory", [_s3, _azure])
 def test_remote_sinks_declare_recoverable_pipeline_effects(factory: Any) -> None:
     store = _S3Store() if factory is _s3 else _AzureStore()
@@ -406,6 +515,7 @@ def test_diverted_successor_preserves_prior_snapshot_without_publication() -> No
     assert plan.safe_evidence["accepted_ordinals"] == ()
     assert plan.safe_evidence["diverted_ordinals"] == (0,)
     assert plan.safe_evidence["diversion_attribution"] == _expected_diversion_attribution(successor)
+    assert successor._get_diversions()[0].kind.value == "output_rejected"
 
 
 def test_initial_all_diverted_s3_effect_is_virtual_without_upload() -> None:
@@ -457,6 +567,7 @@ def test_initial_all_diverted_azure_effect_is_virtual_without_upload() -> None:
     assert plan.safe_evidence["diverted_ordinals"] == (0,)
     assert not Path(str(plan.safe_evidence["staging_path"])).exists()
     assert [request["operation"] for request in store.requests] == ["properties"]
+    assert sink._get_diversions()[0].kind.value == "output_schema_mismatch"
 
 
 def test_existing_target_all_diverted_s3_effect_is_virtual_without_replacement() -> None:
@@ -735,6 +846,7 @@ def test_remote_csv_encoding_diversion_reason_is_value_free(factory: Any, expect
     assert plan.safe_evidence["diverted_ordinals"] == (1,)
     reason = sink._get_diversions()[0].reason
     assert reason == expected_reason
+    assert sink._get_diversions()[0].kind.value == "output_encoding_failed"
     for fragment in ("SNTL_RMT", "é", "\\xe9", "position"):
         assert fragment not in reason
 

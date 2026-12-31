@@ -5,25 +5,33 @@ Entry point for the elspeth CLI tool.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal, Protocol, TypedDict, cast, get_args
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, NotRequired, Protocol, TypedDict, cast, get_args
 
+import click
 import typer
 import yaml
 from dynaconf.vendor.ruamel.yaml.parser import ParserError as YamlParserError
 from dynaconf.vendor.ruamel.yaml.scanner import ScannerError as YamlScannerError
 from pydantic import TypeAdapter, ValidationError
+from typer.core import TyperCommand
 
 import elspeth.contracts.errors as contract_errors
 from elspeth import __version__
-from elspeth.config_loading import load_settings
+from elspeth.cli_output import machine_document, reserve_stdout
+from elspeth.cli_payload import check_live_destination, check_source, open_run_store, payload_policy, ready_binding
+from elspeth.config_loading import load_settings, load_store_settings
 from elspeth.contracts import ExecutionResult, SecretResolutionInput
 from elspeth.contracts.auth import AuthProviderType
+from elspeth.contracts.checkpoint import ResumeRefusalCause
+from elspeth.contracts.coordination import DEFAULT_RUN_LIVENESS_WINDOW_SECONDS
+from elspeth.contracts.database_url import InvalidDatabaseURL, database_url_location, parse_database_url
 from elspeth.contracts.enums import RunMode, RunStatus
 from elspeth.contracts.errors import (
     AbandonRefusedError,
@@ -32,22 +40,39 @@ from elspeth.contracts.errors import (
     EmptyResumeStateError,
     GracefulShutdownError,
     IncompleteSourceResumeError,
+    RunStartStoppedError,
     RunWorkerEvictedError,
     VerificationMismatchError,
     WriteLockHeldError,
 )
 from elspeth.contracts.freeze import freeze_fields
+from elspeth.contracts.payload_identity import PayloadLedgerError, RunTakenOverError
 from elspeth.contracts.preflight import PreflightResult
+from elspeth.contracts.sink_effects import SinkEffectTargetUnavailableError
+from elspeth.contracts.transform_failures import CompletionReason, CompletionSummary, RowFailure, TransformFailureSummary
 from elspeth.contracts.types import AggregationName
-from elspeth.core.checkpoint.recovery import NonResumableRunError
+from elspeth.contracts.url import SQLiteFilenameError, require_sqlite_filename
+from elspeth.core.checkpoint.recovery import NonResumableRunError, check_run_open_to_command_line_resume
 from elspeth.core.config import ElspethSettings, resolve_config
 from elspeth.core.dag import ExecutionGraph, GraphValidationError
+from elspeth.core.ids import generate_id
+from elspeth.core.landscape.completion_failures import read_completion_failures, reason_text
+from elspeth.core.logging import route_elspeth_logs_to_stderr
+from elspeth.core.secrets import refuse_deferred_secret_validation_in_run
 from elspeth.core.security.config_secrets import SecretLoadError, load_secrets_from_config
 from elspeth.core.template_materialization import TemplateFileError
 from elspeth.engine.orchestrator.preflight import SinkEffectCapabilityError
+from elspeth.managed import (
+    PIPELINE_COMMANDS,
+    activation_configured,
+    admit_pipeline_settings,
+    admit_pipeline_stores,
+    managed_pipeline_launch,
+)
 
 if TYPE_CHECKING:
     from sqlalchemy.engine import Engine
+    from sqlalchemy.exc import SQLAlchemyError
 
     from elspeth.contracts import SinkProtocol
     from elspeth.contracts.coordination import WorkerMembershipToken
@@ -65,11 +90,84 @@ if TYPE_CHECKING:
     from elspeth.telemetry import TelemetryManager
     from elspeth.web.auth.audit import AuthAuditRecorder
     from elspeth.web.auth.local import LocalAuthProvider, RetireIdentity
+    from elspeth.web.config import WebSettings
     from elspeth.web.coordination.identity_authority import IdentityRetired
 __all__ = [
     "app",
+    "bootstrap_and_run",
     "load_settings",  # Re-exported from config for convenience
 ]
+
+
+@dataclass(frozen=True, slots=True)
+class _LaunchOptions:
+    enabled: bool
+    env_file: Path | None
+    managed: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _MachineOutput:
+    parameter: str
+    value: str | bool
+
+    @property
+    def events_on_stderr(self) -> bool:
+        """Whether the command writes error events to stderr beside the logs.
+
+        ``--format json`` commands do. A ``--json`` report stands alone on
+        stdout, and its logs stay text: deployment jobs pick the report out
+        of a container log that merges both streams, as its only JSON line.
+        """
+        return self.value == "json"
+
+
+_JSON_FLAG = _MachineOutput("json_output", True)
+_JSON_FORMAT = _MachineOutput("output_format", "json")
+_MACHINE_OUTPUTS: dict[Callable[..., object], _MachineOutput] = {}
+
+
+def _machine_output[Callback: Callable[..., object]](mode: _MachineOutput) -> Callable[[Callback], Callback]:
+    def declare(callback: Callback) -> Callback:
+        _MACHINE_OUTPUTS[callback] = mode
+        return callback
+
+    return declare
+
+
+class ElspethCommand(TyperCommand):
+    """Route logs from parsed leaf options before loading the root's dotenv."""
+
+    @property
+    def machine_output(self) -> _MachineOutput | None:
+        return _MACHINE_OUTPUTS.get(inspect.unwrap(self.callback)) if self.callback is not None else None
+
+    def invoke(self, ctx: click.Context) -> object:
+        mode = self.machine_output
+        if mode is not None and ctx.params[mode.parameter] == mode.value:
+            route_elspeth_logs_to_stderr(json_lines=mode.events_on_stderr)
+            with reserve_stdout():
+                return self._invoke_leaf(ctx)
+        return self._invoke_leaf(ctx)
+
+    def _invoke_leaf(self, ctx: click.Context) -> object:
+        options = ctx.find_root().obj
+        if type(options) is _LaunchOptions and options.enabled:
+            _load_dotenv(env_file=options.env_file)
+            if activation_configured():
+                raise click.ClickException("Deployment activation pins must come from the managed launch environment.")
+        if type(options) is _LaunchOptions and options.managed and ctx.info_name in PIPELINE_COMMANDS:
+            settings = ctx.params["settings" if ctx.info_name in ("run", "explain") else "settings_file"]
+            if not settings:
+                raise click.ClickException("Managed deployment requires explicit --settings.")
+            database = None if ctx.info_name == "run" else ctx.params["database"]
+            try:
+                with managed_pipeline_launch(database):
+                    return super().invoke(ctx)
+            except PayloadLedgerError as exc:
+                raise click.ClickException(f"Deployment activation failed. {exc}") from exc
+        return super().invoke(ctx)
+
 
 app = typer.Typer(
     name="elspeth",
@@ -119,7 +217,8 @@ def _parse_audit_export_key_references(values: list[str] | None) -> dict[str, st
     return references
 
 
-@audit_export_app.command("verify")
+@audit_export_app.command("verify", cls=ElspethCommand)
+@_machine_output(_JSON_FLAG)
 def verify_delivered_audit_export(
     path: Path = typer.Argument(..., help="Delivered JSON file or portable CSV bundle directory."),
     key_ref: list[str] | None = typer.Option(
@@ -136,6 +235,9 @@ def verify_delivered_audit_export(
     json_output: bool = typer.Option(False, "--json", help="Emit one stable JSON result object."),
 ) -> None:
     """Verify the manifest, record chain, content hashes, and delivered files."""
+    if json_output:
+        route_elspeth_logs_to_stderr()
+
     from elspeth.contracts.errors import AuditIntegrityError
     from elspeth.core.audit_export_verifier import (
         AuditExportVerificationError,
@@ -174,7 +276,7 @@ def verify_delivered_audit_export(
             "total_bytes": report.total_bytes,
         }
         if json_output:
-            typer.echo(json.dumps(payload, sort_keys=True))
+            machine_document().write(json.dumps(payload, sort_keys=True))
         else:
             authentication = "authenticated" if report.authenticated else "integrity-only (authenticated: false)"
             typer.echo(
@@ -191,7 +293,7 @@ def verify_delivered_audit_export(
         "status": "failed",
     }
     if json_output:
-        typer.echo(json.dumps(failure, sort_keys=True))
+        machine_document().write(json.dumps(failure, sort_keys=True))
     else:
         typer.echo(f"FAILED [{failure_code}]: {failure_message}", err=True)
     raise typer.Exit(1)
@@ -283,6 +385,7 @@ def _join_after_follower_sink_preflight(
     graph: ExecutionGraph,
 ) -> tuple[WorkerMembershipToken, PluginBundle, Mapping[str, SinkProtocol], Mapping[str, str], object]:
     """Join only after the exact follower execution sinks earn admission."""
+    refuse_deferred_secret_validation_in_run()
     from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
     plugins = _instantiate_plugins_for_runtime_preflight(settings, purpose=SinkEffectExecutionPurpose.FOLLOWER)
@@ -308,18 +411,6 @@ def _run_doctor_command(
     from elspeth.web.deployment_contract import ContractCheck
     from elspeth.web.doctor import sanitize_error
 
-    if json_output:
-        # In --json mode stdout IS the report (parsed by the ECS/ACA acceptance
-        # drivers and the PostgreSQL doctor proofs). configure_logging() targets
-        # stdout for container capture, and settings load below can emit a
-        # WARNING (WebSettings' composer_turn_budget_underfunded disclosure,
-        # elspeth-f159d2394b), so the log channel moves to stderr FIRST. The
-        # disclosure stays a log line by design — it is not a ContractCheck
-        # (a binary check cannot carry a disclosure honestly; elspeth-4b27604bb7).
-        from elspeth.core.logging import route_elspeth_logs_to_stderr
-
-        route_elspeth_logs_to_stderr()
-
     try:
         settings = settings_from_env()
     except Exception as exc:
@@ -331,7 +422,7 @@ def _run_doctor_command(
             checks = [ContractCheck("doctor_internal_error", False, sanitize_error("doctor collection failed", exc))]
 
     if json_output:
-        typer.echo(json.dumps([asdict(check) for check in checks]))
+        machine_document().write(json.dumps([asdict(check) for check in checks]))
     else:
         for check in checks:
             status = "OK" if check.ok else "FAIL"
@@ -341,16 +432,21 @@ def _run_doctor_command(
         raise typer.Exit(1)
 
 
-@doctor_app.command("deployment")
+@doctor_app.command("deployment", cls=ElspethCommand)
+@_machine_output(_JSON_FLAG)
 def doctor_deployment(
     init_schema: bool = typer.Option(
         False,
         "--init-schema",
-        help="Initialize only eligible missing or repairable PostgreSQL schemas.",
+        help="Create eligible missing PostgreSQL schemas. Partial schemas are refused.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit a bare ordered JSON check list."),
 ) -> None:
     """Check the provider-neutral external PostgreSQL deployment contract."""
+    if json_output:
+        # Settings load can emit warnings before the doctor writes its JSON report.
+        route_elspeth_logs_to_stderr()
+
     from elspeth.web.doctor import collect_deployment_checks
 
     _run_doctor_command(
@@ -360,16 +456,21 @@ def doctor_deployment(
     )
 
 
-@doctor_app.command("aws-ecs")
+@doctor_app.command("aws-ecs", cls=ElspethCommand)
+@_machine_output(_JSON_FLAG)
 def doctor_aws_ecs(
     init_schema: bool = typer.Option(
         False,
         "--init-schema",
-        help="Initialize only eligible missing or repairable PostgreSQL schemas.",
+        help="Create eligible missing PostgreSQL schemas. Partial schemas are refused.",
     ),
     json_output: bool = typer.Option(False, "--json", help="Emit a bare ordered JSON check list."),
 ) -> None:
     """Check whether this environment satisfies the AWS ECS contract."""
+    if json_output:
+        # Settings load can emit warnings before the doctor writes its JSON report.
+        route_elspeth_logs_to_stderr()
+
     from elspeth.web.doctor import collect_checks
 
     _run_doctor_command(
@@ -387,38 +488,23 @@ def version_callback(value: bool) -> None:
 
 
 def _load_dotenv(env_file: Path | None = None) -> bool:
-    """Load environment variables from .env file.
+    """Load environment variables from one .env file and name that file on stderr.
 
     Args:
-        env_file: Explicit path to .env file. If None, searches for .env
-                 in current directory and parent directories.
+        env_file: Explicit path to .env file. If None, the .env of the working
+                 directory. No other directory is searched.
 
     Returns:
-        True if .env was found and loaded, False otherwise.
-
-    Raises:
-        typer.Exit: If explicit env_file path doesn't exist.
+        True if the file exists and names a variable, False otherwise.
     """
-    from dotenv import find_dotenv, load_dotenv
+    from dotenv import load_dotenv
 
-    if env_file is not None:
-        if not env_file.exists():
-            typer.secho(
-                f"Error: .env file not found: {env_file}",
-                fg=typer.colors.RED,
-                err=True,
-            )
-            raise typer.Exit(1)
-        return load_dotenv(env_file, override=False)
-
-    # Search upward from the working directory. A bare ``load_dotenv()``
-    # searches upward from the *calling file* -- this module -- so an editable
-    # checkout loaded the checkout's ``.env`` from any cwd and a wheel install
-    # ignored the operator's cwd ``.env`` (GitHub issue #353).
-    discovered = find_dotenv(usecwd=True)
-    if not discovered:
-        return False
-    return load_dotenv(discovered, override=False)  # Don't override existing env vars
+    # Always pass a path: without one, python-dotenv searches upward.
+    path = (Path.cwd() / ".env" if env_file is None else env_file).absolute()
+    loaded = load_dotenv(path, override=False)  # Don't override existing env vars
+    if loaded:
+        typer.echo(f"Environment loaded from {path}", err=True)
+    return loaded
 
 
 def _emit_schema_compatibility_error(
@@ -451,6 +537,13 @@ def _emit_schema_compatibility_error(
     typer.echo(str(error), err=True)
 
 
+def _emit_payload_error(error: PayloadLedgerError, output_format: str) -> None:
+    if output_format == "json":
+        typer.echo(json.dumps({"event": "payload_error", "error_type": type(error).__name__, "error": str(error)}), err=True)
+    else:
+        typer.echo(str(error) if isinstance(error, RunTakenOverError) else f"Payload operation failed: {error}", err=True)
+
+
 def _emit_worker_evicted_event(error: RunWorkerEvictedError, output_format: Literal["console", "json"]) -> None:
     """Carry observed coordination loss to both CLI consumers."""
     if output_format == "json":
@@ -469,6 +562,7 @@ def _emit_worker_evicted_event(error: RunWorkerEvictedError, output_format: Lite
 
 @app.callback()
 def main(
+    ctx: typer.Context,
     version: bool | None = typer.Option(
         None,
         "--version",
@@ -480,13 +574,19 @@ def main(
     no_dotenv: bool = typer.Option(
         False,
         "--no-dotenv",
-        help="Skip loading .env file.",
+        help="Load no .env file.",
+    ),
+    managed: bool = typer.Option(
+        False,
+        "--managed",
+        help="Use the enrolled deployment and operator environment.",
     ),
     env_file: Path | None = typer.Option(
         None,
         "--env-file",
-        help="Path to .env file (skips automatic search).",
-        exists=False,  # We handle existence check ourselves for better error message
+        help="Load this file instead of the .env in the folder you start from.",
+        click_type=click.STRING,  # Defer filesystem checks until after maintenance refusal.
+        metavar="PATH",
     ),
     verbose: bool = typer.Option(
         False,
@@ -501,6 +601,12 @@ def main(
     ),
 ) -> None:
     """ELSPETH: Auditable Sense/Decide/Act pipelines."""
+    # Refuse before logging, activation, dotenv or parsing any command paths.
+    if ctx.invoked_subcommand in {"purge", "reconcile-payloads"}:
+        _refuse_payload_cleanup()
+    if env_file is not None:
+        click.Path().convert(env_file, None, ctx)
+
     # Configure logging at entry point (before any subcommands run)
     # CRITICAL: This must be called early so container logs appear in stdout
     from elspeth.core.logging import configure_logging
@@ -508,14 +614,27 @@ def main(
     log_level = "DEBUG" if verbose else "INFO"
     configure_logging(json_output=json_logs, level=log_level)
 
-    if not no_dotenv:
-        _load_dotenv(env_file=env_file)
-    elif env_file is not None:
-        typer.secho(
-            "Warning: --env-file ignored because --no-dotenv is set.",
-            fg=typer.colors.YELLOW,
-            err=True,
-        )
+    if managed:
+        if ctx.invoked_subcommand not in PIPELINE_COMMANDS | {"web", "composer"} or env_file is not None:
+            raise click.ClickException("Managed activation requires a supported deployment command without an environment file.")
+    elif activation_configured():
+        raise click.ClickException("Deployment activation requires --managed.")
+
+    if env_file is not None:
+        if no_dotenv:
+            typer.secho(
+                "Warning: --env-file ignored because --no-dotenv is set.",
+                fg=typer.colors.YELLOW,
+                err=True,
+            )
+        elif not env_file.exists():
+            typer.secho(
+                f"Error: .env file not found: {env_file}",
+                fg=typer.colors.RED,
+                err=True,
+            )
+            raise typer.Exit(1)
+    ctx.obj = _LaunchOptions(enabled=not (no_dotenv or managed), env_file=env_file, managed=managed)
 
 
 def _ensure_output_directories(
@@ -535,13 +654,11 @@ def _ensure_output_directories(
     Returns:
         List of error messages (empty if all directories exist or were created)
     """
-    from sqlalchemy.engine.url import make_url
-
     errors: list[str] = []
 
     # 1. Ensure Landscape database directory exists (for SQLite)
     db_url = config.landscape.url
-    parsed_url = make_url(db_url)
+    parsed_url = parse_database_url(db_url)
 
     if parsed_url.drivername.startswith("sqlite"):
         # Extract the file path from SQLite URL
@@ -559,40 +676,14 @@ def _ensure_output_directories(
                 try:
                     parent_dir.mkdir(parents=True, exist_ok=True)
                 except OSError as e:
-                    errors.append(f"Cannot create Landscape database directory: {resolved_parent}\n  Database URL: {db_url}\n  Error: {e}")
+                    errors.append(f"Cannot create Landscape database directory: {resolved_parent}\n  Error: {e}")
             elif not parent_dir.is_dir():
-                errors.append(f"Landscape database path exists but is not a directory: {resolved_parent}\n  Database URL: {db_url}")
+                errors.append(f"Landscape database path exists but is not a directory: {resolved_parent}")
             elif not os.access(parent_dir, os.W_OK):
-                errors.append(f"Landscape database directory is not writable: {resolved_parent}\n  Database URL: {db_url}")
+                errors.append(f"Landscape database directory is not writable: {resolved_parent}")
 
-    # 2. Ensure payload store directory exists
-    payload_path = config.payload_store.base_path
-    if not payload_path.exists():
-        try:
-            # FilesystemPayloadStore rejects group/world-writable roots. mkdir()
-            # mode is still filtered through umask, so normalize only the root
-            # this preflight creates instead of weakening validation later.
-            payload_path.mkdir(mode=0o700, parents=True, exist_ok=False)
-            if os.name != "nt":
-                # Bind permission normalization to the directory we created.
-                # O_NOFOLLOW prevents a raced symlink replacement from redirecting
-                # fchmod() to another path owned by this user.
-                payload_fd = os.open(payload_path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-                try:
-                    os.fchmod(payload_fd, 0o700)
-                finally:
-                    os.close(payload_fd)
-        except FileExistsError as e:
-            if not payload_path.exists():
-                errors.append(f"Cannot create payload store directory: {payload_path.resolve()}\n  Error: {e}")
-        except OSError as e:
-            errors.append(f"Cannot create payload store directory: {payload_path.resolve()}\n  Error: {e}")
-    if payload_path.exists() and not payload_path.is_dir():
-        errors.append(f"Payload store path exists but is not a directory: {payload_path.resolve()}")
-    elif payload_path.exists() and not os.access(payload_path, os.W_OK):
-        errors.append(f"Payload store directory is not writable: {payload_path.resolve()}")
-
-    # 3. Ensure sink output directories exist (for file-based sinks)
+    # Payload root creation belongs exclusively to the Landscape provisioner.
+    # 2. Ensure sink output directories exist (for file-based sinks)
     if not include_sink_directories:
         return errors
     for sink_name, sink_config in config.sinks.items():
@@ -643,6 +734,8 @@ def _admit_cli_nonlive_run(config: ElspethSettings) -> None:
     )
     try:
         admit_source_run(db, RuntimeRunMode(config.run_mode, config.replay_from))
+        assert config.replay_from is not None
+        check_source(db, config.payload_store, source_run_id=config.replay_from)
     finally:
         db.close()
     admit_nonlive_plugin_classes(config)
@@ -650,11 +743,9 @@ def _admit_cli_nonlive_run(config: ElspethSettings) -> None:
 
 def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[str], object | None]:
     """Check source-run authority before secrets, file templates, or plugins."""
-    from sqlalchemy.engine.url import make_url
-
     from elspeth.cli_helpers import resolve_audit_passphrase
     from elspeth.contracts.call_mode import RuntimeRunMode
-    from elspeth.core.config import ConcurrencySettings, LandscapeSettings, TelemetrySettings
+    from elspeth.core.config import ConcurrencySettings, LandscapeSettings, PayloadStoreSettings, TelemetrySettings
     from elspeth.core.landscape.database import LandscapeDB
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.engine.orchestrator.run_modes import admit_source_run
@@ -676,6 +767,7 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
         "ELSPETH_COLLECTION_PROBES",
         "ELSPETH_COMMENCEMENT_GATES",
         "ELSPETH_TELEMETRY",
+        "ELSPETH_PAYLOAD_STORE",
         "ELSPETH_SOURCES",
         "ELSPETH_TRANSFORMS",
         "ELSPETH_AGGREGATIONS",
@@ -707,7 +799,9 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
     for side_channel in ("depends_on", "collection_probes", "commencement_gates"):
         if raw_config.get(side_channel):
             raise ValueError(f"Replay/verify with {side_channel} is unsupported")
-    parsed_url = make_url(landscape.url)
+    payloads = PayloadStoreSettings.model_validate(raw_config.get("payload_store", {}))
+    admit_pipeline_stores(landscape, payloads)
+    parsed_url = parse_database_url(landscape.url)
     if (
         parsed_url.get_backend_name() == "sqlite"
         and parsed_url.database is not None
@@ -724,6 +818,7 @@ def _admit_raw_cli_nonlive_run(settings_path: Path) -> tuple[RunMode, frozenset[
     )
     try:
         admit_source_run(db, RuntimeRunMode(mode, replay_from))
+        check_source(db, payloads, source_run_id=replay_from)
         from elspeth.contracts.json_parser import parse_json_strict
 
         source = RecorderFactory.read_only(db).run_lifecycle.get_run(replay_from)
@@ -770,7 +865,6 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     from sqlalchemy.exc import SQLAlchemyError
 
     from elspeth.cli_helpers import resolve_audit_passphrase
-    from elspeth.core.config import LandscapeSettings
     from elspeth.core.landscape.database import LandscapeDB, SchemaCompatibilityError
     from elspeth.engine.orchestrator.run_modes import refuse_nonlive_resume
 
@@ -778,8 +872,12 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
     mode = _raw_run_mode_before_secrets(raw_config)
     if mode is not RunMode.LIVE:
         raise ValueError("Replay/verify runs cannot be resumed until mode-aware resume is implemented")
-    raw_landscape = raw_config.get("landscape", {})
-    landscape = LandscapeSettings.model_validate(raw_landscape)
+    if any(
+        name.upper().startswith(("ELSPETH_LANDSCAPE", "ELSPETH_PAYLOAD_STORE")) for name in _parse_raw_secrets_config(raw_config).mapping
+    ):
+        return  # A secret names one of the stores. The resume checks both and the run there, once it is loaded.
+    # The resume itself opens the stores that the variables and the file name together.
+    landscape, payloads = load_store_settings(settings_path)
     if database is not None:
         database_path = Path(database).expanduser().resolve()
         if not database_path.exists():
@@ -789,6 +887,7 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
         if "${" in landscape.url:
             raise ValueError("Resume requires a literal Landscape URL before secret resolution")
         db_url = landscape.url
+    admit_pipeline_stores(landscape, payloads)
     try:
         db = LandscapeDB.from_url(
             db_url,
@@ -796,7 +895,7 @@ def _refuse_cli_nonlive_resume(settings_path: Path, run_id: str, database: str |
             create_tables=False,
             read_only=True,
         )
-    except (OSError, RuntimeError, SQLAlchemyError, SchemaCompatibilityError):
+    except (OSError, RuntimeError, SQLAlchemyError, InvalidDatabaseURL, SchemaCompatibilityError):
         return  # Normal resume diagnostics handle inaccessible or stale DBs.
     try:
         try:
@@ -811,9 +910,7 @@ def _validate_existing_sqlite_db_url(db_url: str, *, source: str) -> None:
     """Fail fast when a file-backed SQLite URL points to a missing file."""
     from urllib.parse import unquote, urlsplit
 
-    from sqlalchemy.engine.url import make_url
-
-    parsed_url = make_url(db_url)
+    parsed_url = parse_database_url(db_url)
     if not parsed_url.drivername.startswith("sqlite"):
         return
 
@@ -851,6 +948,27 @@ def _validate_existing_sqlite_db_url(db_url: str, *, source: str) -> None:
     if not resolved.exists():
         typer.echo(f"Error: Database file not found ({source}): {resolved}", err=True)
         raise typer.Exit(1) from None
+
+
+def _recovery_database_url(database: str | None, settings: ElspethSettings, output_format: Literal["console", "json"]) -> str:
+    """Check the configured target in both modes, keeping JSON stdout free of banners."""
+    if database:
+        db_path = Path(database).expanduser().resolve()
+        if not db_path.exists():
+            typer.echo(f"Error: Database file not found: {db_path}", err=True)
+            raise typer.Exit(1)
+        return f"sqlite:///{db_path}"
+
+    db_url = settings.landscape.url
+    try:
+        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
+        location = database_url_location(db_url)
+    except InvalidDatabaseURL as exc:
+        typer.echo(f"Error connecting to database: {exc}", err=True)
+        raise typer.Exit(1) from None
+    if output_format != "json":
+        typer.echo(f"Using database from settings.yaml: {location}")
+    return db_url
 
 
 def _load_raw_yaml(config_path: Path) -> dict[str, Any]:
@@ -958,6 +1076,7 @@ def _load_settings_with_secrets(
 
     if type(source_settings) is PowerAutomateArchive:
         loaded = load_nonlive_settings(settings_path, archive=source_settings)
+        admit_pipeline_settings(loaded.settings)
         return loaded.settings, []
     if run_mode is not RunMode.LIVE and has_power_automate_components(raw_config):
         raise ValueError("Power Automate nonlive loading requires admitted archive context")
@@ -969,7 +1088,7 @@ def _load_settings_with_secrets(
     # Phase 3: Full config loading with Dynaconf (resolves ${VAR})
     # Now that secrets are in os.environ, Dynaconf can resolve them
     config = load_settings(settings_path, source_settings=source_settings)
-
+    admit_pipeline_settings(config)
     return config, secret_resolutions
 
 
@@ -990,6 +1109,7 @@ def _load_runtime_settings_with_secrets(settings_path: Path, *, source_settings:
 
     if type(source_settings) is PowerAutomateArchive:
         loaded = load_nonlive_settings(settings_path, archive=source_settings)
+        admit_pipeline_settings(loaded.settings)
         return LoadedCLISettings(loaded.settings, (), loaded.power_automate_nonlive)
     config, resolutions = _load_settings_with_secrets(settings_path, source_settings=source_settings)
     return LoadedCLISettings(config, tuple(resolutions))
@@ -1042,19 +1162,42 @@ def _preflight_execution_sinks(
     return sinks, modes, admission
 
 
-def _configure_execution_sinks_for_resume(execution_sinks: Mapping[str, SinkProtocol]) -> None:
-    """Switch live execution sinks to their resume (append) mode.
+def _outputs_without_resume(execution_sinks: Mapping[str, SinkProtocol]) -> str | None:
+    """Name the outputs that keep ``elspeth resume`` from continuing a run, or None when there is none."""
+    names = [f"'{name}' ({sink.name})" for name, sink in execution_sinks.items() if not sink.supports_resume]
+    if not names:
+        return None
+    return f"output {names[0]}" if len(names) == 1 else f"outputs {', '.join(names)}"
 
-    Must run BEFORE sink-effect admission is issued so the admission receipt
-    and the durable effect identity bind the mode resume actually executes
-    (elspeth-fc9906e398). Uses the polymorphic resume capability: each sink
-    self-configures via configure_for_resume().
+
+def _warn_of_outputs_without_resume(execution_sinks: Mapping[str, SinkProtocol], output_format: Literal["console", "json"]) -> None:
+    """Say before a run starts which outputs keep ``elspeth resume`` from continuing it."""
+    outputs = _outputs_without_resume(execution_sinks)
+    if outputs is not None:
+        message = f"elspeth resume cannot continue a run with {outputs}. If this run is interrupted, start it again."
+        if output_format == "json":
+            import structlog
+
+            # In JSON mode a warning on stderr is a log record, one JSON object in its line.
+            structlog.get_logger(__name__).warning(message)
+        else:
+            typer.echo(f"Warning: {message}", err=True)
+
+
+def _configure_execution_sinks_for_resume(execution_sinks: Mapping[str, SinkProtocol]) -> None:
+    """Refuse sinks the command line does not resume and prepare the rest.
+
+    A resumed sink keeps its configured mode and collision policy: the rows
+    the run already delivered come back from its effect chain, so no sink is
+    switched to append here. Runs BEFORE sink-effect admission is issued so
+    the admission receipt binds the sinks as they will execute
+    (elspeth-fc9906e398).
     """
     for sink_name, sink in execution_sinks.items():
         if not sink.supports_resume:
             typer.echo(
                 f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). "
-                f"This sink does not support resume/append mode.\n"
+                f"This sink does not support resume.\n"
                 f"Hint: Use a different sink type or start a new run.",
                 err=True,
             )
@@ -1123,7 +1266,8 @@ def _require_marked_export(config: ElspethSettings) -> None:
     export_config.public_snapshot_config()
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def run(
     settings: str = typer.Option(
         ...,
@@ -1135,7 +1279,7 @@ def run(
         False,
         "--dry-run",
         "-n",
-        help="Validate and show what would run without executing.",
+        help="Validate and show what would run without executing. Requires console output.",
     ),
     execute: bool = typer.Option(
         False,
@@ -1159,11 +1303,17 @@ def run(
     """Execute a pipeline run.
 
     Requires --execute flag to actually run (safety feature).
-    Use --dry-run to validate configuration without executing.
+    Use --dry-run with console output to validate configuration without executing.
+    JSON output requires --execute without --dry-run.
     """
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
+    refuse_deferred_secret_validation_in_run()
     settings_path = Path(settings).expanduser()
 
     # Load and validate config with Key Vault secrets (same flow as other commands)
+    run_id = generate_id()
     try:
         mode, requested_plugins, source_settings = _admit_raw_cli_nonlive_run(settings_path)
         _install_nonlive_plugin_scope(mode, requested_plugins)
@@ -1192,6 +1342,9 @@ def run(
     except SinkEffectCapabilityError as e:
         typer.echo(f"Sink effect preflight failed: {e}", err=True)
         raise typer.Exit(1) from None
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from None
     except (ValueError, TemplateFileError, contract_errors.OrchestrationInvariantError) as e:
         typer.echo(f"Configuration error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -1203,7 +1356,7 @@ def run(
     # SDK clients or credentials. A missing source run cannot reach either.
     try:
         _admit_cli_nonlive_run(config)
-    except (OSError, RuntimeError, ValueError, contract_errors.OrchestrationInvariantError) as e:
+    except (OSError, RuntimeError, ValueError, contract_errors.OrchestrationInvariantError, PayloadLedgerError) as e:
         typer.echo(f"Replay/verify admission failed: {e}", err=True)
         raise typer.Exit(1) from None
 
@@ -1269,8 +1422,9 @@ def run(
             typer.echo(f"  elspeth run -s {settings} --execute", err=True)
             raise typer.Exit(1)
     else:
-        # JSON mode: early exits without console output
+        # JSON mode keeps stdout for the event stream of an executed run.
         if dry_run or not execute:
+            typer.echo("Pipeline configuration valid. Nothing was run: --format json needs --execute and no --dry-run.", err=True)
             raise typer.Exit(1)
 
     # Executable admission: validate the projected pipeline sinks before any
@@ -1282,6 +1436,23 @@ def run(
         raise
     except Exception as e:
         typer.echo(f"Sink effect preflight failed: {e}", err=True)
+        raise typer.Exit(1) from None
+
+    from elspeth.cli_helpers import resolve_audit_passphrase
+    from elspeth.core.landscape.database import SchemaCompatibilityError
+
+    try:
+        passphrase = resolve_audit_passphrase(config.landscape)
+        if config.run_mode is RunMode.LIVE:
+            check_live_destination(config, passphrase=passphrase)
+    except SchemaCompatibilityError as e:
+        _emit_schema_compatibility_error(e, output_format, operation="pre-flight check")
+        raise typer.Exit(1) from None
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from None
+    except (OSError, ValueError, RuntimeError) as e:
+        typer.echo(f"Pre-flight check failed: {e}", err=True)
         raise typer.Exit(1) from None
 
     # Ensure output directories exist BEFORE attempting to create resources
@@ -1298,17 +1469,7 @@ def run(
             typer.echo(f"\n{dir_error}", err=True)
         raise typer.Exit(1)
 
-    # Resolve SQLCipher passphrase (if backend=sqlcipher)
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
-    try:
-        passphrase = resolve_audit_passphrase(config.landscape)
-    except RuntimeError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1) from None
-
     # Resolve dependencies and commencement gates before pipeline execution
-    from elspeth.core.landscape.database import SchemaCompatibilityError
     from elspeth.engine.bootstrap import resolve_preflight
     from elspeth.plugins.infrastructure.probe_factory import build_collection_probes
 
@@ -1318,7 +1479,7 @@ def run(
             preflight = resolve_preflight(config, settings_path, probes=probes, runner=bootstrap_and_run)
         else:
             preflight = PreflightResult(dependency_runs=(), gate_results=())
-    except (DependencyFailedError, CommencementGateFailedError, ValueError) as e:
+    except (DependencyFailedError, CommencementGateFailedError, ValueError, PayloadLedgerError) as e:
         typer.echo(f"Pre-flight check failed: {e}", err=True)
         raise typer.Exit(1) from None
     except SchemaCompatibilityError as e:
@@ -1337,12 +1498,16 @@ def run(
         typer.echo(traceback.format_exc(), err=True)
         raise typer.Exit(4) from e
 
+    if config.run_mode is RunMode.LIVE:
+        _warn_of_outputs_without_resume(execution_sinks, output_format)
+
     # Execute pipeline with pre-instantiated plugins
     try:
         execution_result = _execute_pipeline_with_instances(
             config,
             graph,
             plugins,
+            run_id=run_id,
             verbose=verbose,
             output_format=output_format,
             secret_resolutions=secret_resolutions,
@@ -1351,29 +1516,22 @@ def run(
             sink_effect_modes=execution_sink_modes,
             sink_effect_admission=sink_effect_admission,
         )
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from None
     except GracefulShutdownError as e:
-        if output_format == "json":
-            import json as json_mod
-
-            typer.echo(
-                json_mod.dumps(
-                    {
-                        "event": "interrupted",
-                        "run_id": e.run_id,
-                        "rows_processed": e.rows_processed,
-                        "message": str(e),
-                    }
-                )
-            )
-        else:
-            typer.echo(f"\nPipeline interrupted after {e.rows_processed} rows.")
-            _emit_interrupted_resume_guidance_from_url(config.landscape.url, passphrase, e.run_id)
+        _emit_interrupted_from_url(
+            config.landscape.url, passphrase, e, output_format, graph=graph, outputs_without_resume=_outputs_without_resume(execution_sinks)
+        )
         raise typer.Exit(3)  # noqa: B904 -- distinct exit code: 0=success, 1=error, 3=interrupted
     except RunWorkerEvictedError as e:
         _emit_worker_evicted_event(e, output_format)
         raise typer.Exit(3)  # noqa: B904 — eviction is an interrupted-style exit
     except WriteLockHeldError as e:
         _emit_write_lock_held(e, output_format)
+        raise typer.Exit(1) from e
+    except SinkEffectTargetUnavailableError as e:
+        _emit_output_unavailable(e, run_id, output_format)
         raise typer.Exit(1) from e
     except SchemaCompatibilityError as e:
         _emit_schema_compatibility_error(e, output_format, operation="pipeline execution")
@@ -1443,18 +1601,21 @@ def run(
     from elspeth.engine.orchestrator.run_status import cli_completion_for
 
     _, exit_code = cli_completion_for(execution_result["status"])
+    if "rows_not_completed_error" in execution_result:
+        exit_code = 4
 
     # Emit final execution summary in JSON mode for machine consumption
     if output_format == "json":
         import json
 
-        typer.echo(json.dumps({"event": "execution_result", **execution_result, "exit_code": exit_code}))
+        machine_document().write(json.dumps({"event": "execution_result", **execution_result, "exit_code": exit_code}))
 
     if exit_code != 0:
         raise typer.Exit(exit_code)
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FLAG)
 def explain(
     run_id: str = typer.Option(
         ...,
@@ -1517,6 +1678,9 @@ def explain(
         # Interactive TUI
         elspeth explain --run latest --database ./audit.db
     """
+    if json_output:
+        route_elspeth_logs_to_stderr()
+
     import json as json_module
 
     from elspeth.cli_helpers import resolve_database_url, resolve_run_id
@@ -1531,7 +1695,7 @@ def explain(
     if database is None:
         message = "--database is required for explain."
         if json_output:
-            typer.echo(json_module.dumps({"error": message}))
+            machine_document().write(json_module.dumps({"error": message}))
         else:
             typer.echo(f"Error: {message}", err=True)
         raise typer.Exit(1) from None
@@ -1542,7 +1706,7 @@ def explain(
         db_url, config = resolve_database_url(database, settings_path)
     except ValueError as e:
         if json_output:
-            typer.echo(json_module.dumps({"error": str(e)}))
+            machine_document().write(json_module.dumps({"error": str(e)}))
         else:
             typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -1566,7 +1730,7 @@ def explain(
             # on line above), so YAML errors are fatal — don't silently proceed
             # with passphrase=None.
             if json_output:
-                typer.echo(json_module.dumps({"error": f"Settings YAML error: {e}"}))
+                machine_document().write(json_module.dumps({"error": f"Settings YAML error: {e}"}))
             else:
                 typer.echo(f"Error loading settings: {e}", err=True)
             raise typer.Exit(1) from None
@@ -1574,7 +1738,7 @@ def explain(
             # Settings loaded but failed validation or secret resolution.
             # User explicitly provided --settings, so surface the error.
             if json_output:
-                typer.echo(json_module.dumps({"error": f"Settings loading failed: {e}"}))
+                machine_document().write(json_module.dumps({"error": f"Settings loading failed: {e}"}))
             else:
                 typer.echo(f"Error loading settings: {e}", err=True)
             raise typer.Exit(1) from None
@@ -1583,7 +1747,7 @@ def explain(
         passphrase = resolve_audit_passphrase(landscape_settings)
     except RuntimeError as e:
         if json_output:
-            typer.echo(json_module.dumps({"error": str(e)}))
+            machine_document().write(json_module.dumps({"error": str(e)}))
         else:
             typer.echo(f"Error: {e}", err=True)
         raise typer.Exit(1) from None
@@ -1592,30 +1756,21 @@ def explain(
     # Initialize db = None for proper cleanup in finally block
     db: LandscapeDB | None = None
     try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False, read_only=True)
     except Exception as e:
         if json_output:
-            typer.echo(json_module.dumps({"error": f"Database connection failed: {e}"}))
+            machine_document().write(json_module.dumps({"error": f"Database connection failed: {e}"}))
         else:
             typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None
 
     try:
-        payload_store = None
-        if explain_settings is not None:
-            from elspeth.core.payload_store import FilesystemPayloadStore
-
-            payload_path = explain_settings.payload_store.base_path
-            if payload_path.exists():
-                payload_store = FilesystemPayloadStore(payload_path)
-
-        factory = RecorderFactory(db) if payload_store is None else RecorderFactory(db, payload_store=payload_store)
-
         # Resolve 'latest' run_id
+        factory = RecorderFactory.read_only(db)
         resolved_run_id = resolve_run_id(run_id, factory)
         if resolved_run_id is None:
             if json_output:
-                typer.echo(json_module.dumps({"error": "No runs found in database"}))
+                machine_document().write(json_module.dumps({"error": "No runs found in database"}))
             else:
                 typer.echo("Error: No runs found in database", err=True)
             raise typer.Exit(1) from None
@@ -1623,13 +1778,20 @@ def explain(
         # Must provide either token or row for JSON/no-tui modes
         if (json_output or no_tui) and token is None and row is None:
             if json_output:
-                typer.echo(json_module.dumps({"error": "Must provide either --token or --row"}))
+                machine_document().write(json_module.dumps({"error": "Must provide either --token or --row"}))
             else:
                 typer.echo("Error: Must provide either --token or --row", err=True)
             raise typer.Exit(1) from None
 
         # Query lineage (only for JSON/no-tui modes)
         if json_output or no_tui:
+            if explain_settings is not None:
+                from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
+
+                store_settings = explain_settings.payload_store
+                binding = ready_binding(db, store_settings)
+                reader = DiagnosticPayloadStore(db, binding.root, run_id=resolved_run_id, policy=payload_policy(store_settings))
+                factory = RecorderFactory.read_only(db, payload_store=reader)
             try:
                 lineage_result = explain_lineage(
                     factory.query,
@@ -1642,14 +1804,14 @@ def explain(
             except ValueError as e:
                 # Ambiguous row (multiple tokens) or invalid args
                 if json_output:
-                    typer.echo(json_module.dumps({"error": str(e)}))
+                    machine_document().write(json_module.dumps({"error": str(e)}))
                 else:
                     typer.echo(f"Error: {e}", err=True)
                 raise typer.Exit(1) from None
 
             if lineage_result is None:
                 if json_output:
-                    typer.echo(json_module.dumps({"error": "Token or row not found, or no terminal tokens exist yet"}))
+                    machine_document().write(json_module.dumps({"error": "Token or row not found, or no terminal tokens exist yet"}))
                 else:
                     typer.echo("Token or row not found, or no terminal tokens exist yet.", err=True)
                 raise typer.Exit(1) from None
@@ -1662,10 +1824,9 @@ def explain(
             if json_output:
                 lineage_data = dataclass_to_dict(lineage_result)
                 lineage_data["verification_decisions"] = [dataclass_to_dict(decision) for decision in verification_decisions]
-                typer.echo(json_module.dumps(lineage_data, indent=2))
+                machine_document().write(json_module.dumps(lineage_data, indent=2))
                 raise typer.Exit(0)
-
-            if no_tui:
+            elif no_tui:
                 formatter = LineageTextFormatter()
                 typer.echo(formatter.format(lineage_result))
                 if verification_decisions:
@@ -1691,6 +1852,12 @@ def explain(
         )
         tui_app.run()
 
+    except PayloadLedgerError as e:
+        if json_output:
+            machine_document().write(json_module.dumps({"error": f"Payload inspection failed: {e}"}))
+        else:
+            typer.echo(f"Payload inspection failed: {e}", err=True)
+        raise typer.Exit(1) from None
     finally:
         if db is not None:
             import sys
@@ -1857,6 +2024,7 @@ def _orchestrator_context(
         sink_effect_admission=sink_effect_admission,
         sink_effect_bindings=execution_sink_bindings_for_runtime(config, plugins.sink_effect_bindings),
         escalation_fixpoint_bound=graph.escalation_fixpoint_bound,
+        max_expand_group_width=config.max_expand_group_width,
     )
 
     # EventBus + formatters. Programmatic dependency execution uses the
@@ -1908,6 +2076,238 @@ def _orchestrator_context(
         )
 
 
+def _open_writable_landscape(config: ElspethSettings, *, db_url: str, passphrase: str | None, create_tables: bool) -> LandscapeDB:
+    """Open the configured writer and recover its journal before accepting new work."""
+    from elspeth.core.landscape import LandscapeDB
+
+    if passphrase is not None and config.landscape.dump_to_jsonl:
+        import structlog
+
+        structlog.get_logger().warning(
+            "JSONL journal is not encrypted",
+            hint="The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.",
+        )
+
+    return LandscapeDB.from_url(
+        db_url,
+        passphrase=passphrase,
+        create_tables=create_tables,
+        dump_to_jsonl=config.landscape.dump_to_jsonl,
+        dump_to_jsonl_path=config.landscape.dump_to_jsonl_path,
+        dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error,
+        dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads,
+        dump_to_jsonl_payload_base_path=(
+            str(config.payload_store.base_path)
+            if config.landscape.dump_to_jsonl_payload_base_path is None
+            else config.landscape.dump_to_jsonl_payload_base_path
+        ),
+    )
+
+
+def _open_recovery_landscape(config: ElspethSettings, *, db_url: str, passphrase: str | None, execute: bool) -> LandscapeDB:
+    """Keep previews read-only and recover the selected writer's backlog before takeover."""
+    from elspeth.core.landscape import LandscapeDB
+
+    if not execute:
+        return LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False, read_only=True)
+    if config.landscape.dump_to_jsonl and db_url != config.landscape.url:
+        LandscapeDB.validate_journal_override(config.landscape.url, db_url, explicit_path=config.landscape.dump_to_jsonl_path)
+    return _open_writable_landscape(config, db_url=db_url, passphrase=passphrase, create_tables=False)
+
+
+class _FailureFields(TypedDict):
+    rows_not_completed_total: int
+    rows_not_completed_by_reason: list[dict[str, str | int]]
+    rows_not_completed: list[dict[str, str | int]]
+    rows_not_completed_error: NotRequired[dict[str, str]]
+
+
+class _UnreadableFailureFields(TypedDict):
+    rows_not_completed_error: dict[str, str]
+
+
+class _RunCompletion(ExecutionResult, _FailureFields):
+    """CLI completion event fields, assembled before the run closes its audit database."""
+
+
+def _completion_failures(db: LandscapeDB, run_id: str, status: RunStatus) -> CompletionSummary:
+    if status not in (RunStatus.COMPLETED_WITH_FAILURES, RunStatus.FAILED, RunStatus.INTERRUPTED):
+        return TransformFailureSummary(0, {}, ())
+    with db.read_only_connection() as conn:
+        return read_completion_failures(conn, run_id)
+
+
+def _output_names(graph: ExecutionGraph | None) -> dict[str, str]:
+    """Use settings names even when several outputs use the same plugin."""
+    return {} if graph is None else {node: name for name, node in graph.get_sink_id_map().items()}
+
+
+def _failure_fields(summary: CompletionSummary, graph: ExecutionGraph | None) -> _FailureFields:
+    outputs = _output_names(graph)
+
+    def cause(node: str, reason: CompletionReason) -> dict[str, str]:
+        fields = {"node_id": node, "reason": reason}
+        if node in outputs:
+            fields["output_name"] = outputs[node]
+            fields["reason_text"] = reason_text(reason)
+        return fields
+
+    rows: list[dict[str, str | int]] = [
+        {
+            "row_id": row.row_id,
+            "source_row_index": row.source_row_index,
+            "token_id": row.token_id,
+            **cause(row.node_id, row.reason),
+        }
+        for row in summary.rows
+    ]
+    fields: _FailureFields = {
+        "rows_not_completed_total": summary.total,
+        "rows_not_completed_by_reason": [
+            {**cause(node_id, reason), "count": count} for (node_id, reason), count in sorted(summary.counts.items())
+        ],
+        "rows_not_completed": rows,
+    }
+    if summary.error is not None:
+        fields["rows_not_completed_error"] = {"error_type": summary.error.error_type, "message": summary.error.message}
+    return fields
+
+
+def _echo_incomplete_rows(summary: CompletionSummary, graph: ExecutionGraph | None) -> None:
+    if summary.error is not None:
+        typer.echo(f"\nRows not completed: cannot be listed — {summary.error.message}")
+        return
+    if not summary.total:
+        return
+    outputs = _output_names(graph)
+
+    def describe(node: str, reason: CompletionReason) -> str:
+        where = f"output {outputs[node]}" if node in outputs else node
+        return f"at {where} — {reason_text(reason)}"
+
+    unit = ""
+    if all(not isinstance(reason, RowFailure) for _, reason in summary.counts):
+        unit = " transform failure" if summary.total == 1 else " transform failures"
+    typer.echo(f"\nRows not completed (showing {len(summary.rows)} of {summary.total}{unit})")
+    for (node_id, reason), count in sorted(summary.counts.items()):
+        typer.echo(f"  {count} {describe(node_id, reason)}")
+    typer.echo("  First rows:")
+    for row in summary.rows:
+        typer.echo(f"    Source row index {row.source_row_index} ({row.row_id}) {describe(row.node_id, row.reason)}")
+
+
+def _emit_interrupted(
+    db: LandscapeDB,
+    exc: GracefulShutdownError,
+    output_format: Literal["console", "json"],
+    *,
+    command: Literal["Pipeline", "Resume"],
+    graph: ExecutionGraph | None = None,
+    outputs_without_resume: str | None = None,
+) -> None:
+    """Report terminal failures separately from rows waiting for resume.
+
+    ``outputs_without_resume`` names the run's outputs that ``elspeth resume``
+    refuses. A resume was refused for them before it started, so only a new
+    run has any.
+
+    Never raises: exit code 3 must survive a report that cannot be read, so
+    the output says that instead.
+    """
+    from elspeth.core.landscape.scheduler import SchedulerReadModel
+
+    # Two reads, each on its own: one that fails does not take the other's answer with it.
+    failures: CompletionSummary | Exception
+    try:
+        failures = _completion_failures(db, exc.run_id, RunStatus.INTERRUPTED)
+    except Exception as read_error:  # the report must not mask the interrupted exit
+        failures = read_error
+    rows_waiting: int | None
+    try:
+        _items, rows_waiting = SchedulerReadModel(db.engine).count_work_awaiting_resume(run_id=exc.run_id)
+    except Exception:  # as above: the line is left out, the exit code stays
+        rows_waiting = None
+    _write_interrupted(exc, output_format, failures, command=command, graph=graph, rows_waiting=rows_waiting)
+    # A takeover that a stop ended changed nothing, so what the user knew about this run still holds.
+    if output_format == "console" and not (isinstance(exc, RunStartStoppedError) and exc.stage == "takeover"):
+        _emit_interrupted_resume_guidance(db, exc.run_id, rows_in_work=rows_waiting, outputs_without_resume=outputs_without_resume)
+
+
+def _emit_interrupted_from_url(
+    db_url: str,
+    passphrase: str | None,
+    exc: GracefulShutdownError,
+    output_format: Literal["console", "json"],
+    *,
+    graph: ExecutionGraph | None = None,
+    outputs_without_resume: str | None = None,
+) -> None:
+    """Report an interrupted ``run``, whose shutdown handler has no open audit database. Never raises."""
+    from elspeth.core.landscape import LandscapeDB
+
+    if isinstance(exc, RunStartStoppedError) and exc.stage == "start":
+        # There is no such run to look up.
+        _write_interrupted(exc, output_format, TransformFailureSummary(0, {}, ()), command="Pipeline")
+        return
+
+    try:
+        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+    except Exception as open_error:  # the report must not mask the interrupted exit
+        _write_interrupted(exc, output_format, open_error, command="Pipeline")
+        if output_format == "console":
+            typer.echo(f"Resumability check failed ({type(open_error).__name__}: {open_error}); probe with: elspeth resume {exc.run_id}")
+        return
+    try:
+        _emit_interrupted(db, exc, output_format, command="Pipeline", graph=graph, outputs_without_resume=outputs_without_resume)
+    finally:
+        _close_landscape_db(db, pending_exc=None)
+
+
+def _write_interrupted(
+    exc: GracefulShutdownError,
+    output_format: Literal["console", "json"],
+    failures: CompletionSummary | Exception,
+    *,
+    command: Literal["Pipeline", "Resume"],
+    graph: ExecutionGraph | None = None,
+    rows_waiting: int | None = None,
+) -> None:
+    """Write the report. ``rows_waiting`` is None when the count could not be read: it is then left out.
+
+    The console's line for that count belongs to the resume guidance, which
+    knows whether the rows wait for a resume or the run cannot be resumed.
+    """
+    unreadable = "The failure report could not be read from the audit database."
+    if output_format == "json":
+        import json
+
+        fields: _FailureFields | _UnreadableFailureFields
+        if isinstance(failures, Exception):
+            fields = {"rows_not_completed_error": {"error_type": type(failures).__name__, "message": unreadable}}
+        else:
+            fields = _failure_fields(failures, graph)
+        waiting = {} if rows_waiting is None else {"rows_waiting_for_resume": rows_waiting}
+        machine_document().write(
+            json.dumps(
+                {
+                    "event": "interrupted",
+                    "run_id": exc.run_id,
+                    "rows_processed": exc.rows_processed,
+                    "rows_failed": exc.rows_failed if isinstance(failures, Exception) else failures.total,
+                    **waiting,
+                    "message": str(exc),
+                    **fields,
+                }
+            )
+        )
+        return
+    typer.echo(f"\n{exc}" if isinstance(exc, RunStartStoppedError) else f"\n{command} interrupted after {exc.rows_processed} rows.")
+    if isinstance(failures, Exception):
+        typer.echo(f"\nRows not completed: cannot be listed — {unreadable}")
+    else:
+        _echo_incomplete_rows(failures, graph)
+
+
 def _execute_pipeline_with_instances(
     config: ElspethSettings,
     graph: ExecutionGraph,
@@ -1919,7 +2319,9 @@ def _execute_pipeline_with_instances(
     preflight_results: PreflightResult | None = None,
     sink_effect_modes: Mapping[str, str] | None = None,
     sink_effect_admission: object | None = None,
-) -> ExecutionResult:
+    *,
+    run_id: str | None = None,
+) -> _RunCompletion:
     """Execute pipeline using pre-instantiated plugin instances.
 
     Args:
@@ -1935,53 +2337,21 @@ def _execute_pipeline_with_instances(
             and commencement gates. Passed to orchestrator for audit recording.
 
     Returns:
-        ExecutionResult with run_id, status, rows_processed
+        Execution result with the bounded transform failure report.
     """
-    from elspeth.core.landscape import LandscapeDB
-
-    # Warn if JSONL journal is enabled alongside SQLCipher — journal is plaintext
-    if passphrase is not None and config.landscape.dump_to_jsonl:
-        import structlog
-
-        structlog.get_logger().warning(
-            "JSONL journal is not encrypted",
-            hint="The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.",
-        )
-
-    db = LandscapeDB.from_url(
-        config.landscape.url,
-        passphrase=passphrase,
-        dump_to_jsonl=config.landscape.dump_to_jsonl,
-        dump_to_jsonl_path=config.landscape.dump_to_jsonl_path,
-        dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error,
-        dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads,
-        dump_to_jsonl_payload_base_path=(
-            str(config.payload_store.base_path)
-            if config.landscape.dump_to_jsonl_payload_base_path is None
-            else config.landscape.dump_to_jsonl_payload_base_path
-        ),
-    )
-
-    # Create payload store for audit compliance
-    from elspeth.core.payload_store import FilesystemPayloadStore
-
-    if config.payload_store.backend != "filesystem":
-        typer.echo(
-            f"Error: Unsupported payload store backend '{config.payload_store.backend}'. Only 'filesystem' is currently supported.",
-            err=True,
-        )
-        raise typer.Exit(1)
-    payload_store = FilesystemPayloadStore(config.payload_store.base_path)
-
-    audit_export_content_store = None
-    audit_export_content_store_resolver = None
-    export_settings = config.landscape.export
-    if export_settings.enabled:
-        from elspeth.core.audit_export_content_store import create_audit_export_content_store
-
-        audit_export_content_store, audit_export_content_store_resolver = create_audit_export_content_store(export_settings)
+    refuse_deferred_secret_validation_in_run()
+    db = _open_writable_landscape(config, db_url=config.landscape.url, passphrase=passphrase, create_tables=True)
 
     try:
+        payload_store = open_run_store(db, config)
+        audit_export_content_store = None
+        audit_export_content_store_resolver = None
+        export_settings = config.landscape.export
+        if export_settings.enabled:
+            from elspeth.core.audit_export_content_store import create_audit_export_content_store
+
+            audit_export_content_store, audit_export_content_store_resolver = create_audit_export_content_store(export_settings)
+
         if verbose:
             typer.echo("Starting pipeline execution...")
 
@@ -2006,9 +2376,11 @@ def _execute_pipeline_with_instances(
             catalog_sha, catalog_source = read_openrouter_catalog_snapshot_id()
             result = ctx.orchestrator.run(
                 ctx.pipeline_config,
+                run_id=run_id,
                 graph=graph,
                 settings=config,
                 payload_store=payload_store,
+                payload_policy=payload_policy(config.payload_store),
                 audit_export_content_store=audit_export_content_store,
                 audit_export_content_store_resolver=audit_export_content_store_resolver,
                 secret_resolutions=secret_resolutions,
@@ -2018,11 +2390,17 @@ def _execute_pipeline_with_instances(
                 openrouter_catalog_source=catalog_source,
             )
 
-            return {
+            failures = _completion_failures(db, result.run_id, result.status)
+            if output_format == "console":
+                _echo_incomplete_rows(failures, graph)
+            execution: ExecutionResult = {
                 "run_id": result.run_id,
                 "status": result.status,  # RunStatus enum (str subclass)
                 "rows_processed": result.rows_processed,
+                "rows_failed": result.rows_failed,
+                "sources_cut_short": result.to_dict()["sources_cut_short"],
             }
+            return {**execution, **_failure_fields(failures, graph)}
     finally:
         import sys
 
@@ -2031,6 +2409,7 @@ def _execute_pipeline_with_instances(
 
 def bootstrap_and_run(settings_path: Path) -> RunResult:
     """Run a dependency pipeline under exact discovery when non-live."""
+    refuse_deferred_secret_validation_in_run()
     from elspeth.plugins.infrastructure.manager import scoped_plugin_manager
     from elspeth.plugins.infrastructure.run_mode_capabilities import build_nonlive_plugin_manager
 
@@ -2048,14 +2427,14 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     dependency resolution. It lives in the CLI layer because it intentionally
     shares CLI secret loading and output-directory preparation.
     """
+    refuse_deferred_secret_validation_in_run()
     from elspeth.cli_helpers import resolve_audit_passphrase
-    from elspeth.core.landscape import LandscapeDB
-    from elspeth.core.payload_store import FilesystemPayloadStore
     from elspeth.engine.bootstrap import resolve_preflight
     from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
     from elspeth.plugins.infrastructure.probe_factory import build_collection_probes
     from elspeth.plugins.infrastructure.runtime_factory import make_sink_factory
 
+    run_id = generate_id()
     _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.FRESH, source_settings=source_settings)
     loaded_settings = _load_runtime_settings_with_secrets(settings_path, source_settings=source_settings)
     config, secret_resolutions = loaded_settings.settings, list(loaded_settings.secret_resolutions)
@@ -2084,6 +2463,10 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     )
     graph.validate()
 
+    passphrase = resolve_audit_passphrase(config.landscape)
+    if config.run_mode is RunMode.LIVE:
+        check_live_destination(config, passphrase=passphrase)
+
     dir_errors = _ensure_output_directories(
         config,
         execution_sink_names=execution_sinks,
@@ -2098,41 +2481,17 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
     else:
         preflight = PreflightResult(dependency_runs=(), gate_results=())
 
-    passphrase = resolve_audit_passphrase(config.landscape)
-    if passphrase is not None and config.landscape.dump_to_jsonl:
-        import structlog
-
-        structlog.get_logger().warning(
-            "JSONL journal is not encrypted",
-            hint="The JSONL change journal is written in plaintext even when the audit database is encrypted with SQLCipher.",
-        )
-
-    db = LandscapeDB.from_url(
-        config.landscape.url,
-        passphrase=passphrase,
-        dump_to_jsonl=config.landscape.dump_to_jsonl,
-        dump_to_jsonl_path=config.landscape.dump_to_jsonl_path,
-        dump_to_jsonl_fail_on_error=config.landscape.dump_to_jsonl_fail_on_error,
-        dump_to_jsonl_include_payloads=config.landscape.dump_to_jsonl_include_payloads,
-        dump_to_jsonl_payload_base_path=(
-            str(config.payload_store.base_path)
-            if config.landscape.dump_to_jsonl_payload_base_path is None
-            else config.landscape.dump_to_jsonl_payload_base_path
-        ),
-    )
-
-    if config.payload_store.backend != "filesystem":
-        raise ValueError(f"Unsupported payload store backend '{config.payload_store.backend}'. Only 'filesystem' is currently supported.")
-    payload_store = FilesystemPayloadStore(config.payload_store.base_path)
-
-    audit_export_content_store = None
-    audit_export_content_store_resolver = None
-    if config.landscape.export.enabled:
-        from elspeth.core.audit_export_content_store import create_audit_export_content_store
-
-        audit_export_content_store, audit_export_content_store_resolver = create_audit_export_content_store(config.landscape.export)
+    db = _open_writable_landscape(config, db_url=config.landscape.url, passphrase=passphrase, create_tables=True)
 
     try:
+        payload_store = open_run_store(db, config)
+        audit_export_content_store = None
+        audit_export_content_store_resolver = None
+        if config.landscape.export.enabled:
+            from elspeth.core.audit_export_content_store import create_audit_export_content_store
+
+            audit_export_content_store, audit_export_content_store_resolver = create_audit_export_content_store(config.landscape.export)
+
         with _orchestrator_context(
             config,
             graph,
@@ -2147,9 +2506,11 @@ def _bootstrap_and_run_impl(settings_path: Path, *, source_settings: object | No
             catalog_sha, catalog_source = read_openrouter_catalog_snapshot_id()
             return ctx.orchestrator.run(
                 ctx.pipeline_config,
+                run_id=run_id,
                 graph=graph,
                 settings=config,
                 payload_store=payload_store,
+                payload_policy=payload_policy(config.payload_store),
                 audit_export_content_store=audit_export_content_store,
                 audit_export_content_store_resolver=audit_export_content_store_resolver,
                 preflight_results=preflight,
@@ -2200,7 +2561,7 @@ def _format_validation_error(
     console.print(panel)
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
 def validate(
     settings: str = typer.Option(
         ...,
@@ -2267,25 +2628,16 @@ def validate(
             hint="Check field names, types, and required values.",
         )
         raise typer.Exit(1) from None
+    except PayloadLedgerError as e:
+        _format_validation_error(title="Payload admission failed", message=str(e))
+        raise typer.Exit(1) from None
     except (ValueError, contract_errors.OrchestrationInvariantError) as e:
         # Environment variable expansion errors (must be AFTER ValidationError!)
         error_msg = str(e)
-        if "environment variable" in error_msg.lower():
-            # Extract variable name from error message if possible
-            import re
-
-            match = re.search(r"'(\w+)'", error_msg)
-            var_name = match.group(1) if match else "VARIABLE"
-            _format_validation_error(
-                title="Missing Environment Variable",
-                message=error_msg,
-                hint=f'Set the variable: export {var_name}="your-value"\n         Or use optional syntax: ${{{var_name}:-default}}',
-            )
-        else:
-            _format_validation_error(
-                title="Configuration Error",
-                message=error_msg,
-            )
+        _format_validation_error(
+            title="Missing Environment Variable" if "environment variable" in error_msg.lower() else "Configuration Error",
+            message=error_msg,
+        )
         raise typer.Exit(1) from None
 
     # NOTE: _secret_resolutions captured but not used for validation
@@ -2363,7 +2715,8 @@ plugins_app = typer.Typer(help="Plugin management commands.")
 app.add_typer(plugins_app, name="plugins")
 
 
-@plugins_app.command("list")
+@plugins_app.command("list", cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def plugins_list(
     plugin_type: str | None = typer.Option(
         None,
@@ -2378,6 +2731,9 @@ def plugins_list(
     ),
 ) -> None:
     """List available plugins."""
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
     from elspeth.cli_plugins import format_plugins_list_text, list_plugins_payload, list_plugins_text_payload, parse_plugin_kind
 
     if output_format not in {"text", "json"}:
@@ -2393,13 +2749,13 @@ def plugins_list(
         raise typer.Exit(1) from None
 
     if output_format == "json":
-        typer.echo(json.dumps(payload, sort_keys=True))
-        return
+        machine_document().write(json.dumps(payload, sort_keys=True))
+    else:
+        typer.echo(format_plugins_list_text(payload), nl=False)
 
-    typer.echo(format_plugins_list_text(payload), nl=False)
 
-
-@plugins_app.command("inspect")
+@plugins_app.command("inspect", cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def plugins_inspect(
     plugin_type: str = typer.Argument(..., help="Plugin type (source, transform, sink)."),
     name: str = typer.Argument(..., help="Plugin name."),
@@ -2410,6 +2766,9 @@ def plugins_inspect(
     ),
 ) -> None:
     """Inspect one plugin's catalog schema."""
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
     from elspeth.cli_plugins import format_plugin_inspect_text, inspect_plugin_payload, parse_plugin_kind
 
     if output_format not in {"text", "json"}:
@@ -2425,10 +2784,61 @@ def plugins_inspect(
         raise typer.Exit(1) from None
 
     if output_format == "json":
-        typer.echo(json.dumps(payload, sort_keys=True))
-        return
+        machine_document().write(json.dumps(payload, sort_keys=True))
+    else:
+        typer.echo(format_plugin_inspect_text(payload), nl=False)
 
-    typer.echo(format_plugin_inspect_text(payload), nl=False)
+
+@composer_app.callback()
+def _composer_command(ctx: typer.Context) -> None:
+    options = ctx.find_root().obj
+    if type(options) is _LaunchOptions and options.managed and ctx.invoked_subcommand != "users":
+        raise click.ClickException("Managed Composer supports local account setup only.")
+
+
+@composer_users_app.callback()
+def _composer_users_command(ctx: typer.Context) -> None:
+    options = ctx.find_root().obj
+    if type(options) is _LaunchOptions and options.managed and ctx.invoked_subcommand not in {"add", "bootstrap-admin"}:
+        raise click.ClickException("Managed Composer supports add and bootstrap-admin only.")
+
+
+def _enter_managed_web(ctx: typer.Context) -> WebSettings:
+    import sqlite3
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.core.landscape.database import SchemaCompatibilityError
+    from elspeth.web.managed_launch import managed_web_launch
+
+    try:
+        return ctx.with_resource(managed_web_launch())
+    except (PayloadLedgerError, SchemaCompatibilityError, OSError, ValueError, RuntimeError, SQLAlchemyError, sqlite3.Error) as exc:
+        raise click.ClickException(
+            f"Deployment activation failed ({type(exc).__name__}). Verify the generation, profile and enrolled stores."
+        ) from None
+
+
+def _managed_account_settings(ctx: typer.Context, local_username: str, *, identity_username: str | None = None) -> WebSettings | None:
+    options = ctx.find_root().obj
+    if type(options) is not _LaunchOptions or not options.managed:
+        return None
+    from elspeth.core.landscape.auth_audit_repository import AUTH_AUDIT_PRINCIPAL_MAX_LENGTH
+    from elspeth.web.validation import has_visible_content
+
+    # A first administrator must be able to present the exact local subject at Web login.
+    for username in (local_username, identity_username):
+        if username is not None and (len(username) > AUTH_AUDIT_PRINCIPAL_MAX_LENGTH or not has_visible_content(username)):
+            raise click.ClickException(
+                f"Managed local usernames must contain visible text and be at most {AUTH_AUDIT_PRINCIPAL_MAX_LENGTH} characters."
+            )
+    for name in ("data_dir", "auth_db", "session_db_url", "landscape_url"):
+        if name in ctx.params and ctx.get_parameter_source(name) is not click.core.ParameterSource.DEFAULT:
+            raise click.ClickException("Managed account setup uses the enrolled stores. Omit storage overrides.")
+    settings = _enter_managed_web(ctx)
+    if settings.auth_provider != "local":
+        raise click.ClickException("Managed account setup requires an enrolled local authentication provider.")
+    return settings
 
 
 def _resolve_composer_auth_db(*, data_dir: Path, auth_db: Path | None) -> Path:
@@ -2467,8 +2877,6 @@ def _resolve_composer_landscape_url(*, data_dir: Path, landscape_url: str | None
 
 def _composer_auth_audit_recorder(landscape_url: str) -> AuthAuditRecorder:
     """The CLI's Landscape auth-audit writer, resolved from the same URL rule app.py uses."""
-    from sqlalchemy.engine.url import make_url
-
     from elspeth.web.auth.audit import AuthAuditRecorder
     from elspeth.web.compartments import is_compartment_id
 
@@ -2477,7 +2885,7 @@ def _composer_auth_audit_recorder(landscape_url: str) -> AuthAuditRecorder:
         typer.echo("Error: compartment_id must match [a-z0-9][a-z0-9-]{0,62}", err=True)
         raise typer.Exit(1)
 
-    parsed = make_url(landscape_url)
+    parsed = parse_database_url(landscape_url)
     sqlite_landscape = parsed.drivername.split("+", 1)[0] == "sqlite"
     sqlite_file = parsed.database if sqlite_landscape else None
     if sqlite_file is not None and sqlite_file != ":memory:":
@@ -2582,8 +2990,9 @@ def _composer_auth_provider(auth_db: Path, *, retire_identity: RetireIdentity) -
     return LocalAuthProvider.for_account_administration(auth_db, retire_identity=retire_identity)
 
 
-@composer_users_app.command("add")
+@composer_users_app.command("add", cls=ElspethCommand)
 def composer_users_add(
+    ctx: typer.Context,
     username: str = typer.Argument(..., help="Local composer username to create."),
     password: str = typer.Option(
         ...,
@@ -2611,14 +3020,16 @@ def composer_users_add(
     ),
 ) -> None:
     """Add a local user for the Composer web interface."""
-    db_path = _resolve_composer_auth_db(data_dir=data_dir, auth_db=auth_db)
-    provider = _composer_auth_provider(
-        db_path,
-        retire_identity=_deferred_identity_retirer(
-            _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=None),
-            _resolve_composer_landscape_url(data_dir=data_dir, landscape_url=None),
-        ),
-    )
+    settings = _managed_account_settings(ctx, username)
+    if settings is None:
+        db_path = _resolve_composer_auth_db(data_dir=data_dir, auth_db=auth_db)
+        sessions = _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=None)
+        landscape = _resolve_composer_landscape_url(data_dir=data_dir, landscape_url=None)
+    else:
+        db_path = settings.data_dir / "auth.db"
+        sessions = settings.get_session_db_url()
+        landscape = settings.get_landscape_url()
+    provider = _composer_auth_provider(db_path, retire_identity=_deferred_identity_retirer(sessions, landscape))
     try:
         provider.create_user(
             username,
@@ -2633,7 +3044,7 @@ def composer_users_add(
     typer.echo(f"Added composer user {username} in {db_path}")
 
 
-@composer_users_app.command("remove")
+@composer_users_app.command("remove", cls=ElspethCommand)
 def composer_users_remove(
     username: str = typer.Argument(..., help="Local composer username to remove."),
     reason: str = typer.Option(
@@ -2697,7 +3108,8 @@ def composer_users_remove(
     try:
         session_engine = _composer_session_engine(resolved_session_db_url)
     except SessionSchemaError as exc:
-        typer.echo(f"Error: sessions store at {resolved_session_db_url} is not at the current schema: {exc}", err=True)
+        location = database_url_location(resolved_session_db_url)
+        typer.echo(f"Error: sessions store at {location} is not at the current schema: {exc}", err=True)
         raise typer.Exit(1) from exc
     # The store must carry the current schema BEFORE the credential goes:
     # a deletion whose retirement then fails is the inheritance defect with
@@ -2713,7 +3125,8 @@ def composer_users_remove(
         try:
             initialize_session_schema(session_engine)
         except SessionSchemaError as exc:
-            typer.echo(f"Error: sessions store at {resolved_session_db_url} is not at the current schema: {exc}", err=True)
+            location = database_url_location(resolved_session_db_url)
+            typer.echo(f"Error: sessions store at {location} is not at the current schema: {exc}", err=True)
             raise typer.Exit(1) from exc
         with _composer_auth_audit_recorder(_resolve_composer_landscape_url(data_dir=data_dir, landscape_url=landscape_url)) as recorder:
             provider = _composer_auth_provider(
@@ -2751,8 +3164,9 @@ _AUTH_PROVIDER_NAMES: frozenset[str] = frozenset(get_args(AuthProviderType))
 """The ``AuthProviderType`` members, as strings a CLI argument can be checked against."""
 
 
-@composer_users_app.command("bootstrap-admin")
+@composer_users_app.command("bootstrap-admin", cls=ElspethCommand)
 def composer_users_bootstrap_admin(
+    ctx: typer.Context,
     provider: str = typer.Argument(..., help="Identity provider of the subject: local, oidc, entra, vanguard or google."),
     subject: str = typer.Argument(..., help="The IdP subject (``sub``) of the person who becomes the first admin."),
     username: str | None = typer.Option(None, "--username", help="Username for a row that does not exist yet; defaults to the subject."),
@@ -2776,14 +3190,12 @@ def composer_users_bootstrap_admin(
         None, "--quota-storage-bytes", min=1, max=2**63 - 1, help="The D31 allowance row; both quota options or neither."
     ),
 ) -> None:
-    """Make the first administrator, once: the operator's lockout recovery (spec D20).
+    """Create or recover an administrator when no active human administrator exists.
 
-    Writes the whole state in one audited transaction -- the identity row
-    is created or bound, made active, granted a deployment-wide ``admin``
-    with no workload role, and given its quota row -- and is refused once
-    an active human admin exists. Adding a subject to
-    ``sso_admin_subjects`` does nothing after that point; this command is
-    the only path.
+    Activates a new or existing identity with deployment-wide admin access.
+    Supplying both quota options creates a quota only if none is active.
+    Once a human administrator has held the role, adding a subject to
+    ``sso_admin_subjects`` cannot restore access. Use this command for recovery.
     """
     from elspeth.web.auth.models import IdentityClaims
     from elspeth.web.coordination.identity_authority import (
@@ -2804,15 +3216,29 @@ def composer_users_bootstrap_admin(
     # Narrowed by the closed-set check above; the Literal cannot be
     # constructed from a str any other way.
     provider_type = cast("AuthProviderType", provider)
+    settings = _managed_account_settings(ctx, subject, identity_username=username)
     claims = IdentityClaims(
         provider=provider_type,
         subject=subject,
         username=subject if username is None else username,
         organisation_id=organisation_id,
     )
-    resolved_session_db_url = _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=session_db_url)
+    if settings is None:
+        resolved_session_db_url = _resolve_composer_session_db_url(data_dir=data_dir, session_db_url=session_db_url)
+        recorder = _composer_auth_audit_recorder(_resolve_composer_landscape_url(data_dir=data_dir, landscape_url=landscape_url))
+    else:
+        from elspeth.web.auth.audit import AuthAuditRecorder
+
+        if provider != "local":
+            raise click.ClickException("Managed bootstrap requires the local provider.")
+        resolved_session_db_url = settings.get_session_db_url()
+        accounts = _composer_auth_provider(
+            settings.data_dir / "auth.db", retire_identity=_deferred_identity_retirer(resolved_session_db_url, settings.get_landscape_url())
+        )
+        if accounts.read_user(subject) is None:
+            raise click.ClickException("Create the managed local account before bootstrapping its administrator.")
+        recorder = AuthAuditRecorder.from_settings(settings)
     session_engine = _composer_session_engine(resolved_session_db_url)
-    recorder = _composer_auth_audit_recorder(_resolve_composer_landscape_url(data_dir=data_dir, landscape_url=landscape_url))
 
     def record(event: IdentityActivated) -> None:
         # Inside the authority's transaction: a bootstrap the trail cannot
@@ -2848,7 +3274,8 @@ def composer_users_bootstrap_admin(
         try:
             initialize_session_schema(session_engine)
         except SessionSchemaError as exc:
-            typer.echo(f"Error: sessions store at {resolved_session_db_url} is not at the current schema: {exc}", err=True)
+            location = database_url_location(resolved_session_db_url)
+            typer.echo(f"Error: sessions store at {location} is not at the current schema: {exc}", err=True)
             raise typer.Exit(1) from exc
         try:
             from elspeth.web.coordination.approval_lifecycle_authority import RepositoryApprovalLifecycleAuthority
@@ -2879,215 +3306,12 @@ def composer_users_bootstrap_admin(
     typer.echo(f"Bootstrapped admin {activated.record.username} ({activated.record.identity_id}) for {provider}:{subject}")
 
 
-@app.command()
-def purge(
-    database: str | None = typer.Option(
-        None,
-        "--database",
-        "-d",
-        help="Path to Landscape database file (SQLite).",
-    ),
-    payload_dir: str | None = typer.Option(
-        None,
-        "--payload-dir",
-        "-p",
-        help="Path to payload storage directory.",
-    ),
-    retention_days: int | None = typer.Option(
-        None,
-        "--retention-days",
-        "-r",
-        help="Delete payloads older than this many days (default: from config or 90).",
-    ),
-    dry_run: bool = typer.Option(
-        False,
-        "--dry-run",
-        help="Show what would be deleted without deleting.",
-    ),
-    yes: bool = typer.Option(
-        False,
-        "--yes",
-        "-y",
-        help="Skip confirmation prompt.",
-    ),
-) -> None:
-    """Purge old payloads to free storage.
-
-    Deletes PayloadStore blobs older than retention period.
-    Landscape metadata (hashes) is preserved for audit trail.
-
-    Examples:
-
-        # See what would be deleted
-        elspeth purge --dry-run --database ./landscape.db
-
-        # Delete payloads older than 30 days
-        elspeth purge --retention-days 30 --yes --database ./landscape.db
-    """
-    from elspeth.core.landscape import LandscapeDB
-    from elspeth.core.payload_store import FilesystemPayloadStore
-    from elspeth.core.retention.purge import PurgeManager
-
-    # Try to load settings from settings.yaml if database not provided
-    db_url: str | None = None
-    payload_path: Path | None = None
-    effective_retention_days: int = 90  # Fallback default
-    config: ElspethSettings | None = None
-
-    # Try loading settings.yaml first (for payload_store config)
-    # Uses _load_settings_with_secrets to support Key Vault-backed configs
-    settings_path = Path("settings.yaml")
-    if settings_path.exists():
-        try:
-            config, _secret_resolutions = _load_settings_with_secrets(settings_path)
-        except (YamlParserError, YamlScannerError) as e:
-            problem = e.problem if e.problem is not None else str(e)
-            if not database:
-                typer.echo(f"YAML syntax error in settings.yaml: {problem}", err=True)
-                typer.echo("Specify --database to provide path directly.", err=True)
-                raise typer.Exit(1) from None
-            typer.echo(f"Warning: YAML syntax error in settings.yaml: {problem}", err=True)
-        except yaml.YAMLError as e:
-            if not database:
-                typer.echo(f"YAML error in settings.yaml: {e}", err=True)
-                typer.echo("Specify --database to provide path directly.", err=True)
-                raise typer.Exit(1) from None
-            typer.echo(f"Warning: YAML error in settings.yaml: {e}", err=True)
-        except ValidationError as e:
-            if not database:
-                typer.echo("Configuration errors in settings.yaml:", err=True)
-                for error in e.errors():
-                    loc = ".".join(str(x) for x in error["loc"])
-                    typer.echo(f"  - {loc}: {error['msg']}", err=True)
-                typer.echo("Specify --database to provide path directly.", err=True)
-                raise typer.Exit(1) from None
-            typer.echo("Warning: Configuration errors in settings.yaml (continuing with --database)", err=True)
-        except ValueError as e:
-            if not database:
-                typer.echo(f"Configuration error in settings.yaml: {e}", err=True)
-                typer.echo("Specify --database to provide path directly.", err=True)
-                raise typer.Exit(1) from None
-            typer.echo(f"Warning: Configuration error in settings.yaml: {e}", err=True)
-        except SecretLoadError as e:
-            if not database:
-                typer.echo(f"Error loading secrets: {e}", err=True)
-                typer.echo("Specify --database to provide path directly.", err=True)
-                raise typer.Exit(1) from None
-            typer.echo(f"Warning: Could not load secrets: {e}", err=True)
-
-    if database:
-        db_path = Path(database).expanduser().resolve()
-        # Fail fast with clear error if file doesn't exist
-        # (prevents silent creation of empty DB on typoed paths)
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1) from None
-        db_url = f"sqlite:///{db_path}"
-    elif config:
-        db_url = config.landscape.url
-        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
-        typer.echo(f"Using database from settings.yaml: {db_url}")
-    else:
-        typer.echo("Error: No settings.yaml found and --database not provided.", err=True)
-        typer.echo("Specify --database to provide path to Landscape database.", err=True)
-        raise typer.Exit(1) from None
-
-    # Determine payload path: CLI override > config > default
-    if payload_dir:
-        payload_path = Path(payload_dir).expanduser()
-    elif config:
-        # Use config's payload_store.base_path
-        payload_path = config.payload_store.base_path.expanduser()
-        # Verify backend is supported
-        if config.payload_store.backend != "filesystem":
-            typer.echo(
-                f"Error: Payload store backend '{config.payload_store.backend}' is not supported for purge. "
-                f"Only 'filesystem' backend is currently implemented.",
-                err=True,
-            )
-            raise typer.Exit(1) from None
-        typer.echo(f"Using payload directory from config: {payload_path}")
-    else:
-        # Default to ./payloads relative to database location
-        if database:
-            payload_path = Path(database).parent / "payloads"
-        else:
-            payload_path = Path("payloads")
-
-    # Determine retention days: CLI override > config > default (90)
-    if retention_days is not None:
-        if retention_days <= 0:
-            typer.echo("Error: --retention-days must be greater than 0.", err=True)
-            raise typer.Exit(1)
-        effective_retention_days = retention_days
-    elif config:
-        effective_retention_days = config.payload_store.retention_days
-        typer.echo(f"Using retention_days from config: {effective_retention_days}")
-    # else: use the fallback default of 90
-
-    # Resolve SQLCipher passphrase
-    from elspeth.cli_helpers import resolve_audit_passphrase
-
-    try:
-        passphrase = resolve_audit_passphrase(config.landscape if config else None)
-    except RuntimeError as e:
-        typer.echo(f"Error: {e}", err=True)
-        raise typer.Exit(1) from None
-
-    # Initialize database and payload store
-    # Note: purge is read-only for audit data, no JSONL journaling needed
-    try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
-    except Exception as e:
-        typer.echo(f"Error connecting to database: {e}", err=True)
-        raise typer.Exit(1) from None
-
-    try:
-        payload_store = FilesystemPayloadStore(payload_path)
-        purge_manager = PurgeManager(db, payload_store)
-
-        # Find all expired payload refs (rows, calls, routing reasons)
-        expired_refs = purge_manager.find_expired_payload_refs(effective_retention_days)
-
-        if not expired_refs:
-            typer.echo(f"No payloads older than {effective_retention_days} days found.")
-            return
-
-        if dry_run:
-            typer.echo(f"Would delete {len(expired_refs)} payload(s) older than {effective_retention_days} days:")
-            for ref in expired_refs[:10]:  # Show first 10
-                exists = payload_store.exists(ref)
-                status = "exists" if exists else "already deleted"
-                typer.echo(f"  {ref[:16]}... ({status})")
-            if len(expired_refs) > 10:
-                typer.echo(f"  ... and {len(expired_refs) - 10} more")
-            return
-
-        # Confirm unless --yes
-        if not yes:
-            confirm = typer.confirm(f"Delete {len(expired_refs)} payload(s) older than {effective_retention_days} days?")
-            if not confirm:
-                typer.echo("Aborted.")
-                raise typer.Exit(1)
-
-        # Execute purge
-        result = purge_manager.purge_payloads(expired_refs)
-
-        typer.echo(f"Purge completed in {result.duration_seconds:.2f}s:")
-        typer.echo(f"  Deleted: {result.deleted_count}")
-        typer.echo(f"  Skipped (not found): {result.skipped_count}")
-        if result.failed_refs:
-            typer.echo(f"  Failed: {len(result.failed_refs)}")
-            for ref in result.failed_refs[:5]:
-                typer.echo(f"    {ref[:16]}...")
-        if result.grade_update_failures:
-            typer.echo(f"  Grade update failures: {len(result.grade_update_failures)} (runs may have stale reproducibility grades)")
-            for run_id in result.grade_update_failures[:5]:
-                typer.echo(f"    {run_id}")
-    finally:
-        import sys
-
-        _close_landscape_db(db, pending_exc=sys.exc_info()[1])
+@app.command("purge", cls=ElspethCommand)
+@app.command("reconcile-payloads", cls=ElspethCommand)
+def _refuse_payload_cleanup() -> NoReturn:
+    """Payload cleanup is unavailable in this build."""
+    typer.echo("Payload cleanup is unavailable in this build, so no files were removed.", err=True)
+    raise typer.Exit(2)
 
 
 def _execute_resume_with_instances(
@@ -3115,6 +3339,7 @@ def _execute_resume_with_instances(
     Returns:
         RunResult from orchestrator.resume()
     """
+    refuse_deferred_secret_validation_in_run()
     if payload_store is None:
         raise ValueError("payload_store is required for resume operations")
 
@@ -3134,6 +3359,7 @@ def _execute_resume_with_instances(
             config=ctx.pipeline_config,
             graph=graph,
             payload_store=payload_store,
+            payload_policy=payload_policy(config.payload_store, continuation=(db, resume_point.checkpoint.run_id)),
             settings=config,
         )
 
@@ -3176,15 +3402,16 @@ def _build_resume_graph(
     return graph
 
 
-def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> None:
-    """Suggest ``elspeth resume`` after an interrupt only when it can succeed.
+def _interrupted_resume_guidance(db: LandscapeDB, run_id: str, *, outputs_without_resume: str | None = None) -> tuple[bool, str]:
+    """Whether ``elspeth resume`` can succeed after an interrupt, and the line that says so.
 
     elspeth-1f5b83cd28 (observation elspeth-obs-d8958eb450): a graceful
     shutdown that lands mid-source records an incomplete source lifecycle,
     and both the advisory gate and ``resume()`` refuse such runs — an
     unconditional "Resume with: ... --execute" here is a false promise.
-    Consult the shared source-lifecycle gate plus the resume-baseline row
-    and print the refuse reason instead when the run is not resumable.
+    Check run status and mode, canonical version, engine release, source
+    lifecycle, resume baseline, recorded work and the outputs. Print the
+    refusal reason when a check rules out resuming the run.
     Graph-dependent checks (topology, contract integrity) stay with the
     resume pre-flight: they need the rebuilt validation graph, and
     evaluating them here could refuse falsely.
@@ -3194,40 +3421,62 @@ def _emit_interrupted_resume_guidance(db: LandscapeDB, run_id: str) -> None:
     with the failure surfaced.
     """
     from elspeth.core.checkpoint import CheckpointManager
-    from elspeth.core.checkpoint.recovery import check_source_lifecycle_resumable
+    from elspeth.core.checkpoint.recovery import (
+        check_recorded_work_resumable,
+        check_run_canonical_version_resumable,
+        check_run_engine_version_resumable,
+        check_run_status_resumable,
+        check_source_lifecycle_resumable,
+    )
 
     try:
         gate = check_source_lifecycle_resumable(db, run_id)
+        _status, check = check_run_status_resumable(db, run_id)
+        # The process that led this run is the one that asks here.
+        end_not_recorded = check.cause is ResumeRefusalCause.LEADER_LIVE
+        if not check.can_resume and not end_not_recorded:
+            return False, f"This run cannot be resumed: {check.reason}"
+        version_check = check_run_canonical_version_resumable(db, run_id)
+        if not version_check.can_resume:
+            return False, f"This run cannot be resumed: {version_check.reason}"
+        engine_check = check_run_engine_version_resumable(db, run_id)
+        if not engine_check.can_resume:
+            return False, f"This run cannot be resumed: {engine_check.reason}"
         if not gate.check.can_resume:
-            typer.echo(f"This run cannot be resumed: {gate.check.reason}")
-            return
+            return False, f"This run cannot be resumed: {gate.check.reason}"
         if CheckpointManager(db).get_latest_checkpoint(run_id) is None:
-            typer.echo("This run cannot be resumed: no resume baseline exists (checkpointing was disabled). Start a fresh run.")
-            return
+            return False, "This run cannot be resumed: no resume baseline exists (checkpointing was disabled). Start a fresh run."
+        work_check = check_recorded_work_resumable(run_id, gate.lifecycle_by_source)
+        if not work_check.can_resume:
+            return False, f"This run cannot be resumed: {work_check.reason}"
+        if outputs_without_resume is not None:
+            return (
+                False,
+                f"This run cannot be resumed: elspeth resume cannot continue a run with {outputs_without_resume}. Start a fresh run.",
+            )
     except Exception as exc:  # guidance must not mask the interrupted exit (see docstring)
-        typer.echo(f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}")
-        return
-    typer.echo(f"Resume with: elspeth resume {run_id} --execute")
+        return False, f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}"
+    if end_not_recorded:
+        return True, (
+            "The end of this run could not be recorded. A resume is refused until this process no longer counts as working on the run, "
+            f"at most {DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:.0f} seconds from now. Then resume with: elspeth resume {run_id} --execute"
+        )
+    return True, f"Resume with: elspeth resume {run_id} --execute"
 
 
-def _emit_interrupted_resume_guidance_from_url(db_url: str, passphrase: str | None, run_id: str) -> None:
-    """Open the audit DB and emit interrupted-resume guidance, never raising.
+def _emit_interrupted_resume_guidance(
+    db: LandscapeDB, run_id: str, *, rows_in_work: int | None = None, outputs_without_resume: str | None = None
+) -> None:
+    """Print the resume guidance, and above it how many rows were in work when a count is given.
 
-    Used by the ``run`` command's shutdown handler, which has no open
-    LandscapeDB in scope; the ``resume`` command passes its open handle to
-    :func:`_emit_interrupted_resume_guidance` directly.
+    The rows wait for a resume only when the run can be resumed; the line
+    does not promise one that the next line refuses.
     """
-    from elspeth.core.landscape import LandscapeDB
-
-    try:
-        guidance_db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
-    except Exception as exc:  # guidance must not mask the interrupted exit
-        typer.echo(f"Resumability check failed ({type(exc).__name__}: {exc}); probe with: elspeth resume {run_id}")
-        return
-    try:
-        _emit_interrupted_resume_guidance(guidance_db, run_id)
-    finally:
-        _close_landscape_db(guidance_db, pending_exc=None)
+    can_resume, guidance = _interrupted_resume_guidance(db, run_id, outputs_without_resume=outputs_without_resume)
+    if rows_in_work is not None:
+        waiting = "Rows in work, waiting for resume" if can_resume else "Rows in work when the run stopped"
+        typer.echo(f"{waiting}: {rows_in_work}")
+    typer.echo(guidance)
 
 
 def _leaderless_abandon_hint(db: LandscapeDB, run_id: str) -> str | None:
@@ -3290,6 +3539,11 @@ def _emit_leaderless_run_guidance(db: LandscapeDB, run_id: str) -> None:
         if preflight.resume_check.can_resume:
             typer.echo(f"Take over the run with: elspeth resume {run_id} --execute")
             return
+        if preflight.admissible and preflight.resume_check.cause is ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE:
+            typer.echo("The web service that started this run continues it by itself; start the web server again if none runs.")
+            typer.echo(f"To take it over here, end it first with: elspeth abandon {run_id} --execute")
+            typer.echo(f"Then resume it with: elspeth resume {run_id} --execute")
+            return
         typer.echo(f"This run cannot be resumed: {preflight.resume_check.reason}")
         if preflight.admissible:
             typer.echo(f"Finalize the leaderless run with: elspeth abandon {run_id} --execute")
@@ -3312,6 +3566,32 @@ class _WriteLockHeldEvent(TypedDict):
     registered_workers: list[_RegisteredWorkerDiagnostic]
     lock_owner_identified: Literal[False]
     guidance: str
+
+
+def _emit_output_unavailable(error: SinkEffectTargetUnavailableError, run_id: str, output_format: str) -> None:
+    """Say that an output gave no answer; the run stays resumable."""
+    if output_format == "json":
+        event = {
+            "event": "output_unavailable",
+            "run_id": run_id,
+            "plugin": error.plugin_name,
+            "cause": error.cause_type,
+            "message": str(error),
+        }
+        typer.echo(json.dumps(event), err=True)
+    else:
+        typer.echo(f"Run {run_id}: {error}", err=True)
+
+
+def _refuse_unreadable_output(sink_name: str, plugin_name: str, error: Exception) -> NoReturn:
+    """End a resume whose appending output gave no answer; nothing was written and the run stays resumable."""
+    # The class name only: a driver's text can hold addresses or values.
+    typer.echo(
+        f"Error: Cannot resume with sink '{sink_name}' (plugin: {plugin_name}). "
+        f"Its existing output cannot be read ({type(error).__name__}). Restore access and resume the run.",
+        err=True,
+    )
+    raise typer.Exit(1) from None
 
 
 def _emit_write_lock_held(error: WriteLockHeldError, output_format: str) -> None:
@@ -3401,7 +3681,7 @@ def _emit_not_resumable_event(
         reason = "source_not_exhausted"
         message = str(error)
     else:
-        reason = "no_recorded_work"
+        reason = ResumeRefusalCause.NO_RECORDED_WORK.value
         message = str(error)
     hint: str | None = None
     hint_failure: str | None = None
@@ -3424,7 +3704,8 @@ def _emit_not_resumable_event(
         _echo_leaderless_abandon_hint(error.run_id, hint, hint_failure)
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def resume(
     run_id: str = typer.Argument(..., help="Run ID to resume"),
     database: str | None = typer.Option(
@@ -3434,10 +3715,7 @@ def resume(
         help="Path to Landscape database file (SQLite).",
     ),
     settings_file: str | None = typer.Option(
-        None,
-        "--settings",
-        "-s",
-        help="Path to settings YAML file (default: settings.yaml).",
+        None, "--settings", "-s", help="Path to settings YAML file (default: settings.yaml). Required with --managed."
     ),
     execute: bool = typer.Option(
         False,
@@ -3452,7 +3730,7 @@ def resume(
         help="Output format: 'console' (human-readable) or 'json' (structured JSON).",
     ),
 ) -> None:
-    """Resume a failed run from its last checkpoint.
+    """Resume an eligible failed, interrupted or leaderless run from its last checkpoint.
 
     By default, shows what WOULD happen (dry run). Use --execute to
     actually resume processing.
@@ -3468,8 +3746,11 @@ def resume(
         # Resume with explicit database path
         elspeth resume run-abc123 --database ./landscape.db --execute
     """
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
+    refuse_deferred_secret_validation_in_run()
     from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
-    from elspeth.core.landscape import LandscapeDB
 
     # Settings are REQUIRED for topology validation
     settings_path = Path(settings_file).expanduser() if settings_file else Path("settings.yaml")
@@ -3482,12 +3763,15 @@ def resume(
     # Load settings with Key Vault secrets (same flow as 'run' command)
     # This ensures ${VAR} placeholders are resolved correctly for keyvault-backed configs
     try:
+        _refuse_cli_nonlive_resume(settings_path, run_id, database)
         if execute:
             from elspeth.engine.orchestrator.preflight import SinkEffectExecutionPurpose
 
-            _refuse_cli_nonlive_resume(settings_path, run_id, database)
             _preflight_raw_settings_sink_effects(settings_path, purpose=SinkEffectExecutionPurpose.RESUME)
         settings_config, _secret_resolutions = _load_settings_with_secrets(settings_path)
+    except NonResumableRunError as e:
+        _emit_not_resumable_event(e, output_format)
+        raise typer.Exit(1) from e
     except FileNotFoundError:
         typer.echo(f"Error: Settings file not found: {settings_path}", err=True)
         raise typer.Exit(1) from None
@@ -3527,9 +3811,8 @@ def resume(
         raise typer.Exit(1) from None
 
     if execute:
-        # Resume executes sinks in their post-resume live mode. Switch the
-        # live instances BEFORE admission is issued so the admission receipt
-        # and the durable effect identity bind the mode resume actually uses
+        # Resume executes sinks in their configured mode. Refuse the sinks
+        # the command line does not resume BEFORE admission is issued
         # (elspeth-fc9906e398).
         _configure_execution_sinks_for_resume(_execution_sinks_for_graph(settings_config, plugins.sinks))
         try:
@@ -3544,22 +3827,7 @@ def resume(
             typer.echo(f"Sink effect preflight failed: {e}", err=True)
             raise typer.Exit(1) from None
 
-    # Resolve database URL
-    if database:
-        db_path = Path(database).expanduser().resolve()
-        # Fail fast with clear error if file doesn't exist
-        # (prevents silent creation of empty DB on typoed paths)
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1) from None
-        db_url = f"sqlite:///{db_path}"
-    else:
-        db_url = settings_config.landscape.url
-        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
-        # Informational banner only — suppress in JSON mode so stdout stays a
-        # clean JSON/JSONL stream for programmatic callers.
-        if output_format != "json":
-            typer.echo(f"Using database from settings.yaml: {db_url}")
+    db_url = _recovery_database_url(database, settings_config, output_format)
 
     # Resolve SQLCipher passphrase
     from elspeth.cli_helpers import resolve_audit_passphrase
@@ -3571,8 +3839,20 @@ def resume(
         raise typer.Exit(1) from None
 
     # Initialize database and recovery manager
+    from elspeth.core.landscape.database import SchemaCompatibilityError
+
     try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+        db = _open_recovery_landscape(settings_config, db_url=db_url, passphrase=passphrase, execute=execute)
+    except SchemaCompatibilityError as e:
+        # Read-only opens skip the writer's SQLite admission precheck. Keep
+        # its preserve/refuse guidance without opening a writable connection.
+        if not execute and not e.additive_index_upgrade:
+            e = SchemaCompatibilityError(
+                "Landscape database is unsupported. Preserve this store unchanged and configure an explicitly new "
+                f"Landscape database. Detail: {e}"
+            )
+        _emit_schema_compatibility_error(e, output_format, operation="resume")
+        raise typer.Exit(1) from None
     except Exception as e:
         typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None
@@ -3620,16 +3900,25 @@ def resume(
         # Check if run can be resumed (with topology validation)
         check = recovery_manager.can_resume(run_id, execution_graph)
 
+        if check.can_resume:
+            # The claim of the leader seat refuses a run that still belongs to
+            # the web service. The dry run has to say the same.
+            check = check_run_open_to_command_line_resume(db, run_id)
         if not check.can_resume:
             assert check.reason is not None and check.cause is not None
             raise NonResumableRunError(run_id, check.reason, cause=check.cause)
+
+        if not execute:
+            # --execute refused these sinks above. The dry run must not report
+            # a run as resumable that --execute refuses.
+            _configure_execution_sinks_for_resume(_execution_sinks_for_graph(settings_config, plugins.sinks))
 
         # Get resume point information
         resume_point = recovery_manager.get_resume_point(run_id, execution_graph)
 
         # Resume re-drives the run's durable scheduler work; it never
         # re-derives a source row.
-        scheduler_work_items = recovery_manager.count_active_scheduler_work(run_id)
+        scheduler_work_items, rows_waiting = recovery_manager.count_work_awaiting_resume(run_id)
 
         # F1: buffered barrier tokens live in the scheduler journal, not the
         # checkpoint — "what will be restored" is the journal's BLOCKED
@@ -3646,13 +3935,14 @@ def resume(
                 "blocked_barrier_rows": blocked_barrier_rows,
             },
             "scheduler_work_items": scheduler_work_items,
+            "rows_waiting_for_resume": rows_waiting,
         }
 
         if output_format == "json" and not execute:
             import json as json_module
 
             resume_info["dry_run"] = True
-            typer.echo(json_module.dumps(resume_info, indent=2))
+            machine_document().write(json_module.dumps(resume_info, indent=2))
             return
 
         if output_format != "json":
@@ -3665,6 +3955,7 @@ def resume(
                 typer.echo("  Has barrier scalars: No")
             typer.echo(f"  Blocked barrier rows (journal): {blocked_barrier_rows}")
             typer.echo(f"  Scheduler work items (to re-drive): {scheduler_work_items}")
+            typer.echo(f"  Rows in work, waiting for resume: {rows_waiting}")
 
         if not execute:
             if output_format != "json":
@@ -3679,56 +3970,47 @@ def resume(
         # Get payload store from settings
         from elspeth.core.payload_store import FilesystemPayloadStore
 
-        if settings_config.payload_store.backend != "filesystem":
-            typer.echo(
-                f"Error: Unsupported payload store backend '{settings_config.payload_store.backend}'. "
-                f"Only 'filesystem' is currently supported.",
-                err=True,
-            )
-            raise typer.Exit(1)
+        binding = ready_binding(db, settings_config.payload_store)
+        payload_store = FilesystemPayloadStore.open_existing(binding)
 
-        payload_path = settings_config.payload_store.base_path
-        if not payload_path.exists():
-            typer.echo(f"Error: Payload directory not found: {payload_path}", err=True)
-            raise typer.Exit(1)
+        from sqlalchemy.exc import SQLAlchemyError
 
-        payload_store = FilesystemPayloadStore(payload_path)
-
-        # CRITICAL: Validate sink output targets for resume mode.
-        # The sinks were already switched to their resume (append) mode by
-        # _configure_execution_sinks_for_resume BEFORE admission was issued,
-        # so the admission receipt binds the live post-resume mode
-        # (elspeth-fc9906e398).
+        # Validate an existing output target only where the sink will keep
+        # its content: a sink the user configured to append. A write-mode
+        # sink rebuilds its output from the run's effect chain and never
+        # reads a file that was there before, so a file left by an earlier
+        # run is neither a reason to refuse nor something to check.
         resume_sinks = {}
 
         for sink_name, sink in execution_sinks.items():
-            # For sinks with headers: original, provide field resolution
-            # mapping BEFORE validation so they can correctly compare display names
             if sink.needs_resume_field_resolution:
+                from elspeth.contracts.types import SinkName
                 from elspeth.core.landscape.factory import RecorderFactory
+                from elspeth.engine.orchestrator.resume import check_original_header_output_for_resume
 
-                factory = RecorderFactory(db)
                 try:
-                    field_resolution = factory.run_lifecycle.get_resume_field_resolution(run_id)
-                except contract_errors.AuditIntegrityError as e:
+                    validation = check_original_header_output_for_resume(
+                        RecorderFactory(db),
+                        run_id,
+                        execution_graph.get_sink_id_map()[SinkName(sink_name)],
+                        sink,
+                        effect_mode=execution_sink_modes[sink_name],
+                        graph=execution_graph,
+                    )
+                except OSError as e:
+                    _refuse_unreadable_output(sink_name, sink.name, e)
+                except (contract_errors.AuditIntegrityError, contract_errors.PluginContractViolation, NotImplementedError, ValueError) as e:
                     typer.echo(f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). {e}", err=True)
                     raise typer.Exit(1) from None
-                if field_resolution is None:
-                    typer.echo(
-                        f"Error: Cannot resume with sink '{sink_name}' (plugin: {sink.name}). "
-                        "This sink uses headers: original but the source field-resolution mapping "
-                        "is missing from the audit trail.",
-                        err=True,
-                    )
-                    raise typer.Exit(1)
-                try:
-                    sink.set_resume_field_resolution(field_resolution)
-                except (NotImplementedError, ValueError) as e:
-                    typer.echo(f"Error: Cannot resume with sink '{sink_name}': {e}", err=True)
-                    raise typer.Exit(1) from None
 
-            # Validate output target schema compatibility
-            validation = sink.validate_output_target()
+            elif execution_sink_modes[sink_name] == "append":
+                try:
+                    validation = sink.validate_output_target()
+                except (OSError, SQLAlchemyError) as e:
+                    _refuse_unreadable_output(sink_name, sink.name, e)
+            else:
+                resume_sinks[sink_name] = sink
+                continue
             if not validation.valid:
                 typer.echo(
                     f"\nError: Cannot resume with sink '{sink_name}'.\nOutput target schema mismatch: {validation.error_message}",
@@ -3759,7 +4041,7 @@ def resume(
 
         resume_plugins = replace(
             plugins,
-            sinks=resume_sinks,  # Use append-mode sinks
+            sinks=resume_sinks,
         )
 
         # Execute resume from persisted rows with the original plugin evidence.
@@ -3775,23 +4057,11 @@ def resume(
                 sink_effect_modes=execution_sink_modes,
                 sink_effect_admission=sink_effect_admission,
             )
+            failures = _completion_failures(db, run_id, result.status)
+        except PayloadLedgerError:
+            raise
         except GracefulShutdownError as e:
-            if output_format == "json":
-                import json as json_mod
-
-                typer.echo(
-                    json_mod.dumps(
-                        {
-                            "event": "interrupted",
-                            "run_id": e.run_id,
-                            "rows_processed": e.rows_processed,
-                            "message": str(e),
-                        }
-                    )
-                )
-            else:
-                typer.echo(f"\nResume interrupted after {e.rows_processed} rows.")
-                _emit_interrupted_resume_guidance(db, e.run_id)
+            _emit_interrupted(db, e, output_format, command="Resume", graph=execution_graph)
             raise typer.Exit(3)  # noqa: B904 -- distinct exit code: 0=success, 1=error, 3=interrupted
         except (EmptyResumeStateError, IncompleteSourceResumeError, NonResumableRunError) as e:
             # ADR-025 §3: this catch MUST precede the TIER_1_ERRORS
@@ -3807,6 +4077,9 @@ def resume(
             raise typer.Exit(3)  # noqa: B904 — eviction is an interrupted-style exit
         except WriteLockHeldError as e:
             _emit_write_lock_held(e, output_format)
+            raise typer.Exit(1) from e
+        except SinkEffectTargetUnavailableError as e:
+            _emit_output_unavailable(e, run_id, output_format)
             raise typer.Exit(1) from e
         except contract_errors.TIER_1_ERRORS as e:
             # Tier 1 violations and framework bugs MUST be clearly distinguishable
@@ -3860,11 +4133,16 @@ def resume(
         from elspeth.engine.orchestrator.run_status import cli_completion_for
 
         _, resume_exit_code = cli_completion_for(result.status)
+        if failures.error is not None:
+            resume_exit_code = 4
 
+        from elspeth.core.landscape.factory import RecorderFactory
+
+        discarded_by_source = RecorderFactory.read_only(db).run_status_projection.count_rows_discarded_by_source(run_id)
         if output_format == "json":
             import json as json_module
 
-            typer.echo(
+            machine_document().write(
                 json_module.dumps(
                     {
                         **resume_info,
@@ -3872,9 +4150,14 @@ def resume(
                             "rows_processed": result.rows_processed,
                             "rows_succeeded": result.rows_succeeded,
                             "rows_failed": result.rows_failed,
+                            "rows_quarantined": result.rows_quarantined,
+                            "rows_sent_to_fallback": result.rows_sent_to_fallback,
+                            "rows_discarded_by_source": discarded_by_source,
                             "collector_groups_failed": result.collector_groups_failed,
+                            "sources_cut_short": result.to_dict()["sources_cut_short"],
                             "status": result.status.value,
                             "exit_code": resume_exit_code,
+                            **_failure_fields(failures, execution_graph),
                         },
                     },
                     indent=2,
@@ -3885,12 +4168,21 @@ def resume(
             typer.echo(f"  Rows processed: {result.rows_processed}")
             typer.echo(f"  Rows succeeded: {result.rows_succeeded}")
             typer.echo(f"  Rows failed: {result.rows_failed}")
+            typer.echo(f"  Rows quarantined (part of the failed): {result.rows_quarantined}")
+            typer.echo(f"  Rows sent to a fallback output: {result.rows_sent_to_fallback}")
+            typer.echo(f"  Records discarded by the source (not processed): {discarded_by_source}")
             typer.echo(f"  Collector groups failed: {result.collector_groups_failed}")
             typer.echo(f"  Status: {result.status.value}")
+            for cut in result.sources_cut_short:
+                typer.echo(f"  {cut.sentence}")
+            _echo_incomplete_rows(failures, execution_graph)
 
         if resume_exit_code != 0:
             raise typer.Exit(resume_exit_code)
 
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from e
     except (EmptyResumeStateError, IncompleteSourceResumeError, NonResumableRunError) as e:
         # ADR-025 §3: catches the empty-state raise from recovery's
         # ``verify_contract_integrity()`` (reached via ``can_resume``
@@ -3910,7 +4202,8 @@ def resume(
         _close_landscape_db(db, pending_exc=sys.exc_info()[1])
 
 
-@app.command("export-resume")
+@app.command("export-resume", cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def export_resume(
     run_id: str = typer.Argument(..., help="Finalized run whose audit export should be resumed."),
     database: str | None = typer.Option(
@@ -3920,10 +4213,7 @@ def export_resume(
         help="Path to Landscape database file (SQLite).",
     ),
     settings_file: str | None = typer.Option(
-        None,
-        "--settings",
-        "-s",
-        help="Path to settings YAML file (default: settings.yaml).",
+        None, "--settings", "-s", help="Path to settings YAML file (default: settings.yaml). Required with --managed."
     ),
     execute: bool = typer.Option(
         False,
@@ -3940,11 +4230,8 @@ def export_resume(
 ) -> None:
     """Resume a finalized run's unfinished audit export.
 
-    Production recovery path for the window after run finalization where a
-    crash or transient sink failure left the run's export PENDING/FAILED and
-    its durable sink effect PREPARED/IN_FLIGHT. The immutable snapshot winner
-    is reused (never re-derived) and the durable effect is reconciled, so
-    publication happens exactly once.
+    The export status may be pending, failed or unset. Execution reuses an
+    existing immutable snapshot and reconciles any recorded sink effect.
 
     By default, shows eligibility (dry run). Use --execute to actually
     resume the export.
@@ -3957,7 +4244,9 @@ def export_resume(
         # Actually resume the export
         elspeth export-resume run-abc123 --execute
     """
-    from elspeth.core.landscape import LandscapeDB
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
     from elspeth.engine.orchestrator.export import audit_export_resume_refusal, resume_audit_export
 
     settings_path = Path(settings_file).expanduser() if settings_file else Path("settings.yaml")
@@ -4000,18 +4289,7 @@ def export_resume(
         typer.echo(f"Configuration error: {exc}", err=True)
         raise typer.Exit(1) from None
 
-    # Resolve database URL (same discipline as `resume`)
-    if database:
-        db_path = Path(database).expanduser().resolve()
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1) from None
-        db_url = f"sqlite:///{db_path}"
-    else:
-        db_url = settings_config.landscape.url
-        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
-        if output_format != "json":
-            typer.echo(f"Using database from settings.yaml: {db_url}")
+    db_url = _recovery_database_url(database, settings_config, output_format)
 
     from elspeth.cli_helpers import resolve_audit_passphrase
 
@@ -4022,7 +4300,7 @@ def export_resume(
         raise typer.Exit(1) from None
 
     try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+        db = _open_recovery_landscape(settings_config, db_url=db_url, passphrase=passphrase, execute=execute)
     except Exception as e:
         typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None
@@ -4045,7 +4323,7 @@ def export_resume(
 
         from elspeth.core.landscape.factory import RecorderFactory
 
-        run = RecorderFactory(db).run_lifecycle.get_run(run_id)
+        run = RecorderFactory.read_only(db).run_lifecycle.get_run(run_id)
         refusal = audit_export_resume_refusal(run, run_id)
 
         export_info: dict[str, Any] = {
@@ -4069,7 +4347,7 @@ def export_resume(
                 import json as json_module
 
                 typer.echo(
-                    json_module.dumps({**export_info, "event": "export_resume_refused", "cause": refusal.cause.value}, indent=2),
+                    json_module.dumps({**export_info, "event": "export_resume_refused", "cause": refusal.cause.value}),
                     err=True,
                 )
             else:
@@ -4081,27 +4359,17 @@ def export_resume(
                 import json as json_module
 
                 export_info["dry_run"] = True
-                typer.echo(json_module.dumps(export_info, indent=2))
+                machine_document().write(json_module.dumps(export_info, indent=2))
             else:
                 typer.echo(f"Run {run_id} export can be resumed.")
                 typer.echo("\nDry run - use --execute to actually resume the export.")
             return
 
         # Build the same export resources the run path uses.
-        from elspeth.core.payload_store import FilesystemPayloadStore
+        from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 
-        if settings_config.payload_store.backend != "filesystem":
-            typer.echo(
-                f"Error: Unsupported payload store backend '{settings_config.payload_store.backend}'. "
-                f"Only 'filesystem' is currently supported.",
-                err=True,
-            )
-            raise typer.Exit(1)
-        payload_path = settings_config.payload_store.base_path
-        if not payload_path.exists():
-            typer.echo(f"Error: Payload directory not found: {payload_path}", err=True)
-            raise typer.Exit(1)
-        payload_store = FilesystemPayloadStore(payload_path)
+        binding = ready_binding(db, settings_config.payload_store)
+        payload_store = DiagnosticPayloadStore(db, binding.root, run_id=run_id, policy=payload_policy(settings_config.payload_store))
 
         from elspeth.contracts.coordination import mint_worker_id
         from elspeth.core.audit_export_content_store import create_audit_export_content_store
@@ -4119,6 +4387,7 @@ def export_resume(
                 settings_config,
                 make_sink_factory(settings_config),
                 payload_store=payload_store,
+                payload_binding=binding,
                 audit_export_content_store=audit_export_content_store,
                 audit_export_content_store_resolver=audit_export_content_store_resolver,
                 worker_id=mint_worker_id(run_id),
@@ -4160,9 +4429,12 @@ def export_resume(
         if output_format == "json":
             import json as json_module
 
-            typer.echo(json_module.dumps({**export_info, "export_status": "completed", "resumed": True}, indent=2))
+            machine_document().write(json_module.dumps({**export_info, "export_status": "completed", "resumed": True}, indent=2))
         else:
             typer.echo(f"Export resumed successfully for run {run_id}: export status is now 'completed'.")
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from e
     finally:
         import sys
 
@@ -4181,13 +4453,15 @@ class _AbandonPreflightPayload(TypedDict):
     source_lifecycle: dict[str, str]
     work_item_counts: dict[str, int]
     undecided_tokens: int
+    forecast_abandoned_tokens: int | None
     resumable: bool
     resume_reason: str | None
     admissible: bool
     refusal: str | None
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def abandon(
     run_id: str = typer.Argument(..., help="Run ID of the leaderless run to finalize"),
     database: str | None = typer.Option(
@@ -4197,10 +4471,7 @@ def abandon(
         help="Path to Landscape database file (SQLite).",
     ),
     settings_file: str | None = typer.Option(
-        None,
-        "--settings",
-        "-s",
-        help="Path to settings YAML file (default: settings.yaml).",
+        None, "--settings", "-s", help="Path to settings YAML file (default: settings.yaml). Required with --managed."
     ),
     execute: bool = typer.Option(
         False,
@@ -4215,19 +4486,20 @@ def abandon(
         help="Output format: 'console' (human-readable) or 'json' (structured JSON).",
     ),
 ) -> None:
-    """Finalize a run whose leader died, recording its undecided work as abandoned.
+    """Finalize a RUNNING run with a vacant or expired leader seat.
 
-    When a multi-worker leader is killed mid-run the run stays RUNNING with an
-    expired seat. `elspeth resume` refuses it while any source is still
-    loading (resume replays only persisted rows, so unread source rows may
-    exist), and nothing else can reach it. This verb takes the dead seat
-    through the same takeover CAS resume uses and finalizes the run as
-    INTERRUPTED under it: every token nothing will ever decide is recorded
-    ABANDONED (ADR-038), open sink effects are failed, followers are departed,
-    and the seat is vacated. A run the gates still consider resumable is
-    finalized without abandoning anything and stays resumable.
+    With --execute, abandon takes the seat, marks the run INTERRUPTED,
+    records follower departures and releases the seat.
 
-    By default, shows what WOULD happen (dry run). Use --execute to act.
+    For a replay or verify run, or a run with no checkpoint, no source
+    records or an incomplete source, abandon also records undecided tokens
+    as ABANDONED and marks open sink effects as failed (ADR-038).
+    An engine or canonical version mismatch or a damaged resume record alone leaves pending tokens
+    and open sink effects unchanged even though it prevents resume.
+
+    The default dry run forecasts new abandonment records. Execution reports
+    the run total, including earlier abandonments. Prefer `elspeth resume`
+    if the run is resumable.
 
     Examples:
 
@@ -4240,7 +4512,13 @@ def abandon(
         # Explicit database path
         elspeth abandon run-abc123 --database ./landscape.db --execute
     """
-    from elspeth.core.landscape import LandscapeDB
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from elspeth.core.landscape.errors import LandscapeRecordError
+    from elspeth.core.payload_ledger.inspection import run_requires_payload_binding
     from elspeth.engine.orchestrator.abandon import abandon_leaderless_run, inspect_leaderless_run
 
     settings_path = Path(settings_file).expanduser() if settings_file else Path("settings.yaml")
@@ -4269,18 +4547,7 @@ def abandon(
         typer.echo(f"Error loading secrets: {e}", err=True)
         raise typer.Exit(1) from None
 
-    # Resolve database URL (same discipline as `resume` / `export-resume`)
-    if database:
-        db_path = Path(database).expanduser().resolve()
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1) from None
-        db_url = f"sqlite:///{db_path}"
-    else:
-        db_url = settings_config.landscape.url
-        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
-        if output_format != "json":
-            typer.echo(f"Using database from settings.yaml: {db_url}")
+    db_url = _recovery_database_url(database, settings_config, output_format)
 
     from elspeth.cli_helpers import resolve_audit_passphrase
 
@@ -4291,13 +4558,29 @@ def abandon(
         raise typer.Exit(1) from None
 
     try:
-        db = LandscapeDB.from_url(db_url, passphrase=passphrase, create_tables=False)
+        db = _open_recovery_landscape(settings_config, db_url=db_url, passphrase=passphrase, execute=execute)
     except Exception as e:
         typer.echo(f"Error connecting to database: {e}", err=True)
         raise typer.Exit(1) from None
 
     try:
-        preflight = inspect_leaderless_run(db, run_id)
+        try:
+            preflight = inspect_leaderless_run(db, run_id)
+        except (contract_errors.AuditIntegrityError, ValueError) as damage:
+            if isinstance(damage, LandscapeRecordError) and isinstance(damage.__cause__, SQLAlchemyError):
+                raise  # The database did not answer, which says nothing about the run.
+            reason = f"its record is damaged and has to be repaired first ({damage})"
+            if output_format == "json":
+                refused = {
+                    "event": "abandon_refused",
+                    "run_id": run_id,
+                    "reason": reason,
+                    "cause": ResumeRefusalCause.RUN_RECORD_DAMAGED.value,
+                }
+                typer.echo(json.dumps(refused), err=True)
+            else:
+                typer.echo(f"\nCannot abandon run {run_id}: {reason}", err=True)
+            raise typer.Exit(1) from damage
         preflight_payload: _AbandonPreflightPayload = {
             "event": "abandon_preflight",
             "run_id": run_id,
@@ -4308,6 +4591,7 @@ def abandon(
             "source_lifecycle": dict(preflight.source_lifecycle),
             "work_item_counts": dict(preflight.work_item_counts),
             "undecided_tokens": preflight.undecided_tokens,
+            "forecast_abandoned_tokens": preflight.forecast_abandoned_tokens,
             "resumable": preflight.resume_check.can_resume,
             "resume_reason": preflight.resume_check.reason,
             "admissible": preflight.admissible,
@@ -4328,7 +4612,7 @@ def abandon(
 
         if output_format == "json":
             if not execute:
-                typer.echo(json.dumps(preflight_payload))
+                machine_document().write(json.dumps(preflight_payload))
         else:
             run_status = preflight.run_status.value if preflight.run_status is not None else "absent"
             seat = "vacant" if preflight.leader_worker_id is None else f"{preflight.leader_worker_id} (expired {preflight.seat_expires_at})"
@@ -4342,18 +4626,49 @@ def abandon(
             typer.echo(f"  Undecided tokens: {preflight.undecided_tokens}")
             if preflight.resume_check.can_resume:
                 typer.echo(f"  Resumable: yes — prefer `elspeth resume {run_id} --execute`; abandon keeps its tokens pending")
+            elif preflight.resume_check.cause is ResumeRefusalCause.RUN_OWNED_BY_ADMITTING_SERVICE:
+                typer.echo(
+                    "  Resumable: not while it is running — the web service that started this run continues it by itself; "
+                    "start the web server again if none runs."
+                )
+                typer.echo(f"  To take it over here, end it with --execute, then use `elspeth resume {run_id} --execute`.")
             else:
                 typer.echo(f"  Resumable: no — this run cannot be resumed: {preflight.resume_check.reason}")
             if not execute:
                 typer.echo("\nDry run - use --execute to take the dead leader's seat and finalize the run as interrupted.")
-                if not preflight.resume_check.can_resume:
-                    typer.echo(f"  {preflight.undecided_tokens} undecided token(s) would be recorded as abandoned (ADR-038).")
+                if preflight.forecast_abandoned_tokens is not None:
+                    typer.echo(f"  New abandonment records expected: {preflight.forecast_abandoned_tokens} (ADR-038)")
+                    typer.echo("  Open sink effects would be marked as failed.")
+                else:
+                    typer.echo("  Pending tokens and open sink effects would remain unchanged.")
 
         if not execute:
             return
 
+        def report_seat_release_error(error: SQLAlchemyError) -> None:
+            message = f"Run {run_id} finalized as interrupted, but leader seat release failed"
+            if output_format == "json":
+                typer.echo(
+                    json.dumps(
+                        {
+                            "event": "abandon_seat_release_failed",
+                            "run_id": run_id,
+                            "run_status": RunStatus.INTERRUPTED.value,
+                            "message": message,
+                        }
+                    ),
+                    err=True,
+                )
+            else:
+                typer.echo(message, err=True)
+            raise typer.Exit(1) from error
+
         try:
-            outcome = abandon_leaderless_run(db, run_id)
+            binding = ready_binding(db, settings_config.payload_store) if run_requires_payload_binding(db, run_id) else None
+            outcome = abandon_leaderless_run(db, run_id, payload_binding=binding, on_seat_release_error=report_seat_release_error)
+        except PayloadLedgerError as e:
+            _emit_payload_error(e, output_format)
+            raise typer.Exit(1) from None
         except WriteLockHeldError as e:
             _emit_write_lock_held(e, output_format)
             raise typer.Exit(1) from e
@@ -4375,7 +4690,7 @@ def abandon(
             raise typer.Exit(1) from e
 
         if output_format == "json":
-            typer.echo(
+            machine_document().write(
                 json.dumps(
                     {
                         "event": "abandoned",
@@ -4391,7 +4706,8 @@ def abandon(
             typer.echo(
                 f"\nRun {outcome.run_id} finalized as {outcome.run_status.value} by {outcome.worker_id} (epoch {outcome.leader_epoch})."
             )
-            typer.echo(f"  Tokens abandoned: {outcome.abandoned_tokens}")
+            total = outcome.abandoned_tokens if outcome.abandoned_tokens is not None else "count unavailable"
+            typer.echo(f"  Tokens abandoned (run total): {total}")
             if outcome.abandoned_tokens:
                 typer.echo("Start a fresh run to reprocess the source; the abandoned work is recorded in the audit trail.")
     finally:
@@ -4400,7 +4716,8 @@ def abandon(
         _close_landscape_db(db, pending_exc=sys.exc_info()[1])
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FORMAT)
 def join(
     run_id: str = typer.Argument(..., help="Run ID to join as a follower worker."),
     database: str | None = typer.Option(
@@ -4410,10 +4727,7 @@ def join(
         help="Path to Landscape database file (SQLite).",
     ),
     settings_file: str | None = typer.Option(
-        None,
-        "--settings",
-        "-s",
-        help="Path to settings YAML file (default: settings.yaml).",
+        None, "--settings", "-s", help="Path to settings YAML file (default: settings.yaml). Required with --managed."
     ),
     output_format: Literal["console", "json"] = typer.Option(
         "console",
@@ -4441,6 +4755,10 @@ def join(
         # Attach with explicit settings and database
         elspeth join run-abc123 --settings ./settings.yaml --database ./landscape.db
     """
+    if output_format == "json":
+        route_elspeth_logs_to_stderr()
+
+    refuse_deferred_secret_validation_in_run()
     import traceback
 
     from elspeth.contracts.errors import FollowerSeatDeadError, JoinNotReadyError, JoinRefusedError
@@ -4516,21 +4834,7 @@ def join(
         typer.echo(f"Error building execution graph: {e}", err=True)
         raise typer.Exit(1) from None
 
-    # Resolve database URL.
-    if database:
-        db_path = Path(database).expanduser().resolve()
-        if not db_path.exists():
-            typer.echo(f"Error: Database file not found: {db_path}", err=True)
-            raise typer.Exit(1) from None
-        db_url = f"sqlite:///{db_path}"
-    else:
-        db_url = settings_config.landscape.url
-        _validate_existing_sqlite_db_url(db_url, source="settings.yaml")
-        # Informational banner only — suppress in JSON mode so stdout stays a
-        # clean JSON/JSONL stream for programmatic callers (the join command
-        # emits structured events on stdout in --format json).
-        if output_format != "json":
-            typer.echo(f"Using database from settings.yaml: {db_url}")
+    db_url = _recovery_database_url(database, settings_config, output_format)
 
     # Resolve SQLCipher passphrase.
     from elspeth.cli_helpers import resolve_audit_passphrase
@@ -4606,6 +4910,7 @@ def join(
             sink_effect_admission=sink_effect_admission,
             sink_effect_bindings=execution_sink_bindings,
             escalation_fixpoint_bound=execution_graph.escalation_fixpoint_bound,
+            max_expand_group_width=settings_config.max_expand_group_width,
         )
 
         import threading
@@ -4618,6 +4923,7 @@ def join(
         from elspeth.core.rate_limit import RateLimitRegistry
         from elspeth.telemetry import create_telemetry_manager
 
+        binding = ready_binding(db, settings_config.payload_store)
         follower_concurrency_config = RuntimeConcurrencyConfig.from_settings(settings_config.concurrency)
         follower_rate_limit_registry = RateLimitRegistry(RuntimeRateLimitConfig.from_settings(settings_config.rate_limit))
         follower_telemetry_manager = create_telemetry_manager(RuntimeTelemetryConfig.from_settings(settings_config.telemetry))
@@ -4629,12 +4935,32 @@ def join(
 
         # Admission: Orchestrator.join_run does the filesystem preflight and the
         # atomic BEGIN IMMEDIATE admission transaction (§B.1 steps 0-2).
+        from elspeth.core.landscape.factory import RecorderFactory
         from elspeth.engine import Orchestrator
 
-        orchestrator = Orchestrator(db)
+        orchestrator = Orchestrator(db, rate_limit_registry=follower_rate_limit_registry)
+        factory: RecorderFactory | None = None
+        ctx: PluginContext | None = None
+        follower_run_entered = False
+        started_follower_transforms: list[RowPlugin] = []
+        started_follower_sinks: dict[str, SinkProtocol] = {}
+        cleanup_pending_exc: BaseException | None = None
 
         try:
-            member_token = orchestrator.join_run(run_id, settings_config, config=pipeline_config, graph=execution_graph)
+            continuation_policy = payload_policy(settings_config.payload_store, continuation=(db, run_id))
+            member_token = orchestrator.join_run(
+                run_id, settings_config, config=pipeline_config, graph=execution_graph, payload_binding=binding
+            )
+        except KeyboardInterrupt:
+            # An admission that waits for a held lock waits until this.
+            stopped = f"Stopped before this worker joined run {run_id}"
+            if output_format == "json":
+                import json as json_mod
+
+                machine_document().write(json_mod.dumps({"event": "interrupted", "run_id": run_id, "message": stopped}))
+            else:
+                typer.echo(f"\n{stopped}.")
+            raise typer.Exit(3) from None
         except JoinRefusedError as e:
             if output_format == "json":
                 import json as json_mod
@@ -4669,106 +4995,89 @@ def join(
         # The registered identity IS the membership token's worker_id (§A.1);
         # derive the per-worker hex suffix from it (format: worker:{run_id}:{HEX}).
         worker_id = member_token.worker_id
-        worker_hex = worker_id.split(":")[-1]
-
-        # Emit admission line.
-        if output_format == "json":
-            import json as json_mod
-
-            typer.echo(
-                json_mod.dumps(
-                    {
-                        "event": "joined",
-                        "run_id": run_id,
-                        "worker_id": worker_id,
-                    }
-                )
-            )
-        else:
-            typer.echo(f"Joined run {run_id} as follower {worker_id}")
-            typer.echo("Draining available work…")
-
-        # Get payload store.
-        from elspeth.core.payload_store import FilesystemPayloadStore
-
-        if settings_config.payload_store.backend != "filesystem":
-            typer.echo(
-                f"Error: Unsupported payload store backend '{settings_config.payload_store.backend}'. "
-                f"Only 'filesystem' is currently supported.",
-                err=True,
-            )
-            raise typer.Exit(1)
-
-        payload_path = settings_config.payload_store.base_path
-        if not payload_path.exists():
-            typer.echo(f"Error: Payload directory not found: {payload_path}", err=True)
-            raise typer.Exit(1)
-
-        payload_store = FilesystemPayloadStore(payload_path)
-
-        # Open a per-worker journal-enabled DB handle when JSONL journaling is
-        # configured.  We open a *second* handle (with the per-worker suffix) so
-        # the follower writes to its own distinct file alongside the leader.
-        if settings_config.landscape.dump_to_jsonl:
-            follower_db = LandscapeDB.from_url(
-                db_url,
-                passphrase=passphrase,
-                create_tables=False,
-                dump_to_jsonl=True,
-                dump_to_jsonl_path=settings_config.landscape.dump_to_jsonl_path,
-                dump_to_jsonl_fail_on_error=settings_config.landscape.dump_to_jsonl_fail_on_error,
-                dump_to_jsonl_include_payloads=settings_config.landscape.dump_to_jsonl_include_payloads,
-                dump_to_jsonl_payload_base_path=(
-                    str(settings_config.payload_store.base_path)
-                    if settings_config.landscape.dump_to_jsonl_payload_base_path is None
-                    else settings_config.landscape.dump_to_jsonl_payload_base_path
-                ),
-                dump_to_jsonl_worker_suffix=worker_hex,
-            )
-
-        active_db = follower_db if follower_db is not None else db
-
-        # Build and run the follower processor.
-        from elspeth.contracts.config import RuntimeRetryConfig
-        from elspeth.contracts.plugin_context import PluginContext
-        from elspeth.core.landscape.factory import RecorderFactory
-        from elspeth.engine.orchestrator.follower import build_follower_processor
-
-        factory = RecorderFactory(active_db, payload_store=payload_store)
-
-        follower_proc = build_follower_processor(
-            factory=factory,
-            member_token=member_token,
-            graph=execution_graph,
-            config=pipeline_config,
-            payload_store=payload_store,
-            concurrency_config=follower_concurrency_config,
-            telemetry=follower_telemetry_manager,
-            retry_config=RuntimeRetryConfig.from_settings(settings_config.retry),
-        )
-
-        ctx = PluginContext(
-            run_id=run_id,
-            config=resolve_config(settings_config),
-            landscape=factory.plugin_audit_writer(),
-            payload_store=payload_store,
-            rate_limit_registry=follower_rate_limit_registry,
-            concurrency_config=follower_concurrency_config,
-            shutdown_event=follower_shutdown_event,
-            telemetry_emit=emit_follower_telemetry,
-            member_token=member_token,
-        )
-
-        # Call on_start for all transforms and sinks — mirrors the leader's
-        # _build_run_context lifecycle.  Without this, plugins raise
-        # PluginContractViolation("Transform 'X' was called before on_start()")
-        # on the first process() call.
-        follower_run_entered = False
-        final_run_status: RunStatus | None = None
-        started_follower_transforms: list[RowPlugin] = []
-        started_follower_sinks: dict[str, SinkProtocol] = {}
-        cleanup_pending_exc: BaseException | None = None
         try:
+            worker_hex = worker_id.split(":")[-1]
+
+            # Emit admission line.
+            if output_format == "json":
+                import json as json_mod
+
+                machine_document().write(
+                    json_mod.dumps(
+                        {
+                            "event": "joined",
+                            "run_id": run_id,
+                            "worker_id": worker_id,
+                        }
+                    )
+                )
+            else:
+                typer.echo(f"Joined run {run_id} as follower {worker_id}")
+                typer.echo("Draining available work…")
+
+            # Open a per-worker journal-enabled DB handle when JSONL journaling is
+            # configured.  We open a *second* handle (with the per-worker suffix) so
+            # the follower writes to its own distinct file alongside the leader.
+            if settings_config.landscape.dump_to_jsonl:
+                follower_db = LandscapeDB.from_url(
+                    db_url,
+                    passphrase=passphrase,
+                    create_tables=False,
+                    dump_to_jsonl=True,
+                    dump_to_jsonl_path=settings_config.landscape.dump_to_jsonl_path,
+                    dump_to_jsonl_fail_on_error=settings_config.landscape.dump_to_jsonl_fail_on_error,
+                    dump_to_jsonl_include_payloads=settings_config.landscape.dump_to_jsonl_include_payloads,
+                    dump_to_jsonl_payload_base_path=(
+                        str(settings_config.payload_store.base_path)
+                        if settings_config.landscape.dump_to_jsonl_payload_base_path is None
+                        else settings_config.landscape.dump_to_jsonl_payload_base_path
+                    ),
+                    dump_to_jsonl_worker_suffix=worker_hex,
+                )
+
+            active_db = follower_db if follower_db is not None else db
+
+            # Build and run the follower processor.
+            from elspeth.contracts.config import RuntimeRetryConfig
+            from elspeth.contracts.plugin_context import PluginContext
+            from elspeth.core.payload_ledger.dependencies import PayloadDependencyPlan
+            from elspeth.core.payload_ledger.member import member_payload_store
+            from elspeth.core.payload_ledger.plugin_access import plugin_payload_port
+            from elspeth.engine.orchestrator.follower import build_follower_processor
+
+            payload_store = member_payload_store(
+                active_db,
+                binding=binding,
+                member_token=member_token,
+                dependencies=PayloadDependencyPlan.from_graph(execution_graph),
+                policy=continuation_policy,
+            )
+            factory = RecorderFactory(active_db, payload_store=payload_store)
+
+            follower_proc = build_follower_processor(
+                factory=factory,
+                member_token=member_token,
+                graph=execution_graph,
+                config=pipeline_config,
+                payload_store=payload_store,
+                concurrency_config=follower_concurrency_config,
+                telemetry=follower_telemetry_manager,
+                retry_config=RuntimeRetryConfig.from_settings(settings_config.retry),
+            )
+
+            ctx = PluginContext(
+                run_id=run_id,
+                config=resolve_config(settings_config),
+                landscape=factory.plugin_audit_writer(),
+                payload_store=plugin_payload_port(payload_store),
+                rate_limit_registry=follower_rate_limit_registry.for_run(follower_shutdown_event),
+                concurrency_config=follower_concurrency_config,
+                shutdown_event=follower_shutdown_event,
+                telemetry_emit=emit_follower_telemetry,
+                member_token=member_token,
+            )
+
+            # Start only transforms and sinks. The follower never opens sources.
             _start_follower_plugin_lifecycle(
                 transforms=follower_transforms,
                 sinks=execution_sinks,
@@ -4781,7 +5090,7 @@ def join(
             )
 
             follower_run_entered = True
-            final_run_status = follower_proc.run(ctx)
+            final_run_status: RunStatus | None = follower_proc.run(ctx)
         except RunWorkerEvictedError as e:
             try:
                 _emit_worker_evicted_event(e, output_format)
@@ -4826,7 +5135,7 @@ def join(
                 if output_format == "json":
                     import json as json_mod
 
-                    typer.echo(
+                    machine_document().write(
                         json_mod.dumps(
                             {
                                 "event": "interrupted",
@@ -4845,10 +5154,16 @@ def join(
             cleanup_pending_exc = pending_exc
             raise
         finally:
+            if cleanup_pending_exc is not None:
+                # Wake pooled workers before cleanup waits for them to finish.
+                follower_shutdown_event.set()
             if not follower_run_entered:
                 from elspeth.engine._best_effort import best_effort
 
                 with best_effort("Follower depart after startup failure", run_id=run_id, worker_id=worker_id):
+                    if factory is None:
+                        # Early setup can fail before the payload store or journal opens.
+                        factory = RecorderFactory(follower_db if follower_db is not None else db, payload_store=None)
                     factory.run_coordination.depart_worker(member_token=member_token)
 
             # Mirror the leader's teardown via the canonical cleanup_plugins:
@@ -4866,14 +5181,15 @@ def join(
             # (mirrors the resume path's include_source=False).
             from elspeth.engine.orchestrator.cleanup import cleanup_plugins as _cleanup_plugins
 
-            _cleanup_plugins(
-                pipeline_config,
-                ctx,
-                include_source=False,
-                pending_exc=cleanup_pending_exc,
-                started_transforms=started_follower_transforms,
-                started_sinks=started_follower_sinks,
-            )
+            if ctx is not None:
+                _cleanup_plugins(
+                    pipeline_config,
+                    ctx,
+                    include_source=False,
+                    pending_exc=cleanup_pending_exc,
+                    started_transforms=started_follower_transforms,
+                    started_sinks=started_follower_sinks,
+                )
 
         # Clean departure: the follower left a run it read as terminal. Exit 0
         # reports the departure, not the run's outcome, so name the status read.
@@ -4884,7 +5200,7 @@ def join(
         if output_format == "json":
             import json as json_mod
 
-            typer.echo(
+            machine_document().write(
                 json_mod.dumps(
                     {
                         "event": "departed",
@@ -4898,6 +5214,9 @@ def join(
         else:
             typer.echo(f"\nJoined run {run_id} as follower {worker_id}; {departure}.")
 
+    except PayloadLedgerError as e:
+        _emit_payload_error(e, output_format)
+        raise typer.Exit(1) from e
     except contract_errors.TIER_1_ERRORS as e:
         if output_format == "json":
             import json as json_mod
@@ -4955,7 +5274,8 @@ def join(
             db.close()
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
+@_machine_output(_JSON_FLAG)
 def health(
     ctx: typer.Context,
     json_output: bool = typer.Option(
@@ -4984,13 +5304,13 @@ def health(
     skip_web: bool = typer.Option(
         True,
         "--skip-web/--check-web",
-        help="Skip web interface check. Default: skip (batch containers). Use --check-web to probe.",
+        help="Probe with --check-web, --host or --port. Explicit --skip-web overrides --host and --port.",
     ),
 ) -> None:
     """Check system health for deployment verification.
 
-    Verifies that ELSPETH is properly configured and can connect to
-    required services. Used by deployment scripts and container health checks.
+    Reports version and directory checks. Tests database connectivity when
+    DATABASE_URL is set and probes the web server when requested.
 
     Examples:
 
@@ -5009,6 +5329,9 @@ def health(
         # Verbose with details
         elspeth health --verbose
     """
+    if json_output:
+        route_elspeth_logs_to_stderr()
+
     import json as json_module
     import subprocess
     import sys
@@ -5068,9 +5391,17 @@ def health(
         try:
             from sqlalchemy import create_engine, text
 
-            engine = create_engine(db_url)
-            with engine.connect() as conn:
-                conn.execute(text("SELECT 1"))
+            from elspeth.core.sqlite import install_sqlite_full_sync
+
+            parsed = parse_database_url(db_url)
+            require_sqlite_filename(parsed)
+            engine = create_engine(parsed)
+            try:
+                install_sqlite_full_sync(engine)
+                with engine.connect() as conn:
+                    conn.execute(text("SELECT 1"))
+            finally:
+                engine.dispose()
             checks["database"] = {
                 "status": "ok",
                 "value": "connected",
@@ -5078,7 +5409,7 @@ def health(
         except Exception as e:
             checks["database"] = {
                 "status": "error",
-                "value": str(e),
+                "value": str(e) if isinstance(e, (InvalidDatabaseURL, SQLiteFilenameError)) else type(e).__name__,
             }
             overall_healthy = False
     else:
@@ -5222,7 +5553,7 @@ def health(
             "commit": git_sha,
             "checks": checks,
         }
-        typer.echo(json_module.dumps(result, indent=2))
+        machine_document().write(json_module.dumps(result, indent=2))
     else:
         typer.echo(f"Status: {status}")
         typer.echo(f"Version: {__version__}")
@@ -5245,8 +5576,9 @@ def health(
         raise typer.Exit(1)
 
 
-@app.command()
+@app.command(cls=ElspethCommand)
 def web(
+    ctx: typer.Context,
     port: int = typer.Option(8451, help="Port to listen on"),
     host: str = typer.Option("127.0.0.1", help="Host to bind to"),
     auth: str | None = typer.Option(None, help="Auth provider: local, oidc, entra, vanguard, google"),
@@ -5307,6 +5639,12 @@ def web(
             err=True,
         )
         raise typer.Exit(1) from None
+
+    options = ctx.find_root().obj
+    if type(options) is _LaunchOptions and options.managed:
+        if reload or auth is not None:
+            raise click.ClickException("Managed activation requires a single process and the enrolled provider.")
+        _enter_managed_web(ctx)
 
     uvicorn.run(
         "elspeth.web.app:create_app",

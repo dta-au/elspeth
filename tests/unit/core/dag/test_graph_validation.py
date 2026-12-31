@@ -1202,6 +1202,7 @@ gates:
 - name: fork_gate
   input: raw
   condition: "True"
+  on_error: discard
   routes:
     'true': fork
     'false': discard

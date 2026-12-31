@@ -69,6 +69,8 @@ sinks:
       format: jsonl
 landscape:
   url: sqlite:///examples/join_refused/runs/audit.db
+payload_store:
+  base_path: examples/join_refused/runs/payloads
 retry:
   max_attempts: 5
   initial_delay_seconds: 0.5

@@ -20,9 +20,9 @@ import pytest
 from elspeth.contracts.payload_store import PayloadStore
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.plugins.infrastructure.manager import PluginManager
 from tests.fixtures.landscape import make_factory, make_landscape_db
-from tests.fixtures.stores import MockPayloadStore
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -52,9 +52,14 @@ def keyvault_url(request: pytest.FixtureRequest) -> str:
 
 
 @pytest.fixture
-def payload_store() -> PayloadStore:
-    """In-memory PayloadStore for integration tests."""
-    return MockPayloadStore()
+def payload_store(tmp_path_factory: pytest.TempPathFactory) -> PayloadStore:
+    """The production filesystem store, outside ``tmp_path`` so that tests can list their own outputs.
+
+    A run on an in-memory store has no payload ledger, so it cannot show a
+    read without a hold. Use ``MockPayloadStore`` only for a subject that has
+    no managed run.
+    """
+    return FilesystemPayloadStore(tmp_path_factory.mktemp("payload-store"))
 
 
 @pytest.fixture
@@ -83,7 +88,6 @@ def resume_test_env(tmp_path: Path) -> dict[str, Any]:
     from elspeth.contracts.config.runtime import RuntimeCheckpointConfig
     from elspeth.core.checkpoint import CheckpointManager, RecoveryManager
     from elspeth.core.config import CheckpointSettings
-    from elspeth.core.payload_store import FilesystemPayloadStore
 
     db = LandscapeDB(f"sqlite:///{tmp_path}/test.db")
     payload_store = FilesystemPayloadStore(tmp_path / "payloads")

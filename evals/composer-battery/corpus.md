@@ -3,9 +3,9 @@
 corpus_version: 0
 
 Rules (spec §1): operator voice; task, never implementation; tight enough that one
-shape is the reasonable reading; invented data; every prompt must NOT classify
-EXPLICIT_MUTATION (tests/unit/evals/composer_battery/test_corpus.py enforces it).
-The first unlabelled fenced block under each heading is sent byte-for-byte.
+shape is the reasonable reading; invented data; the recorded classifier decision
+must exclude EXPLICIT_MUTATION. The corpus parser reads the first unlabelled
+fenced block under each heading byte-for-byte.
 
 ## canary
 

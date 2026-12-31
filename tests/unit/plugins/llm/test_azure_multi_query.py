@@ -14,12 +14,14 @@ import pytest
 
 from elspeth.contracts import Determinism, TransformResult
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.node_state_context import PoolExecutionContext
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.contracts.token_usage import TokenUsage
 from elspeth.plugins.infrastructure.batching.ports import CollectorOutputPort
+from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.transforms.llm.provider import FinishReason, LLMAuditParent, LLMQueryResult
 from elspeth.plugins.transforms.llm.transform import LLMTransform
 from elspeth.testing import make_pipeline_row
@@ -174,6 +176,8 @@ def _make_provider(
             max_tokens: int | None,
             audit_parent: LLMAuditParent,
             response_format: dict[str, Any] | None = None,
+            completion_check: CompletionCheck | None = None,
+            timing: CallTiming | None = None,
         ) -> LLMQueryResult:
             return LLMQueryResult(
                 content='{"score": 85, "rationale": "Good"}',
@@ -186,7 +190,19 @@ def _make_provider(
     else:
         cycle = itertools.cycle(responses)
 
-        def execute_from_list(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def execute_from_list(
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
+        ):
+            if responses == ["not json"]:
+                assert provider.execute_query.call_count <= 12, "four queries exceeded three attempts each"
             payload = next(cycle)
             if isinstance(payload, str):
                 content = payload
@@ -194,6 +210,7 @@ def _make_provider(
                 content = json.dumps(payload)
             return LLMQueryResult(
                 content=content,
+                call_id=f"call-{provider.execute_query.call_count}",
                 usage=TokenUsage.known(10, 5),
                 model="gpt-4o",
                 finish_reason=FinishReason.STOP,
@@ -261,7 +278,17 @@ class TestSingleQueryProcessing:
         # Track what messages were sent
         captured_messages: list[list[ChatMessage]] = []
 
-        def capture_execute(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def capture_execute(
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
+        ):
             captured_messages.append(messages)
             return LLMQueryResult(
                 content='{"score": 85, "rationale": "Good diagnosis"}',
@@ -600,11 +627,23 @@ class TestRowProcessingWithPipelining:
         # 3 good JSON + 1 invalid
         call_count = [0]
 
-        def fail_on_fourth(messages, *, model, temperature, max_tokens, audit_parent: LLMAuditParent, response_format=None):
+        def fail_on_fourth(
+            messages,
+            *,
+            model,
+            temperature,
+            max_tokens,
+            audit_parent: LLMAuditParent,
+            response_format=None,
+            completion_check=None,
+            timing=None,
+        ):
             call_count[0] += 1
-            if call_count[0] == 4:
+            assert call_count[0] <= 6, "the fourth query exceeded three attempts"
+            if call_count[0] >= 4:
                 return LLMQueryResult(
                     content="not valid json",
+                    call_id=f"failed-{call_count[0]}",
                     usage=TokenUsage.known(10, 5),
                     model="gpt-4o",
                     finish_reason=FinishReason.STOP,

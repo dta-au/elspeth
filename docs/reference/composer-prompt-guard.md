@@ -1,6 +1,6 @@
 # Composer prompt guard
 
-Version 0.8.9 uses Azure AI Content Safety Prompt Shields in front of Composer
+Version 0.8.21 uses Azure AI Content Safety Prompt Shields in front of Composer
 and advisor model requests. Detection belongs to Azure; ELSPETH sends the
 supported input, enforces its result and records a sanitized authoring audit.
 Graph validation, independent advisor review, credential redaction and operator
@@ -22,7 +22,7 @@ Each guard object has exactly these fields:
 
 | Field | Meaning |
 | --- | --- |
-| `adapter` | `azure_prompt_shields`; may be omitted because it is the only 0.8.9 adapter |
+| `adapter` | `azure_prompt_shields`; may be omitted because it is the only 0.8.21 adapter |
 | `endpoint` | HTTPS resource origin, such as `https://example-resource.cognitiveservices.azure.com`; no path, userinfo, query or fragment |
 | `subscription_key` | Required subscription credential, injected from the deployment's secret store |
 | `timeout_seconds` | Positive number, at most 60 seconds; defaults to 10 seconds. One deadline covers every Azure batch and any eligible retry in the check |
@@ -70,10 +70,15 @@ documents, requires every batch to pass, and never cuts a string value or
 truncates history to fit. Each packed document and the user prompt must each be
 at most 10,000 characters; ELSPETH sets no limit on how many packed documents one
 check may contain, so the number of Azure calls grows with the untrusted input
-(the credential screen before egress keeps its own size limits). An individual
-oversized user prompt or atomic value, unsupported image/audio/file input or
-invalid Unicode is refused, including in debug mode. These are explicit coverage
-limits, not clean verdicts. See
+(the credential screen before egress keeps its own size limits). A chat message
+has at most 10,000 characters in every mode, with or without a guard; a longer
+one is refused with HTTP 422 before it is stored. The guard's limit counts the
+characters of a message as its author wrote them, in its own turn and as history
+in later turns. Where a guard is mounted or the mode is `required`, any other
+text that is checked as one unit is refused over 10,000 characters too. With
+no guard mounted in `debug-when-unconfigured` mode, that size limit does not
+apply. Unsupported image, audio or file input and invalid Unicode are refused in
+every mode. These are explicit coverage limits, not clean verdicts. See
 [Azure input limits](https://learn.microsoft.com/en-us/azure/ai-services/content-safety/region-availability).
 
 Each call carrying new document units or the selected recent window also carries
@@ -157,9 +162,9 @@ audit lifecycle.
 
 ## Support boundary
 
-0.8.9 implements Azure text checking with subscription-key authentication.
+0.8.21 implements Azure text checking with subscription-key authentication.
 Bedrock and GCP adapters and open integrations remain reserved and are not
-configurable in release 0.8.9. Runtime graph prompt-shield/content-safety
+configurable in release 0.8.21. Runtime graph prompt-shield/content-safety
 transforms are configured separately and are not executed by this authoring
 mount.
 

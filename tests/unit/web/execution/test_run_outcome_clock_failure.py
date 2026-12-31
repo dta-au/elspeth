@@ -16,6 +16,7 @@ from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.plugins.infrastructure.clients.llm import AuditedLLMClient
 from elspeth.web.async_workers import run_sync_in_worker
+from elspeth.web.coordination.contracts import FenceLossReason, SessionOperationFenceLost
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.execution.provider_clock import RunProviderAttemptClock
@@ -102,6 +103,8 @@ async def test_sessions_outage_after_spend_keeps_exact_known_landscape_outcome(
 
         monkeypatch.setattr(provider.chat.completions, "create", spend_then_outage)
         event.listen(engine, "before_cursor_execute", fail_sessions_sql)
+        # The outage lasts until the lease's own end, which comes at once here.
+        monkeypatch.setattr(SessionOperationLease, "seconds_left", lambda _lease: 0.0 if sessions_unavailable else 20.0)
         governance = LLMCallGovernance(
             before_call=partial(execution._admit_run_llm_call, run.id, execute, clock=clock),
             after_call=partial(
@@ -124,11 +127,13 @@ async def test_sessions_outage_after_spend_keeps_exact_known_landscape_outcome(
             llm_call_governance=governance,
         )
         try:
-            with pytest.raises(OperationalError, match="Sessions unavailable"):
+            with pytest.raises(SessionOperationFenceLost) as lost:
                 await run_sync_in_worker(client.chat_completion, model="requested/model", messages=[ChatMessage(role="user", content="hi")])
         finally:
             sessions_unavailable = False
             event.remove(engine, "before_cursor_execute", fail_sessions_sql)
+        assert lost.value.reason is FenceLossReason.LEASE_EXPIRED
+        assert isinstance(lost.value.__cause__, OperationalError)
         calls = factory.execution.get_operation_calls(operation_id)
         with engine.connect() as connection:
             attempt = connection.execute(select(quota_provider_attempts_table)).one()

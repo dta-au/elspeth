@@ -12,17 +12,41 @@ swallowed.
 from __future__ import annotations
 
 import json
-from typing import Any
+from typing import Any, cast
 
+import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import NonCanonicalMetadata
+from elspeth.contracts.errors import AuditIntegrityError, RecordedReason, TransformErrorCategory, TransformErrorReason
+from elspeth.contracts.evidence_fields_complete import CompleteFields
 from elspeth.contracts.hashing import repr_hash
+from elspeth.contracts.recorded_error import (
+    EVIDENCE_DIAGNOSTICS,
+    RESERVED_ENVELOPE_KEYS,
+    TRANSFORM_CATEGORIES,
+    WITHHELD_DIAGNOSTIC,
+    InvalidRecordedSyntaxError,
+    ReasonView,
+    decode_recorded_json,
+    envelope_diagnostic,
+    read_node_error,
+    read_transform_verdict,
+)
 from elspeth.core.canonical import canonical_json, stable_hash
+from elspeth.core.landscape.data_flow.transform_evidence import has_base, scrub_transform_evidence
 
 __all__ = [
+    "InvalidRecordedSyntaxError",
     "canonical_or_recorded_error_details_json",
     "canonical_or_recorded_hash",
     "canonical_or_recorded_json",
     "canonical_or_recorded_repr_payload",
+    "decode_recorded_json",
+    "envelope_diagnostic",
+    "read_node_error",
+    "read_transform_verdict",
+    "record_transform_reason",
+    "recorded_text",
+    "restore_recorded_reason",
 ]
 
 
@@ -62,26 +86,76 @@ def canonical_or_recorded_json(data: Any) -> str:
         return json.dumps(NonCanonicalMetadata.from_error(data, exc).to_dict(), allow_nan=False)
 
 
-def canonical_or_recorded_error_details_json(error_details: Any) -> str:
-    """Serialize transform error_details, recording a non-canonical fallback.
+def _root_category(reason: Any) -> TransformErrorCategory:
+    """Scan even over-wide roots before any lossy operation on evidence."""
+    if not has_base(reason, dict):
+        raise AuditIntegrityError("Invalid transform error root")
+    found = False
+    category = None
+    for key, value in dict.items(reason):
+        if not has_base(key, str):
+            continue  # The owned traversal rejects non-string evidence keys.
+        name = str.__str__(key)
+        if name in RESERVED_ENVELOPE_KEYS:
+            raise AuditIntegrityError("Reserved transform envelope field")
+        if name == "reason":
+            if found:
+                raise AuditIntegrityError("Ambiguous transform category")
+            category = value
+            found = True
+    _require_category(category)
+    return cast(TransformErrorCategory, category)
 
-    Tier-3 boundary. ``error_details`` originates from transform results and
-    may carry arbitrary row-derived data (NaN/Infinity, non-serializable
-    objects from exception context). Returns canonical JSON when possible,
-    otherwise an explicit ``__non_canonical__`` envelope (repr + error) — the
-    failure is recorded as structured audit data, not discarded.
-    """
+
+def canonical_or_recorded_error_details_json(error_details: TransformErrorReason, complete_fields: CompleteFields | None = None) -> str:
+    """Keep the category outside the scrubber and record value failures explicitly."""
+    category = _root_category(error_details)
     try:
-        return canonical_json(error_details)
-    except (ValueError, TypeError) as exc:
+        return canonical_json(scrub_transform_evidence(error_details, category, complete_fields))
+    except contract_errors.TIER_1_ERRORS:
+        raise
+    except Exception as exc:
+        # Tier 3. Even building an exception message or repr can fail, and
+        # either can contain row content. Only constants cross this boundary.
+        diagnostic = next((message for kind, message in EVIDENCE_DIAGNOSTICS.items() if type(exc) is kind), WITHHELD_DIAGNOSTIC)
         return json.dumps(
             {
                 "__non_canonical__": True,
-                "repr": repr(error_details)[:500],
-                "serialization_error": str(exc),
+                "representation": "unavailable",
+                "serialization_error": diagnostic,
+                "reason": category,
             },
             allow_nan=False,
         )
+
+
+def _require_category(value: object) -> None:
+    if type(value) is not str:
+        raise AuditIntegrityError("Invalid TransformErrorCategory at Tier 1 write boundary")
+    if value not in TRANSFORM_CATEGORIES:
+        raise AuditIntegrityError(f"Invalid TransformErrorCategory '{value}' at Tier 1 write boundary")
+
+
+def record_transform_reason(reason: TransformErrorReason, *, complete_fields: CompleteFields | None = None) -> RecordedReason:
+    """Validate, scrub and render once, before any part of the verdict is stored."""
+    return RecordedReason(canonical_or_recorded_error_details_json(reason, complete_fields))
+
+
+def restore_recorded_reason(text: str) -> RecordedReason:
+    """Restore a durable verdict without passing it back through the recorder."""
+    read_transform_verdict(text)
+    return RecordedReason(text)
+
+
+def recorded_text(recorded: RecordedReason, reason: object) -> str:
+    """Reject independent inputs at a write boundary without inspecting row values."""
+    if type(recorded) is not RecordedReason or type(reason) is not ReasonView:
+        raise AuditIntegrityError("Recorded transform reason does not match the supplied reason")
+    text = recorded.text
+    read_transform_verdict(text)
+    if type(reason.text) is not str or reason.text != text:
+        raise AuditIntegrityError("Recorded transform reason does not match the supplied reason")
+    return text
 
 
 def canonical_or_recorded_repr_payload(data: Any) -> str:

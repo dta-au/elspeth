@@ -270,6 +270,10 @@ def test_existing_temporary_shadow_is_refused(policy_target: PolicyTarget, drive
                 # Explicit pg_temp LAST resolves the canonical public table even
                 # in this refused session; prior temp state never gains admission.
                 assert conn.exec_driver_sql("SELECT run_id FROM runs").scalar_one() == "sql-policy-control"
+            with conn.begin():
+                # A server clears the temporary tables of a closed session a moment later,
+                # and until then the next test's admission would still see this one.
+                conn.exec_driver_sql("DROP TABLE pg_temp.runs")
     finally:
         engine.dispose()
 
@@ -308,12 +312,14 @@ def test_direct_facade_refuses_before_caller_execution(reader_url: str, sql: str
             {"run_id": "sql-policy-control"}
         ]
         event.listen(analyzer._db.engine, "before_cursor_execute", record)
-        with pytest.raises(SQLPolicyError):
-            analyzer.query(sql)
-        assert sql not in executed
-        assert analyzer.query("SELECT 2 AS value") == [{"value": 2}]
+        try:
+            with pytest.raises(SQLPolicyError):
+                analyzer.query(sql)
+            assert sql not in executed
+            assert analyzer.query("SELECT 2 AS value") == [{"value": 2}]
+        finally:
+            event.remove(analyzer._db.engine, "before_cursor_execute", record)
     finally:
-        event.remove(analyzer._db.engine, "before_cursor_execute", record)
         analyzer.close()
 
 
@@ -543,6 +549,7 @@ def cancellation_rows(policy_target: PolicyTarget) -> None:
 @pytest.mark.asyncio
 @pytest.mark.skipif(sys.platform != "linux", reason="Qualified Linux worker isolation")
 @pytest.mark.parametrize("ending", ["caller-cancel", "parent-deadline", "statement-timeout"])
+@pytest.mark.timing_sensitive
 async def test_native_cancellation_releases_owned_backend(
     policy_target: PolicyTarget,
     reader_url: str,

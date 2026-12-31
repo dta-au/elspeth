@@ -142,7 +142,7 @@ def test_expanded_identical_requests_replay_and_verify_by_member(tmp_path: Path,
     settings["replay_from"] = live
     with (
         patch("socket.getaddrinfo", side_effect=AssertionError("replay used DNS")),
-        patch("elspeth.plugins.infrastructure.clients.http.httpx.Client", side_effect=AssertionError("replay used HTTP")),
+        patch("elspeth.plugins.infrastructure.clients.deadline.GuardedClient", side_effect=AssertionError("replay used HTTP")),
         patch.object(JSONSink, "commit_effect", side_effect=AssertionError("replay published output")),
     ):
         replay = invoke()

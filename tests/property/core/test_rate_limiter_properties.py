@@ -29,29 +29,13 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
+from elspeth.contracts.config.runtime import RuntimeRateLimitConfig
 from elspeth.core.rate_limit import NoOpLimiter, RateLimiter, RateLimitRegistry
 from elspeth.engine.clock import MockClock
 
 
-class _ServiceRateLimitConfigDouble:
-    def __init__(self, requests_per_minute: int = 100) -> None:
-        self.requests_per_minute = requests_per_minute
-
-
-class _RateLimitSettingsDouble:
-    def __init__(
-        self,
-        *,
-        enabled: bool = True,
-        persistence_path: str | None = None,
-        service_config: _ServiceRateLimitConfigDouble | None = None,
-    ) -> None:
-        self.enabled = enabled
-        self.persistence_path = persistence_path
-        self._service_config = service_config or _ServiceRateLimitConfigDouble()
-
-    def get_service_config(self, _service_name: str) -> _ServiceRateLimitConfigDouble:
-        return self._service_config
+def _make_registry(*, enabled: bool = True) -> RateLimitRegistry:
+    return RateLimitRegistry(RuntimeRateLimitConfig(enabled=enabled, default_requests_per_minute=100, persistence_path=None, services={}))
 
 
 # =============================================================================
@@ -311,9 +295,7 @@ class TestRateLimitRegistryProperties:
     @settings(max_examples=30)
     def test_same_service_returns_same_limiter(self, service_name: str) -> None:
         """Property: get_limiter() returns same instance for same service."""
-        settings = _RateLimitSettingsDouble()
-
-        registry = RateLimitRegistry(settings)
+        registry = _make_registry()
         try:
             limiter1 = registry.get_limiter(service_name)
             limiter2 = registry.get_limiter(service_name)
@@ -326,9 +308,7 @@ class TestRateLimitRegistryProperties:
     @settings(max_examples=20)
     def test_different_services_different_limiters(self, services: list[str]) -> None:
         """Property: Different services get different limiter instances."""
-        settings = _RateLimitSettingsDouble()
-
-        registry = RateLimitRegistry(settings)
+        registry = _make_registry()
         try:
             limiters = [registry.get_limiter(svc) for svc in services]
 
@@ -341,18 +321,14 @@ class TestRateLimitRegistryProperties:
     @settings(max_examples=20)
     def test_disabled_returns_noop(self, service_name: str) -> None:
         """Property: Disabled registry returns NoOpLimiter."""
-        settings = _RateLimitSettingsDouble(enabled=False)
-
-        registry = RateLimitRegistry(settings)
+        registry = _make_registry(enabled=False)
         limiter = registry.get_limiter(service_name)
 
         assert isinstance(limiter, NoOpLimiter)
 
     def test_close_clears_all_limiters(self) -> None:
         """Property: close() clears all cached limiters."""
-        settings = _RateLimitSettingsDouble()
-
-        registry = RateLimitRegistry(settings)
+        registry = _make_registry()
         try:
             # Get some limiters
             limiter1 = registry.get_limiter("service_a")
@@ -380,8 +356,8 @@ class TestRateLimiterThreadSafetyProperties:
     @settings(max_examples=10)
     def test_concurrent_try_acquire_is_safe(self, name: str) -> None:
         """Property: Concurrent try_acquire() calls don't corrupt state."""
-        # High limit so we don't hit rate limiting during test
-        with RateLimiter(name=name, requests_per_minute=1000) as limiter:
+        capacity = 51  # Keep at least one token available after 50 probes.
+        with RateLimiter(name=name, requests_per_minute=capacity) as limiter:
             successes: list[bool] = []
             lock = threading.Lock()
 
@@ -398,16 +374,19 @@ class TestRateLimiterThreadSafetyProperties:
             for t in threads:
                 t.join()
 
-            # All should have succeeded (high limit)
-            assert all(successes), f"Some acquires failed: {successes.count(False)} failures"
+            # A contended probe can fail immediately. Only actual grants
+            # should spend quota, and no two grants can share a token.
+            assert len(successes) == 50
+            granted = sum(successes)
+            assert granted > 0
+            assert limiter.try_acquire(weight=capacity - granted)
+            assert not limiter.try_acquire()
 
     @given(services=st.lists(valid_names, min_size=2, max_size=3, unique=True))
     @settings(max_examples=10)
     def test_registry_concurrent_get_limiter(self, services: list[str]) -> None:
         """Property: Concurrent get_limiter() calls are thread-safe."""
-        settings = _RateLimitSettingsDouble()
-
-        registry = RateLimitRegistry(settings)
+        registry = _make_registry()
         results: dict[str, list[object]] = {svc: [] for svc in services}
         lock = threading.Lock()
 
@@ -432,6 +411,7 @@ class TestRateLimiterThreadSafetyProperties:
             # All threads for same service should get same limiter
             for service in services:
                 limiters = results[service]
+                assert len(limiters) == 3
                 assert all(lim is limiters[0] for lim in limiters), f"Service {service} got different limiter instances"
         finally:
             registry.close()

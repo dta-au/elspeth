@@ -19,13 +19,13 @@ from sqlalchemy import select
 from elspeth.contracts import NodeType
 from elspeth.contracts.audit import TokenRef
 from elspeth.contracts.enums import TerminalOutcome, TerminalPath
+from elspeth.contracts.errors import AuditIntegrityError, EarlierReleaseTransformVerdictError
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import transform_errors_table
 from elspeth.web.execution.failure_samples import (
     KNOWN_ERROR_CATEGORIES,
-    NON_CANONICAL_CATEGORY,
     UNRECOGNIZED_CATEGORY,
     ClientSafeFailureSummary,
     _client_safe_category,
@@ -162,15 +162,14 @@ class TestClientSafeFailureSummaryType:
         # ``kind`` is a two-value Literal naming the counting arm, not text.
         assert field_names == {"kind", "transform_id", "category", "count"}
 
-    def test_sentinels_are_not_members_of_the_closed_vocabulary(self) -> None:
-        """Both sentinels must stay distinguishable from a real category.
+    def test_sentinel_is_not_a_member_of_the_closed_vocabulary(self) -> None:
+        """The sentinel must stay distinguishable from a real category.
 
         ``unknown_category`` IS a real member, so a sentinel colliding with
         the vocabulary would make "we could not validate this" indistinguishable
         from "the plugin reported an unknown category".
         """
         assert UNRECOGNIZED_CATEGORY not in KNOWN_ERROR_CATEGORIES
-        assert NON_CANONICAL_CATEGORY not in KNOWN_ERROR_CATEGORIES
         assert "unknown_category" in KNOWN_ERROR_CATEGORIES
 
 
@@ -205,13 +204,14 @@ class TestClientSafeCategory:
         details = {"reason": "api_error", "error_type": "http_error"}
         assert _client_safe_category(details) == "api_error"
 
-    def test_non_canonical_envelope_reads_neither_of_its_tier3_fields(self) -> None:
+    def test_envelope_emits_only_its_reason(self) -> None:
         details = {
             "__non_canonical__": True,
-            "repr": f"{{'val': '{CANARY_ROW}'}}",
+            "representation": f"{{'val': '{CANARY_ROW}'}}",
             "serialization_error": f"Out of range float {CANARY_PROVIDER}",
+            "reason": "batch_failed",
         }
-        assert _client_safe_category(details) == NON_CANONICAL_CATEGORY
+        assert _client_safe_category(details) == "batch_failed"
 
     def test_missing_required_reason_still_raises(self) -> None:
         """Shape corruption stays loud — the sentinel is for VALUES only."""
@@ -220,6 +220,28 @@ class TestClientSafeCategory:
 
 
 class TestLoadTopFailureCategories:
+    def test_details_kept_in_an_envelope_are_counted_under_their_reason(self) -> None:
+        db, run_id, transform_id = _make_run_with_transform()
+        _record_error(
+            db,
+            run_id,
+            transform_id,
+            error_details={**_canary_details("batch_failed"), "elapsed_seconds": float("nan")},
+            token_id="tok_batch",
+            row_index=0,
+        )
+        with db.connection() as conn:
+            envelope = json.loads(conn.execute(select(transform_errors_table.c.error_details_json)).scalar_one())
+        assert set(envelope) == {"__non_canonical__", "representation", "serialization_error", "reason"}
+        assert envelope["reason"] == "batch_failed"
+
+        summaries = load_top_failure_categories(db, run_id)
+        assert summaries == [ClientSafeFailureSummary(kind="transform_error", transform_id=transform_id, category="batch_failed", count=1)]
+        rendered = format_failure_categories(summaries)
+        for value in (envelope["representation"], envelope["serialization_error"], CANARY_ROW, CANARY_PROVIDER):
+            assert value not in str(summaries)
+            assert value not in rendered
+
     def test_no_row_or_provider_text_survives_the_load(self) -> None:
         db, run_id, transform_id = _make_run_with_transform()
         for index in range(3):
@@ -382,17 +404,30 @@ class TestLoadTopFailureCategories:
         with pytest.raises(ValueError, match="scan_cap must be >= limit"):
             load_top_failure_categories(db, run_id, limit=5, scan_cap=2)
 
-    def test_unrecognized_category_reaches_the_summary_without_the_value(self) -> None:
-        """A stored category the write guard never saw fails closed on read.
-
-        ``record_transform_error`` enforces ``TransformErrorCategory``
-        membership at the Tier-1 write boundary, so a non-member cannot be
-        recorded through the typed API — the column is rewritten directly
-        here to model what the guard does not cover: rows written by an
-        earlier schema or by any future second writer.  The read-side check
-        exists so the egress property does not depend on that sibling
-        invariant holding for every row ever written.
-        """
+    @pytest.mark.parametrize(
+        ("raw", "refusal"),
+        [
+            pytest.param(
+                json.dumps({"reason": f"invented_{CANARY_ROW}", "error": CANARY_PROVIDER}),
+                AuditIntegrityError,
+                id="unknown-category",
+            ),
+            pytest.param('{"reason":"decode_failed","__non_canonical__":false}', AuditIntegrityError, id="invalid-envelope"),
+            pytest.param(
+                json.dumps({"__non_canonical__": True, "repr": CANARY_ROW, "serialization_error": CANARY_PROVIDER}),
+                EarlierReleaseTransformVerdictError,
+                id="retired-envelope",
+            ),
+            pytest.param(
+                '{"reason":"decode_failed","detail":{"__evidence_redacted__":"width","path":"wrong"}}',
+                AuditIntegrityError,
+                id="misplaced-marker",
+            ),
+            pytest.param('{"reason":"batch_failed","reason":"decode_failed"}', AuditIntegrityError, id="duplicate"),
+        ],
+    )
+    def test_refuses_corrupt_deciding_verdict_without_disclosing_values(self, raw: str, refusal: type[AuditIntegrityError]) -> None:
+        """Mutate the persisted deciding attempt after the typed writer accepted it."""
         db, run_id, transform_id = _make_run_with_transform()
         _record_error(
             db,
@@ -403,18 +438,13 @@ class TestLoadTopFailureCategories:
             row_index=0,
         )
         with db.write_connection() as conn:
-            conn.execute(
-                transform_errors_table.update()
-                .where(transform_errors_table.c.run_id == run_id)
-                .values(error_details_json=json.dumps({"reason": f"invented_{CANARY_ROW}", "error": CANARY_PROVIDER}))
-            )
+            conn.execute(transform_errors_table.update().where(transform_errors_table.c.run_id == run_id).values(error_details_json=raw))
             conn.commit()
 
-        rendered = format_failure_categories(load_top_failure_categories(db, run_id))
-
-        assert UNRECOGNIZED_CATEGORY in rendered
-        assert CANARY_ROW not in rendered
-        assert CANARY_PROVIDER not in rendered
+        with pytest.raises(refusal) as caught:
+            load_top_failure_categories(db, run_id)
+        assert CANARY_ROW not in str(caught.value)
+        assert CANARY_PROVIDER not in str(caught.value)
 
 
 class TestFormatFailureCategories:

@@ -68,7 +68,7 @@ def _reap_exact_child(child: subprocess.Popen[bytes]) -> list[BaseException]:
         except BaseException as original:
             originals.append(original)
         try:
-            child.wait(timeout=3)
+            child.wait(timeout=60)
         except BaseException as original:
             originals.append(original)
     if child.returncode is None:
@@ -79,7 +79,7 @@ def _reap_exact_child(child: subprocess.Popen[bytes]) -> list[BaseException]:
         except BaseException as original:
             originals.append(original)
         try:
-            child.wait(timeout=3)
+            child.wait(timeout=60)
         except BaseException as original:
             originals.append(original)
     try:

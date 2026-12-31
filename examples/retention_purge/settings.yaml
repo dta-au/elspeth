@@ -1,13 +1,12 @@
-# Retention/Purge Example — Payload Lifecycle Management
+# Payload retention
 #
-# Demonstrates the payload store and retention purge workflow:
+# Classify documents and keep the payloads for inspection.
 #
-#   source ─(validated)─> passthrough ─(processed)─> [classification_gate] ─┬─ public.csv
-#                                                                            └─ restricted.csv
+#   source ─(validated)─> passthrough ─(processed)─> [classification_gate] ─┬─ public_docs.csv
+#                                                                        └─ restricted_docs.csv
 #
 # The payload_store section configures where large blobs are stored.
-# After a run, `elspeth purge` removes old payloads while preserving
-# the audit trail (hashes and metadata survive deletion).
+# This standalone example retains the payloads and records their hashes.
 
 sources:
   primary:
@@ -40,6 +39,8 @@ gates:
   routes:
     'true': public
     'false': restricted
+  # The source requires a text classification.
+  on_error: discard
 
 sinks:
   public:
@@ -68,9 +69,6 @@ sinks:
 landscape:
   url: sqlite:///examples/retention_purge/runs/audit.db
 
-# Payload store configuration.
-# Payloads older than retention_days are eligible for purge.
 payload_store:
   backend: filesystem
   base_path: examples/retention_purge/runs/payloads
-  retention_days: 7

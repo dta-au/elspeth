@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 
 from elspeth.contracts import RouteDestination
+from elspeth.contracts.errors import OrchestrationInvariantError
 from elspeth.contracts.types import GateName, NodeID, SinkName
 from elspeth.core.config import GateSettings
 from elspeth.engine.orchestrator.types import RouteValidationError
@@ -50,10 +51,14 @@ class FakeSink:
     _on_write_failure: str = "discard"
 
 
-@dataclass
-class FakeConfigGate:
-    name: str
-    on_error: str | None = None
+def _make_gate(name: str, on_error: str) -> GateSettings:
+    return GateSettings(
+        name=name,
+        input="source_out",
+        condition="row['amount'] > 500",
+        routes={"true": "output", "false": "discard"},
+        on_error=on_error,
+    )
 
 
 def _make_transform(*, node_id: str, name: str, on_error: str | None = None) -> FakeTransform:
@@ -79,14 +84,14 @@ def _make_pipeline_config(
     source: FakeSource | None = None,
     transform: FakeTransform | None = None,
     sinks: dict[str, FakeSink] | None = None,
-    gates: list[FakeConfigGate] | None = None,
+    gates: list[GateSettings] | None = None,
     aggregation_settings: dict[str, FakeAggregationSettings] | None = None,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         sources={"source": source or _make_source()},
         transforms=[transform or _make_transform(node_id="t-1", name="mapper", on_error="discard")],
         sinks=sinks or {"output": _make_sink()},
-        gates=gates or [FakeConfigGate(name="quality_gate")],
+        gates=gates or [_make_gate("quality_gate", on_error="discard")],
         aggregation_settings=aggregation_settings or {},
     )
 
@@ -99,9 +104,13 @@ def _make_pipeline_config(
 class TestValidateRouteDestinations:
     """Tests for validate_route_destinations()."""
 
+    def test_explicit_empty_gate_map_refuses_configured_gate(self) -> None:
+        with pytest.raises(OrchestrationInvariantError, match="config_gate"):
+            validate_route_destinations({}, set(), {}, [_make_gate("config_gate", on_error="discard")])
+
     def test_config_gates_validated(self) -> None:
         """Config-driven gates are also validated via config_gate_id_map."""
-        config_gate = FakeConfigGate(name="config_gate")
+        config_gate = _make_gate("config_gate", on_error="discard")
         gate_id_map = {GateName("config_gate"): NodeID("cfg-gate-1")}
         route_map = {(NodeID("cfg-gate-1"), "route_a"): RouteDestination.sink(SinkName("missing_sink"))}
         sinks = {"output"}
@@ -123,7 +132,7 @@ class TestValidateRouteDestinations:
 
     def test_gate_discard_route_passes_without_matching_sink(self) -> None:
         """Gate route target 'discard' is a virtual terminal destination, not a sink."""
-        config_gate = FakeConfigGate(name="quality_gate")
+        config_gate = _make_gate("quality_gate", on_error="discard")
         gate_id_map = {GateName("quality_gate"): NodeID("cfg-gate-1")}
         route_map = {(NodeID("cfg-gate-1"), "false"): RouteDestination.discard()}
 
@@ -189,25 +198,17 @@ class TestValidateTransformErrorSinks:
 
 
 class TestValidateGateErrorSinks:
-    """Tests for optional config-gate row-error destinations."""
+    """Tests for config-gate row-error destinations."""
 
-    @staticmethod
-    def _gate(on_error: str | None) -> GateSettings:
-        return GateSettings(
-            name="threshold",
-            input="source_out",
-            condition="row['amount'] > 500",
-            routes={"true": "high", "false": "standard"},
-            on_error=on_error,
-        )
-
-    @pytest.mark.parametrize("on_error", [None, "discard", "gate_errors"])
-    def test_valid_policies_pass(self, on_error: str | None) -> None:
-        validate_gate_error_sinks([self._gate(on_error)], {"gate_errors"})
+    @pytest.mark.parametrize("on_error", ["discard", "gate_errors"])
+    def test_sink_and_discard_pass(self, on_error: str) -> None:
+        validate_gate_error_sinks([_make_gate("threshold", on_error)], {"gate_errors"})
 
     def test_unknown_sink_fails_before_rows_are_processed(self) -> None:
-        with pytest.raises(RouteValidationError, match=r"threshold.*missing.*gate_errors"):
-            validate_gate_error_sinks([self._gate("missing")], {"gate_errors"})
+        with pytest.raises(
+            RouteValidationError, match=r"threshold.*missing.*gate_errors.*Use 'discard' to drop error rows without routing"
+        ):
+            validate_gate_error_sinks([_make_gate("threshold", "missing")], {"gate_errors"})
 
 
 # =============================================================================

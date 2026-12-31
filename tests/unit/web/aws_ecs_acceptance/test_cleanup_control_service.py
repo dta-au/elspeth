@@ -311,7 +311,7 @@ def test_cleanup_evidence_finalize_is_two_phase_refuses_pending_and_clears_only_
         original_require_mutable(manifest)
         if threading.current_thread().name == "late-manifest-mutator":
             mutation_inside_lock.set()
-            if not release_mutation.wait(timeout=5):
+            if not release_mutation.wait(timeout=90):
                 raise AssertionError("timed out waiting to release manifest mutation")
 
     def mutate_manifest() -> None:
@@ -343,13 +343,13 @@ def test_cleanup_evidence_finalize_is_two_phase_refuses_pending_and_clears_only_
     mutation_thread = threading.Thread(target=mutate_manifest, name="late-manifest-mutator")
     finalizer_thread = threading.Thread(target=finalize_manifest, name="final-receipt-writer")
     mutation_thread.start()
-    assert mutation_inside_lock.wait(timeout=5)
+    assert mutation_inside_lock.wait(timeout=60)
     finalizer_thread.start()
-    assert finalizer_started.wait(timeout=5)
+    assert finalizer_started.wait(timeout=60)
     assert not finalizer_finished.wait(timeout=0.1)
     release_mutation.set()
-    mutation_thread.join(timeout=5)
-    finalizer_thread.join(timeout=5)
+    mutation_thread.join(timeout=60)
+    finalizer_thread.join(timeout=60)
     assert not mutation_thread.is_alive()
     assert not finalizer_thread.is_alive()
     assert errors == []

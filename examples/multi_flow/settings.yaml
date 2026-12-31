@@ -61,3 +61,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/multi_flow/runs/audit.db
+
+payload_store:
+  base_path: examples/multi_flow/runs/payloads

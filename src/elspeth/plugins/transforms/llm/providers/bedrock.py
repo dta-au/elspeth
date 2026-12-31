@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from threading import Lock
@@ -14,9 +16,13 @@ from elspeth.contracts import CallType
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
+from elspeth.contracts.completion_verdict import CompletionCheck
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.enums import RunMode
+from elspeth.contracts.http_header_values import require_bearer_token, require_http_header_value, require_provider_headers
+from elspeth.contracts.token_usage import UNKNOWN_TOKEN_USAGE, TokenUsage
 from elspeth.contracts.value_source import ValueSource
+from elspeth.core.provider_environment import ProviderCredentialConflictError, require_provider_namespace
 from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
     ContentPolicyError,
@@ -24,10 +30,11 @@ from elspeth.plugins.infrastructure.clients.llm import (
     EmptyCompletionError,
     FilteredCompletionError,
     LLMClientError,
+    MalformedGenerationError,
     NetworkError,
+    ProviderConversionError,
     RateLimitError,
     ServerError,
-    UnsupportedResponseError,
     build_llm_call_request,
 )
 from elspeth.plugins.llm.config_validation import (
@@ -47,15 +54,15 @@ from elspeth.plugins.llm.config_validation import (
 )
 from elspeth.plugins.transforms.llm.base import LLMConfig
 from elspeth.plugins.transforms.llm.provider import (
-    FinishReason,
     LLMAuditParent,
     LLMQueryResult,
+    check_smoke_finish,
     finish_reason_from_raw_response,
 )
 
 if TYPE_CHECKING:
     from elspeth.contracts.call_mode import CallModeSession
-    from elspeth.plugins.infrastructure.clients.base import TelemetryEmitCallback
+    from elspeth.plugins.infrastructure.clients.base import CallTiming, TelemetryEmitCallback
 
 __all__ = ["BedrockConfig", "BedrockCredentials", "BedrockLLMProvider"]
 
@@ -83,6 +90,17 @@ class BedrockCredentials:
             aws_secret_access_key=self.aws_secret_access_key,
             aws_session_token=self.aws_session_token,
         )
+
+    def check_environment(self) -> None:
+        """Admit the environment LiteLLM can use with this credential selection."""
+        # A static pair supplies its own session token (possibly empty), but
+        # LiteLLM still consults the independent Bedrock bearer setting.
+        unused: frozenset[str] = frozenset()
+        if self.aws_access_key_id is not None:
+            unused = frozenset({"AWS_ACCESS_KEY_ID", "AWS_SESSION_TOKEN", "AWS_SECURITY_TOKEN"})
+        require_provider_namespace("bedrock", has_explicit_key=self.api_key is not None, unused_fallbacks=unused)
+        if self.aws_access_key_id is not None and os.getenv("AWS_BEARER_TOKEN_BEDROCK"):
+            raise ProviderCredentialConflictError("aws_access_key_id", "AWS_BEARER_TOKEN_BEDROCK")
 
     def litellm_kwargs(self) -> dict[str, str]:
         """Return the LiteLLM completion kwargs carrying these credentials."""
@@ -162,12 +180,7 @@ class BedrockConfig(LLMConfig):
 
     @model_validator(mode="after")
     def _validate_credentials(self) -> Self:
-        validate_bedrock_credential_fields(
-            api_key=self.api_key,
-            aws_access_key_id=self.aws_access_key_id,
-            aws_secret_access_key=self.aws_secret_access_key,
-            aws_session_token=self.aws_session_token,
-        )
+        self.credentials().check_environment()
         return self
 
     def credentials(self) -> BedrockCredentials:
@@ -180,6 +193,79 @@ class BedrockConfig(LLMConfig):
         )
 
 
+def _normalized_bedrock_stop(stop: str | None) -> str | None:
+    """Map the provider's named stops without replacing an unfamiliar signal."""
+    if stop in ("end_turn", "stop_sequence"):
+        return "stop"
+    if stop in ("content_filtered", "guardrail_intervened", "refusal"):
+        return "content_filter"
+    if stop == "max_tokens":
+        return "length"
+    if stop == "tool_use":
+        return "tool_calls"
+    return stop
+
+
+@dataclass(slots=True)
+class _BedrockReply:
+    """Keep the stop signal before LiteLLM collapses unfamiliar values into stop.
+
+    Converse maps stopReason before constructing the OpenAI-shaped choice,
+    so the SDK choice's native_finish_reason alone cannot recover that signal.
+    This callback belongs to a single create() call. Never retain the event,
+    request, response text, or any credential fields the SDK passes through.
+    """
+
+    stop: str | None = None
+    received: bool = False
+    usage: TokenUsage = UNKNOWN_TOKEN_USAGE
+
+    def __call__(self, event: object) -> None:
+        match event:
+            case {"log_event_type": "post_api_call", "original_response": str() as raw}:
+                # Converse posts this event after raise_for_status(), before
+                # decoding the body or constructing its response block.
+                self.received = True
+                try:
+                    envelope = json.loads(raw)
+                except (ValueError, RecursionError):
+                    return
+                match envelope:
+                    case {"stopReason": str() as stop} | {"stop_reason": str() as stop}:
+                        self.stop = stop
+                match envelope:
+                    case {"usage": dict() as usage}:
+                        fields = {
+                            "inputTokens": "prompt_tokens",
+                            "outputTokens": "completion_tokens",
+                            "totalTokens": "total_tokens",
+                            "cacheReadInputTokens": "cache_read_input_tokens",
+                            "cacheWriteInputTokens": "cache_creation_input_tokens",
+                        }
+                        self.usage = TokenUsage.from_dict({field: usage[name] for name, field in fields.items() if name in usage})
+
+    def restore_stop(self, response: Any) -> Any:
+        from litellm.types.utils import Choices, ModelResponse
+
+        if not isinstance(response, ModelResponse) or not response.choices or not isinstance(response.choices[0], Choices):
+            return response
+        first = response.choices[0]
+        native = self.stop
+        if native is None:
+            match first.model_dump(include={"provider_specific_fields"}):
+                case {"provider_specific_fields": {"native_finish_reason": str() as reason}}:
+                    native = reason
+        # Keep the SDK's normalization of known stops, including its conversion
+        # of a synthetic structured-output tool invocation into a text answer.
+        finish = _normalized_bedrock_stop(native)
+        if finish in (None, "stop", "tool_calls"):
+            return response
+        if first.finish_reason in (finish, "content_filter"):
+            return response
+        choice = first.model_copy(update={"finish_reason": finish})
+        return response.model_copy(update={"choices": [choice, *response.choices[1:]]})
+
+
 class _LiteLLMSDKAdapter:
     """Expose ``litellm.completion`` through the SDK-shaped audited client API."""
 
@@ -190,6 +276,7 @@ class _LiteLLMSDKAdapter:
 
     def create(self, **kwargs: Any) -> Any:
         import litellm
+        from litellm.exceptions import APIConnectionError, BadRequestError
 
         if self._region_name is not None and "aws_region_name" not in kwargs:
             # Precedence is explicit: a caller's own aws_region_name wins, and
@@ -199,9 +286,30 @@ class _LiteLLMSDKAdapter:
         # below the audited client, so they never enter the recorded request,
         # and no caller-supplied kwarg may substitute a different identity.
         kwargs.update(self._credentials.litellm_kwargs())
+        if "api_key" in kwargs and kwargs["api_key"] is not None:
+            require_bearer_token(kwargs["api_key"])
+        for name in ("aws_access_key_id", "aws_session_token"):
+            if name in kwargs and kwargs[name] is not None:
+                require_http_header_value(kwargs[name])
+        for header_field in ("headers", "extra_headers"):
+            if header_field in kwargs:
+                require_provider_headers(kwargs[header_field])
         # The engine owns retries, so each attempt crosses admission and audit.
         kwargs["num_retries"] = 0
-        return litellm.completion(**kwargs)
+        reply = _BedrockReply()
+        # LiteLLM reads the environment on each call. Recheck its final inputs
+        # in case they changed while the admission attempt was recorded.
+        self._credentials.check_environment()
+        try:
+            response = litellm.completion(**kwargs, logger_fn=reply)
+        except (BadRequestError, APIConnectionError):
+            if reply.received:
+                # LiteLLM wraps a non-object JSON reply as a request error and
+                # missing Converse members as a connection error. A genuine
+                # HTTP rejection never reached the conversion callback.
+                raise ProviderConversionError(_normalized_bedrock_stop(reply.stop), usage=reply.usage) from None
+            raise
+        return reply.restore_stop(response)
 
     def close(self) -> None:
         """LiteLLM completion calls hold no provider client owned here."""
@@ -213,19 +321,23 @@ def _redacted_bedrock_error(error: LLMClientError) -> LLMClientError:
     A completion verdict (empty, filtered, tool calls) carries owned ELSPETH
     text only, the same text the call row records, so it passes through.
     """
-    if isinstance(error, (EmptyCompletionError, FilteredCompletionError, UnsupportedResponseError)):
+    if isinstance(error, (EmptyCompletionError, FilteredCompletionError, MalformedGenerationError)):
         return error
+    redacted: LLMClientError
     if isinstance(error, RateLimitError):
-        return RateLimitError(_STATIC_BEDROCK_ERROR)
-    if isinstance(error, ContentPolicyError):
-        return ContentPolicyError(_STATIC_BEDROCK_ERROR)
-    if isinstance(error, ContextLengthError):
-        return ContextLengthError(_STATIC_BEDROCK_ERROR)
-    if isinstance(error, ServerError):
-        return ServerError(_STATIC_BEDROCK_ERROR)
-    if isinstance(error, NetworkError):
-        return NetworkError(_STATIC_BEDROCK_ERROR)
-    return LLMClientError(_STATIC_BEDROCK_ERROR, retryable=error.retryable)
+        redacted = RateLimitError(_STATIC_BEDROCK_ERROR)
+    elif isinstance(error, ContentPolicyError):
+        redacted = ContentPolicyError(_STATIC_BEDROCK_ERROR)
+    elif isinstance(error, ContextLengthError):
+        redacted = ContextLengthError(_STATIC_BEDROCK_ERROR)
+    elif isinstance(error, ServerError):
+        redacted = ServerError(_STATIC_BEDROCK_ERROR)
+    elif isinstance(error, NetworkError):
+        redacted = NetworkError(_STATIC_BEDROCK_ERROR)
+    else:
+        redacted = LLMClientError(_STATIC_BEDROCK_ERROR, retryable=error.retryable)
+    redacted.call_id = error.call_id
+    return redacted
 
 
 class BedrockLLMProvider:
@@ -269,6 +381,8 @@ class BedrockLLMProvider:
         max_tokens: int | None,
         audit_parent: LLMAuditParent,
         response_format: dict[str, Any] | None = None,
+        completion_check: CompletionCheck | None = None,
+        timing: CallTiming | None = None,
     ) -> LLMQueryResult:
         """Execute one Bedrock request through the authoritative audit client."""
         cache_key = audit_parent.cache_key
@@ -298,6 +412,8 @@ class BedrockLLMProvider:
                     temperature=temperature,
                     max_tokens=max_tokens,
                     response_format=response_format,
+                    completion_check=completion_check,
+                    timing=timing,
                     approved_prompt_artifact_hash=self._approved_prompt_artifact_hash,
                 )
             except LLMClientError as error:
@@ -315,6 +431,7 @@ class BedrockLLMProvider:
         # completion with its classification, so content here is non-blank.
         return LLMQueryResult(
             content=response.content,
+            call_id=response.call_id,
             usage=response.usage,
             model=response.model,
             finish_reason=finish_reason_from_raw_response(response.raw_response),
@@ -348,6 +465,7 @@ class BedrockLLMProvider:
             if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.REPLAY
             else self._get_underlying_client(),
             provider="bedrock",
+            provider_header_check=self._credentials.check_environment,
             pricing_model=self._pricing_model,
             limiter=self._limiter,
             llm_call_governance=self._llm_call_governance,
@@ -376,8 +494,7 @@ class BedrockLLMProvider:
         # stopped for any reason but "stop" would fail a row too (same check
         # as the Azure preflight).
         finish_reason = finish_reason_from_raw_response(response.raw_response)
-        if finish_reason not in (None, FinishReason.STOP):
-            raise LLMClientError("Bedrock preflight returned an unusable finish reason", retryable=False)
+        check_smoke_finish(finish_reason, call_id=response.call_id)
 
     def _get_underlying_client(self) -> _LiteLLMSDKAdapter:
         with self._underlying_client_lock:
@@ -397,6 +514,7 @@ class BedrockLLMProvider:
                     if self._call_mode_session is not None and self._call_mode_session.mode is RunMode.REPLAY
                     else self._get_underlying_client(),
                     provider="bedrock",
+                    provider_header_check=self._credentials.check_environment,
                     pricing_model=self._pricing_model,
                     limiter=self._limiter,
                     llm_call_governance=self._llm_call_governance,

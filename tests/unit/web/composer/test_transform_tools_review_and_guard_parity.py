@@ -40,7 +40,6 @@ from elspeth.web.composer.state import (
 )
 from elspeth.web.composer.tools import ToolResult, transforms
 from elspeth.web.composer.tools._common import REVIEW_RECONCILIATION_FAILURE_PREFIX, ToolContext
-from elspeth.web.composer.tools._dispatch import execute_tool
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
 from elspeth.web.dependencies import create_catalog_service
@@ -54,6 +53,8 @@ from elspeth.web.interpretation_state import (
     pipeline_decision_artifact_hash,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer import test_splice_transform_tool as splice_fixtures
 from tests.unit.web.test_interpretation_state import _gate, _llm, _passthrough, _state, _web_scrape
 
@@ -95,7 +96,7 @@ def _reviewed_shield_state() -> CompositionState:
         )
     )
     llm = _node(base, "classify")
-    artifact_hash = pipeline_decision_artifact_hash(llm, base.nodes, user_term=PROMPT_SHIELD_USER_TERM)
+    artifact_hash = pipeline_decision_artifact_hash(llm, base, user_term=PROMPT_SHIELD_USER_TERM)
     options = dict(llm.options)
     prompt_template = options["prompt_template"]
     options[INTERPRETATION_REQUIREMENTS_KEY] = [
@@ -133,7 +134,7 @@ def _gate_outputs() -> tuple[OutputSpec, ...]:
 
 def _with_resolved_gate_review(state: CompositionState, gate_id: str) -> CompositionState:
     gate = _node(state, gate_id)
-    artifact_hash = pipeline_decision_artifact_hash(gate, state.nodes, user_term=GATE_CONDITION_AUTHORED_USER_TERM)
+    artifact_hash = pipeline_decision_artifact_hash(gate, state, user_term=GATE_CONDITION_AUTHORED_USER_TERM)
     options = dict(gate.options)
     options[INTERPRETATION_REQUIREMENTS_KEY] = [
         {
@@ -160,7 +161,8 @@ def _reviewed_gate_state() -> CompositionState:
 def _reviewed_gate_state_with_route_edge() -> CompositionState:
     gate = _gate()
     unreviewed = CompositionState(source=None, nodes=(gate,), edges=(), outputs=_gate_outputs(), metadata=PipelineMetadata(), version=1)
-    edged = transforms._execute_upsert_edge(
+    edged = call_declared_tool(
+        "upsert_edge",
         {"id": "e_true", "from_node": gate.id, "to_node": "accepted", "edge_type": "route_true"},
         unreviewed,
         _context(),
@@ -169,17 +171,14 @@ def _reviewed_gate_state_with_route_edge() -> CompositionState:
     return _with_resolved_gate_review(edged.updated_state, gate.id)
 
 
-_GraphCase = tuple[
-    str, Callable[[], CompositionState], Callable[[dict[str, Any], CompositionState, ToolContext], ToolResult], dict[str, Any], str
-]
+_GraphCase = tuple[str, Callable[[], CompositionState], dict[str, object], str]
 
 _GRAPH_MUTATION_CASES: tuple[_GraphCase, ...] = (
-    ("remove_node", _reviewed_shield_state, transforms._execute_remove_node, {"id": "mid"}, "classify"),
-    ("remove_edge", _reviewed_gate_state_with_route_edge, transforms._execute_remove_edge, {"id": "e_true"}, "score_gate"),
+    ("remove_node", _reviewed_shield_state, {"id": "mid"}, "classify"),
+    ("remove_edge", _reviewed_gate_state_with_route_edge, {"id": "e_true"}, "score_gate"),
     (
         "upsert_edge",
         _reviewed_gate_state,
-        transforms._execute_upsert_edge,
         {"id": "e_true", "from_node": "score_gate", "to_node": "rejected_rows", "edge_type": "route_true"},
         "score_gate",
     ),
@@ -187,15 +186,14 @@ _GRAPH_MUTATION_CASES: tuple[_GraphCase, ...] = (
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "build_state", "handler", "arguments", "reviewed_node"),
+    ("tool_name", "build_state", "arguments", "reviewed_node"),
     _GRAPH_MUTATION_CASES,
     ids=[case[0] for case in _GRAPH_MUTATION_CASES],
 )
 def test_graph_mutation_reopens_a_drifted_resolved_pipeline_decision(
     tool_name: str,
     build_state: Callable[[], CompositionState],
-    handler: Callable[[dict[str, Any], CompositionState, ToolContext], ToolResult],
-    arguments: dict[str, Any],
+    arguments: dict[str, object],
     reviewed_node: str,
 ) -> None:
     reviewed = build_state()
@@ -203,7 +201,7 @@ def test_graph_mutation_reopens_a_drifted_resolved_pipeline_decision(
     assert pending_execution_interpretation_sites(reviewed) == ()
     assert isinstance(materialize_state_for_execution(reviewed), CompositionState)
 
-    result = handler(arguments, reviewed, _context())
+    result = call_declared_tool(tool_name, arguments, reviewed, _context())
 
     assert result.success is True, tool_name
     sites = pending_execution_interpretation_sites(result.updated_state)
@@ -212,7 +210,7 @@ def test_graph_mutation_reopens_a_drifted_resolved_pipeline_decision(
 
 
 @pytest.mark.parametrize(
-    ("tool_name", "build_state", "handler", "arguments", "reviewed_node"),
+    ("tool_name", "build_state", "arguments", "reviewed_node"),
     _GRAPH_MUTATION_CASES,
     ids=[case[0] for case in _GRAPH_MUTATION_CASES],
 )
@@ -220,20 +218,19 @@ def test_graph_mutation_maps_a_reconciliation_failure_to_a_repairable_rejection(
     monkeypatch: pytest.MonkeyPatch,
     tool_name: str,
     build_state: Callable[[], CompositionState],
-    handler: Callable[[dict[str, Any], CompositionState, ToolContext], ToolResult],
-    arguments: dict[str, Any],
+    arguments: dict[str, object],
     reviewed_node: str,
 ) -> None:
     del reviewed_node
     reviewed = build_state()
 
-    def _raise(previous: CompositionState, proposed: CompositionState) -> CompositionState:
-        del previous, proposed
+    def _raise(previous: CompositionState, proposed: CompositionState, *, turn_start: CompositionState | None) -> CompositionState:
+        del previous, proposed, turn_start
         raise ValueError("duplicate review identity 'gate_condition_authored:x'")
 
     monkeypatch.setattr(transforms, "reconcile_authoritative_reviews", _raise)
 
-    result = handler(arguments, reviewed, _context())
+    result = call_declared_tool(tool_name, arguments, reviewed, _context())
 
     assert result.success is False, tool_name
     assert result.updated_state is reviewed

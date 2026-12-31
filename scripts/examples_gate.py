@@ -487,18 +487,48 @@ def is_pipeline(doc: Any) -> bool:
     return isinstance(doc, dict) and "sinks" in doc and ("source" in doc or "sources" in doc)
 
 
+def _tracked_example_files(tree: Path) -> dict[str, list[str]] | None:
+    """In a git work tree, the tracked files directly inside each example directory.
+
+    None for an exported tree (no ``.git``): an export holds tracked content only,
+    so its filesystem is the tracked set. A checkout's working tree also holds
+    untracked leftovers (old run output, a removed example's data), which the
+    exported commit never contains; validating them made the dry run disagree
+    with ``--execute``. A failing ``git ls-files`` raises rather than falling back.
+    """
+    if not (tree / ".git").exists():
+        return None
+    listing = subprocess.run(["git", "-C", str(tree), "ls-files", "-z", "--", "examples"], capture_output=True, check=True).stdout.decode(
+        "utf-8"
+    )
+    files: dict[str, list[str]] = {}
+    for rel in listing.split("\0"):
+        parts = rel.split("/")
+        if len(parts) == 3 and not parts[1].startswith("."):
+            files.setdefault(parts[1], []).append(parts[2])
+        elif len(parts) > 3 and not parts[1].startswith("."):
+            files.setdefault(parts[1], [])
+    return files
+
+
 def discover(tree: Path) -> dict[str, dict[str, list[str]]]:
-    """Every example directory, its top-level pipeline configs and its launchers."""
+    """Every example directory, its top-level pipeline configs and its launchers (tracked files only)."""
+    tracked = _tracked_example_files(tree)
+    if tracked is None:
+        tracked = {
+            directory.name: [p.name for p in directory.iterdir() if p.is_file()]
+            for directory in (tree / "examples").iterdir()
+            if directory.is_dir() and not directory.name.startswith(".")
+        }
     found: dict[str, dict[str, list[str]]] = {}
-    for directory in sorted((tree / "examples").iterdir()):
-        if not directory.is_dir() or directory.name.startswith("."):
-            continue
+    for name in sorted(tracked):
+        directory = tree / "examples" / name
         configs = []
-        for path in sorted([*directory.glob("*.yaml"), *directory.glob("*.yml")]):
-            if is_pipeline(yaml.safe_load(path.read_text(encoding="utf-8"))):
-                configs.append(path.name)
-        launchers = sorted(p.name for p in directory.glob("*.sh"))
-        found[directory.name] = {"configs": configs, "launchers": launchers}
+        for file_name in sorted(f for f in tracked[name] if f.endswith((".yaml", ".yml"))):
+            if is_pipeline(yaml.safe_load((directory / file_name).read_text(encoding="utf-8"))):
+                configs.append(file_name)
+        launchers = sorted(f for f in tracked[name] if f.endswith(".sh"))
+        found[name] = {"configs": configs, "launchers": launchers}
     return found
 
 

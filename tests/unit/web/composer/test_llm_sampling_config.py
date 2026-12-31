@@ -8,10 +8,12 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.config import WebSettings
+from tests.unit.web.composer._advisor_request_builders import advisor_request
 
 
 def _settings(data_dir: Path, **overrides: Any) -> WebSettings:
@@ -51,7 +53,8 @@ async def test_call_llm_omits_sampling_when_settings_are_none(monkeypatch: pytes
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
-    await _service(tmp_path)._provider_gateway._call_llm([{"role": "user", "content": "hi"}], [])
+    projection = lower_for_provider([UserMessage("hi")])
+    await _service(tmp_path)._provider_gateway._call_llm(projection.messages, [], prompt_guard_evidence=projection.evidence)
 
     assert "temperature" not in captured
     assert "seed" not in captured
@@ -68,9 +71,9 @@ async def test_call_llm_sends_configured_sampling(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
+    projection = lower_for_provider([UserMessage("hi")])
     await _service(tmp_path, composer_temperature=0.0, composer_seed=42)._provider_gateway._call_llm(
-        [{"role": "user", "content": "hi"}],
-        [],
+        projection.messages, [], prompt_guard_evidence=projection.evidence
     )
 
     assert captured["temperature"] == 0.0
@@ -87,7 +90,8 @@ async def test_text_llm_omits_sampling_when_settings_are_none(monkeypatch: pytes
 
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
-    await _service(tmp_path)._provider_gateway._call_text_llm([{"role": "user", "content": "hi"}])
+    projection = lower_for_provider([UserMessage("hi")])
+    await _service(tmp_path)._provider_gateway._call_text_llm(projection.messages, prompt_guard_evidence=projection.evidence)
 
     assert "temperature" not in captured
     assert "seed" not in captured
@@ -104,12 +108,7 @@ async def test_advisor_omits_sampling_when_settings_are_none(monkeypatch: pytest
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
     await _service(tmp_path)._advisor_checkpoint._call_advisor_with_audit(
-        {
-            "trigger": "reactive",
-            "problem_summary": "stuck",
-            "recent_errors": [],
-            "attempted_actions": [],
-        },
+        advisor_request(problem_summary="stuck"),
         recorder=None,
     )
 
@@ -128,12 +127,7 @@ async def test_advisor_sends_configured_sampling(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(provider_gateway, "_litellm_acompletion", fake_acompletion)
 
     await _service(tmp_path, composer_temperature=0.0, composer_seed=42)._advisor_checkpoint._call_advisor_with_audit(
-        {
-            "trigger": "reactive",
-            "problem_summary": "stuck",
-            "recent_errors": [],
-            "attempted_actions": [],
-        },
+        advisor_request(problem_summary="stuck"),
         recorder=None,
     )
 

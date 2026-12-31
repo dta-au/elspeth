@@ -14,7 +14,9 @@ These pin the auto-folder composed into ``_options_with_default_llm_reviews``.
 
 from __future__ import annotations
 
-from elspeth.web.composer.tools._common import _options_with_default_llm_reviews
+from uuid import uuid4
+
+from elspeth.web.composer.tools._common import _options_with_default_llm_reviews, _prevalidate_plugin_options
 
 
 def _scrape_options(scraping_reason: str = "Routine fetch", abuse_contact: str = "ops@dta.gov.au") -> dict[str, object]:
@@ -66,3 +68,23 @@ def test_leaves_unmappable_non_ascii_for_the_validator() -> None:
     options = _scrape_options(scraping_reason="Citizen caf\u00e9 audit \U0001f600")
     staged = _options_with_default_llm_reviews(node_id="scrape", plugin="web_scrape", options=options)
     assert not staged["http"]["scraping_reason"].isascii()
+
+
+def test_header_refusal_returns_field_error_to_planner() -> None:
+    from elspeth.plugins.infrastructure.validation import validate_transform_config
+
+    marker = uuid4().hex
+    options = _scrape_options(scraping_reason=marker + "é")
+    options.update(schema={"mode": "observed"}, content_field="page_content", fingerprint_field="page_fingerprint")
+    message = _prevalidate_plugin_options("transform", "web_scrape", options)
+    assert message == (
+        "Invalid options for transform 'web_scrape': http.scraping_reason: "
+        "Outbound HTTP header value rejected. Use visible ASCII only, no leading or trailing space."
+    )
+    (error,) = validate_transform_config("web_scrape", options)
+    assert error.field == "http.scraping_reason" and error.value is None
+    assert marker not in repr((message, error))
+    options["http"] = _scrape_options()["http"]
+    options["headers"] = {"Accept": marker + "\t"}
+    (error,) = validate_transform_config("web_scrape", options)
+    assert error.field == "headers" and error.value is None and marker not in repr(error)

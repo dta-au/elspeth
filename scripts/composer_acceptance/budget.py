@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from threading import Lock
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import patch
 
 import httpx
@@ -52,13 +52,13 @@ class ProviderBudget:
         with self.path.open("a") as stream:
             stream.write(json.dumps(row, sort_keys=True) + "\n")
 
-    def reserve(self) -> int:
+    def reserve(self, *, transport: Literal["sync", "async"] | None = None) -> int:
         with self._lock:
             if self.calls >= self.max_calls or self.cost >= self.max_cost:
                 raise ProviderBudgetExceeded("Global acceptance provider budget exhausted")
             self.calls += 1
             self.unpriced += 1
-            self._write({"event": "dispatch", "ordinal": self.calls, "at": datetime.now(UTC).isoformat()})
+            self._write({"event": "dispatch", "ordinal": self.calls, "transport": transport, "at": datetime.now(UTC).isoformat()})
             return self.calls
 
     def finish(self, ordinal: int, *, payload: object, status: int | None, error: str | None, elapsed: float | None = None) -> None:
@@ -113,42 +113,103 @@ def _response_payload(response: httpx.Response) -> object:
 @contextmanager
 def observe_provider_requests(budget: ProviderBudget) -> Iterator[None]:
     """Count both LiteLLM async requests and runtime plugin sync requests."""
+    from elspeth.plugins.infrastructure.clients.http import AuditedHTTPClient
+
     original_sync = httpx.Client.send
     original_async = httpx.AsyncClient.send
+    original_consume = AuditedHTTPClient._consume_response
+    original_read = httpx.Response.read
+    original_aread = httpx.Response.aread
+    pending: dict[httpx.Response, tuple[int, float]] = {}
+    lock = Lock()
+
+    def finish(response: httpx.Response, ordinal: int, started: float) -> None:
+        budget.finish(
+            ordinal, payload=_response_payload(response), status=response.status_code, error=None, elapsed=time.monotonic() - started
+        )
+
+    def dispatched(response: httpx.Response, ordinal: int, started: float, *, stream: bool) -> httpx.Response:
+        if stream:
+            # The consumer owns the one-shot stream, including its size and deadline checks.
+            with lock:
+                pending[response] = ordinal, started
+        else:
+            finish(response, ordinal, started)
+        return response
 
     def send(client: httpx.Client, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         if not _is_provider_request(request):
             return original_sync(client, request, **kwargs)
-        ordinal = budget.reserve()
+        ordinal = budget.reserve(transport="sync")
         started = time.monotonic()
         try:
             response = original_sync(client, request, **kwargs)
-            response.read()
         except BaseException as exc:
             budget.finish(ordinal, payload=None, status=None, error=type(exc).__name__, elapsed=time.monotonic() - started)
             raise
-        budget.finish(
-            ordinal, payload=_response_payload(response), status=response.status_code, error=None, elapsed=time.monotonic() - started
-        )
-        return response
+        return dispatched(response, ordinal, started, stream=kwargs.get("stream", False))
 
     async def send_async(client: httpx.AsyncClient, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         if not _is_provider_request(request):
             return await original_async(client, request, **kwargs)
-        ordinal = budget.reserve()
+        ordinal = budget.reserve(transport="async")
         started = time.monotonic()
         try:
             response = await original_async(client, request, **kwargs)
-            await response.aread()
         except BaseException as exc:
             budget.finish(ordinal, payload=None, status=None, error=type(exc).__name__, elapsed=time.monotonic() - started)
             raise
-        budget.finish(
-            ordinal, payload=_response_payload(response), status=response.status_code, error=None, elapsed=time.monotonic() - started
-        )
-        return response
+        return dispatched(response, ordinal, started, stream=kwargs.get("stream", False))
+
+    @contextmanager
+    def claim(response: httpx.Response) -> Iterator[tuple[int, float] | None]:
+        # Claim before reading. A cached reread or a nested reader must not settle twice.
+        with lock:
+            ticket = pending.pop(response, None)
+        try:
+            yield ticket
+        except BaseException as exc:
+            if ticket is not None:
+                ordinal, started = ticket
+                budget.finish(
+                    ordinal, payload=None, status=response.status_code, error=type(exc).__name__, elapsed=time.monotonic() - started
+                )
+            raise
+
+    def consume(client: AuditedHTTPClient, response: httpx.Response, **kwargs: Any) -> httpx.Response:
+        with claim(response) as ticket:
+            decoded = original_consume(client, response, **kwargs)
+        if ticket is not None:
+            finish(decoded, *ticket)
+        return decoded
+
+    def read(response: httpx.Response) -> bytes:
+        with claim(response) as ticket:
+            body = original_read(response)
+        if ticket is not None:
+            finish(response, *ticket)
+        return body
+
+    async def aread(response: httpx.Response) -> bytes:
+        with claim(response) as ticket:
+            body = await original_aread(response)
+        if ticket is not None:
+            finish(response, *ticket)
+        return body
 
     with ExitStack() as stack:
         stack.enter_context(patch.object(httpx.Client, "send", send))
         stack.enter_context(patch.object(httpx.AsyncClient, "send", send_async))
-        yield
+        stack.enter_context(patch.object(AuditedHTTPClient, "_consume_response", consume))
+        stack.enter_context(patch.object(httpx.Response, "read", read))
+        stack.enter_context(patch.object(httpx.Response, "aread", aread))
+        try:
+            yield
+        finally:
+            with lock:
+                remaining = tuple(pending.items())
+                pending.clear()
+            for response, (ordinal, started) in remaining:
+                budget.finish(
+                    ordinal, payload=None, status=response.status_code, error="UnobservedBody", elapsed=time.monotonic() - started
+                )

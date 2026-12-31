@@ -9,6 +9,7 @@ from sqlalchemy import Engine, select, update
 from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
+from elspeth.web.blobs import service as blob_service_module
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash
 from elspeth.web.sessions.models import blobs_table
 from tests.helpers.session_fences import seed_live_operation_context
@@ -47,10 +48,10 @@ async def test_post_snapshot_corruption_is_not_an_already_finalized_recovery(
 ) -> None:
     run_id, execute, record = await _pending_output(blob_service, db_engine, compose_context)
     storage = Path(record.storage_path)
-    original_read = Path.read_bytes
+    original_read = blob_service_module._read_size_probe
     injected = False
 
-    def corrupt_after_snapshot(path: Path) -> bytes:
+    def corrupt_after_snapshot(path: Path, expected_size: int) -> bytes:
         nonlocal injected
         if path == storage and not injected:
             injected = True
@@ -61,13 +62,13 @@ async def test_post_snapshot_corruption_is_not_an_already_finalized_recovery(
                 connection.exec_driver_sql("PRAGMA ignore_check_constraints = ON")
                 connection.execute(update(blobs_table).where(blobs_table.c.id == str(record.id)).values(status="corrupted"))
                 connection.exec_driver_sql("PRAGMA ignore_check_constraints = OFF")
-        return original_read(path)
+        return original_read(path, expected_size)
 
-    monkeypatch.setattr(Path, "read_bytes", corrupt_after_snapshot)
+    monkeypatch.setattr(blob_service_module, "_read_size_probe", corrupt_after_snapshot)
     with pytest.raises(AuditIntegrityError, match="status"):
         await blob_service.finalize_run_output_blobs(run_id, success=True, session_operation_context=execute)
     assert injected
-    assert original_read(storage) == b"output bytes\n"
+    assert storage.read_bytes() == b"output bytes\n"
     with db_engine.connect() as connection:
         assert connection.execute(select(blobs_table.c.status).where(blobs_table.c.id == str(record.id))).scalar_one() == "corrupted"
 
@@ -78,12 +79,12 @@ async def test_valid_terminal_race_remains_an_explicit_per_blob_error(
 ) -> None:
     run_id, execute, record = await _pending_output(blob_service, db_engine, compose_context)
     storage = Path(record.storage_path)
-    original_read = Path.read_bytes
+    original_read = blob_service_module._read_size_probe
     injected = False
 
-    def finalize_after_snapshot(path: Path) -> bytes:
+    def finalize_after_snapshot(path: Path, expected_size: int) -> bytes:
         nonlocal injected
-        data = original_read(path)
+        data = original_read(path, expected_size)
         if path == storage and not injected:
             injected = True
             blob_service._session_operation_authority.mutate(
@@ -98,12 +99,12 @@ async def test_valid_terminal_race_remains_an_explicit_per_blob_error(
             )
         return data
 
-    monkeypatch.setattr(Path, "read_bytes", finalize_after_snapshot)
+    monkeypatch.setattr(blob_service_module, "_read_size_probe", finalize_after_snapshot)
     result = await blob_service.finalize_run_output_blobs(run_id, success=True, session_operation_context=execute)
     assert injected
     assert result.finalized == ()
     assert [(error.blob_id, error.exc_type) for error in result.errors] == [(record.id, "BlobStateError")]
-    assert original_read(storage) == b"output bytes\n"
+    assert storage.read_bytes() == b"output bytes\n"
     with db_engine.connect() as connection:
         assert connection.execute(select(blobs_table.c.status).where(blobs_table.c.id == str(record.id))).scalar_one() == "ready"
 

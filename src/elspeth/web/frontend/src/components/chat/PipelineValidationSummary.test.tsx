@@ -726,20 +726,8 @@ describe("PipelineValidationSummary", () => {
     // A clean settings finding carries no raw dump, so no expander appears.
     expect(screen.queryByText("Technical details")).toBeNull();
   });
-  // ── elspeth-8c1d49dcf0: one status-glyph vocabulary ───────────────────────
-  //
-  // audit.css documents the vocabulary — "Row status accents are a 3px
-  // left-edge stripe whose colour reinforces the glyph (✓ ⚠ ✗ —). The glyph
-  // stays the primary status channel" — and AuditReadinessPanel /
-  // SharedAuditReadinessPanel render from it. This surface already agreed on
-  // ✓ and ⚠; the error mark was the outlier (U+2715 MULTIPLICATION X, a
-  // heavier and more geometric mark than U+2717 BALLOT X), so the one status a
-  // user most needs to recognise instantly was drawn at a different weight
-  // here than everywhere else.
-  //
-  // Asserted by CODEPOINT, not by eye: ✕ and ✗ are visually similar enough
-  // that a text comparison written from a screenshot would pass on either.
-  it("draws the error status with the same U+2717 the audit readiness rows use", () => {
+
+  it("pairs the audit error icon with a spoken problem count", () => {
     setValidation({
       is_valid: false,
       checks: [],
@@ -753,27 +741,22 @@ describe("PipelineValidationSummary", () => {
       ],
       warnings: [],
     });
-    const { container } = render(<PipelineValidationSummary />);
-    const glyph = container.querySelector(
-      ".pipeline-validation-summary-glyph",
-    );
-    expect(glyph).not.toBeNull();
-    expect(glyph!.textContent).toBe("\u2717");
-    expect(glyph!.textContent!.codePointAt(0)).toBe(0x2717);
-    // The old freelanced mark must not come back.
-    expect(glyph!.textContent).not.toBe("\u2715");
-    // The glyph is decoration: colour alone must not carry status, but the
-    // mark must not be announced twice either.
-    expect(glyph!.getAttribute("aria-hidden")).toBe("true");
+    render(<PipelineValidationSummary />);
+    const status = screen.getByRole("status");
+    expect(status).toHaveTextContent("1 problem to fix");
+    const glyph = status.querySelector(".pipeline-validation-summary-glyph");
+    expect(glyph).toHaveAttribute("data-icon", "status-error");
+    expect(glyph).toHaveAttribute("aria-hidden", "true");
   });
 
   it("keeps the success and warning marks the rest of the product already agrees on", () => {
     setValidation({ is_valid: true, checks: [], errors: [], warnings: [] });
     const ok = render(<PipelineValidationSummary />);
-    expect(
-      ok.container.querySelector(".pipeline-validation-summary-glyph")!
-        .textContent!.codePointAt(0),
-    ).toBe(0x2713);
+    const ready = screen.getByRole("status");
+    expect(ready).toHaveTextContent("Looks good — no problems found.");
+    const readyGlyph = ready.querySelector(".pipeline-validation-summary-glyph");
+    expect(readyGlyph).toHaveAttribute("data-icon", "status-ready");
+    expect(readyGlyph).toHaveAttribute("aria-hidden", "true");
     ok.unmount();
 
     setValidation({
@@ -789,10 +772,11 @@ describe("PipelineValidationSummary", () => {
         },
       ],
     });
-    const warned = render(<PipelineValidationSummary />);
-    expect(
-      warned.container.querySelector(".pipeline-validation-summary-glyph")!
-        .textContent!.codePointAt(0),
-    ).toBe(0x26a0);
+    render(<PipelineValidationSummary />);
+    const warned = screen.getByRole("status");
+    expect(warned).toHaveTextContent("1 warning");
+    const warningGlyph = warned.querySelector(".pipeline-validation-summary-glyph");
+    expect(warningGlyph).toHaveAttribute("data-icon", "status-warning");
+    expect(warningGlyph).toHaveAttribute("aria-hidden", "true");
   });
 });

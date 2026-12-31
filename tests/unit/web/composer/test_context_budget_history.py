@@ -14,7 +14,7 @@ import pytest
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCallStatus
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.audit import llm_call_audit_envelope
-from elspeth.web.composer.context_budget_apply import request_wire_bytes
+from elspeth.web.composer.context_budget_apply import detached_request_wire_bytes
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
 from elspeth.web.composer.llm_response_parsing import build_llm_call_record
 from elspeth.web.sessions.protocol import ChatMessageRecord
@@ -192,7 +192,7 @@ def test_envelopes_of_another_kind_or_none_are_not_call_audits() -> None:
 def test_a_real_stored_call_envelope_gives_its_shed_state() -> None:
     """Control for the stored shed indices read from the product's envelope."""
     messages = [{"role": "system", "content": "s" * 900}, {"role": "user", "content": "u" * 300}]
-    wire_bytes = request_wire_bytes(messages, None)
+    wire_bytes = detached_request_wire_bytes(messages, None)
     call = build_llm_call_record(
         model_requested=_COMPOSER,
         messages=messages,

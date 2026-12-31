@@ -1,11 +1,13 @@
 """Observed abandonment causes survive preflight races and CLI rendering."""
 
+from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 from sqlalchemy import event, select, update
+from sqlalchemy.exc import SQLAlchemyError
 from typer.testing import CliRunner
 
 from elspeth.cli import app
@@ -13,6 +15,7 @@ from elspeth.contracts import RunStatus
 from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.coordination import CoordinationToken
 from elspeth.contracts.errors import AbandonRefusedError
+from elspeth.contracts.payload_identity import PayloadBinding
 from elspeth.core.checkpoint.recovery import NonResumableRunError
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.database_clock import read_landscape_transaction_time
@@ -75,12 +78,14 @@ def assert_abandon_execution_refusal_cause(tmp_path: Path, race_cause: ResumeRef
     observed: list[AbandonRefusedError] = []
     rendering_queries: list[str] = []
 
-    def race_before_execution(db: LandscapeDB, run_id: str) -> AbandonOutcome:
+    def race_before_execution(
+        db: LandscapeDB, run_id: str, *, payload_binding: PayloadBinding | None, on_seat_release_error: Callable[[SQLAlchemyError], None]
+    ) -> AbandonOutcome:
         # CLI's first, actual preflight admitted the expired seat. Change the
         # state before the actual execution function performs its second check.
         _set_refusing_state(db, race_cause)
         try:
-            return abandon_leaderless_run(db, run_id)
+            return abandon_leaderless_run(db, run_id, payload_binding=payload_binding, on_seat_release_error=on_seat_release_error)
         except AbandonRefusedError as exc:
             observed.append(exc)
             other_cause = (
@@ -139,14 +144,14 @@ def assert_abandon_cas_refusal_cause(tmp_path: Path) -> None:
     observed: list[NonResumableRunError] = []
     rendering_queries: list[str] = []
 
-    def revive_before_cas(factory: RecorderFactory, *, run_id: str) -> CoordinationToken:
+    def revive_before_cas(factory: RecorderFactory, *, run_id: str, payload_binding: PayloadBinding | None) -> CoordinationToken:
         db = factory._db
         _set_refusing_state(db, ResumeRefusalCause.LEADER_LIVE)
         with db.connection() as conn:
             run_before = conn.execute(select(runs_table).where(runs_table.c.run_id == run_id)).one()
             seat_before = conn.execute(select(run_coordination_table).where(run_coordination_table.c.run_id == run_id)).one()
         try:
-            return _acquire_leaderless_run_seat(factory, run_id=run_id)
+            return _acquire_leaderless_run_seat(factory, run_id=run_id, payload_binding=payload_binding)
         except NonResumableRunError as exc:
             observed.append(exc)
             with db.connection() as conn:

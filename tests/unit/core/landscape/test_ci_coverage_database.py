@@ -247,7 +247,7 @@ def test_schema_admission_refuses_an_empty_file_stamped_for_another_epoch(tmp_pa
 
 
 def test_unparseable_database_diagnostic_is_fully_redacted() -> None:
-    assert _safe_database_descriptor("this is not a database URL") == "<unparseable database URL redacted>"
+    assert _safe_database_descriptor("this is not a database URL") == "<unparseable database URL redacted (malformed)>"
     assert _safe_database_descriptor("sqlite:///audit.db") == "sqlite:///audit.db"
 
 

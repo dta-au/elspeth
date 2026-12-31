@@ -3,10 +3,12 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from collections.abc import Sequence
 from dataclasses import replace
-from typing import Annotated, NotRequired, TypedDict
+from typing import Annotated, Literal, NotRequired, TypedDict
 
 from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from sqlalchemy import Dialect
 
 from elspeth.contracts.blobs import ALLOWED_MIME_TYPES, BlobRecord
 from elspeth.contracts.blobs_inline import (
@@ -21,16 +23,27 @@ from elspeth.contracts.composer_interpretation import InterpretationSurfaceOrigi
 from elspeth.contracts.enums import is_llm_authored_creation_modality
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.secrets import DeferredSecretValueValidation, WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
-from elspeth.contracts.trust_boundary import trust_boundary
+from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.secrets import collect_credential_field_violations
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import BlobNotFoundError, BlobServiceProtocol
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginKind
 from elspeth.web.compartments import compartment_ingress_record, compartment_marking_header
+from elspeth.web.composer.graph_recovery import checkpoint_identity_problems, qualify_editable_checkpoint
 from elspeth.web.composer.invariants import InvariantError
-from elspeth.web.composer.state import CompositionState, SourceSpec
+from elspeth.web.composer.state import (
+    CompositionRestoreError,
+    CompositionState,
+    NodeSpec,
+    OutputSpec,
+    SourceSpec,
+    llm_common_prompt_supplied,
+    llm_queries_without_own_prompt,
+    llm_system_prompt_supplied,
+)
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.tools.blobs import (
     _apply_inline_blob_marker,
@@ -39,10 +52,10 @@ from elspeth.web.composer.tools.blobs import (
     _structured_prompt_template_refusal,
 )
 from elspeth.web.composer.yaml_generator import (
-    PUBLIC_EXPORT_REBIND_GUIDANCE,
+    PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX,
+    PUBLIC_EXPORT_REDACTED_OUTPUT_MARKER_PREFIX,
     PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX,
-    public_export_redaction,
-    public_export_redaction_header,
+    public_export_notice,
 )
 from elspeth.web.composer.yaml_importer import (
     MAX_RUNTIME_YAML_IMPORT_CHARS,
@@ -62,10 +75,16 @@ from elspeth.web.execution._validation_materialization import (
     llm_prompt_surface_field,
 )
 from elspeth.web.interpretation_state import (
+    INTERPRETATION_REQUIREMENTS_KEY,
+    EarlierReleaseStoredDataError,
     InterpretationReviewCapacityError,
     InterpretationReviewIntegrityError,
     InterpretationReviewSite,
+    _is_inline_prompt_blob,
+    composer_pipeline_decision_user_term_error,
     parse_interpretation_requirements,
+    refuse_unregistered_stored_decision_reviews,
+    stored_decision_review_refs,
 )
 from elspeth.web.paths import (
     MAX_SESSION_RELATIVE_PATH_CHARS,
@@ -82,6 +101,14 @@ from elspeth.web.paths import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
+from elspeth.web.sessions.converters import preview_stored_graph
+from elspeth.web.sessions.graph_recovery import GraphRecoveryTargetUnavailable, require_editable_stored_graph
+from elspeth.web.sessions.http_group_reduction import (
+    http_route_template,
+    preserve_http_exception_context,
+    reduce_for_http,
+    route_session_operation,
+)
 from elspeth.web.sessions.inline_blob_preflight import (
     InlinePreflightState,
     inline_blob_refs,
@@ -89,14 +116,17 @@ from elspeth.web.sessions.inline_blob_preflight import (
     prepare_session_inline_blob_snapshot,
 )
 from elspeth.web.sessions.operation_receipts import operation_receipt_response_hash
-from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, prompt_file_binding_paths
+from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale, _surface_slots, prompt_file_binding_paths
 from elspeth.web.sessions.protocol import (
+    CompositionStateNotFoundError,
     CompositionStateRecord,
     OperationReceiptResult,
     OperationReceiptSettlementConflictError,
     PromptFileTooLargeError,
     SessionRecord,
     StateRevertReceiptResult,
+    StoredGraphIntegrityError,
+    UnavailableCompositionStateVersion,
 )
 from elspeth.web.sessions.routes.operation_receipts import (
     OperationReceiptExpired,
@@ -105,7 +135,11 @@ from elspeth.web.sessions.routes.operation_receipts import (
     raise_operation_receipt_failure,
     reserve_or_replay_operation_receipt,
 )
-from elspeth.web.sessions.schemas import CompositionHeadResponse, CompositionStateVersionResponse
+from elspeth.web.sessions.schemas import (
+    CompositionHeadResponse,
+    CompositionStateVersionResponse,
+    UnavailableCompositionStateVersionResponse,
+)
 from elspeth.web.sessions.validation_milestone import is_validation_milestone
 from elspeth.web.validation import reject_credential_material
 
@@ -193,20 +227,18 @@ async def _surface_reverted_interpretation_reviews(
     *,
     session_id: UUID,
     state_record: Any,
+    method: str = "POST",
+    route: str | None = None,
 ) -> None:
     """Repair review-card debt for a fresh or replayed revert result."""
-    # Historical minimal service-authored checkpoints can predate populated
-    # metadata and therefore cannot be promoted to CompositionState. They also
-    # predate structured interpretation requirements; preserve their existing
-    # revert compatibility instead of turning this additive repair into a 500.
-    if state_record.metadata_ is None:
-        return
     from elspeth.web.composer.interpretation_surfacing import (
         has_pending_interpretation_review_surfacing_debt,
         surface_pending_interpretation_reviews_for_state,
     )
 
     state = _state_from_record(state_record)
+    # Refuse an unregistered stored decision before computing review debt.
+    refuse_unregistered_stored_decision_reviews(state)
     if not await has_pending_interpretation_review_surfacing_debt(
         state,
         sessions_service=service,
@@ -220,12 +252,16 @@ async def _surface_reverted_interpretation_reviews(
     # guard has already closed by the time it reaches here, so the repair
     # writes hold their own short COMPOSE authority (fenced by analogy with
     # the settling attempt).
-    async with await SessionOperationLease.acquire(
-        service.session_operation_authority,
-        session_id=session_id,
-        operation_kind=SessionOperationKind.COMPOSE,
-        owner_instance_id=service.session_operation_owner_instance_id,
-        lease_seconds=service.session_operation_lease_seconds,
+    async with route_session_operation(
+        await SessionOperationLease.acquire(
+            service.session_operation_authority,
+            session_id=session_id,
+            operation_kind=SessionOperationKind.COMPOSE,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=service.session_operation_lease_seconds,
+        ),
+        method=method,
+        route=route,
     ) as repair_lease:
         await surface_pending_interpretation_reviews_for_state(
             state,
@@ -298,8 +334,7 @@ class StateYamlRedaction(TypedDict):
     ``identity_sidecar``) forbids blob identity beside the scrubbed YAML,
     which is why ``blob_linked_sources`` carries the sources whose
     verified blob linkage was stripped rather than the ids themselves.
-    ``stripped_node_options`` names, per node id, the option paths of the
-    uploaded-file markers the projection removed from that node.
+    All three option lists include the paths of removed file markers.
     """
 
     stripped_source_options: dict[str, list[str]]
@@ -361,6 +396,10 @@ class ImportStateYamlRequest(BaseModel):
     source_blob_rows: dict[str, SourceBlobRowsBindingRequest] | None = None
     # Key: output name -> sink path option key (``path``/``file``/``persist_directory``).
     sink_path_bindings: dict[str, dict[str, SinkPathBindingRequest]] | None = None
+    # Queries of a step whose export left files out that are meant to use the
+    # step's common prompt: field paths as in ``inline_blob_bindings``. This
+    # only answers the import's question; nothing of it is stored.
+    common_prompt_queries: frozenset[str] = frozenset()
 
 
 class SeedCompositionStateRequest(BaseModel):
@@ -393,13 +432,18 @@ def _source_options_reference_blob_storage(options: Mapping[str, Any], *, data_d
     return False
 
 
+def _unusable_source_path(source_name: str) -> HTTPException:
+    return HTTPException(status_code=400, detail=f"Source '{source_name}' has a path that no file can have.")
+
+
 # Exporter-authored marker line (see yaml_generator's
 # PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX — the prefix bytes are the
 # shared authority). Source names are runtime-valid component ids, so the
 # bounded \S{1,64} capture admits every legitimate name and nothing
 # multi-token; anything else in the pasted text is ignored.
 _REDACTED_SOURCE_MARKER_RE = re.compile(
-    "^" + re.escape(PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX) + r"(\S{1,64}) stripped=",
+    # An options= line asks for inline files, never for the source's data.
+    "^" + re.escape(PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX) + r"(\S{1,64}) stripped=[\w,-]+[ \t\r]*$",
     re.MULTILINE,
 )
 
@@ -414,6 +458,312 @@ def _redaction_marker_source_names(yaml_text: str) -> frozenset[str]:
     degraded state and it persists ``is_valid=False``.
     """
     return frozenset(_REDACTED_SOURCE_MARKER_RE.findall(yaml_text))
+
+
+_FILE_MARKER_KINDS = {
+    PUBLIC_EXPORT_REDACTED_NODE_MARKER_PREFIX: "node",
+    PUBLIC_EXPORT_REDACTED_SOURCE_MARKER_PREFIX: "source",
+    PUBLIC_EXPORT_REDACTED_OUTPUT_MARKER_PREFIX: "output",
+}
+_FILE_MARKER_RE = re.compile(
+    "^(" + "|".join(map(re.escape, _FILE_MARKER_KINDS)) + r")(\S{1,64}) stripped=[a-z,-]+(?: options=(.*))?[ \t\r]*$",
+    re.MULTILINE,
+)
+_EXPORTED_LIST_POSITION_RE = re.compile(r"\[(\d+)\]")
+
+IMPORT_PROMPT_FILES_MISSING_CODE = "import_prompt_files_missing"
+
+
+@observation_boundary(
+    tier=3,
+    source="pasted runtime YAML text carrying the public exporter's comment lines",
+    source_param="yaml_text",
+    suppresses=("R5",),
+    invariant=(
+        "returns, for each component a file marker names, the option paths its lines list, or None when one of them lists none "
+        "or its list is not a JSON list of strings, and what is wrong with each such list; text without marker lines yields "
+        "empty mappings; never raises"
+    ),
+)
+def _redaction_marker_options(yaml_text: str) -> tuple[dict[str, frozenset[str] | None], dict[str, str]]:
+    """File options by the component prefix used in inline_blob_bindings.
+
+    ``None`` means that the line does not say which options. Paths are returned
+    in the form ``inline_blob_bindings`` uses: list positions between dots.
+    A damaged list does not say it either, and the second mapping names the damage.
+    """
+    marked: dict[str, frozenset[str] | None] = {}
+    damaged: dict[str, str] = {}
+    for prefix, name, listed in (match.groups() for match in _FILE_MARKER_RE.finditer(yaml_text)):
+        kind = _FILE_MARKER_KINDS[prefix]
+        if kind != "node" and listed is None:
+            continue  # Top-level storage notice.
+        component = f"{kind}:{name}"
+        options: frozenset[str] | None = None
+        if listed is not None:
+            try:
+                parsed = json.loads(listed)
+            except (ValueError, RecursionError):
+                parsed = None
+            if not isinstance(parsed, list) or not parsed:
+                damaged[component] = "invalid options list"
+            elif wrong := [str(index) for index, path in enumerate(parsed, start=1) if not isinstance(path, str)]:
+                damaged[component] = f"invalid options entry {wrong[0]}"
+            else:
+                options = frozenset(_EXPORTED_LIST_POSITION_RE.sub(r".\1", path) for path in parsed)
+        earlier = marked.get(component, frozenset())
+        marked[component] = None if options is None or earlier is None else earlier | options
+    return marked, damaged
+
+
+class ImportMissingSource(BaseModel):
+    """A source the import refuses until it gets an uploaded file."""
+
+    name: str
+    # ``file``: one id in ``source_blob_ids``; ``files``: a list in ``source_blob_rows``.
+    takes: Literal["file", "files"]
+    # The path the YAML still holds, if any, so that the user recognises the file.
+    path: str | None
+
+
+class ImportMissingPrompt(BaseModel):
+    """A file option grouped by step id or by the source or output label."""
+
+    step: str
+    field_path: str
+    role: Literal["query", "common", "system", "other"]
+    # The query's or the option's own name.
+    name: str
+    # A query of a step that has a common prompt: the import refuses it until it is answered.
+    has_common_prompt: bool
+    # False for a common prompt that no query needs.
+    needed: bool
+
+
+class ImportMissingOutput(BaseModel):
+    """An output without the path its plugin requires, bound through ``sink_path_bindings``."""
+
+    name: str
+    option: str
+
+
+class ImportMissingFilesResponse(BaseModel):
+    """What a YAML document lacks before it can be imported and run in this session."""
+
+    sources: list[ImportMissingSource]
+    prompts: list[ImportMissingPrompt]
+    outputs: list[ImportMissingOutput]
+    # A prompt question cannot account for files the marker did not name.
+    steps_without_names: list[str]
+
+
+def _has_option_at(spec: SourceSpec | NodeSpec | OutputSpec, option_path: str) -> bool:
+    """Whether a dotted option path holds a non-null value."""
+    value: object = spec.options
+    for part in option_path.split("."):
+        if isinstance(value, Mapping):
+            value = value[part] if part in value else None
+        elif isinstance(value, Sequence) and not isinstance(value, (str, bytes)) and part.isdecimal() and int(part) < len(value):
+            value = value[int(part)]
+        else:
+            return False
+    return value is not None
+
+
+def _step_missing_prompts(node: NodeSpec, lost: frozenset[str] | None) -> list[ImportMissingPrompt]:
+    """The options of one step that hold nothing and, by the export's comment line, may have held a file.
+
+    ``lost`` is ``None`` when the line names the step only: then every prompt
+    of an LLM step without text counts, and other steps yield nothing. The one
+    answer for the check before an import and for the refusal during it.
+    """
+
+    def missing(option_path: str, role: Literal["query", "common", "system", "other"], name: str, needed: bool) -> ImportMissingPrompt:
+        return ImportMissingPrompt(
+            step=node.id,
+            field_path=f"node:{node.id}.options.{option_path}",
+            role=role,
+            name=name,
+            has_common_prompt=role == "query" and llm_common_prompt_supplied(node.options),
+            needed=needed,
+        )
+
+    found: list[ImportMissingPrompt] = []
+    prompt_paths: set[str] = set()
+    if node.plugin == "llm":
+        unprompted = llm_queries_without_own_prompt(node.options)
+        if lost is not None:
+            # A renamed or removed query leaves its file unaccounted for. Ask about every
+            # query without a prompt of its own, keeping the other files on the same line.
+            stale = {path for path in lost if path.startswith("queries.") and not _has_option_at(node, path.rpartition(".")[0])}
+            if stale:
+                lost = (lost - stale).union(path for path, _label in unprompted)
+        prompt_paths = {"system_prompt", "prompt_template", *(option_path for option_path, _label in unprompted)}
+        may_be_lost = prompt_paths if lost is None else prompt_paths & lost
+        if "system_prompt" in may_be_lost and not llm_system_prompt_supplied(node):
+            found.append(missing("system_prompt", "system", "system_prompt", True))
+        if "prompt_template" in may_be_lost and not llm_common_prompt_supplied(node.options):
+            has_queries = _has_option_at(node, "queries")
+            every_query_has_its_own = all(option_path in may_be_lost for option_path, _label in unprompted)
+            found.append(missing("prompt_template", "common", "prompt_template", not (has_queries and every_query_has_its_own)))
+        found.extend(missing(option_path, "query", label, True) for option_path, label in unprompted if option_path in may_be_lost)
+    for option_path in sorted((lost or frozenset()) - prompt_paths):
+        if not _has_option_at(node, option_path):
+            found.append(missing(option_path, "other", option_path, True))
+    return found
+
+
+def _source_lacks_its_file(state: CompositionState, source_name: str, *, yaml_text: str, data_dir: str, session_id: str) -> bool:
+    """Whether the import would refuse this source for want of a file: the import's own guards are asked."""
+    alone = replace(state, sources={source_name: state.sources[source_name]})
+    try:
+        _reject_redacted_sources_without_rebind(alone, yaml_text=yaml_text)
+        _reject_unbound_blob_storage_sources(alone, data_dir=data_dir)
+        _reject_disallowed_source_paths(alone, data_dir=data_dir, session_id=session_id)
+    except HTTPException:
+        return True
+    return False
+
+
+def _source_path_text(source: SourceSpec) -> str | None:
+    values = (source.options[key] for key in SOURCE_LOCAL_PATH_OPTION_KEYS if key in source.options)
+    return next((value for value in values if isinstance(value, str) and value.strip()), None)
+
+
+def _outputs_without_path(state: CompositionState, catalog: PolicyCatalogView) -> list[ImportMissingOutput]:
+    """Outputs that lack a path option their plugin's own schema requires."""
+    found: list[ImportMissingOutput] = []
+    for output in state.outputs:
+        schema = catalog.get_schema("sink", output.plugin).json_schema
+        required = schema["required"] if "required" in schema else ()
+        found.extend(
+            ImportMissingOutput(name=output.name, option=option)
+            for option in SINK_LOCAL_PATH_OPTION_KEYS
+            if option in required and not _has_option_at(output, option)
+        )
+    return found
+
+
+def _files_missing_from_import(
+    state: CompositionState, *, yaml_text: str, catalog: PolicyCatalogView, data_dir: str, session_id: str
+) -> ImportMissingFilesResponse:
+    marked, damaged = _checked_marker_options(state, yaml_text)
+    prompts = [
+        prompt for node in state.nodes if f"node:{node.id}" in marked for prompt in _step_missing_prompts(node, marked[f"node:{node.id}"])
+    ]
+    components: list[tuple[str, str, SourceSpec | OutputSpec]] = [
+        *(("source", name, source) for name, source in state.sources.items()),
+        *(("output", output.name, output) for output in state.outputs),
+    ]
+    for kind, name, spec in components:
+        component = f"{kind}:{name}"
+        for path in sorted(marked.get(component) or ()):
+            if not _has_option_at(spec, path):
+                prompts.append(
+                    ImportMissingPrompt(
+                        step=f"{kind} {name}",
+                        field_path=f"{component}.options.{path}",
+                        role="system" if spec.plugin == "llm" and path == "system_prompt" else "other",
+                        name=path,
+                        has_common_prompt=False,
+                        needed=True,
+                    )
+                )
+    return ImportMissingFilesResponse(
+        sources=[
+            ImportMissingSource(name=name, takes="files" if source.plugin == "blob_rows" else "file", path=_source_path_text(source))
+            for name, source in state.sources.items()
+            if _source_lacks_its_file(state, name, yaml_text=yaml_text, data_dir=data_dir, session_id=session_id)
+        ],
+        prompts=prompts,
+        outputs=_outputs_without_path(state, catalog),
+        steps_without_names=[
+            key.removeprefix("node:").replace(":", " ", 1) + (f" ({damaged[key]})" if key in damaged else "")
+            for key, paths in marked.items()
+            if paths is None
+        ],
+    )
+
+
+def _checked_marker_options(state: CompositionState, yaml_text: str) -> tuple[dict[str, frozenset[str] | None], dict[str, str]]:
+    marked, damaged = _redaction_marker_options(yaml_text)
+    absent = marked.keys() - {
+        *(f"node:{node.id}" for node in state.nodes),
+        *(f"source:{name}" for name in state.sources),
+        *(f"output:{output.name}" for output in state.outputs),
+    }
+    if absent:
+        names = _bounded_field_path_list(tuple(sorted(absent)), limit=_LOST_PROMPT_LIMIT)
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"The document has no matching component for {names}. "
+                "If you renamed it, rename it in the comment line too. If you removed it, delete the line."
+            ),
+        )
+    return marked, damaged
+
+
+def _reject_unanswered_lost_prompts(
+    state: CompositionState,
+    *,
+    marked: Mapping[str, frozenset[str] | None],
+    damaged: Mapping[str, str],
+    common_prompt_queries: frozenset[str],
+) -> None:
+    """400 a query that would use the common prompt only because its own file was left out.
+
+    Without its file such a query has no template, which is also how a query
+    says that it uses the step's common prompt. The document cannot tell the
+    two apart, so the importer has to say which it is: bind a file, or list the
+    query in ``common_prompt_queries``. A step without a common prompt needs no
+    question here: it is saved as a draft that cannot run, and the draft check
+    names each query (``llm_user_prompt_missing``).
+    """
+    answerable = {
+        f"node:{node.id}.options.{option_path}"
+        for node in state.nodes
+        if node.plugin == "llm" and llm_common_prompt_supplied(node.options)
+        for option_path, _label in llm_queries_without_own_prompt(node.options)
+    }
+    unanswered = [
+        prompt
+        for node in state.nodes
+        if f"node:{node.id}" in marked
+        for prompt in _step_missing_prompts(node, marked[f"node:{node.id}"])
+        if prompt.has_common_prompt and prompt.field_path not in common_prompt_queries
+    ]
+    unknown = sorted(common_prompt_queries - answerable)
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "common_prompt_queries may only name queries that have no prompt of their own, in a step that has a "
+                f"common prompt. Not such a query: {_bounded_field_path_list(tuple(unknown), limit=_LOST_PROMPT_LIMIT)}."
+            ),
+        )
+    if not unanswered:
+        return
+    reason = (
+        "This export says that the step lost prompt files, but not which queries they belonged to."
+        if any(marked[f"node:{prompt.step}"] is None for prompt in unanswered)
+        else "The export left out the prompt files of these queries."
+    )
+    steps = dict.fromkeys(prompt.step for prompt in unanswered)
+    if problems := [f"{_bounded_field_path_list((step,))}: {damaged[key]}" for step in steps if (key := f"node:{step}") in damaged]:
+        reason += f" Its file comment is damaged ({'; '.join(problems)})."
+    fields = _bounded_field_path_list(tuple(prompt.field_path for prompt in unanswered), limit=_LOST_PROMPT_LIMIT)
+    raise HTTPException(
+        status_code=400,
+        detail={
+            "error_code": IMPORT_PROMPT_FILES_MISSING_CODE,
+            "message": (
+                f"{reason} Without an answer they would all use the step's common prompt. For each one, choose its file "
+                f"(inline_blob_bindings) or say that it uses the common prompt (common_prompt_queries): {fields}. "
+                "Nothing was imported."
+            ),
+        },
+    )
 
 
 def _reject_redacted_sources_without_rebind(state: CompositionState, *, yaml_text: str) -> None:
@@ -470,7 +820,11 @@ def _reject_unbound_blob_storage_sources(state: CompositionState, *, data_dir: s
     for source_name, source in state.sources.items():
         if source.options.get("blob_ref") is not None:
             continue
-        if _source_options_reference_blob_storage(source.options, data_dir=data_dir):
+        try:
+            in_blob_storage = _source_options_reference_blob_storage(source.options, data_dir=data_dir)
+        except ValueError as exc:
+            raise _unusable_source_path(source_name) from exc
+        if in_blob_storage:
             raise HTTPException(
                 status_code=400,
                 detail=(
@@ -500,7 +854,10 @@ def _reject_disallowed_source_paths(state: CompositionState, *, data_dir: str, s
             value = source.options.get(key)
             if not isinstance(value, str):
                 continue
-            resolved = resolve_data_path(value, data_dir)
+            try:
+                resolved = resolve_data_path(value, data_dir)
+            except ValueError as exc:
+                raise _unusable_source_path(source_name) from exc
             if not any(resolved.is_relative_to(directory) for directory in allowed_dirs):
                 raise HTTPException(
                     status_code=400,
@@ -663,11 +1020,29 @@ def _parse_import_blob_id(raw: str, *, where: str) -> UUID:
         raise HTTPException(status_code=400, detail=f"{where} must be a UUID") from exc
 
 
+def _import_blob_service(request: Request) -> BlobServiceProtocol:
+    service: BlobServiceProtocol | None = request.app.state.blob_service
+    if service is None:
+        raise HTTPException(status_code=409, detail="Blob service unavailable for YAML import")
+    return service
+
+
+def _import_blob_batch(
+    service: BlobServiceProtocol, ids: tuple[UUID, ...], context: SessionOperationContext
+) -> dict[UUID, BlobRecord] | None:
+    """Fall back to individual reads in request order if a file is missing."""
+    try:
+        return {blob.id: blob for blob in service.get_blobs_sync(ids, context)}
+    except BlobNotFoundError:
+        return None
+
+
 async def _ready_import_blob(
     blob_id: UUID,
     *,
     request: Request,
     session_id: UUID,
+    batch: Mapping[UUID, BlobRecord] | None = None,
     session_operation_context: SessionOperationContext,
 ) -> BlobRecord:
     """Return this session's ready blob; the one fetch-and-check every import re-bind uses.
@@ -677,13 +1052,14 @@ async def _ready_import_blob(
     bind (409): the export side of this round trip and the blob
     download/preview routes already refuse a non-ready blob.
     """
-    blob_service = request.app.state.blob_service
-    if blob_service is None:
-        raise HTTPException(status_code=409, detail="Blob service unavailable for YAML import")
-    try:
-        blob: BlobRecord = await blob_service.get_blob(blob_id, session_operation_context=session_operation_context)
-    except BlobNotFoundError:
-        raise HTTPException(status_code=404, detail="Blob not found") from None
+    if batch is None:
+        blob_service = _import_blob_service(request)
+        try:
+            blob = await blob_service.get_blob(blob_id, session_operation_context=session_operation_context)
+        except BlobNotFoundError:
+            raise HTTPException(status_code=404, detail="Blob not found") from None
+    else:
+        blob = batch[blob_id]
     if blob.session_id != session_id:
         raise HTTPException(status_code=404, detail="Blob not found")
     if blob.status != "ready":
@@ -887,6 +1263,8 @@ async def _state_with_imported_source_blob_rows(
             raise HTTPException(status_code=400, detail=f"source_blob_rows.{source_name} lists the same blob more than once")
         requested.append((source_name, blob_ids))
 
+    ids = tuple(dict.fromkeys(blob_id for _, group in requested for blob_id in group))
+    batch = await run_sync_in_worker(_import_blob_batch, _import_blob_service(request), ids, session_operation_context)
     sources = dict(state.sources)
     for source_name, blob_ids in requested:
         entries: list[_SourceBlobRowsEntry] = []
@@ -896,6 +1274,7 @@ async def _state_with_imported_source_blob_rows(
                 blob_id,
                 request=request,
                 session_id=session_id,
+                batch=batch,
                 session_operation_context=session_operation_context,
             )
             content_hash = _ready_blob_content_hash(blob)
@@ -1090,6 +1469,9 @@ async def get_current_state(
     graph_read = await service.read_current_composition_graph(session.id)
     if graph_read.hydration_error is not None:
         head = graph_read.head
+        target = await service.latest_revert_target(session.id, before_version=head.version)
+        if target is not None and target.state_id is None:
+            raise AuditIntegrityError("Saved revert checkpoint is missing its id")
         slog.error(
             "composer.graph_hydration_unavailable",
             session_id=str(session.id),
@@ -1099,9 +1481,10 @@ async def get_current_state(
             status_code=409,
             detail={
                 "error_type": "composition_state_unavailable",
-                "detail": "The saved graph is unavailable. You can ask Composer to recover a saved draft.",
+                "detail": StoredGraphIntegrityError.public_detail,
                 "state_id": str(head.state_id) if head.state_id is not None else None,
                 "version": head.version,
+                "revert_target": "empty" if target is None else {"state_id": str(target.state_id), "version": target.version},
             },
         )
     state = graph_read.record
@@ -1133,16 +1516,24 @@ async def get_composition_head(
 
 
 def _state_version_response(
-    record: CompositionStateRecord, *, policy_catalog: PolicyCatalogView | None = None
-) -> CompositionStateVersionResponse:
+    record: CompositionStateRecord | UnavailableCompositionStateVersion, *, policy_catalog: PolicyCatalogView | None = None
+) -> CompositionStateVersionResponse | UnavailableCompositionStateVersionResponse:
     """Project a history row without widening single-state or receipt responses."""
+    if isinstance(record, UnavailableCompositionStateVersion):
+        return UnavailableCompositionStateVersionResponse(
+            id=str(record.id),
+            session_id=str(record.session_id),
+            version=record.version,
+            created_at=record.created_at,
+            error_type=record.error_type,
+        )
     response = _state_response(record, policy_catalog=policy_catalog, degrade_unbindable_custody=True)
     return CompositionStateVersionResponse(**response.model_dump(), is_milestone=is_validation_milestone(record))
 
 
 @router.get(
     "/{session_id}/state/versions",
-    response_model=list[CompositionStateVersionResponse],
+    response_model=list[CompositionStateVersionResponse | UnavailableCompositionStateVersionResponse],
 )
 async def get_state_versions(
     session_id: UUID,
@@ -1150,16 +1541,12 @@ async def get_state_versions(
     user: Annotated[UserIdentity, Depends(require_pipeline_user)],
     limit: int = Query(50, ge=1, le=200),
     offset: int = Query(0, ge=0),
-) -> list[CompositionStateVersionResponse]:
+) -> list[CompositionStateVersionResponse | UnavailableCompositionStateVersionResponse]:
     """Get composition state versions for a session."""
     session = await _verify_session_ownership(session_id, user, request)
-    service = request.app.state.session_service
+    service: SessionServiceProtocol = request.app.state.session_service
     catalog, _snapshot = _request_plugin_policy_context(request, user)
-    versions = await service.get_state_versions(session.id, limit=limit, offset=offset)
-    # Never 409 the whole history and never omit a row: a version whose custody
-    # cannot bind serves the degraded (masked, custody_unavailable-named)
-    # projection beside untouched siblings, so a bindable version stays
-    # reachable for restore. The single-tip GET /state keeps its named 409.
+    versions = await service.get_state_history_page(session.id, limit=limit, offset=offset)
     return [_state_version_response(v, policy_catalog=catalog) for v in versions]
 
 
@@ -1175,11 +1562,14 @@ async def revert_state(
 ) -> CompositionStateResponse:
     """Revert the pipeline to a prior composition state version (R1).
 
-    Creates a new version that is a copy of the specified prior state.
-    Injects a system message recording the revert.
+    Append a copy of the selected checkpoint, or an empty draft when no
+    checkpoint is usable. Record which version the user left behind.
     """
     session = await _verify_session_ownership(session_id, user, request)
     service = request.app.state.session_service
+
+    method = request.method
+    route = http_route_template(request)
 
     async def _replay(result: object) -> CompositionStateResponse:
         """Project the stored response for an already-terminal revert.
@@ -1227,6 +1617,8 @@ async def revert_state(
             service,
             session_id=session.id,
             state_record=replay_state,
+            method=method,
+            route=route,
         )
 
     # ``after_verified`` rides BOTH lookups. This one is the terminal-replay
@@ -1248,29 +1640,70 @@ async def revert_state(
 
     compose_lock = await _get_session_compose_lock_registry(request).get_lock(str(session.id))
     # Resolve the user-supplied target only after entering the same compose
-    # exclusion domain as accept/compose. The state is immutable, so releasing
-    # this lock before joining an already-active operation cannot invalidate
-    # the target; the service repeats ownership validation in the write tx.
+    # exclusion domain as accept/compose. The writer rechecks eligibility
+    # under its own lock after the receipt reservation.
+    replay_only_reason: str | None = None
     async with compose_lock:
-        try:
-            target_state = await service.get_state(body.state_id)
-        except ValueError:
-            raise HTTPException(status_code=404, detail="State not found") from None
-        if target_state.session_id != session.id:
-            raise HTTPException(status_code=404, detail="State not found")
-        expected_current = await service.get_current_state(session.id)
-        if expected_current is None:
+        # Fence the version being left behind without requiring it to decode.
+        expected_current = await service.get_composition_head(session.id)
+        if body.expected_current_state_id is not None and body.expected_current_state_id != expected_current.state_id:
+            replay_only_reason = "The saved graph changed. Reload this session before reverting."
+        elif body.state_id == "empty":
+            if expected_current.state_id is None:
+                raise HTTPException(status_code=409, detail="This session already has no checkpoint.")
+            # An identical request may have just committed the first usable
+            # checkpoint. Join or replay it outside the lock, but never reserve
+            # a new reset (or take over an expired one) against that version.
+            if await service.has_revert_target(session.id):
+                replay_only_reason = "An editable checkpoint is available. Select it instead of an empty draft."
+        else:
+            try:
+                revert_target = await service.get_state(body.state_id, visible_session_id=session.id)
+                require_editable_stored_graph(revert_target)
+            except EarlierReleaseStoredDataError:
+                # Corrupt pending evidence must still stop the operation.
+                await service.refuse_unregistered_pending_decision_events(session.id)
+                raise
+            except CompositionStateNotFoundError:
+                raise HTTPException(status_code=404, detail="State not found") from None
+            except GraphRecoveryTargetUnavailable as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
+        if replay_only_reason is None:
+            await service.refuse_unregistered_pending_decision_events(session.id)
+        if expected_current.state_id is None:
             raise AuditIntegrityError("State revert session unexpectedly has no current checkpoint")
 
-    reserved = await reserve_or_replay_operation_receipt(
-        service=service,
-        session_id=session.id,
-        kind="state_revert",
-        request=body,
-        replay=_replay,
-        after_verified=_repair_reverted_surfacing_debt,
-    )
-    if reserved is None:  # pragma: no cover - reserve_if_absent defaults true
+    reservation_error: BaseException | None = None
+    try:
+        if replay_only_reason is not None:
+            reserved = await reserve_or_replay_operation_receipt(
+                service=service,
+                session_id=session.id,
+                kind="state_revert",
+                request=body,
+                replay=_replay,
+                after_verified=_repair_reverted_surfacing_debt,
+                reserve_if_absent=False,
+                takeover_expired=False,
+            )
+        else:
+            reserved = await reserve_or_replay_operation_receipt(
+                service=service,
+                session_id=session.id,
+                kind="state_revert",
+                request=body,
+                replay=_replay,
+                after_verified=_repair_reverted_surfacing_debt,
+            )
+    except BaseException as error:
+        reserved = None
+        reservation_error = error
+    if reservation_error is not None:
+        with preserve_http_exception_context(reservation_error):
+            raise reduce_for_http(reservation_error, method=method, route=route)
+    if reserved is None or isinstance(reserved, OperationReceiptExpired):
+        if replay_only_reason is not None:
+            raise HTTPException(status_code=409, detail=replay_only_reason)
         raise AuditIntegrityError("State revert operation was not reserved")
     if not isinstance(reserved, OperationReceiptLease):
         return reserved
@@ -1282,14 +1715,16 @@ async def revert_state(
                 new_state = await service.revert_state_for_operation_receipt(
                     reserved.fence,
                     state_id=body.state_id,
-                    expected_current_state_id=expected_current.id,
+                    expected_current_state_id=expected_current.state_id,
                     expected_current_state_version=expected_current.version,
                     actor="composer_route",
                     response_hash_factory=lambda record: operation_receipt_response_hash(_state_response(record)),
                     session_operation_context=reserved.session_operation_context,
                 )
-            except ValueError:
+            except CompositionStateNotFoundError:
                 raise HTTPException(status_code=404, detail="State not found") from None
+            except GraphRecoveryTargetUnavailable as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from None
             except OperationReceiptSettlementConflictError:
                 failure = await service.fail_operation_receipt(
                     reserved.fence,
@@ -1299,12 +1734,21 @@ async def revert_state(
                 )
                 raise_operation_receipt_failure(failure)
     finally:
-        await lease_guard.finish_active_exception()
+        guard_error: BaseException | None = None
+        try:
+            await lease_guard.finish_active_exception()
+        except BaseException as error:
+            guard_error = error
+        if guard_error is not None:
+            with preserve_http_exception_context(guard_error):
+                raise reduce_for_http(guard_error, method=method, route=route)
 
     await _surface_reverted_interpretation_reviews(
         service,
         session_id=session.id,
         state_record=new_state,
+        method=method,
+        route=route,
     )
 
     return _state_response(new_state)
@@ -1357,7 +1801,83 @@ async def import_state_yaml(
 ) -> CompositionStateResponse:
     """Seed a session's composition state from exported runtime YAML."""
     session = await _verify_session_ownership(session_id, user, request)
-    return await seed_state_from_runtime_yaml(session=session, body=body, request=request, user=user)
+    try:
+        return await seed_state_from_runtime_yaml(session=session, body=body, request=request, user=user)
+    except BaseExceptionGroup as error:
+        seed_error = error
+    with preserve_http_exception_context(seed_error):
+        raise reduce_for_http(seed_error, method=request.method, route=http_route_template(request))
+
+
+def _runtime_yaml_import_error(exc: RuntimeYamlImportError) -> HTTPException:
+    detail = {"error_code": exc.error_code, "message": str(exc)} if exc.error_code is not None else str(exc)
+    return HTTPException(status_code=400, detail=detail)
+
+
+class ImportMissingFilesRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    yaml: str = Field(min_length=1, max_length=MAX_RUNTIME_YAML_IMPORT_CHARS)
+
+
+@router.post(
+    "/{session_id}/state/yaml/missing-files",
+    response_model=ImportMissingFilesResponse,
+)
+async def list_files_missing_from_import(
+    session_id: UUID,
+    body: ImportMissingFilesRequest,
+    request: Request,
+    user: Annotated[UserIdentity, Depends(require_pipeline_user)],
+) -> ImportMissingFilesResponse:
+    """Say which files and output paths a YAML import needs in this session. Stores nothing."""
+    session = await _verify_session_ownership(session_id, user, request)
+    catalog, plugin_snapshot = _request_plugin_policy_context(request, user)
+    try:
+        state = await run_sync_in_worker(composition_state_from_runtime_yaml, body.yaml)
+    except RuntimeYamlImportError as exc:
+        raise _runtime_yaml_import_error(exc) from exc
+    _reject_imported_plugin_policy(state, catalog, plugin_snapshot)
+    state = await run_sync_in_worker(require_draft_that_can_be_opened, state, dialect=request.app.state.session_engine.dialect)
+    return await run_sync_in_worker(
+        _files_missing_from_import,
+        state,
+        yaml_text=body.yaml,
+        catalog=catalog,
+        data_dir=str(request.app.state.settings.data_dir),
+        session_id=str(session.id),
+    )
+
+
+def require_draft_that_can_be_opened(
+    state: CompositionState, *, dialect: Dialect, remedy: str = "Correct the YAML file and import it again."
+) -> CompositionState:
+    """Return the draft as it will open, or refuse it before anything is stored.
+
+    Both ask ``qualify_editable_checkpoint``. An unfinished or faulty draft
+    that can be opened passes.
+    """
+    try:
+        stored = preview_stored_graph(state, dialect)
+    except CompositionRestoreError:
+        problems = []
+    else:
+        if qualify_editable_checkpoint(stored).eligible:
+            return stored
+        problems = [f"{sentence.removesuffix('.')}." for _, sentence in checkpoint_identity_problems(stored)]
+        queues = [node.id for node in stored.nodes if node.node_type == "queue"]
+        if any(name != name.lower() for name in (*stored.sources, *(output.name for output in stored.outputs), *queues)):
+            problems.append("Sources, outputs and queues take names in lower case, and two names may not differ only in capitals.")
+    raise HTTPException(
+        status_code=400,
+        detail=" ".join(
+            [
+                "This pipeline was not imported, because it could not be opened afterwards.",
+                *(problems or ["Its content cannot be stored as it is written."]),
+                remedy,
+            ]
+        ),
+    )
 
 
 async def seed_state_from_runtime_yaml(
@@ -1391,18 +1911,19 @@ async def seed_state_from_runtime_yaml(
     try:
         async with compose_lock:
             try:
-                imported_state = composition_state_from_runtime_yaml(body.yaml)
+                imported_state = await run_sync_in_worker(composition_state_from_runtime_yaml, body.yaml)
             except RuntimeYamlImportError as exc:
-                detail = {"error_code": exc.error_code, "message": str(exc)} if exc.error_code is not None else str(exc)
-                raise HTTPException(status_code=400, detail=detail) from exc
+                raise _runtime_yaml_import_error(exc) from exc
             secret_service = request.app.state.scoped_secret_resolver
             env_ref_names = frozenset(item.name for item in secret_service.list_refs(str(user.user_id)))
-            require_no_credential_material_in_state(
+            await run_sync_in_worker(
+                require_no_credential_material_in_state,
                 imported_state,
                 surface="composer_yaml_import",
                 env_ref_names=env_ref_names,
             )
             _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
+            marked, damaged = await run_sync_in_worker(_checked_marker_options, imported_state, body.yaml)
             await _reject_pasted_inline_prompt_blob_mime(
                 imported_state,
                 request=request,
@@ -1439,12 +1960,22 @@ async def seed_state_from_runtime_yaml(
             # The bindings above add file markers and paths the scan before them
             # did not see. Scan the state as it will be stored, so the import
             # never saves a state the read side then refuses to open.
-            require_no_credential_material_in_state(
+            await run_sync_in_worker(
+                require_no_credential_material_in_state,
                 imported_state,
                 surface="composer_yaml_import",
                 env_ref_names=env_ref_names,
             )
+            imported_state = await run_sync_in_worker(
+                require_draft_that_can_be_opened, imported_state, dialect=request.app.state.session_engine.dialect
+            )
             _reject_redacted_sources_without_rebind(imported_state, yaml_text=body.yaml)
+            _reject_unanswered_lost_prompts(
+                imported_state,
+                marked=marked,
+                damaged=damaged,
+                common_prompt_queries=body.common_prompt_queries,
+            )
             _reject_unbound_blob_storage_sources(
                 imported_state,
                 data_dir=str(request.app.state.settings.data_dir),
@@ -1461,6 +1992,7 @@ async def seed_state_from_runtime_yaml(
             )
             _reject_file_inject_content_not_uploaded(imported_state)
             _reject_malformed_interpretation_requirements(imported_state)
+            _reject_unusable_interpretation_requirements(imported_state)
             _reject_resolved_interpretation_requirements(imported_state)
             # Import must be atomic with respect to review recoverability. Reuse
             # the generic Composer surfacer's own pure site-to-writer mapping so a
@@ -1501,9 +2033,18 @@ async def seed_state_from_runtime_yaml(
                     status_code=400,
                     detail=(
                         "Imported YAML contains pending interpretation review site(s) that cannot be surfaced: "
-                        f"{site_labels}. Remove or repair the hand-written interpretation_requirements entry and re-import."
+                        f"{site_labels}. Every prompt of such a step must be text, and a hand-written "
+                        "interpretation_requirements entry must fit its step. Repair the step and import again."
                     ),
                 )
+
+            # A malformed prompt can also leave the step with no review site.
+            for node in imported_state.nodes:
+                if node.plugin != "llm":
+                    continue
+                for path, value in _surface_slots(node.options):
+                    if value is not None and type(value) is not str and not _is_inline_prompt_blob(value):
+                        raise HTTPException(status_code=400, detail=f"Step {node.id!r} needs text or a prompt file for {path}.")
 
             state_data, _validation = await _state_data_from_composer_state(
                 imported_state,
@@ -1563,13 +2104,15 @@ IMPORT_PROMPT_FILE_UNVERIFIED = "import_prompt_file_unverified"
 
 
 _REFUSAL_FIELD_PATH_LIMIT = 5
+# The import asks for an answer for each of these, so the message shows them all in any real step.
+_LOST_PROMPT_LIMIT = 200
 _REFUSAL_FIELD_PATH_UNSAFE = re.compile(r"[^A-Za-z0-9_.:-]")
 
 
-def _bounded_field_path_list(field_paths: tuple[str, ...]) -> str:
+def _bounded_field_path_list(field_paths: tuple[str, ...], *, limit: int = _REFUSAL_FIELD_PATH_LIMIT) -> str:
     """Render field paths for a refusal message: a fixed number of them, each whole.
 
-    At most ``_REFUSAL_FIELD_PATH_LIMIT`` paths are shown, followed by the
+    At most ``limit`` paths are shown, followed by the
     exact count of the rest; importing again after fixing those shown lists
     the next ones. A path is never cut, because the user has to find it in
     their YAML: its length is bounded only by the request that carried it.
@@ -1577,7 +2120,7 @@ def _bounded_field_path_list(field_paths: tuple[str, ...]) -> str:
     a name can neither break the sentence nor carry markup, whitespace or
     control characters into it.
     """
-    shown = [_REFUSAL_FIELD_PATH_UNSAFE.sub("?", field_path) for field_path in field_paths[:_REFUSAL_FIELD_PATH_LIMIT]]
+    shown = [_REFUSAL_FIELD_PATH_UNSAFE.sub("?", field_path) for field_path in field_paths[:limit]]
     rendered = ", ".join(shown)
     remaining = len(field_paths) - len(shown)
     return f"{rendered} and {remaining} more" if remaining else rendered
@@ -1725,7 +2268,7 @@ def _reject_file_inject_content_not_uploaded(state: CompositionState) -> None:
         return
     refusal = refusals[0]
     if refusal.cause == "default_content":
-        action = "Remove default_content from the YAML and use on_miss: null or on_miss: fail, then import again."
+        action = 'Remove default_content from the YAML and use on_miss: "null" (that string) or on_miss: "fail", then import again.'
     elif refusal.cause == "unaddressable_entry":
         action = f"Rename the entry in the YAML to a name of that form and import again. {FILE_INJECT_ENTRY_RENAME_CONSEQUENCE}"
     else:
@@ -1772,6 +2315,33 @@ def _reject_malformed_interpretation_requirements(state: CompositionState) -> No
                     "the importer stages review requirements itself."
                 ),
             ) from exc
+
+
+def _reject_unusable_interpretation_requirements(state: CompositionState) -> None:
+    """Refuse well-formed review rows that no reader of the saved state accepts.
+
+    A ``pipeline_decision`` row needs a registered term: any other term can
+    never be resolved, and every later load refuses the whole session for it.
+    A sink holds no reviews: every later edit of the graph refuses a state
+    in which one does. Refusing both here keeps the saved pipeline that was
+    there. Audit hygiene: name the component, never echo row content.
+    """
+    for output in state.outputs:
+        if INTERPRETATION_REQUIREMENTS_KEY in output.options:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Sink '{output.name}' carries interpretation_requirements, which only sources and nodes hold. "
+                "Remove the block and re-import.",
+            )
+    components = [
+        *((f"Source '{source_name}'", source.options) for source_name, source in state.sources.items()),
+        *((f"Node '{node.id}'", node.options) for node in state.nodes),
+    ]
+    for component, options in components:
+        for ref in stored_decision_review_refs(options, component_id=component):
+            error = composer_pipeline_decision_user_term_error(user_term=ref.user_term, context=component)
+            if error is not None:
+                raise HTTPException(status_code=400, detail=error)
 
 
 def _reject_resolved_interpretation_requirements(state: CompositionState) -> None:
@@ -1845,9 +2415,11 @@ async def seed_state_for_e2e(
     )
     try:
         async with compose_lock:
+            # Client-supplied JSON: a composition that cannot be restored is the
+            # caller's malformed input (400), not stored-data corruption.
             try:
                 seeded_state = CompositionState.from_dict(body.state)
-            except (KeyError, TypeError, ValueError) as exc:
+            except CompositionRestoreError as exc:
                 raise HTTPException(status_code=400, detail="Invalid composition state JSON") from exc
             _reject_imported_plugin_policy(seeded_state, catalog, plugin_snapshot)
 
@@ -1867,6 +2439,7 @@ async def seed_state_for_e2e(
             )
             _reject_file_inject_content_not_uploaded(seeded_state)
             _reject_malformed_interpretation_requirements(seeded_state)
+            _reject_unusable_interpretation_requirements(seeded_state)
             from elspeth.web.composer.interpretation_surfacing import prepare_pending_interpretation_event_drafts_for_state
 
             try:
@@ -1911,7 +2484,14 @@ async def seed_state_for_e2e(
             )
             return _state_response(state_record, policy_catalog=catalog)
     finally:
-        await lease.close()
+        close_error: BaseExceptionGroup[BaseException] | None = None
+        try:
+            await lease.close()
+        except BaseExceptionGroup as error:
+            close_error = error
+        if close_error is not None:
+            with preserve_http_exception_context(close_error):
+                raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))
 
 
 async def _require_yaml_export_preflight(
@@ -1919,10 +2499,15 @@ async def _require_yaml_export_preflight(
     *,
     request: Request,
     session_id: UUID,
+    user_id: str,
     plugin_snapshot: PluginAvailabilitySnapshot,
     session_operation_context: SessionOperationContext,
 ) -> None:
-    """Validate with verified inline bytes under the export's existing lease."""
+    """Validate with verified inline bytes under the export's existing lease.
+
+    The check knows the names of the user's secrets, never a value: it gets
+    no resolver.
+    """
 
     def metadata_hint(blob_id: UUID) -> tuple[str, str | None, int] | None:
         blob_service: BlobServiceProtocol = request.app.state.blob_service
@@ -1953,10 +2538,13 @@ async def _require_yaml_export_preflight(
             read_blob=read_blob,
             metadata_hint=metadata_hint,
         )
+        secret_service: WebSecretResolver = request.app.state.scoped_secret_resolver
+        secrets = await run_sync_in_worker(secret_service.list_refs, user_id)
         return await _runtime_preflight_for_state(
             state,
             settings=request.app.state.settings,
             secret_service=None,
+            deferred_secret_values=DeferredSecretValueValidation(secret_names=frozenset(item.name for item in secrets)),
             user_id=None,
             session_id=session_id,
             plugin_snapshot=plugin_snapshot,
@@ -2085,6 +2673,8 @@ async def get_state_yaml(
         if state_record is None:
             raise HTTPException(status_code=404, detail="No composition state exists")
         state = _state_from_record(state_record)
+        # Public YAML drops review rows. Check them before building the export.
+        refuse_unregistered_stored_decision_reviews(state)
         policy_catalog, plugin_snapshot = _request_plugin_policy_context(request, user)
         # Historical states must remain exportable in their authored, public form
         # even when a component is no longer enabled.  Do not instantiate or lower
@@ -2094,6 +2684,7 @@ async def get_state_yaml(
                 state,
                 request=request,
                 session_id=session.id,
+                user_id=str(user.user_id),
                 plugin_snapshot=plugin_snapshot,
                 session_operation_context=lease.context,
             )
@@ -2110,7 +2701,8 @@ async def get_state_yaml(
         # share, and acceptance-import consumers of that function must keep bare
         # bytes (see its docstring).
         compartment_header = compartment_marking_header(request.app.state.settings.compartment_id)
-        yaml_str = compartment_header + public_export_redaction_header(state) + generate_public_yaml(state)
+        export_redaction, header, guidance = public_export_notice(state)
+        yaml_str = compartment_header + header + generate_public_yaml(state)
 
         # Audit-first and fence-first: a failed or stale COMPOSE authority
         # returns no YAML and emits no completion telemetry.
@@ -2136,8 +2728,7 @@ async def get_state_yaml(
         )
 
         response: StateYamlResponse = {"yaml": yaml_str}
-        export_redaction = public_export_redaction(state)
-        if export_redaction["sources"] or export_redaction["nodes"] or export_redaction["outputs"]:
+        if guidance:
             response["redaction"] = {
                 "stripped_source_options": export_redaction["sources"],
                 "stripped_node_options": export_redaction["nodes"],
@@ -2145,8 +2736,15 @@ async def get_state_yaml(
                 # Names from the custody-verified sidecar map; the UUID values
                 # stay server-side (scrub ruling 2304d57fb).
                 "blob_linked_sources": sorted(source_blob_ids),
-                "rebind_guidance": PUBLIC_EXPORT_REBIND_GUIDANCE,
+                "rebind_guidance": guidance,
             }
         return response
     finally:
-        await lease.close()
+        close_error: BaseExceptionGroup[BaseException] | None = None
+        try:
+            await lease.close()
+        except BaseExceptionGroup as error:
+            close_error = error
+        if close_error is not None:
+            with preserve_http_exception_context(close_error):
+                raise reduce_for_http(close_error, method=request.method, route=http_route_template(request))

@@ -446,6 +446,14 @@ def _reject_json_constant(constant: str) -> Any:
     raise AuditIntegrityError(f"Corrupted checkpoint: non-finite JSON constant {constant!r} — NaN/Infinity are not valid audit values")
 
 
+def _finite_checkpoint_float(literal: str) -> float:
+    """A valid numeric token can overflow without invoking parse_constant."""
+    value = float(literal)
+    if not math.isfinite(value):
+        raise AuditIntegrityError("Corrupted checkpoint: non-finite float from JSON number")
+    return value
+
+
 def _reject_duplicate_object_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     restored: dict[str, object] = {}
     for key, value in pairs:
@@ -464,7 +472,8 @@ def checkpoint_loads(s: str) -> Any:
     Code Policy — see ``_restore_types``).
 
     Non-finite values are rejected on restore (Tier-1 audit integrity): bare float
-    literals via ``parse_constant`` below, Decimal envelopes via ``_restore_types``.
+    literals via ``parse_constant``, numeric overflow via ``parse_float`` and
+    Decimal envelopes via ``_restore_types``.
 
     Args:
         s: JSON string (from checkpoint_dumps)
@@ -476,5 +485,10 @@ def checkpoint_loads(s: str) -> Any:
         json.JSONDecodeError: If string is not valid JSON
         AuditIntegrityError: If the payload carries a non-finite NaN/Infinity value
     """
-    data = json.loads(s, parse_constant=_reject_json_constant, object_pairs_hook=_reject_duplicate_object_pairs)
+    data = json.loads(
+        s,
+        parse_constant=_reject_json_constant,
+        parse_float=_finite_checkpoint_float,
+        object_pairs_hook=_reject_duplicate_object_pairs,
+    )
     return _restore_types(data)

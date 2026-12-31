@@ -26,8 +26,11 @@ class SinkEffectHTTPPostRequest:
     """JSON only; endpoint, headers, credentials and limits are factory-owned."""
 
     json_body: Mapping[str, object]
+    parse_response: Callable[[bytes], object]
 
     def __post_init__(self) -> None:
+        if not callable(self.parse_response):
+            raise TypeError("parse_response must be callable")
         freeze_fields(self, "json_body")
         if type(self.json_body) is not MappingProxyType:
             raise TypeError("json_body must be a JSON object")
@@ -45,6 +48,7 @@ class SinkEffectHTTPPostResponse:
     call_id: str
     request_ref: str
     response_ref: str
+    parsed: object
 
     def __post_init__(self) -> None:
         if type(self.status_code) is not int:

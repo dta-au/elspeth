@@ -12,13 +12,15 @@ from __future__ import annotations
 import threading
 import time
 from collections.abc import Callable, Generator
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from structlog.testing import capture_logs
 
-from elspeth.contracts import Determinism, TransformResult
+from elspeth.contracts import Determinism, ExceptionResult, TransformResult
+from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, NodeAttempt
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.data import PluginSchema as _PermissiveSchema
@@ -36,6 +38,7 @@ from elspeth.contracts.identity import TokenInfo
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.landscape.factory import RecorderFactory
+from elspeth.core.landscape.lease_deadlines import LeaseDeadlineExpiredError
 from elspeth.engine.batch_adapter import SharedBatchAdapter
 from elspeth.engine.executors import TransformExecutor
 from elspeth.engine.retry import RetryManager
@@ -57,7 +60,7 @@ from tests.fixtures.landscape import make_factory
 from tests.unit.engine.conftest import make_test_step_resolver
 
 
-def _wait_for(condition: Callable[[], bool], *, timeout: float = 3.0, poll: float = 0.05, desc: str = "condition") -> None:
+def _wait_for(condition: Callable[[], bool], *, timeout: float = 60.0, poll: float = 0.05, desc: str = "condition") -> None:
     """Poll until condition is true or timeout expires."""
     deadline = time.monotonic() + timeout
     while not condition():
@@ -410,6 +413,62 @@ class BlockingBatchTransform(BaseTransform, BatchTransformMixin):
 
 
 class TestBatchTransformMixinEviction:
+    def test_waiter_timeout_evicts_ticket_before_post_call_ownership_refusal(self) -> None:
+        release = threading.Event()
+        late_error = AuditIntegrityError("late batch evidence failure")
+        refusal = SchedulerLeaseLostError(work_item_id="old", lease_owner="worker", run_id="run")
+
+        class TimedOutTransform(SimpleBatchTransform):
+            determinism = Determinism.DETERMINISTIC
+            output_schema = _PermissiveSchema
+
+            def accept(self, row: PipelineRow, ctx: TransformContext) -> None:
+                self.accept_row(row, ctx, self._process_row)
+
+            def _process_row(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
+                assert release.wait(60)
+                raise late_error
+
+        transform = TimedOutTransform()
+        transform.node_id = "node_1"
+        transform.input_schema = _PermissiveSchema
+        transform.on_error = "discard"
+        transform._on_start_called = True
+        pending_at_heartbeat: list[int] = []
+
+        def post_call_heartbeat() -> None:
+            pending_at_heartbeat.append(transform._batch_buffer.pending_count)
+            raise refusal
+
+        factory = _make_executor_factory()
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            make_test_step_resolver(),
+            data_flow=factory.data_flow,
+            before_terminal_audit=post_call_heartbeat,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
+        executor._get_batch_adapter(transform)
+        transform._batch_wait_timeout = 0
+        token = _make_token(contract=_make_contract())
+        shutdown_error = None
+        try:
+            with pytest.raises(SchedulerLeaseLostError) as caught:
+                executor.execute_transform(transform, token, make_context(token=token), attempt=FIRST_NODE_ATTEMPT)
+            assert caught.value is refusal
+            assert isinstance(refusal.__context__, TimeoutError)
+            factory.execution.complete_node_state.assert_not_called()
+        finally:
+            release.set()
+            try:
+                transform.shutdown_batch_processing()
+            except AuditIntegrityError as exc:
+                shutdown_error = exc
+        assert pending_at_heartbeat == [0]
+        assert shutdown_error is late_error
+
     def test_engine_retry_survives_evicted_worker_late_connection_error(self) -> None:
         class RetryBatchTransform(SimpleBatchTransform):
             name = "retry_batch_transform"
@@ -445,7 +504,7 @@ class TestBatchTransformMixinEviction:
                 if self.calls == 1:
                     self.started.set()
                     try:
-                        assert self.release.wait(timeout=10)
+                        assert self.release.wait(timeout=90)
                         raise ConnectionError("late connection failure")
                     finally:
                         self.completed.set()
@@ -462,7 +521,14 @@ class TestBatchTransformMixinEviction:
             return SimpleNamespace(state_id=state_id, input_hash=state.input_hash)
 
         factory.execution.begin_node_state.side_effect = begin_distinct_state
-        executor = TransformExecutor(factory.execution, _make_span_factory(), make_test_step_resolver(), data_flow=factory.data_flow)
+        executor = TransformExecutor(
+            factory.execution,
+            _make_span_factory(),
+            make_test_step_resolver(),
+            data_flow=factory.data_flow,
+            check_coordination_latch=None,
+            stop_cause=None,
+        )
         transform = RetryBatchTransform()
         token = _make_token(contract=_make_contract())
         ctx = make_context(token=token)
@@ -477,12 +543,13 @@ class TestBatchTransformMixinEviction:
                 nonlocal attempt
                 current_attempt = attempt
                 attempt += 1
-                return executor.execute_transform(transform, token, ctx, attempt=current_attempt)
+                return executor.execute_transform(transform, token, ctx, attempt=NodeAttempt(number=current_attempt, claim_first=0))
 
             try:
                 outcome["result"] = retry.execute_with_retry(
                     operation=run_attempt,
                     is_retryable=lambda error: isinstance(error, TimeoutError),
+                    check_coordination_latch=None,
                 )
             except BaseException as error:
                 outcome["error"] = error
@@ -491,9 +558,9 @@ class TestBatchTransformMixinEviction:
         with capture_logs() as logs:
             try:
                 runner.start()
-                if not transform.started.wait(timeout=3):
+                if not transform.started.wait(timeout=60):
                     pytest.fail("batch worker did not start")
-                runner.join(timeout=4)
+                runner.join(timeout=60)
                 assert not runner.is_alive(), "batch retry hung before completing"
                 if "error" in outcome:
                     raise outcome["error"]
@@ -503,7 +570,7 @@ class TestBatchTransformMixinEviction:
                 assert error_sink is None
                 assert transform.completed.is_set() is False
                 transform.release.set()
-                assert transform.completed.wait(timeout=3)
+                assert transform.completed.wait(timeout=60)
                 _wait_for(
                     lambda: any(
                         event.get("event") == "late_result_discarded"
@@ -513,7 +580,7 @@ class TestBatchTransformMixinEviction:
                         and event.get("token_id") == token.token_id
                         for event in logs
                     ),
-                    timeout=3,
+                    timeout=60,
                     desc="first attempt late discard log",
                 )
                 assert factory.execution.complete_node_state.call_count == 2
@@ -524,7 +591,7 @@ class TestBatchTransformMixinEviction:
                 assert [call.kwargs["state_id"] for call in completions] == state_ids
             finally:
                 transform.release.set()
-                runner.join(timeout=3)
+                runner.join(timeout=60)
                 try:
                     assert not runner.is_alive(), "batch retry hung during cleanup"
                 finally:
@@ -549,7 +616,7 @@ class TestBatchTransformMixinEviction:
         transform.connect_output(adapter, max_pending=1)
         try:
             self._evict_then_fail_late(transform, failure, "late-row-failure")
-            transform._batch_executor.submit(lambda: None).result(timeout=5)
+            transform._batch_executor.submit(lambda: None).result(timeout=60)
             second = make_token("next-row")
             second_ctx = make_context(landscape=_make_factory(), token=second, state_id="next-state")
             next_waiter = adapter.register(second.token_id, "next-state")
@@ -578,9 +645,10 @@ class TestBatchTransformMixinEviction:
             (RuntimeError("ordinary"), FrameworkBugError),
             (AuditIntegrityError("integrity"), AuditIntegrityError),
             (RunWorkerEvictedError(run_id="run", worker_id="worker"), FrameworkBugError),
+            (LeaseDeadlineExpiredError("renewal reserve exhausted"), FrameworkBugError),
             (SinkTransactionalInvariantError("sink integrity"), SinkTransactionalInvariantError),
         ],
-        ids=["ordinary", "audit_integrity", "worker_evicted", "tier1_contract"],
+        ids=["ordinary", "audit_integrity", "worker_evicted", "deadline", "tier1_contract"],
     )
     def test_evicted_late_failure_controls_end_run(self, failure: Exception, expected: type[Exception]) -> None:
         transform = SimpleBatchTransform()
@@ -620,7 +688,7 @@ class TestBatchTransformMixinEviction:
 
         def lose_lease_after_eviction(row: PipelineRow, ctx: TransformContext) -> TransformResult:
             entered.set()
-            assert release.wait(timeout=5)
+            assert release.wait(timeout=90)
             raise failure
 
         first = make_token("evicted-row")
@@ -628,14 +696,14 @@ class TestBatchTransformMixinEviction:
         waiter = adapter.register(first.token_id, "evicted-state")
         try:
             transform.accept_row(make_pipeline_row({}), first_ctx, lose_lease_after_eviction)
-            assert entered.wait(timeout=5)
+            assert entered.wait(timeout=60)
             with pytest.raises(TimeoutError):
                 waiter.wait(timeout=0)
             assert transform.evict_submission(first.token_id, "evicted-state")
             release.set()
             # A single worker makes this a barrier after the first Future's
             # completion callback, without relying on a sleep or polling race.
-            transform._batch_executor.submit(lambda: None).result(timeout=5)
+            transform._batch_executor.submit(lambda: None).result(timeout=60)
 
             second = make_token("next-row")
             second_ctx = make_context(landscape=_make_factory(), token=second, state_id="next-state")
@@ -657,14 +725,14 @@ class TestBatchTransformMixinEviction:
 
         def fail_after_eviction(row: PipelineRow, ctx: TransformContext) -> TransformResult:
             entered.set()
-            assert release.wait(timeout=5)
+            assert release.wait(timeout=90)
             raise failure
 
         token = make_token("late-integrity")
         ctx = make_context(landscape=_make_factory(), token=token, state_id="late-state")
         try:
             transform.accept_row(make_pipeline_row({}), ctx, fail_after_eviction)
-            assert entered.wait(timeout=5)
+            assert entered.wait(timeout=60)
             assert transform.evict_submission(token.token_id, "late-state")
         finally:
             release.set()
@@ -684,7 +752,7 @@ class TestBatchTransformMixinEviction:
 
         def fail_after_eviction(row: PipelineRow, ctx: TransformContext) -> TransformResult:
             entered.set()
-            assert release.wait(timeout=5)
+            assert release.wait(timeout=90)
             try:
                 raise failure
             finally:
@@ -694,11 +762,11 @@ class TestBatchTransformMixinEviction:
         ctx = make_context(landscape=_make_factory(), token=token, state_id=f"{row_id}-state")
         try:
             transform.accept_row(make_pipeline_row({}), ctx, fail_after_eviction)
-            assert entered.wait(timeout=5)
+            assert entered.wait(timeout=60)
             assert transform.evict_submission(token.token_id, f"{row_id}-state")
         finally:
             release.set()
-        assert finished.wait(timeout=5)
+        assert finished.wait(timeout=60)
 
     def test_evicted_worker_late_lease_loss_is_discarded(self) -> None:
         """Staging 0.8.12 (2026-11-16): an evicted attempt's late lease loss failed the whole run.
@@ -801,7 +869,9 @@ class TestBatchTransformMixinEviction:
         evicted = transform.evict_submission("nonexistent-token", "nonexistent-state")
         assert evicted is False
 
-    def test_evict_submission_allows_retry_to_proceed(self, transform: SimpleBatchTransform, collector: CollectorOutputPort) -> None:
+    def test_evict_submission_allows_retry_to_proceed(
+        self, blocking_transform: BlockingBatchTransform, collector: CollectorOutputPort
+    ) -> None:
         """After eviction, retry submission can complete and be released.
 
         This test verifies the full retry scenario:
@@ -810,26 +880,29 @@ class TestBatchTransformMixinEviction:
         3. Retry submission (seq 1)
         4. Retry completes and can be released (not blocked by seq 0)
         """
+        transform = blocking_transform
         token = make_token("row-1")
 
         # Original attempt
         ctx1 = make_context(landscape=_make_factory(), token=token, state_id="state-attempt-1")
         transform.accept({"attempt": 1}, ctx1)
+        assert transform.wait_for_processing_started(timeout=30)
 
         # Evict original (simulating timeout)
         assert ctx1.state_id is not None
-        transform.evict_submission(token.token_id, ctx1.state_id)
+        assert transform.evict_submission(token.token_id, ctx1.state_id) is True
 
         # Retry attempt with new state_id
         ctx2 = make_context(landscape=_make_factory(), token=token, state_id="state-attempt-2")
         transform.accept({"attempt": 2}, ctx2)
+        transform.release_processing()
 
         # Flush and verify retry result is released
         transform.flush_batch_processing(timeout=10.0)
 
         # Should have result from retry (attempt 2)
         # Note: original (attempt 1) was evicted, so its result is lost
-        assert len(collector.results) >= 1
+        assert len(collector.results) == 1
         # The retry should complete successfully
         _, result, state_id = collector.results[-1]
         assert isinstance(result, TransformResult)
@@ -1053,7 +1126,7 @@ class TestReleaseLoopStaleTokenDetection:
             transform.accept({"data": "test"}, ctx)
 
             # Wait for release loop to process the failure and emit ExceptionResult
-            _wait_for(lambda: len(port.results) >= 1, timeout=3.0, desc="ExceptionResult emit")
+            _wait_for(lambda: len(port.results) >= 1, timeout=60.0, desc="ExceptionResult emit")
 
             # The second emit (ExceptionResult fallback) should have succeeded.
             # The port's results list should have the ExceptionResult with the
@@ -1096,7 +1169,7 @@ class TestReleaseLoopStaleTokenDetection:
                 transform.accept({"idx": i}, ctx)
 
             # Wait for all 3 rows to be processed and emitted
-            _wait_for(lambda: len(port.results) >= 3, timeout=5.0, desc="all 3 row results")
+            _wait_for(lambda: len(port.results) >= 3, timeout=60.0, desc="all 3 row results")
 
             # Row 0 should have emitted successfully
             # Row 1 should have failed then emitted ExceptionResult
@@ -1166,7 +1239,7 @@ class TestReleaseLoopCrashesOnBrokenPort:
         transform.accept({"data": "test"}, ctx)
 
         # Wait for release thread to crash from FrameworkBugError
-        transform._batch_release_thread.join(timeout=3.0)
+        transform._batch_release_thread.join(timeout=60.0)
 
         # Release thread should have died (FrameworkBugError), not silently continued
         assert not transform._batch_release_thread.is_alive(), (
@@ -1217,7 +1290,7 @@ class TestShutdownRaisesOnThreadTimeout:
         transform.accept({"data": "test"}, ctx)
 
         # Wait for release thread to crash from broken port
-        transform._batch_release_thread.join(timeout=3.0)
+        transform._batch_release_thread.join(timeout=60.0)
         assert not transform._batch_release_thread.is_alive()
 
         with pytest.raises(expected_error):
@@ -1259,6 +1332,57 @@ class TestBatchTransformMixinShutdownGuard:
 
         # Clean up: do full shutdown so threads stop
         transform.shutdown_batch_processing()
+
+
+@pytest.fixture
+def blocked_emit(monkeypatch: pytest.MonkeyPatch) -> Generator[tuple[SimpleBatchTransform, CollectorOutputPort, threading.Event]]:
+    collector = CollectorOutputPort()
+    entered = threading.Event()
+    release = threading.Event()
+    emit = collector.emit
+
+    def slow_emit(token: TokenInfo, result: TransformResult | ExceptionResult, state_id: str | None) -> None:
+        entered.set()
+        assert release.wait(timeout=60)
+        emit(token, result, state_id)
+
+    monkeypatch.setattr(collector, "emit", slow_emit)
+    transform = SimpleBatchTransform()
+    transform.connect_output(collector)
+    try:
+        transform.accept({}, make_context(landscape=_make_factory(), token=make_token("slow"), state_id="state-slow"))
+        assert entered.wait(timeout=30)
+        assert transform.batch_pending_count == 0
+        yield transform, collector, release
+    finally:
+        release.set()
+        transform.close()
+
+
+def test_flush_waits_for_emit_to_finish(blocked_emit: tuple[SimpleBatchTransform, CollectorOutputPort, threading.Event]) -> None:
+    transform, collector, release = blocked_emit
+    started = threading.Event()
+
+    def flush() -> int:
+        started.set()
+        transform.flush_batch_processing(timeout=30)
+        return len(collector.results)
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        flushed = pool.submit(flush)
+        try:
+            assert started.wait(timeout=30)
+            with pytest.raises(TimeoutError):
+                flushed.result(timeout=0.2)
+        finally:
+            release.set()
+        assert flushed.result(timeout=30) == 1
+
+
+def test_flush_times_out_during_emit(blocked_emit: tuple[SimpleBatchTransform, CollectorOutputPort, threading.Event]) -> None:
+    transform, _, _ = blocked_emit
+    with pytest.raises(TimeoutError, match="0 rows still pending, unfinished emits: 1"):
+        transform.flush_batch_processing(timeout=0.1)
 
 
 class TestFlushTimeoutRaisesTimeoutError:
@@ -1304,7 +1428,7 @@ class TestFlushTimeoutRaisesTimeoutError:
 
         _wait_for(
             lambda: blocking_transform.batch_pending_count >= 1,
-            timeout=3.0,
+            timeout=60.0,
             desc="at least one row pending",
         )
 

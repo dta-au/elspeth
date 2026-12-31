@@ -696,9 +696,10 @@ and the tests that guard it.
   price lookup from authenticating or calling a provider's server. The
   composer's strict transport uses `resolution_signs_in` too
   (`web/composer/strict_transport.py:135-137`).
-- `observe_http_provider_cost` in `plugins/llm/pricing.py:19`: the post-call
-  cost path for HTTP providers. The gateway and OpenRouter use it on error
-  bodies (`gateway.py:679`, `openrouter.py:497`).
+- The gateway and OpenRouter pass the response observed by
+  `CompletionParser` to `provider_cost_from_response` on failed calls.
+  This preserves billable usage from readable error bodies without
+  parsing a completion twice.
 - The `pricing_model` setting (`plugins/transforms/llm/base.py:269`). The
   gateway, OpenRouter, Azure and Bedrock providers use it for post-call
   pricing.

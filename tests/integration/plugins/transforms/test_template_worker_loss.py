@@ -4,9 +4,9 @@
 ``PluginRetryableError``, not a ``TemplateError``) when the worker rendering a
 row is ended by a signal the row did not cause. The property that matters is
 end to end: the row is retried on a new worker and never reaches ``on_error``
-while retries remain. It holds only if every consumer that turns a
-``TemplateError`` into a routed row error lets the lost worker through, and the
-engine retries it. The exception class alone pins neither half: a consumer that
+while retries remain. In multi-query LLM transforms only the affected
+query retries its render. Other consumers propagate worker loss to the engine.
+The exception class alone pins neither half: a consumer that
 also caught ``PluginRetryableError`` would route the row after one attempt with
 every class-level test still green (review-S3b-capacity-r2 F5, mutant N17).
 
@@ -109,7 +109,7 @@ def every_worker_lost(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
         templates._stop_template_workers()
 
 
-# --- each consumer that routes a TemplateError lets a lost worker through ----
+# --- consumers retry worker loss independently of template errors ----
 
 
 def _llm_ctx() -> PluginContext:
@@ -180,9 +180,15 @@ def _rag_query_template() -> Iterator[tuple[Mock, Callable[[], Any]]]:
 
 _CONSUMERS = {
     "llm_single_query": _llm_single_query,
-    "llm_multi_query": _llm_multi_query,
     "rag_query_template": _rag_query_template,
 }
+
+
+@pytest.mark.usefixtures("first_worker_lost")
+def test_multi_query_retries_the_lost_render_before_dispatch() -> None:
+    with _llm_multi_query() as (downstream, process):
+        assert process().status == "success"
+        downstream.assert_called_once()
 
 
 @pytest.mark.usefixtures("first_worker_lost")

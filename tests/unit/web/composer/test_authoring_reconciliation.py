@@ -21,10 +21,7 @@ from elspeth.web.composer.source_demand import (
     source_data_contract_artifact_hash,
 )
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
-from elspeth.web.composer.tools import ToolContext, execute_tool
-from elspeth.web.composer.tools.sessions import _execute_get_pipeline_state, _execute_set_pipeline
-from elspeth.web.composer.tools.sources import _execute_patch_source_options
-from elspeth.web.composer.tools.transforms import _execute_patch_node_options, _execute_upsert_node
+from elspeth.web.composer.tools import ToolContext
 from elspeth.web.composer.turn_audit import _state_payload_for_compose_turn
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.interpretation_state import (
@@ -33,7 +30,9 @@ from elspeth.web.interpretation_state import (
     PROMPT_TEMPLATE_PARTS_KEY,
     SOURCE_AUTHORING_KEY,
     WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
+    InterpretationReviewIntegrityError,
     InterpretationReviewPending,
+    UnregisteredStoredDecisionReviewError,
     current_source_data_contract_demand,
     interpretation_sites,
     materialize_state_for_execution,
@@ -42,6 +41,9 @@ from elspeth.web.interpretation_state import (
     reconcile_authoritative_reviews,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
+from tests.helpers.composer_graphs import state_of
+from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.tool_calls import execute_tool
 
 
 def _requirement(
@@ -122,7 +124,8 @@ def _state(*, nodes: tuple[NodeSpec, ...], source_options: dict[str, object] | N
 
 
 def _exact_arguments(state: CompositionState):
-    return _execute_get_pipeline_state(
+    return call_declared_tool(
+        "get_pipeline_state",
         {"component": "set_pipeline_arguments"},
         state,
         _trained_context(),
@@ -337,7 +340,7 @@ def test_model_choice_review_is_preserved_for_unrelated_drift_and_reopened_for_m
         metadata=PipelineMetadata(name="unrelated metadata edit"),
     )
 
-    reconciled = reconcile_authoritative_reviews(previous, unrelated)
+    reconciled = reconcile_authoritative_reviews(previous, unrelated, turn_start=None)
     carried = reconciled.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0]
     assert carried["status"] == "resolved"
     assert carried["event_id"] == "event-1"
@@ -354,7 +357,7 @@ def test_model_choice_review_is_preserved_for_unrelated_drift_and_reopened_for_m
             ),
         )
     )
-    reopened = reconcile_authoritative_reviews(previous, changed)
+    reopened = reconcile_authoritative_reviews(previous, changed, turn_start=None)
     assert reopened.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0]["status"] == "pending"
 
 
@@ -388,8 +391,14 @@ def test_prompt_template_review_is_preserved_only_for_the_same_prompt_artifact()
         )
     )
 
-    assert reconcile_authoritative_reviews(previous, unchanged).nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0]["status"] == "resolved"
-    assert reconcile_authoritative_reviews(previous, changed).nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0]["status"] == "pending"
+    assert (
+        reconcile_authoritative_reviews(previous, unchanged, turn_start=None).nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0]["status"]
+        == "resolved"
+    )
+    assert (
+        reconcile_authoritative_reviews(previous, changed, turn_start=None).nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0]["status"]
+        == "pending"
+    )
 
 
 def test_pipeline_decision_review_uses_kind_and_user_term_hash_authority() -> None:
@@ -405,7 +414,7 @@ def test_pipeline_decision_review_uses_kind_and_user_term_hash_authority() -> No
     node = _node(node_id="scrape", plugin="web_scrape", options=options)
     artifact_hash = pipeline_decision_artifact_hash(
         node,
-        (node,),
+        state_of(node),
         user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
     )
     resolved = _requirement(
@@ -424,7 +433,7 @@ def test_pipeline_decision_review_uses_kind_and_user_term_hash_authority() -> No
     )
     proposed = _state(nodes=(replace(node, options={**options, INTERPRETATION_REQUIREMENTS_KEY: [shell]}),))
 
-    reconciled = reconcile_authoritative_reviews(previous, proposed)
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     assert reconciled.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0]["status"] == "resolved"
 
@@ -452,7 +461,7 @@ def _reviewed_web_scrape_state() -> tuple[CompositionState, dict[str, object]]:
         accepted_value="approved",
         accepted_artifact_hash=pipeline_decision_artifact_hash(
             node,
-            (node,),
+            state_of(node),
             user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
         ),
     )
@@ -482,7 +491,8 @@ def test_node_mutations_reconcile_review_authority(
         changed_options = {**options, "content_field": "body_text"}
 
     if tool_name == "upsert_node":
-        result = _execute_upsert_node(
+        result = call_declared_tool(
+            "upsert_node",
             {
                 "id": "scrape",
                 "node_type": "transform",
@@ -506,7 +516,8 @@ def test_node_mutations_reconcile_review_authority(
         )
     else:
         patch = {"http": changed_options["http"]} if reviewed_field_changed else {"content_field": changed_options["content_field"]}
-        result = _execute_patch_node_options(
+        result = call_declared_tool(
+            "patch_node_options",
             {"node_id": "scrape", "patch": patch},
             state,
             _trained_context(),
@@ -539,14 +550,14 @@ def test_exact_payload_round_trips_through_real_set_pipeline_with_authoritative_
         accepted_value="approved",
         accepted_artifact_hash=pipeline_decision_artifact_hash(
             node,
-            (node,),
+            state_of(node),
             user_term=WEB_SCRAPE_HTTP_IDENTITY_USER_TERM,
         ),
     )
     previous = _state(nodes=(replace(node, options={**options, INTERPRETATION_REQUIREMENTS_KEY: [resolved]}),))
     exact = _exact_arguments(previous)
 
-    result = _execute_set_pipeline(deep_thaw(exact.data), previous, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(exact.data), previous, _trained_context())
 
     assert result.success, result.data
     carried = result.updated_state.nodes[0].options[INTERPRETATION_REQUIREMENTS_KEY][0]
@@ -557,7 +568,8 @@ def test_exact_payload_round_trips_through_real_set_pipeline_with_authoritative_
 def test_resolved_source_contract_survives_unrelated_source_patch() -> None:
     previous = _resolved_source_contract_state(required_fields=["colour"])
 
-    result = _execute_patch_source_options(
+    result = call_declared_tool(
+        "patch_source_options",
         {"patch": {"skip_rows": 1}},
         previous,
         _trained_context(),
@@ -682,7 +694,7 @@ def test_planner_widening_of_acknowledged_guarantee_is_rejected() -> None:
     proposal["source"]["options"]["schema"]["guaranteed_fields"] = ["colour", "size"]
     proposal["nodes"][0]["options"]["required_input_fields"] = ["colour", "size"]
 
-    result = _execute_set_pipeline(proposal, previous, _trained_context())
+    result = call_declared_tool("set_pipeline", proposal, previous, _trained_context())
 
     assert result.success is False
     assert "guaranteed_fields" in result.validation.errors[0].message
@@ -692,7 +704,8 @@ def test_planner_widening_of_acknowledged_guarantee_is_rejected() -> None:
 def test_deleting_resolved_source_contract_guarantee_reopens_review() -> None:
     previous = _resolved_source_contract_state(required_fields=["colour"])
 
-    result = _execute_patch_source_options(
+    result = call_declared_tool(
+        "patch_source_options",
         {"patch": {"schema": {"mode": "observed"}}},
         previous,
         _trained_context(),
@@ -710,7 +723,7 @@ def test_exact_payload_round_trips_resolved_source_contract() -> None:
     previous = _resolved_source_contract_state(required_fields=["colour"])
     exact = _exact_arguments(previous)
 
-    result = _execute_set_pipeline(deep_thaw(exact.data), previous, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(exact.data), previous, _trained_context())
 
     assert result.success, result.data
     carried = result.updated_state.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY][0]
@@ -726,7 +739,7 @@ def test_exact_round_trip_rejects_incoherent_stored_source_contract_evidence() -
     forged = previous.with_named_source("source", replace(source, options=options))
     exact = _exact_arguments(forged)
 
-    result = _execute_set_pipeline(deep_thaw(exact.data), forged, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(exact.data), forged, _trained_context())
 
     assert not result.success
     assert result.updated_state is forged
@@ -753,7 +766,7 @@ def test_exact_round_trip_refuses_unsupported_source_contract() -> None:
     exact = _exact_arguments(legacy)
 
     with pytest.raises(AuditIntegrityError, match="unsupported version"):
-        _execute_set_pipeline(deep_thaw(exact.data), legacy, _trained_context())
+        call_declared_tool("set_pipeline", deep_thaw(exact.data), legacy, _trained_context())
 
 
 def test_public_set_pipeline_cannot_forge_resolved_source_contract_artifact() -> None:
@@ -771,7 +784,7 @@ def test_public_set_pipeline_cannot_forge_resolved_source_contract_artifact() ->
         )
     ]
 
-    result = _execute_set_pipeline(forged, previous, _trained_context())
+    result = call_declared_tool("set_pipeline", forged, previous, _trained_context())
 
     assert not result.success
     assert result.updated_state is previous
@@ -784,7 +797,7 @@ def test_stale_source_contract_round_trip_remains_blocked_for_review() -> None:
     assert current_source_data_contract_demand(previous, "source") == ("colour", "size")
     exact = _exact_arguments(previous)
 
-    result = _execute_set_pipeline(deep_thaw(exact.data), previous, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(exact.data), previous, _trained_context())
 
     assert result.success, result.data
     pending = [site for site in interpretation_sites(result.updated_state) if site.kind is InterpretationKind.SOURCE_DATA_CONTRACT]
@@ -795,10 +808,10 @@ def test_stale_source_contract_round_trip_remains_blocked_for_review() -> None:
 
 def test_prompt_shield_recommendation_is_removed_when_effective_shield_is_inserted() -> None:
     llm = _node(
-        options={"prompt_template": "Summarise {{ row.text }}", "schema": {"mode": "observed"}},
+        options={"prompt_template": "Summarise {{ row.text }}", "required_input_fields": ["text"], "schema": {"mode": "observed"}},
         input_name="llm_in",
     )
-    artifact_hash = pipeline_decision_artifact_hash(llm, (llm,), user_term=PROMPT_SHIELD_USER_TERM)
+    artifact_hash = pipeline_decision_artifact_hash(llm, state_of(llm), user_term=PROMPT_SHIELD_USER_TERM)
     resolved = _requirement(
         requirement_id="prompt-shield:model",
         kind=InterpretationKind.PIPELINE_DECISION,
@@ -835,7 +848,7 @@ def test_prompt_shield_recommendation_is_removed_when_effective_shield_is_insert
     )
     proposed = _state(nodes=(shield, proposed_llm))
 
-    reconciled = reconcile_authoritative_reviews(previous, proposed)
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     assert INTERPRETATION_REQUIREMENTS_KEY not in reconciled.nodes[1].options
 
@@ -888,7 +901,7 @@ def test_resolved_vague_term_rehydrates_only_with_same_parts_and_renders_from_th
     assert exact_options["prompt_template"] == "Tone: pending interpretation"
     assert "warm" not in repr(exact_options)
 
-    reconciled = reconcile_authoritative_reviews(previous, proposed)
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     options = reconciled.nodes[0].options
     assert options["prompt_template"] == "Tone: warm"
@@ -979,7 +992,7 @@ def test_two_resolved_vague_terms_round_trip_regardless_of_resolution_order() ->
         audience_hash=stable_hash("new users"),
     )
 
-    reconciled = reconcile_authoritative_reviews(previous, proposed)
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     options = reconciled.nodes[0].options
     assert options["prompt_template"] == "Tone: warm, audience: new users"
@@ -994,7 +1007,7 @@ def test_vague_term_accepted_value_hash_mismatch_fails_closed() -> None:
     )
 
     with pytest.raises(ValueError, match="hash drifted"):
-        reconcile_authoritative_reviews(previous, proposed)
+        reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
 
 def test_vague_term_tampered_previous_prompt_fails_closed() -> None:
@@ -1008,7 +1021,7 @@ def test_vague_term_tampered_previous_prompt_fails_closed() -> None:
     )
 
     with pytest.raises(ValueError, match="drifted"):
-        reconcile_authoritative_reviews(previous, proposed)
+        reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
 
 def test_invented_source_review_rehydrates_only_for_the_same_content_identity() -> None:
@@ -1053,7 +1066,7 @@ def test_invented_source_review_rehydrates_only_for_the_same_content_identity() 
         },
     )
 
-    reconciled = reconcile_authoritative_reviews(previous, proposed)
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     source_options = reconciled.sources["source"].options
     assert source_options[INTERPRETATION_REQUIREMENTS_KEY][0]["status"] == "resolved"
@@ -1118,7 +1131,7 @@ def test_named_invented_source_review_rebinds_only_to_the_same_named_content() -
         version=2,
     )
 
-    rebound = reconcile_authoritative_reviews(previous, proposed)
+    rebound = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     assert rebound.sources["orders"].options[INTERPRETATION_REQUIREMENTS_KEY][0]["status"] == "resolved"
     amended = replace(
@@ -1137,7 +1150,7 @@ def test_named_invented_source_review_rebinds_only_to_the_same_named_content() -
             )
         },
     )
-    reopened = reconcile_authoritative_reviews(previous, amended)
+    reopened = reconcile_authoritative_reviews(previous, amended, turn_start=None)
     assert reopened.sources["orders"].options[INTERPRETATION_REQUIREMENTS_KEY][0]["status"] == "pending"
 
 
@@ -1178,8 +1191,12 @@ def test_stale_accepted_hash_is_rejected_instead_of_silently_reopened() -> None:
         )
     )
 
-    with pytest.raises(ValueError, match="hash drifted"):
-        reconcile_authoritative_reviews(previous, proposed)
+    with pytest.raises(InterpretationReviewIntegrityError, match="hash that does not match the accepted model") as caught:
+        reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+
+    assert caught.value.component_id == "model"
+    assert caught.value.component_type == "transform"
+    assert caught.value.kind is InterpretationKind.LLM_MODEL_CHOICE
 
 
 def test_duplicate_review_identity_and_incoherent_resolved_metadata_fail_closed() -> None:
@@ -1203,14 +1220,14 @@ def test_duplicate_review_identity_and_incoherent_resolved_metadata_fail_closed(
     duplicate = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [shell, shell]}),))
 
     with pytest.raises(ValueError, match="duplicate interpretation requirement identity"):
-        reconcile_authoritative_reviews(previous, duplicate)
+        reconcile_authoritative_reviews(previous, duplicate, turn_start=None)
 
     incoherent = {**resolved, "event_id": None}
     previous_incoherent = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [incoherent]}),))
     proposed = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [shell]}),))
 
-    with pytest.raises(ValueError, match="has no event_id"):
-        reconcile_authoritative_reviews(previous_incoherent, proposed)
+    with pytest.raises(InterpretationReviewIntegrityError, match="has no event_id"):
+        reconcile_authoritative_reviews(previous_incoherent, proposed, turn_start=None)
 
 
 def test_unknown_pipeline_decision_user_term_fails_closed() -> None:
@@ -1244,13 +1261,46 @@ def test_unknown_pipeline_decision_user_term_fails_closed() -> None:
         )
     )
 
-    with pytest.raises(ValueError, match="not a registered decision kind"):
-        reconcile_authoritative_reviews(previous, proposed)
+    # ``previous`` is stored: a decision review whose term the registry does
+    # not hold refuses the session as recorded by an earlier release, typed,
+    # and the message never echoes the stored term. A planner-proposed term
+    # keeps its admission refusal (test_stored_unregistered_decision_review).
+    with pytest.raises(UnregisteredStoredDecisionReviewError) as reconciled:
+        reconcile_authoritative_reviews(previous, proposed, turn_start=None)
+    assert "unknown-decision" not in str(reconciled.value)
 
-    result = _execute_set_pipeline(deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
+    with pytest.raises(UnregisteredStoredDecisionReviewError) as replaced:
+        call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
+    assert (replaced.value.component_id, replaced.value.user_term) == ("model", "unknown-decision")
+
+
+@pytest.mark.parametrize("status", ["pending", "resolved"])
+def test_a_set_pipeline_decision_term_the_planner_proposes_over_a_clean_head_keeps_its_admission_refusal(status: str) -> None:
+    # The stored head holds no decision review. A term the planner proposes
+    # in a whole-pipeline replacement is a model mistake: the tool refuses it
+    # as invalid requirements, never as an earlier release's session, and the
+    # message never echoes the term.
+    previous = _state(nodes=(_node(plugin="passthrough", options={"schema": {"mode": "observed"}}),))
+    resolved = {"status": "resolved", "accepted_value": "approved", "accepted_artifact_hash": "b" * 64} if status == "resolved" else {}
+    planner_row = _requirement(
+        requirement_id="planner-decision",
+        kind=InterpretationKind.PIPELINE_DECISION,
+        user_term="unknown-decision",
+        **resolved,
+    )
+    proposed = _state(
+        nodes=(
+            _node(
+                plugin="passthrough",
+                options={"schema": {"mode": "observed"}, INTERPRETATION_REQUIREMENTS_KEY: [planner_row]},
+            ),
+        )
+    )
+
+    result = call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(proposed).data), previous, _trained_context())
+
     assert not result.success
     assert result.updated_state is previous
-    assert result.updated_state.version == previous.version
     assert result.validation.errors[0].error_code == "interpretation_requirements_invalid"
     assert "unknown-decision" not in result.validation.errors[0].message
 
@@ -1305,14 +1355,15 @@ def test_review_reconciliation_failure_names_the_underlying_cause() -> None:
     """
     previous = _reconciler_stale_hash_state()
 
-    result = _execute_set_pipeline(deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
 
     assert not result.success
     assert result.updated_state is previous
     assert result.updated_state.version == previous.version
     assert result.validation.errors[0].error_code == "review_reconciliation_failed"
     # The specific invariant, not just the generic retry instruction.
-    assert "hash drifted" in result.validation.errors[0].message, result.validation.errors[0].message
+    assert "hash that does not match the accepted model" in result.validation.errors[0].message, result.validation.errors[0].message
+    assert "transform 'enrich'" in result.validation.errors[0].message
     # ...and WHICH requirement drifted. This asserts a server-owned requirement
     # id reaching the planner, which is deliberate and redaction-safe: the id is
     # a pipeline identifier derived from kind + node id, not row content, and
@@ -1375,7 +1426,7 @@ def test_set_pipeline_rejects_unwired_pending_vague_term() -> None:
     """
     previous = _unwired_vague_term_state()
 
-    result = _execute_set_pipeline(deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(previous).data), previous, _trained_context())
 
     assert not result.success
     assert result.updated_state is previous
@@ -1423,7 +1474,7 @@ def test_set_pipeline_accepts_wired_pending_vague_term() -> None:
         )
     )
 
-    result = _execute_set_pipeline(deep_thaw(_exact_arguments(wired).data), wired, _trained_context())
+    result = call_declared_tool("set_pipeline", deep_thaw(_exact_arguments(wired).data), wired, _trained_context())
 
     assert result.success, result.data
 
@@ -1466,18 +1517,18 @@ def test_reconcile_returns_the_proposed_object_when_nothing_changes() -> None:
     previous, _proposed = _model_choice_states()
     expected_hash = composition_content_hash(previous)
 
-    reconciled = reconcile_authoritative_reviews(previous, previous)
+    reconciled = reconcile_authoritative_reviews(previous, previous, turn_start=None)
 
     assert reconciled is previous
     assert composition_content_hash(reconciled) == expected_hash
     plain = _state(nodes=(_node(plugin="passthrough"),))
-    assert reconcile_authoritative_reviews(plain, plain) is plain
+    assert reconcile_authoritative_reviews(plain, plain, turn_start=None) is plain
 
 
 def test_reconcile_returns_a_new_object_and_shares_only_untouched_components_when_a_node_changes() -> None:
     previous, proposed = _model_choice_states()
 
-    reconciled = reconcile_authoritative_reviews(previous, proposed)
+    reconciled = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     assert reconciled is not proposed
     assert reconciled.nodes[0] is not proposed.nodes[0]
@@ -1493,8 +1544,8 @@ def test_reconcile_output_matches_the_pre_fix14_implementation() -> None:
     from elspeth.web.composer.pipeline_proposal import composition_content_hash
 
     previous, proposed = _model_choice_states()
-    noop = reconcile_authoritative_reviews(previous, previous)
-    carried = reconcile_authoritative_reviews(previous, proposed)
+    noop = reconcile_authoritative_reviews(previous, previous, turn_start=None)
+    carried = reconcile_authoritative_reviews(previous, proposed, turn_start=None)
 
     assert composition_content_hash(noop) == "220e4842ad56d1c22347bd60d93d0df56ec7a7e493db7fd8172427b899130046"
     assert composition_content_hash(carried) == "f4ed7faeb9b85df73e16a4d484b778dc1ff8c547da0d08828c8bd7b5fe35525c"
@@ -1502,12 +1553,10 @@ def test_reconcile_output_matches_the_pre_fix14_implementation() -> None:
     assert _digest(carried) == _digest(replace(previous, metadata=proposed.metadata))
 
 
-def test_reconcile_still_validates_review_evidence_when_nothing_changes() -> None:
+def test_reconcile_still_judges_review_evidence_when_nothing_changes() -> None:
     """The identity fast path compares the reconciled content; it never skips reconciliation."""
-    from elspeth.web.interpretation_state import InterpretationReviewIntegrityError
-
     model = "bedrock/example.model"
-    drifted = _requirement(
+    unfit = _requirement(
         requirement_id="model_choice_review:model",
         kind=InterpretationKind.LLM_MODEL_CHOICE,
         user_term="llm_model_choice:model",
@@ -1516,10 +1565,13 @@ def test_reconcile_still_validates_review_evidence_when_nothing_changes() -> Non
         accepted_value=model,
         resolved_prompt_template_hash=model_choice_artifact_hash("bedrock/other.model"),
     )
-    state = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [drifted]}),))
+    state = _state(nodes=(_node(options={"model": model, INTERPRETATION_REQUIREMENTS_KEY: [unfit]}),))
 
-    with pytest.raises(InterpretationReviewIntegrityError, match="hash drifted"):
-        reconcile_authoritative_reviews(state, state)
+    with pytest.raises(InterpretationReviewIntegrityError, match="hash that does not match the accepted model") as caught:
+        reconcile_authoritative_reviews(state, state, turn_start=None)
+    assert caught.value.component_id == "model"
+    assert caught.value.component_type == "transform"
+    assert caught.value.kind is InterpretationKind.LLM_MODEL_CHOICE
 
 
 @pytest.mark.parametrize(

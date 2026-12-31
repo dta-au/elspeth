@@ -33,6 +33,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal
 
+from sqlalchemy import Engine, create_engine
+from sqlalchemy.exc import ArgumentError, NoSuchModuleError
+
+from elspeth.contracts.database_url import InvalidDatabaseURL, parse_database_url
 from elspeth.web._acceptance_common.errors import AcceptanceCheckError, AcceptanceInputError
 from elspeth.web._acceptance_common.replica_probes import EvidenceObserver, MembershipRow, ReplicaAddress, ReplicaController
 
@@ -126,6 +130,34 @@ def require_even_label_split(weights: Sequence[LabelWeight], *, labels: tuple[st
 
 
 # --------------------------------------------------------------------------- ports
+
+
+def create_postgres_engine(value: str, *, variable_name: str) -> Engine:
+    """Build a PostgreSQL engine, preserving lookup failures for supported dialects.
+
+    Refuse unsupported drivers, invalid URLs, other backends, invalid engine
+    arguments and engine plugin lookup failures by variable name.
+    """
+
+    reason = None
+    try:
+        resolving_dialect = False
+        url = parse_database_url(value)
+        if url.get_backend_name() == "postgresql":
+            resolving_dialect = True
+            url.get_dialect()
+            resolving_dialect = False
+            return create_engine(url, pool_pre_ping=True)
+    except NoSuchModuleError:
+        if resolving_dialect:
+            raise
+    except InvalidDatabaseURL as error:
+        reason = error.reason
+    except (ArgumentError, ValueError):
+        pass
+
+    # Let the handler exit so the named refusal has no SQLAlchemy context.
+    raise AcceptanceCheckError("env_validate", cause_fields=(variable_name,), database_url_reason=reason)
 
 
 class SqlSession(ABC):

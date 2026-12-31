@@ -20,8 +20,11 @@ separate, auditable setting; no such setting is implied by `verify`.
 The source run is opened read-only before any plugin lifecycle hook or
 external effect. It must exist in the selected Landscape and have status
 `completed`, `completed_with_failures`, or `empty`. A run with failures is
-admitted only when every source was exhausted and its rows, quarantine
-decisions, and required call evidence are complete. Interrupted runs are
+admitted only when every source ended, either `exhausted` or `cut_short`, and
+its rows, quarantine decisions, and required call evidence are complete. If a
+source of the recorded run was not read to its end, replay stops at the same
+place for the same reason, and verify reports a source that ends otherwise.
+Interrupted runs are
 refused. A missing or purged payload, invalid hash,
 ambiguous call, or changed graph/plugin implementation is a refusal, never a
 reason to fall through to a live call. The mode and source run ID are recorded
@@ -58,6 +61,71 @@ reconstructs the same runtime return type from retained response data, and
 records a new audit call with the source-call relationship. It refuses an
 original error unless the adapter can reconstruct the same classified error.
 Unmatched current calls and unconsumed source calls are run failures.
+
+A row can fail before it sends a request, for example when its host name does
+not resolve. Such a row has no call, so the adapter records the kind of failure
+in the row's node state. Replay repeats that recorded failure without a lookup.
+Verify repeats the live steps up to the one that failed and compares the kind
+of failure; it sends no request. If the kind differs, or the step works now, the
+row fails with that outcome and counts as a mismatch. The run goes on with the
+other rows and fails at the end, as for a call that differs. The two node states
+of the row hold the difference, because there is no call to compare. A source
+row with neither the request nor such a failure is incomplete audit evidence and
+stops the run.
+
+A recorded failure must also agree with the calls of its row. A paginated row
+records the pages it delivered, and must have one call for each. If a call is
+missing or there is one too many, the evidence is incomplete and the run stops.
+
+Verify compares calls and the failures described here. It does not compare the
+status of each row.
+
+A row can also fail while it follows a redirect. The first request then has a
+call, which keeps the redirect answer, each later request and the failure which
+ended the chain. A refused target has the kind of refusal in `url_refusal`.
+Replay repeats the chain and its failure from that record.
+If the address of a redirect contains user information or a query value which the
+audit replaces, the record has no exact copy of it. Replay refuses that call, also
+when the source row succeeded.
+
+A body can be refused while it is read, for example because it is too large. The
+call then records the reason, the bytes counted in `refused_body_size` and an
+exceeded limit in `body_limit`. Replay rebuilds the refusal from these fields and
+the recorded response, which must agree.
+
+A paginated row can stop because its pages took too long. That decision belongs
+to the clock of the source run. Replay and verify stop at the page where the
+source run stopped, and do not apply the limit themselves: their own speed says
+nothing about the recorded pages, and there is no later page to compare. In
+verify each request keeps its own time limit. If the last page differs now, the
+row still stops there and counts as a mismatch.
+
+Other rows end with `retry_timeout` or `poll_timeout`. Where the live run
+compares its clock with such a limit, replay and verify ask whether the same
+attempt of the source row made another call. If it did, they go on. If it did
+not, and one of these two reasons is recorded, the row ends there, and the
+reason which it gives, with the recorded elapsed time, must be the recorded one.
+Otherwise the run stops, unless verify has already found that a call of this row
+differs: the row then counts as a mismatch. Verify still pauses between its
+requests, but the pause decides nothing.
+
+An `llm` row with several queries whose time runs out after a rejected answer
+gives the reason of that answer instead. Replay and verify apply the same rule
+to it.
+
+The search pattern and the template of a row run in worker processes with a time
+limit of their own, and make no call. If such a limit, or the loss of the
+template worker, is the recorded failure of an attempt which made no further
+call, replay and verify repeat it and do not run the pattern or the template. If
+the source row met the limit of its search pattern, the pattern has no time limit
+now, because the same work ended in the source run. In verify an earlier node can
+give the row another content; the limit then applies as in a live run. A template
+keeps its limits in each mode: if its worker is too slow or is lost now, and was
+not in the source run, the run stops.
+
+The run writes each call together with the publication of its payloads. Before
+the first row, replay and verify check that each published call is still
+recorded, so that a missing last call cannot look like the end of the row.
 
 Verify makes its live call only after explicit mode admission, records the
 actual result, compares it with the corresponding source call, and durably
@@ -117,8 +185,12 @@ safe by assumption. A refusal identifies the unsupported capability and
 performs no live provider or sink effect.
 
 Remote Key Vault resolution, dependency runs, collection probes,
-commencement gates, audit export, remote telemetry, and concurrency above one
-are currently refused for both non-live modes. An admitted built-in adapter
+commencement gates, audit export, and remote telemetry are currently refused
+for both non-live modes. Both require `concurrency.max_workers: 1`. An LLM
+transform with two or more queries must also use an effective `pool_size` of
+one. Concurrent query transports and completions share the same row's call
+indices and can interleave differently on each run. Admission rejects these
+configurations before provider preflight. An admitted built-in adapter
 may still refuse an older source run whose audit lacks the transport bytes,
 error category, renderer receipt, or unambiguous parent identity it needs.
 

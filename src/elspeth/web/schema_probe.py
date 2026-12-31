@@ -10,11 +10,12 @@ from types import MappingProxyType
 from typing import TypedDict
 
 from sqlalchemy import Connection, Engine, inspect, text
-from sqlalchemy.engine import URL, make_url
+from sqlalchemy.engine import URL
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.pool import Pool, QueuePool
 
 from elspeth.contracts.advisory_locks import ELSPETH_SCHEMA_INIT_LOCK_CLASSID
+from elspeth.contracts.database_url import DatabaseURLRejection, InvalidDatabaseURL, parse_database_url
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.landscape.database import (
     LandscapeSchemaShape,
@@ -65,6 +66,10 @@ class SchemaLockCleanupError(RuntimeError):
 class DatabaseTargetConflictError(ValueError):
     """Raised when two PostgreSQL logical targets are not provably distinct."""
 
+    def __init__(self, detail: str, *, reason: DatabaseURLRejection | None = None) -> None:
+        self.reason = reason
+        super().__init__(detail if reason is None else f"{detail} Invalid database URL ({reason.value}).")
+
 
 @dataclass(frozen=True, slots=True)
 class PostgresLogicalTarget:
@@ -85,7 +90,7 @@ class PostgresEngineKwargs(TypedDict, total=False):
 
 
 def postgres_engine_kwargs(url: str | URL) -> PostgresEngineKwargs:
-    parsed = make_url(url)
+    parsed = url if isinstance(url, URL) else parse_database_url(url)
     if parsed.drivername.split("+", 1)[0] != "postgresql":
         return {}
     return {"pool_size": 5, "max_overflow": 5, "pool_pre_ping": True}
@@ -112,7 +117,9 @@ def _target_error() -> DatabaseTargetConflictError:
 def postgres_logical_target_key(url: str | URL) -> PostgresLogicalTarget:
     """Parse only statically provable PostgreSQL logical-target attributes."""
     try:
-        parsed = make_url(url)
+        parsed = url if isinstance(url, URL) else parse_database_url(url)
+    except InvalidDatabaseURL as error:
+        raise DatabaseTargetConflictError(_TARGET_ERROR, reason=error.reason) from None
     except (TypeError, ValueError):
         raise _target_error() from None
     if parsed.drivername.split("+", 1)[0] != "postgresql" or not parsed.host or not parsed.database:

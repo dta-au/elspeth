@@ -344,7 +344,7 @@ def test_parse_error_names_the_content_source() -> None:
     ("content", "fragment"),
     [
         ('{"a": NaN}', "NaN"),
-        ('{"a": -Infinity}', "-Infinity"),
+        ('{"a": -Infinity}', "not NaN/Infinity"),
         ('{"a": 1e999}', "finite"),
         ('{"a": 1, "a": 2}', "duplicate JSON object member 'a'"),
     ],
@@ -468,8 +468,8 @@ def test_default_content_iff_on_miss_default() -> None:
     assert "default_content applies only when on_miss is 'default'" in _refused(_select(files, default_content="x"))
     cfg = FileInjectConfig.model_validate(_select(files, on_miss="default", default_content={"a": 1}))
     assert cfg.default_content == {"a": 1}
-    # A null default is on_miss: null; None means "not set" so a dumped config validates again.
-    assert "use on_miss: null" in _refused(_select(files, on_miss="default", default_content=None))
+    # A null default is on_miss: "null"; None means "not set" so a dumped config validates again.
+    assert 'use on_miss: "null" (that string)' in _refused(_select(files, on_miss="default", default_content=None))
     assert FileInjectConfig.model_validate(cfg.model_dump()) == cfg
     all_cfg = FileInjectConfig.model_validate(_all({"a": _text()}))
     assert FileInjectConfig.model_validate(all_cfg.model_dump()) == all_cfg

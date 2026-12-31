@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
 # Disposable ACA acceptance. Operator-local parameter JSON and prepared probe
 # sessions are inputs; observations and receipts are collected, never invented.
+# The acceptance account (ELSPETH_ACCEPTANCE_USERNAME/PASSWORD, or the account
+# behind ELSPETH_ACCEPTANCE_BEARER_TOKEN) must already hold the deployment
+# "user" role, granted by an administrator of the instance. This script never
+# grants roles. Every HTTP 403 from the API is refused with exit 1: with
+# user_role_missing when its body's detail.error_type is user_role_required,
+# otherwise with http_forbidden. Login never answers 403, so a 403 there is an
+# ordinary HTTP failure.
 set -Eeuo pipefail
 umask 077
 
@@ -433,7 +440,7 @@ prepare_auth() (
   test -z "${ELSPETH_ACCEPTANCE_BEARER_TOKEN:-}" || exit 0
   : "${ELSPETH_ACCEPTANCE_USERNAME:?set local username or bearer token}"
   : "${ELSPETH_ACCEPTANCE_PASSWORD:?set local password or bearer token}"
-  local scratch status cleanup
+  local scratch status cleanup login_rc=0
   scratch=$(mktemp -d -p /tmp elspeth-auth.XXXXXX)
   printf -v cleanup 'rm -rf -- %q' "$scratch"
   trap "$cleanup" EXIT
@@ -448,13 +455,14 @@ prepare_auth() (
     jq 'del(.display_name)' "$scratch/register.json" >"$scratch/login.json"
     status=$(curl_capture --header 'Content-Type: application/json' --data-binary "@$scratch/login.json" \
       --output "$scratch/response.json" --write-out '%{http_code}' \
-      "https://${APP_NAME}---a.${APP_DOMAIN}/api/auth/login")
+      "https://${APP_NAME}---a.${APP_DOMAIN}/api/auth/login") || login_rc=$?
+    test "$login_rc" = 0 || exit "$login_rc"
   fi
   test "$status" = 200 || { fail authentication_failed; exit 1; }
   jq -er 'select(.token_type == "bearer") | .access_token | select(type == "string" and length > 0)' "$scratch/response.json"
 )
 api_post() (
-  local path="$1" body="$2" out="$3" expected_status="${4:-}" scratch cleanup status
+  local path="$1" body="$2" out="$3" expected_status="${4:-}" scratch cleanup status rc=0
   : "${ELSPETH_ACCEPTANCE_BEARER_TOKEN:?set acceptance bearer token}"
   [[ "$ELSPETH_ACCEPTANCE_BEARER_TOKEN" != *$'\n'* && "$ELSPETH_ACCEPTANCE_BEARER_TOKEN" != *$'\r'* ]] || exit 1
   scratch=$(mktemp -d -p /tmp elspeth-http.XXXXXX)
@@ -463,7 +471,18 @@ api_post() (
   printf 'Authorization: Bearer %s\n' "$ELSPETH_ACCEPTANCE_BEARER_TOKEN" >"$scratch/header"
   status=$(curl_capture --header "@$scratch/header" --header 'Content-Type: application/json' \
     --data-binary "@$body" --output "$out" --write-out '%{http_code}' \
-    "${PREPARATION_ORIGIN:-https://${APP_NAME}---a.${APP_DOMAIN}}${path}") || exit "$?"
+    "${PREPARATION_ORIGIN:-https://${APP_NAME}---a.${APP_DOMAIN}}${path}") || rc=$?
+  # curl --fail-with-body still writes the status code and the body: a 403 is refused before any other outcome,
+  # naming the role only when the body says so (a body that is not that JSON is not that refusal).
+  if test "$status" = 403; then
+    if test "$(jq -er '.detail.error_type' "$out" 2>/dev/null)" = user_role_required; then
+      fail user_role_missing
+      exit 1
+    fi
+    fail http_forbidden
+    exit 1
+  fi
+  test "$rc" = 0 || exit "$rc"
   if test -n "$expected_status" && test "$status" != "$expected_status"; then
     fail http_status_unexpected
     exit 1

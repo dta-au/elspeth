@@ -62,6 +62,7 @@ from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
 from elspeth.web.config import WebSettings
 from elspeth.web.execution.schemas import ValidationError, ValidationReadiness, ValidationResult
+from elspeth.web.execution.validation_memo import BlobReadLog
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import blobs_table, sessions_table
@@ -79,7 +80,7 @@ from tests.unit.web.composer._helpers import (
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 _SUITE = _REPO_ROOT / "evals" / "composer-rgr" / "scenarios" / "convergence-suite"
 
-pytestmark = pytest.mark.skipif(
+requires_scenario_corpus = pytest.mark.skipif(
     not _SUITE.exists(),
     reason="composer-rgr scenario corpus is intentionally untracked; populate evals/composer-rgr locally to run these tests",
 )
@@ -379,6 +380,7 @@ def _composer_to_thread_uses_test_worker(monkeypatch: pytest.MonkeyPatch) -> Non
 # --------------------------------------------------------------------------
 
 
+@requires_scenario_corpus
 class TestCsvClassifierScenario:
     """End-to-end mocked-LLM run for the csv-classifier convergence scenario."""
 
@@ -596,6 +598,7 @@ class TestCsvClassifierScenario:
 # --------------------------------------------------------------------------
 
 
+@requires_scenario_corpus
 class TestNumericGateScenario:
     """End-to-end mocked-LLM run for the numeric-gate convergence scenario.
 
@@ -657,6 +660,7 @@ class TestNumericGateScenario:
                             {
                                 "id": "threshold_gate",
                                 "node_type": "gate",
+                                "on_error": "discard",
                                 "input": "numeric_rows",
                                 "condition": "row['price'] >= 100.0",
                                 "routes": {"true": "high", "false": "low"},
@@ -773,6 +777,7 @@ class TestNumericGateScenario:
                             {
                                 "id": "threshold_gate",
                                 "node_type": "gate",
+                                "on_error": "discard",
                                 "input": "rows",
                                 "condition": "row['price'] >= 100",
                                 "routes": {"true": "high", "false": "low"},
@@ -843,6 +848,7 @@ class TestNumericGateScenario:
                             {
                                 "id": "threshold_gate",
                                 "node_type": "gate",
+                                "on_error": "discard",
                                 "input": "numeric_rows",
                                 "condition": "row['price'] >= 100.0",
                                 "routes": {"true": "high", "false": "low"},
@@ -918,23 +924,24 @@ class TestNumericGateScenario:
 # --------------------------------------------------------------------------
 # Scenario 3: url-text-smoke
 #
-# Trigger text_source_url_without_web_scrape on turn 1 by declaring a text
-# source whose blob content is a URL with no web_scrape downstream; turn 2
-# claims completion → repair fires; turn 3 re-issues set_pipeline with a
-# web_scrape transform between source and sink; turn 4 claims completion →
-# GREEN.
+# Turn 1 declares a text source whose blob content is a URL with no web_scrape
+# downstream; turn 2 previews it and gets the note
+# text_source_url_without_web_scrape; turn 3 re-issues set_pipeline with a
+# web_scrape transform between source and sink, as the request asks for the
+# page; turn 4 claims completion → GREEN. A link in text is no fault, so no
+# repair turn is forced.
 # --------------------------------------------------------------------------
 
 
+@requires_scenario_corpus
 class TestUrlTextSmokeScenario:
     """End-to-end mocked-LLM run for the url-text-smoke convergence scenario."""
 
     @pytest.mark.asyncio
-    async def test_url_text_smoke_converges_with_one_repair_turn(self, tmp_path: Path) -> None:
+    async def test_url_text_smoke_converges_on_the_note_of_the_preview(self, tmp_path: Path) -> None:
         engine, session_id, sessions_service, compose_context = _session_engine()
-        # Single-line text blob containing only a URL — exactly the shape
-        # the proof step's text_source_url_without_web_scrape blocker keys
-        # off. inspect_blob_content sets source_kind="text" and populates
+        # Single-line text blob containing only a URL — the shape the note
+        # text_source_url_without_web_scrape is about. inspect_blob_content sets source_kind="text" and populates
         # url_candidates from the blob bytes.
         body = b"https://www.iana.org/help/example-domains\n"
         blob_id = _seed_blob(
@@ -955,9 +962,9 @@ class TestUrlTextSmokeScenario:
             session_engine=engine,
         )
 
-        # Turn 1: blocking pipeline — text source whose blob content is a
-        # URL, but no web_scrape transform downstream. The URL string
-        # itself flows to the sink instead of being fetched.
+        # Turn 1: text source whose blob content is a URL, but no web_scrape
+        # transform downstream. The URL string itself flows to the sink
+        # instead of being fetched.
         turn1 = _llm_response(
             content=None,
             tool_calls=[
@@ -996,8 +1003,8 @@ class TestUrlTextSmokeScenario:
                 },
             ],
         )
-        # Turn 2: claim completion → proof gate fires text_source_url_without_web_scrape.
-        turn2 = _llm_response(content="All set.", tool_calls=None)
+        # Turn 2: preview → its answer carries the note.
+        turn2 = _llm_response(content=None, tool_calls=[{"id": "call_preview", "name": "preview_pipeline", "arguments": {}}])
         # Turn 3: repair — re-issue set_pipeline with web_scrape inserted
         # between the source and the sink.
         turn3 = _llm_response(
@@ -1060,7 +1067,7 @@ class TestUrlTextSmokeScenario:
                 },
             ],
         )
-        # Turn 4: claim completion (clean — proof step no longer blocks).
+        # Turn 4: claim completion.
         turn4 = _llm_response(content="Repaired and ready.", tool_calls=None)
 
         passing_preflight = _passing_preflight()
@@ -1079,9 +1086,10 @@ class TestUrlTextSmokeScenario:
                 session_operation_context=compose_context,
             )
 
-        # Convergence behaviour: exactly one forced repair turn.
         assert mock_llm.call_count == 4, f"expected 4 LLM calls, got {mock_llm.call_count}"
-        assert result.repair_turns_used == 1, f"expected 1 repair turn, got {result.repair_turns_used}"
+        assert result.repair_turns_used == 0, f"a note forces no repair turn, got {result.repair_turns_used}"
+        previewed = repr(mock_llm.await_args_list[2])
+        assert "text_source_url_without_web_scrape" in previewed, "the model never got the note"
 
         scenario = _load_scenario("url-text-smoke")
         assistant_messages = [{"role": "assistant", "content": result.message or ""}]
@@ -1232,8 +1240,9 @@ class TestPreflightRepairContinue:
             *,
             session_operation_context: SessionOperationContext | None = None,
             allow_pending_interpretation_placeholders: bool = False,
+            blob_reads: BlobReadLog | None = None,
         ) -> ValidationResult:
-            del user_id, session_id, plugin_snapshot, session_operation_context, allow_pending_interpretation_placeholders
+            del user_id, session_id, plugin_snapshot, session_operation_context, allow_pending_interpretation_placeholders, blob_reads
             sink_path = state.outputs[0].options.get("path") if state.outputs else None
             if sink_path == _BROKEN_SINK_PATH:
                 return _preflight_invalid_for_placeholder_sink()

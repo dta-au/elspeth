@@ -14,6 +14,7 @@ from uuid import UUID
 import litellm
 import pytest
 
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.blobs.service import BlobServiceImpl
@@ -45,7 +46,9 @@ async def _upload(service, session_id: str, data_dir: Path, content: bytes = b"C
     sessions = service._require_sessions_service()
     blobs = BlobServiceImpl(sessions._engine, data_dir)
     with fenced_operation_context(sessions._engine, session_id, operation_kind=SessionOperationKind.CREATE) as context:
-        return await blobs.create_blob(UUID(session_id), "cases.csv", content, "text/csv", session_operation_context=context)
+        return await blobs.create_blob(
+            UUID(session_id), "cases.csv", content, "text/csv", session_operation_context=context, origin=UserRequest()
+        )
 
 
 def _advisor_reply():

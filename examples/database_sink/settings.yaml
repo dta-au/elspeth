@@ -3,7 +3,7 @@
 # Demonstrates writing pipeline results to a relational database:
 #
 #   source ─(validated)─> [value_gate] ─┬─ database (high-value deals)
-#                                        └─ standard.csv (everything else)
+#                                        └─ standard_deals.csv (everything else)
 #
 # The database sink is a durable, exactly-once publisher: it appends to a target
 # table you own and fences each committed batch in a target-side `_elspeth_*`
@@ -33,6 +33,8 @@ gates:
   routes:
     'true': high_value_db
     'false': standard
+  # The source requires an integer amount.
+  on_error: discard
 
 sinks:
   high_value_db:
@@ -73,3 +75,6 @@ sinks:
 
 landscape:
   url: sqlite:///examples/database_sink/runs/audit.db
+
+payload_store:
+  base_path: examples/database_sink/runs/payloads

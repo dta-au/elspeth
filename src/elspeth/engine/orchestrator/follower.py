@@ -93,11 +93,14 @@ Stop conditions and invariants are documented inline.
 from __future__ import annotations
 
 import logging
+import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
 
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DisconnectionError, InterfaceError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 from elspeth.contracts.coordination import (
     DEFAULT_RUN_HEARTBEAT_SECONDS,
@@ -107,11 +110,17 @@ from elspeth.contracts.coordination import (
 from elspeth.contracts.enums import RunStatus
 from elspeth.contracts.errors import AuditIntegrityError, FollowerSeatDeadError, RunMembershipLostError, RunWorkerEvictedError
 from elspeth.contracts.plugin_context import PluginContext
+from elspeth.core.landscape.held_locks import LockWaitStopped, RunLockWaits, limit_waits
 from elspeth.engine._tier_1_chain import tier_1_error_in_chain
+from elspeth.engine.answered_beats import AnsweredBeats
 from elspeth.engine.orchestrator.heartbeat import RunHeartbeatThread
+from elspeth.engine.orchestrator.run_finalization import settle_staged_payloads
+from elspeth.engine.orchestrator.shutdown import interrupt_context
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
+
+    from sqlalchemy.engine import Engine
 
     from elspeth.contracts import RowResult
     from elspeth.contracts.config.runtime import RuntimeConcurrencyConfig, RuntimeRetryConfig
@@ -130,10 +139,6 @@ logger = logging.getLogger(__name__)
 
 # How long to wait between idle polls (no READY work found).
 _IDLE_POLL_SECONDS: float = 2.0
-
-# After no live leader is detected, allow up to this many seconds for the
-# current claim to complete before taking no further claims.
-_SEAT_DEAD_GRACE_SECONDS: float = 5.0
 
 
 class FollowerWorkSource(Protocol):
@@ -159,7 +164,10 @@ class _SeatDeadError(Exception):
     """Internal signal: no live leader seat; the follower rereads the run before choosing its exit."""
 
     def __init__(self, worker_id: str, run_id: str) -> None:
-        super().__init__(f"Follower {worker_id!r} detected no live leader for run {run_id!r}; run can be taken over via `elspeth resume`")
+        super().__init__(
+            f"Follower {worker_id!r} detected no live leader for run {run_id!r}; "
+            "the dry run of `elspeth resume` says whether the run can be taken over"
+        )
         self.worker_id = worker_id
         self.run_id = run_id
 
@@ -188,8 +196,6 @@ class FollowerProcessor:
         polling.
     factory:
         :class:`RecorderFactory` for run-status read-backs.
-    clock:
-        Optional clock injection for tests.
     heartbeat_seconds:
         Beat cadence for the heartbeat thread (default 15 s).
     window_seconds:
@@ -204,6 +210,9 @@ class FollowerProcessor:
     trace_started_at:
         Durable ``runs.started_at`` value used for joined-run trace identity.
         Optional only for direct no-telemetry test construction.
+    engine:
+        The Landscape engine on which this member waits for a held lock for as
+        long as it is held. Optional only for direct test construction.
     """
 
     def __init__(
@@ -213,31 +222,31 @@ class FollowerProcessor:
         member_token: WorkerMembershipToken,
         run_coordination: RunCoordinationRepository,
         factory: RecorderFactory,
-        clock: Clock | None = None,
         heartbeat_seconds: float = DEFAULT_RUN_HEARTBEAT_SECONDS,
         window_seconds: float = DEFAULT_RUN_LIVENESS_WINDOW_SECONDS,
         idle_poll_seconds: float = _IDLE_POLL_SECONDS,
         wait_fn: Callable[[float], None] | None = None,
         span_factory: SpanFactory | None = None,
         trace_started_at: datetime | None = None,
+        engine: Engine | None = None,
     ) -> None:
         self._processor = processor
         self._token = member_token
         self._run_coordination = run_coordination
         self._factory = factory
+        self._engine = engine
         self._heartbeat_seconds = heartbeat_seconds
         self._window_seconds = window_seconds
         self._idle_poll_seconds = idle_poll_seconds
         self._wait_fn: Callable[[float], None] = wait_fn if wait_fn is not None else time.sleep
-        from elspeth.engine.clock import DEFAULT_CLOCK
         from elspeth.engine.spans import SpanFactory
 
-        self._clock = clock if clock is not None else DEFAULT_CLOCK
         self._span_factory = span_factory if span_factory is not None else SpanFactory()
         self._trace_started_at = trace_started_at
         # The terminal status the last _run_is_terminal() read; None until a
         # terminal read, and None when the run row was absent.
         self._observed_terminal_status: RunStatus | None = None
+        self._heartbeat: RunHeartbeatThread | None = None
 
     # ------------------------------------------------------------------
     # Public API
@@ -275,32 +284,59 @@ class FollowerProcessor:
         Any other exception stops the heartbeat, departs the worker, and
         propagates unchanged through the common teardown seam.
         """
-        if self._trace_started_at is None:
-            # Direct test construction predates telemetry-backed spans. The
-            # production builder always supplies the durable run start below.
-            return self._run_bound(ctx)
+        with self._interrupted_by_one_signal(ctx):
+            return self._run(ctx)
 
-        # Followers do not fabricate a leader/run parent. The scope binds the
-        # joined run's durable trace identity so follower row spans are honest
-        # roots in the same trace even though they execute in another process.
-        with self._span_factory.trace_scope(self._token.run_id, self._trace_started_at):
-            return self._run_bound(ctx)
+    @contextmanager
+    def _interrupted_by_one_signal(self, ctx: PluginContext) -> Iterator[None]:
+        """Let one Ctrl-C end a wait for a held lock as it ends the drain. The departure then asks once, and else within ordinary limits."""
+        if self._engine is None:
+            yield
+            return
+        stop = threading.Event() if ctx.shutdown_event is None else ctx.shutdown_event
+        waits = RunLockWaits(self._engine, run_id=self._token.run_id, stop=stop, check_authority=self._check_membership)
+        with interrupt_context(stop, end_waits=waits.interrupting_signal), waits.at_work(), waits.stopped_by(stop, tells=True):
+            yield
 
-    def _run_bound(self, ctx: PluginContext) -> RunStatus | None:
+    def _check_membership(self) -> None:
+        """Raise when the beats found that this worker has left the run."""
+        if self._heartbeat is not None:
+            self._heartbeat.check_and_raise()
+
+    def _run(self, ctx: PluginContext) -> RunStatus | None:
+        heartbeat: RunHeartbeatThread | None = None
+        try:
+            heartbeat = self._heartbeat = RunHeartbeatThread(
+                self._run_coordination,
+                member_token=self._token,
+                # A follower sweeps nobody, so nothing reads this record.
+                answered_beats=AnsweredBeats(),
+                heartbeat_seconds=self._heartbeat_seconds,
+                window_seconds=self._window_seconds,
+            )
+            if self._trace_started_at is None:
+                return self._run_bound(ctx, heartbeat)
+            with self._span_factory.trace_scope(self._token.run_id, self._trace_started_at):
+                return self._run_bound(ctx, heartbeat)
+        finally:
+            # Admission predates trace binding and heartbeat startup.
+            if self._engine is not None:
+                limit_waits(self._engine)
+            try:
+                self._best_effort_depart()
+            finally:
+                if heartbeat is not None:
+                    heartbeat.raise_fatal_failure()
+
+    def _run_bound(self, ctx: PluginContext, heartbeat: RunHeartbeatThread) -> RunStatus | None:
         """Drive the follower while any production trace scope is active."""
-        heartbeat = RunHeartbeatThread(
-            self._run_coordination,
-            member_token=self._token,
-            heartbeat_seconds=self._heartbeat_seconds,
-            window_seconds=self._window_seconds,
-        )
-        heartbeat.start()
         terminal_exit = False
         # A Tier-1 error found inside a membership loss, and its own cause,
         # context and suppression flag as the processing raised it.
         tier_1_error: BaseException | None = None
         tier_1_links: tuple[BaseException | None, BaseException | None, bool] = (None, None, False)
         try:
+            heartbeat.start()
             self._drain_loop(ctx, heartbeat)
         except RunMembershipLostError as exc:
             # A drain pass can lose membership mid-pass when the leader's
@@ -350,7 +386,7 @@ class FollowerProcessor:
                 terminal_exit = True
                 return self._observed_terminal_status
             raise
-        except KeyboardInterrupt:
+        except (KeyboardInterrupt, LockWaitStopped):
             logger.info(
                 "follower %r: SIGINT received — departing from run %r",
                 self._token.worker_id,
@@ -389,20 +425,10 @@ class FollowerProcessor:
                 # processing raised it, and a cleanup failure below that
                 # supersedes it still carries it, chain and all, as context.
                 tier_1_error.__cause__, tier_1_error.__context__, tier_1_error.__suppress_context__ = tier_1_links
-            try:
-                if terminal_exit:
-                    heartbeat.stop(final_beat=False)
-                else:
-                    heartbeat.stop()
-            finally:
-                # Every exit abandons this single-use worker identity. The
-                # named exception arms above deliberately do not depart on
-                # their own: one teardown seam keeps expected and unexpected
-                # traversal failures from leaving an ACTIVE registry row.
-                try:
-                    self._best_effort_depart()
-                finally:
-                    heartbeat.raise_fatal_failure()
+            if terminal_exit:
+                heartbeat.stop(final_beat=False)
+            else:
+                heartbeat.stop()
 
     def _tier_1_error_noting_membership_loss(self, membership_loss: BaseException) -> BaseException | None:
         """Return a Tier-1 error from the membership loss's chain, noted with the loss, or None."""
@@ -442,8 +468,7 @@ class FollowerProcessor:
             ):
                 return
             last_leader_check_monotonic = monotonic_now
-            seat = self._run_coordination.seat_holder(run_id=run_id)
-            if seat is None or not seat.seat_live:
+            if self._run_coordination.leader_gone(run_id=run_id):
                 raise _SeatDeadError(worker_id, run_id)
 
         def ensure_leader_live_before_claim() -> None:
@@ -516,6 +541,9 @@ class FollowerProcessor:
                 continue
 
             # ── idle: no READY work right now ─────────────────────────
+            # The run is still RUNNING here, so this member can still register what it staged
+            # and never recorded. Once the leader has finalized, it no longer can.
+            settle_staged_payloads(self._factory, run_id=run_id)
             logger.debug(
                 "follower %r: idle — no READY work in run %r; polling in %.1fs",
                 worker_id,
@@ -542,19 +570,18 @@ class FollowerProcessor:
         ``depart_worker`` is atomic (one membership-fenced transaction: fence,
         departure CAS, event insert) and reifies the benign "finalize already
         departed this row" race as a normal return (the fence's refusal is the
-        verb's declared no-op), so the only residual failure it is entitled to
-        contain is an ``OperationalError`` (including lock contention and
-        connection loss; the class does not prove transience). It is recorded at
-        WARNING and contained: coordination-event writes are loss-tolerant, and
-        a worker whose depart did not persist is reclaimed by lease expiry.
+        verb's declared no-op). Operational, driver connection, and pool
+        failures are recorded at WARNING. Lease expiry reclaims a worker
+        whose departure could not persist.
         Anything else — an ``IntegrityError`` (the CAS and audit-event insert
         share one transaction, so a constraint failure there is corruption
         evidence, not an established race), Tier-1 audit-integrity errors,
         and programming failures — propagates.
         """
+        settle_staged_payloads(self._factory, run_id=self._token.run_id)
         try:
             self._run_coordination.depart_worker(member_token=self._token)
-        except OperationalError:
+        except (OperationalError, InterfaceError, DisconnectionError, PoolTimeoutError):
             logger.warning(
                 "follower %r: depart_worker hit an operational DB failure; lease expiry will reclaim the seat",
                 self._token.worker_id,
@@ -704,6 +731,7 @@ def build_follower_processor(
         config_gate_id_map=graph.get_config_gate_id_map(),
         coalesce_id_map=graph.get_coalesce_id_map(),
         payload_store=payload_store,
+        answered_beats=None,  # follower: no sweep for dead workers
         span_factory=span_factory,
         clock=clock,
         max_workers=concurrency_config.max_workers if concurrency_config is not None else None,
@@ -715,6 +743,8 @@ def build_follower_processor(
         barrier_restore=None,  # follower: never restores barriers
         coordination_token=None,  # follower: no epoch fence
         member_token=member_token,  # follower: exactly its membership authority
+        check_coordination_latch=None,  # no caller holds a follower: its membership is its authority
+        stop_cause=None,  # a follower names no cause: it installs no signal handler, and Ctrl-C ends its process as an interrupt
     )
 
     return FollowerProcessor(
@@ -722,7 +752,7 @@ def build_follower_processor(
         member_token=member_token,
         run_coordination=factory.run_coordination,
         factory=factory,
-        clock=clock,
         span_factory=span_factory,
         trace_started_at=durable_run.started_at,
+        engine=factory.run_coordination.engine,
     )

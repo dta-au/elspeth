@@ -38,6 +38,12 @@ Credentials cannot select a different destination.
 Choose exactly one authentication variant. Unlisted fields, arbitrary
 headers, authored scopes and authority overrides are refused.
 
+The examples below use LIVE mode. For REPLAY and VERIFY, enter the recorded
+`allowed_origin` and, for OAuth, the recorded `trigger_url` as literal values.
+ELSPETH compares these fields with the archive before expanding environment
+variables. Keep the environment variable reference for `client_secret` or
+`trigger_url_secret` when your authentication method uses one.
+
 ### Signed URL
 
 ```yaml
@@ -61,8 +67,8 @@ auth:
   tenant_id: YOUR_TENANT_ID
   client_id: YOUR_APPLICATION_CLIENT_ID
   client_secret: "${POWER_AUTOMATE_CLIENT_SECRET}"
-trigger_url: https://flows.example.test/read
-allowed_origin: https://flows.example.test
+trigger_url: "${POWER_AUTOMATE_OAUTH_TRIGGER_URL}"
+allowed_origin: "${POWER_AUTOMATE_ALLOWED_ORIGIN}"
 ```
 
 Install the `azure` extra. Configure the trigger for **Specific users in my
@@ -78,8 +84,8 @@ admits the tenant rather than the intended principal. ELSPETH uses
 auth:
   method: managed_identity
   client_id: YOUR_USER_ASSIGNED_IDENTITY_CLIENT_ID
-trigger_url: https://flows.example.test/read
-allowed_origin: https://flows.example.test
+trigger_url: "${POWER_AUTOMATE_OAUTH_TRIGGER_URL}"
+allowed_origin: "${POWER_AUTOMATE_ALLOWED_ORIGIN}"
 ```
 
 Install the `azure` extra and assign this identity to the execution host.
@@ -105,7 +111,8 @@ configuration stores HMAC fingerprints in place of signed URLs/client
 secrets, even when the global development raw-secret switch is enabled.
 Keep secret values and fingerprint keys out of committed YAML, logs and
 support reports. Retained bounded response evidence can contain business
-data; apply the payload store's access and retention controls.
+data. Restrict access to the payload store. ELSPETH 0.8.21 does not delete
+stored payload files.
 
 Changing the configured URL, secret, identity or other durable options
 changes the admitted configuration. Old-run resume/verify refuses that
@@ -114,7 +121,8 @@ delivery IDs and can create new business effects. Bearer renewal for the
 same admitted principal is supported. Preserve old safe audit evidence;
 do not edit it to force admission.
 
-Web Composer separately requires operator
+For Web Composer, add `source:power_automate` or `sink:power_automate` to
+`ELSPETH_WEB__PLUGIN_ALLOWLIST` for each role in use. Web Composer also requires operator
 `power_automate_allowed_origins` (environment
 `ELSPETH_WEB__POWER_AUTOMATE_ALLOWED_ORIGINS`). Its default is empty, denying
 Power Automate destinations. Add exact approved HTTPS443 origins; no
@@ -127,6 +135,9 @@ secret allowlist admission. An authored `allowed_origin` grants neither
 operator approval nor secret permission. Policy changes invalidate stale
 execution admission. CLI/batch execution uses the configured origin and
 SSRF guards; web operator policy is applied by the web runtime.
+
+With managed identity or a service principal, Web Composer needs the flow's
+current address. Operators permit only the host of their own environment.
 
 ## Build the read flow
 
@@ -169,7 +180,8 @@ a remaining continuation fail the source rather than truncate to success.
 Source `schema` uses the existing fixed/flexible/observed modes, normalization,
 `field_mapping` and source coercion. Scalar, null or list row candidates
 follow `on_validation_failure` individually and retain their source index;
-a malformed page fails the source. `max_rows` includes every candidate,
+so does a row that lacks a guaranteed field, and its reason names the field.
+A malformed page fails the source. `max_rows` includes every candidate,
 including quarantined/discarded rows. A complete page envelope is admitted
 before any candidate from it is yielded.
 
@@ -328,7 +340,7 @@ no-effect proof and cannot divert the row as a business rejection.
 | `page_size` | Strict integer 1–1000; default 100 |
 | `max_pages`, `max_rows` | Positive strict integers; defaults 1000 and 100000 |
 | `fields` on sink | Ordered nonempty unique names, required by its input schema; exports only these fields |
-| `max_request_body_bytes` | Positive strict integer; default 1 MiB |
+| `max_request_body_bytes` | Positive strict integer; default 1 MiB. A row whose write request is larger is not sent and follows `on_write_failure` |
 | `max_response_body_bytes` | Source default 4 MiB; sink default 1 MiB; bounded decoded bytes |
 | `timeout_seconds` | Finite 0 < value <= 110; default 90 seconds |
 | Identifiers | Snapshot/receipt/flow-run <= 256 UTF-8 bytes; cursor <= 4096 |
@@ -354,7 +366,10 @@ any row; a codec failure is a page failure rather than a row quarantine.
 
 The timeout is one absolute dispatch-to-decode budget covering connect,
 TLS, write and streamed reads. Credential acquisition, DNS and rate-limiter
-waits precede it and have their existing lifecycle limits. No automatic POST
+waits precede it. By default the wait for capacity has no cap. Configure
+[rate limits](configuration.md#rate-limit-settings) to bound each wait.
+The `limiter_wait_exceeded` failure code means this request was never sent.
+The status of any earlier write still requires reconciliation. No automatic POST
 retry is performed. A timeout cannot cancel a packet already dispatched;
 remote deduplication remains necessary. Power Automate allows a 120-second
 inbound response window and can continue actions after Response. The lower

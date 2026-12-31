@@ -12,8 +12,8 @@ from pathlib import Path
 from typing import Any
 
 from elspeth.contracts import SourceRow
+from elspeth.contracts.row_data import RowDataState
 from elspeth.core.landscape import LandscapeDB
-from elspeth.core.landscape.row_data import RowDataState
 from elspeth.core.payload_store import FilesystemPayloadStore
 from elspeth.engine import Orchestrator, PipelineConfig
 from tests.fixtures.base_classes import (

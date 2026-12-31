@@ -132,6 +132,7 @@ def _drive_quarantined_stream(
             active_source=source,
             flush_end_of_input=False,
             coordination_token=authority,
+            check_coordination_latch=None,
         )
 
     return driver
@@ -241,11 +242,12 @@ def test_shutdown_set_during_empty_first_fetch_records_interrupted_without_eof_f
             shutdown_event=shutdown_event,
             flush_end_of_input=True,
             coordination_token=authority,
+            check_coordination_latch=None,
         )
 
     assert result.interrupted is True
     states = [call.args[-1] for call in lifecycle.record_run_source_lifecycle.call_args_list]
     assert states == [RunSourceLifecycleState.LOADING, RunSourceLifecycleState.INTERRUPTED]
-    assert RunSourceLifecycleState.EXHAUSTED not in states
+    lifecycle.record_source_end.assert_not_called()
     processor.process_row.assert_not_called()
     end_of_input_flush.assert_not_called()

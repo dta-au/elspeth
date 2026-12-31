@@ -343,6 +343,13 @@ def test_a_blob_ref_field_by_header_routes(tmp_path: Path) -> None:
     _assert_routed(tmp_path, result, reason=_READ, literal="BlobRef", canonical="blobref", rows=1)
 
 
+def test_a_header_spelled_text_blob_routes_before_payload_acquisition(tmp_path: Path) -> None:
+    blob = _transform("blob_text_expand", {"blob_ref_field": "BlobRef", "schema": _OBSERVED})
+    source = _csv_source(tmp_path, "ID,BlobRef\n1,invalid\n")
+    result = _run(_settings(tmp_path, source=source, transforms=[blob]))
+    _assert_routed(tmp_path, result, reason=_READ, literal="BlobRef", canonical="blobref", rows=1)
+
+
 def test_a_rag_query_field_by_header_is_refused_at_build_behind_a_closed_upstream(tmp_path: Path) -> None:
     """Sweep §2.4 sibling / §2.7: the header-spelled ``query_field`` never reaches the query builder's raw dict."""
     rag = _transform(

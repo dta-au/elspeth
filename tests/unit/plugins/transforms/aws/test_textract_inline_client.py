@@ -22,6 +22,7 @@ from tests.fixtures.mock_audit import mock_item_audit_authority
 from elspeth.contracts import CallStatus
 from elspeth.contracts.audit_protocols import CallRecorder
 from elspeth.contracts.coordination import WorkerMembershipToken
+from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.plugins.transforms.aws.textract_client import (
     TextractInlineClient,
@@ -58,7 +59,7 @@ class FakeLimiter:
 
     def acquire(self, weight: int = 1, timeout: float | None = None) -> None:
         assert weight == 1
-        assert timeout == 30.0
+        assert timeout is None
         self.acquisitions += 1
 
 
@@ -133,6 +134,7 @@ def _client(
 def _analyze(client: TextractInlineClient, **overrides: Any):
     arguments: dict[str, Any] = {
         "document_bytes": _PNG_BYTES,
+        "max_blocks": 100_000,
         "document_sha256": _PNG_SHA256,
         "document_format": "png",
         "feature_types": ("TABLES", "FORMS"),
@@ -144,22 +146,26 @@ def _analyze(client: TextractInlineClient, **overrides: Any):
 
 def test_limiter_refusal_is_audited_without_analyze_send(monkeypatch: pytest.MonkeyPatch) -> None:
     sdk = FakeSyncSDK()
-    client, recorder, _events, limiter = _client(sdk)
+    client, recorder, events, limiter = _client(sdk)
     waits: list[float | None] = []
 
     def refuse(weight: int = 1, timeout: float | None = None) -> None:
         waits.append(timeout)
-        raise TimeoutError("no permit")
+        raise LimiterWaitExceeded("aws_textract_inline_analysis", 1.25)
 
     monkeypatch.setattr(limiter, "acquire", refuse)
-    with pytest.raises(Exception) as caught:
+    with pytest.raises(LimiterWaitExceeded) as caught:
         _analyze(client)
-    assert type(caught.value).__name__ == "TextractRateLimitTimeout"
-    assert waits == [30.0]
+    assert caught.value.retryable is False
+    assert waits == [None]
     assert sdk.analyze_requests == []
     assert len(recorder.calls) == 1
-    assert recorder.calls[0]["error"].to_dict()["wait_budget_seconds"] == 30.0
-    assert recorder.calls[0]["error"].to_dict()["request_sent"] is False
+    call = recorder.calls[0]
+    assert call["status"] is CallStatus.ERROR
+    assert call["error"].to_dict() == caught.value.to_audit_dict()
+    assert call["response_data"].to_dict() == {"operation": "analyze_document", "status": "rate_limiter_refusal", "attempts": 0}
+    assert call["latency_ms"] is events[0].latency_ms is None
+    assert call["limiter_wait_ms"] == events[0].limiter_wait_ms >= 0.0
 
 
 def test_analyze_records_before_telemetry_and_returns_frozen_semantic_response() -> None:
@@ -370,3 +376,33 @@ def test_analyze_document_request_matches_the_service_model() -> None:
     assert execution.calls[0]["status"] is CallStatus.SUCCESS
     assert cast(Any, sdk).meta.config.read_timeout == 120.0
     assert cast(Any, sdk).meta.config.connect_timeout == 10
+
+
+@pytest.mark.parametrize(
+    ("max_blocks", "reason", "diagnostic"), [(1, "result.limit_exceeded", "result_validation"), (2, "result.multiple_pages", "page_count")]
+)
+def test_inline_policy_refusal_preserves_row_diagnostic(max_blocks: int, reason: str, diagnostic: str) -> None:
+    import json
+
+    from tests.unit.plugins.clients.test_http import recorded_row
+
+    response = _analyze_response()
+    response["DocumentMetadata"]["Pages"] = 2
+    response["Blocks"].append({"BlockType": "PAGE", "Id": "page-2", "Page": 2})
+    with recorded_row() as (ctx, factory):
+        client = TextractInlineClient(
+            execution=factory.execution,
+            state_id="state-1",
+            run_id=ctx.run_id,
+            member_token=ctx.require_member_token(),
+            work_item=ctx.require_work_item(),
+            region="ap-southeast-2",
+            sdk_client=FakeSyncSDK(analyze_response=response),
+            max_response_bytes=100000,
+            telemetry_emit=lambda _event: None,
+        )
+        result = _analyze(client, max_blocks=max_blocks)
+        assert result.verdict.row_error["error_type"] == diagnostic
+        [call] = factory.execution.get_all_calls_for_run(ctx.run_id)
+        assert call.status is CallStatus.ERROR and call.error_json is not None
+        assert json.loads(call.error_json) == {"type": "response_refused", "reason": reason, "retryable": False}

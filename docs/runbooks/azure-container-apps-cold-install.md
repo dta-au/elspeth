@@ -14,7 +14,7 @@ the web app and its Jobs.
 > `elspeth-5ec3befc1a` closed on 2026-09-10 by operator ruling. No live cloud
 > acceptance is claimed. This is an executable operator procedure; steps marked
 > **LIVE** require measurements during execution. A future acceptance receipt at
-> `docs/operator/evidence/azure-container-apps/0.8.20.json` is no longer a tracker
+> `docs/operator/evidence/azure-container-apps/0.8.21.json` is no longer a tracker
 > closure or documentation-promotion condition.
 
 > **Temporary deployment policy:** only fresh/new stores are supported until
@@ -31,9 +31,10 @@ reconnect, renewable Composer request leases with saved progress and current
 inflight accounting, and shared budgets for auth, writes and Composer/execution
 work. An interrupted provider request is not automatically resumed. Automatic
 run handoff covers durable admission, permit-bound PREPARED initialization and
-eligible checkpoint resume, using fresh web and Landscape authority. Unsafe
-effects, incomplete sources and identity/compatibility failures remain
-`recovery_required`; see the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
+eligible checkpoint resume, using fresh web and Landscape authority. A run that
+the next server cannot continue ends with a message for its user; unsafe
+effects, unavailable inputs and identity failures remain `recovery_required`.
+See the [handoff contract](../reference/deployment-platforms.md#durable-run-handoff).
 Integrated verification is recorded in the
 [ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification).
 Evidence remains limited to
@@ -90,19 +91,19 @@ A successful install has:
   `/api/health` and `/api/ready`;
 - both databases (`elspeth_sessions`, `elspeth_landscape`) on one Flexible
   Server behind a private endpoint, one schema-owner role and one runtime role,
-  session epoch 79 and Landscape epoch 51 initialized;
+  session epoch 85 and Landscape epoch 57 initialized;
 - one NFS 4.1 Azure Files share mounted at `/mnt/elspeth` on the app and every
   Job with `data`, `data/blobs` and `payloads` owned `1654:1654`. SMB Azure
   Files is not supported for this target; **Azure Files carries no database**
   and there is no SQLite mode at replicas > 1 (`sqlite-single` is refused);
-- Key Vault references for every secret, no `value:` anywhere in the bundle;
+- versioned Key Vault references for secrets and literal values for ordinary settings;
 - Log Analytics as the log destination; and
-- no static credential in any container: image pull and Key Vault use the
-  user-assigned identity, PostgreSQL uses a role password held in Key Vault.
+- managed identities for image pulls and Key Vault access. PostgreSQL uses
+  role passwords supplied to the containers through Key Vault references.
 
 The bundle is a **disposable-by-default** package for a dedicated resource
 group. It is not a multi-region design and it does not manage the registry
-(the existing registry that CI publishes to is referenced by resource id).
+(the existing registry is referenced by resource id).
 
 ## Offline rehearsal before working in the restricted environment
 
@@ -289,8 +290,8 @@ test "$ACR_DIGEST" = "$GHCR_DIGEST"
 export CANDIDATE_IMAGE="${ACR_LOGIN_SERVER}/elspeth@${ACR_DIGEST}"
 ```
 
-A registry-to-registry copy preserves the index digest; a second build never
-does (facts §6.2). Deploy the `@sha256:` reference, never a tag.
+Require the copy to preserve the index digest (facts §6.2).
+Deploy the `@sha256:` reference, never a tag.
 The source label is an identity check, not a signature. For a signed release,
 verify the GHCR signature using the release workflow's identity before the
 copy. Separate Cosign artifacts are not automatically copied with the image
@@ -337,13 +338,15 @@ both Azure roots (facts §4.4). Never print a secret value.
 ACA startup and doctor reject URLs without a single explicit `sslmode=verify-full`
 and `sslrootcert=system` or an absolute CA-file path. Existing ACA configurations
 that omitted these settings must be corrected before using this version.
-Repeated TLS parameters and the legacy `requiressl` option are rejected. If
-`gssencmode` is supplied, it must be a single `disable` value. The supported
-configuration uses TCP/TLS, without competing GSS transport. An explicit CA
-file must exist and contain the trusted server roots in the runtime image;
-static URL validation does not establish that the file is usable.
-Store URL-escaped role passwords in those URLs; never put raw passwords into
-the shell command line. Clear `PGPASSWORD`, `ELSPETH_SCHEMA_OWNER_PASSWORD`
+Blank query values are ignored. Supply each TLS setting once and omit
+`dsn`, `conninfo` and `requiressl`. If supplied, `gssencmode` must have a
+single nonblank value of `disable`. The supported configuration uses TCP/TLS
+without competing GSS transport. An explicit CA file must exist and contain
+the trusted server roots in the runtime image. Static URL validation does
+not establish that the file is usable.
+Percent-encode delimiters in usernames and passwords. Keep literal tabs
+and line breaks out of URLs. Never put raw passwords into the shell
+command line. Clear `PGPASSWORD`, `ELSPETH_SCHEMA_OWNER_PASSWORD`
 and `ELSPETH_RUNTIME_PASSWORD` after storing their Key Vault versions.
 
 One executable handoff is a mode-0700 operator-local `SECRET_VALUE_DIR` with
@@ -525,7 +528,8 @@ flat JSON object mapping Bicep parameter names to values, without an ARM
 
 The first administrator can be selected with
 `ELSPETH_WEB__SSO_ADMIN_SUBJECTS` (a JSON array of exact IdP subject IDs). It
-bootstraps at first login only while no active human administrator exists.
+bootstraps at login only if the Sessions store has never recorded a
+deployment-wide human administrator grant.
 Alternatively run `elspeth composer users bootstrap-admin PROVIDER SUBJECT
 --username USERNAME --note TEXT` from a configured runtime container after
 schema initialization. Neither mechanism grants an author/run workload role:
@@ -561,7 +565,7 @@ bash deploy/azure-container-apps/scripts/run-job.sh "$RESOURCE_GROUP" provision-
 ```
 
 The Job has no managed identity and runs a digest-pinned public root image
-(the runtime image is `USER 1654` and
+(the runtime image uses `USER elspeth`, UID 1654, and
 the platform offers no `runAsUser`) and creates `/mnt/elspeth/data`,
 `/mnt/elspeth/data/blobs` and `/mnt/elspeth/payloads` as `1654:1654`, mode
 `0700`. The helper waits for `Succeeded` on the exact started execution and
@@ -655,8 +659,7 @@ when offering the tutorial. Public health probes alone do not prove this flow.
 
 The `azure_ai_search` transform queries an existing Azure AI Search index; the default image already carries it
 (`INSTALL_EXTRAS=all` includes `azure-identity`). The bundle does not create a
-search service or an index. Keeping to "no static credential in any
-container", the recommended credential on this target is the web app's
+search service or an index. The recommended credential on this target is the web app's
 user-assigned identity, not a Search API key.
 
 Enable role-based access on the search service and grant the identity read

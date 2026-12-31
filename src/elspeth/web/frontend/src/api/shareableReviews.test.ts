@@ -7,6 +7,7 @@ import {
   markReadyForReview,
 } from "./shareableReviews";
 import { useAuthStore } from "../stores/authStore";
+import { signThisPageIn } from "@/test/signedInPage";
 
 const SESSION_ID = "00000000-0000-0000-0000-000000000001";
 const READY_READINESS = {
@@ -55,7 +56,7 @@ describe("shareableReviews API client", () => {
   // ── markReadyForReview ──────────────────────────────────────────────
 
   it("markReadyForReview POSTs the right URL with auth header", async () => {
-    localStorage.setItem("auth_token", "test-token");
+    signThisPageIn("test-token");
     try {
       const body = {
         token: "ZmFrZS10b2tlbg",

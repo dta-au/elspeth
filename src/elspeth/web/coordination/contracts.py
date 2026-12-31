@@ -67,6 +67,9 @@ class SessionOperationLeaseDisposition(StrEnum):
     RELEASED = "released"
     CONSUMED = "consumed"
     LOST = "lost"
+    # A run's close let go of its lease without a release: its statement got no
+    # usable answer while the store itself could be read. The row runs out by itself.
+    GIVEN_UP = "given_up"
     UNKNOWN = "unknown"
 
 

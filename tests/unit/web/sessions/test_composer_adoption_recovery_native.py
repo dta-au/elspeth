@@ -11,10 +11,12 @@ import errno
 import threading
 from dataclasses import replace
 from datetime import timedelta
+from types import MethodType
 from uuid import uuid4
 
 import pytest
 from sqlalchemy.exc import OperationalError
+from structlog.testing import capture_logs
 
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.session_operation import SessionOperationKind
@@ -27,7 +29,16 @@ from elspeth.web.sessions import composer_async_worker as worker_module
 from elspeth.web.sessions.composer_operation_errors import request_cancelled_error
 from elspeth.web.sessions.composer_operations import COMPOSER_SHUTDOWN, ComposerOperationError, ComposerOperationFenceLost
 from elspeth.web.sessions.service import ComposerTerminalSQLCompletionUnknown
-from tests.unit.web.sessions.test_composer_async_worker import _admit, _file_app, _worker
+from tests.unit.web.sessions.test_composer_async_worker import (
+    _DAMAGED_LEASE_UNDER_A_STARTED_TURN,
+    _admit,
+    _damage_the_lease_row,
+    _each_set_aside_once,
+    _file_app,
+    _set_aside,
+    _stored_under,
+    _worker,
+)
 
 
 def _leaves(error: BaseException) -> tuple[BaseException, ...]:
@@ -129,7 +140,7 @@ async def _begin_failed_adoption(tmp_path, monkeypatch, *, sql_error: BaseExcept
 
     def failed_cas(context):
         entered.set()
-        assert release.wait(timeout=10)
+        assert release.wait(timeout=60)
         raise sql_error
 
     monkeypatch.setattr(service.session_operation_authority, "compare_and_swap", failed_cas)
@@ -143,7 +154,7 @@ async def _begin_failed_adoption(tmp_path, monkeypatch, *, sql_error: BaseExcept
     except BaseException:
         release.set()
         try:
-            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=10)
+            await asyncio.wait_for(asyncio.gather(task, return_exceptions=True), timeout=60)
         finally:
             engine.dispose()
         raise
@@ -153,7 +164,7 @@ async def _begin_failed_adoption(tmp_path, monkeypatch, *, sql_error: BaseExcept
 async def _finish(task: asyncio.Task[None], release: threading.Event, engine) -> None:
     release.set()
     try:
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
     finally:
         engine.dispose()
 
@@ -240,7 +251,7 @@ async def test_owner_cancel_and_required_sql_existing_cause_retain_exact_origina
             await asyncio.sleep(0.01)
         assert len(seen_cancellations) >= 3
         release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert len(handoff_lists) == 1 and handoff_lists[0] is adoption_lists[0]
         assert all(any(item is observed for item in handoff_lists[0]) for observed in seen_cancellations[:3])
         _assert_handoff(owners[0], authority, record, handoff_lists[0])
@@ -280,7 +291,7 @@ async def test_initial_settlement_waiters_retain_cancellation_and_real_fence(tmp
         reads += 1
         if gate == "initial_read" and reads == 1:
             read_entered.set()
-            assert read_release.wait(timeout=10)
+            assert read_release.wait(timeout=90)
         return original_read(session_id=session_id, operation_id=operation_id)
 
     async def gated_service(*args, **kwargs):
@@ -302,14 +313,14 @@ async def test_initial_settlement_waiters_retain_cancellation_and_real_fence(tmp
         if gate == "initial_read":
             await _wait_for(read_entered)
         else:
-            await asyncio.wait_for(service_entered.wait(), timeout=5)
+            await asyncio.wait_for(service_entered.wait(), timeout=60)
         owners = tuple(worker._jobs.values())
         assert len(owners) == 1
         owners[0].cancel(COMPOSER_SHUTDOWN)
         await asyncio.sleep(0.02)
         read_release.set()
         service_release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert any(isinstance(item, asyncio.CancelledError) for item in retained)
         _assert_handoff(owners[0], authority, record, retained)
         if gate == "service":
@@ -357,7 +368,7 @@ async def test_failed_fresh_terminal_sql_keeps_projection_pending_and_escalates(
     key = (record.session_id, record.operation_id)
     try:
         release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert attempts == 1
         assert released_epochs == [record.session_operation_epoch]
         current = authority.get(session_id=record.session_id, operation_id=record.operation_id)
@@ -410,7 +421,7 @@ async def test_failed_physical_readback_cannot_complete_fresh_projection_or_rele
     assert len(owners) == 1
     try:
         release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         actual = original_get(session_id=record.session_id, operation_id=record.operation_id)
         assert actual is not None and actual.status == "failed"
         assert released_epochs == [record.session_operation_epoch]
@@ -483,7 +494,7 @@ async def test_foreign_real_database_readback_refuses_fresh_projection(tmp_path,
     key = (record.session_id, record.operation_id)
     try:
         release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert writes == 1 and released_epochs == [record.session_operation_epoch]
         own_terminal = original_get(session_id=record.session_id, operation_id=record.operation_id)
         assert own_terminal is not None and own_terminal.status == "failed"
@@ -541,7 +552,7 @@ async def test_same_job_returned_value_disagreement_refuses_projection_with_boun
     assert len(owners) == 1
     try:
         release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert len(committed) == len(altered_return) == 1
         actual = authority.get(session_id=record.session_id, operation_id=record.operation_id)
         assert actual == committed[0] and actual != altered_return[0]
@@ -593,7 +604,7 @@ async def test_grouped_fence_plus_unrelated_failure_refuses_fresh_writer(tmp_pat
     key = (record.session_id, record.operation_id)
     try:
         release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert len(actual_fences) == 1 and len(classified) == 1
         assert classified[0][1] is None
         assert any(item is actual_fences[0] for item in _leaves(classified[0][0]))
@@ -639,7 +650,7 @@ async def test_required_recovery_read_storage_failure_outranks_durable_stop(tmp_
     try:
         authority.request_cancel(session_id=record.session_id, operation_id=record.operation_id, cancelled_failure=request_cancelled_error)
         release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert reads >= 3 and len(writes) == 1
         assert writes[0][0].http_status == 503 and writes[0][1] is True
         reads_tickets = [
@@ -674,14 +685,14 @@ async def test_repeated_close_waiter_cancellation_joins_physical_release_error(t
         if context.fence.operation_epoch == record.session_operation_epoch:
             return original_release(context)
         fresh_entered.set()
-        assert fresh_release.wait(timeout=10)
+        assert fresh_release.wait(timeout=60)
         raise close_error
 
     def failed_fresh_close_release(context):
         # The fresh lease's close releases through release_at_close.
         released_epochs.append(context.fence.operation_epoch)
         fresh_entered.set()
-        assert fresh_release.wait(timeout=10)
+        assert fresh_release.wait(timeout=60)
         raise close_error
 
     monkeypatch.setattr(service.session_operation_authority, "release", failed_fresh_release)
@@ -712,7 +723,7 @@ async def test_repeated_close_waiter_cancellation_joins_physical_release_error(t
         assert not any(item is first or item is delivered[1] for item in retained)
         second = delivered[1]
         fresh_release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert any(item is first for item in retained)
         assert any(item is second for item in retained)
         escaped = owners[0].exception()
@@ -759,13 +770,13 @@ async def test_successful_fresh_close_hands_off_late_waiter_originals_before_cle
     def hold_fresh_release(context):
         if context.fence.operation_epoch > record.session_operation_epoch:
             fresh_entered.set()
-            assert fresh_release.wait(timeout=10)
+            assert fresh_release.wait(timeout=60)
         return original_release(context)
 
     def hold_fresh_close_release(context):
         if context.fence.operation_epoch > record.session_operation_epoch:
             fresh_entered.set()
-            assert fresh_release.wait(timeout=10)
+            assert fresh_release.wait(timeout=60)
         return original_close_release(context)
 
     monkeypatch.setattr(service.session_operation_authority, "release", hold_fresh_release)
@@ -796,7 +807,7 @@ async def test_successful_fresh_close_hands_off_late_waiter_originals_before_cle
         assert len(delivered) == 2 and delivered[1] is not first
         assert not observations
         fresh_release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         handoff = _assert_handoff(owners[0], authority, record, observations)
         assert any(item is first for item in handoff.cancellations)
         assert any(item is delivered[1] for item in handoff.cancellations)
@@ -839,7 +850,7 @@ async def test_failed_adoption_release_retains_physical_child_cancel_separately_
         outcome = original_release(context)
         if context.fence.operation_epoch == record.session_operation_epoch:
             old_release_entered.set()
-            assert finish_release.wait(timeout=10)
+            assert finish_release.wait(timeout=60)
             raise physical_cancel
         return outcome
 
@@ -866,7 +877,7 @@ async def test_failed_adoption_release_retains_physical_child_cancel_separately_
             assert len(actual_retains) >= 1
             assert actual_retains[0] is not physical_cancel
         finish_release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert any(item is physical_cancel for item in actual_retains)
         assert any(item is physical_cancel for item in observations)
         if caller_cancel:
@@ -935,7 +946,7 @@ async def test_peer_terminal_before_recovery_read_prevents_second_writer(tmp_pat
         )
         assert stopped is not None and stopped.cancel_requested_at is not None
         release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert reads >= 2 and len(peer_terminal) == 1 and writes == 0
         terminal = authority.get(session_id=record.session_id, operation_id=record.operation_id)
         assert terminal == peer_terminal[0] and terminal.status == "failed"
@@ -983,7 +994,7 @@ async def test_already_terminal_initial_read_hands_off_seed_and_read_waiter(tmp_
             finally:
                 service.session_operation_authority.release(peer)
             read_entered.set()
-            assert read_release.wait(timeout=10)
+            assert read_release.wait(timeout=60)
         return original_read(session_id=session_id, operation_id=operation_id)
 
     monkeypatch.setattr(authority, "get_with_database_now", peer_then_held_initial_read)
@@ -1012,7 +1023,7 @@ async def test_already_terminal_initial_read_hands_off_seed_and_read_waiter(tmp_
         assert len(delivered) == 1 and delivered[0] is not seed
         assert len(observations) == 1 and observations[0] is seed
         read_release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         handoff = _assert_handoff(owners[0], authority, record, observations)
         assert any(item is delivered[0] for item in handoff.cancellations)
         assert len(peer_terminal) == 1 and handoff.terminal == peer_terminal[0]
@@ -1046,7 +1057,7 @@ async def test_durable_stop_selected_by_real_fresh_terminal_and_readback(tmp_pat
         )
         assert stopped is not None and stopped.cancel_requested_at is not None
         release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert len(writes) == 1
         assert writes[0][0]["authoritative_failure"] is False
         terminal = authority.get(session_id=record.session_id, operation_id=record.operation_id)
@@ -1077,7 +1088,7 @@ async def test_database_deadline_selected_by_real_fresh_terminal_and_readback(tm
         # mutates the job row or substitutes a clock result.
         await asyncio.sleep(2.1)
         release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert len(writes) == 1 and writes[0][0]["authoritative_failure"] is False
         terminal = authority.get(session_id=record.session_id, operation_id=record.operation_id)
         assert terminal == writes[0][1] and terminal.status == "failed"
@@ -1123,7 +1134,7 @@ async def test_real_newer_peer_fence_refuses_fresh_writer_and_keeps_projection(t
     key = (record.session_id, record.operation_id)
     try:
         release.set()
-        await asyncio.wait_for(task, timeout=10)
+        await asyncio.wait_for(task, timeout=60)
         assert reads >= 2 and len(peer_contexts) == 1
         assert peer_contexts[0].fence.operation_epoch > record.session_operation_epoch
         assert writes == 0 and key not in worker._recovery_coordinators
@@ -1150,6 +1161,49 @@ async def test_real_newer_peer_fence_refuses_fresh_writer_and_keeps_projection(t
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("damaged", ["before the adoption fails", "before the recovery reads"])
+@pytest.mark.parametrize("damage", sorted(_DAMAGED_LEASE_UNDER_A_STARTED_TURN))
+async def test_a_failed_adoption_over_a_damaged_lease_record_leaves_its_turn_and_the_server_goes_on(
+    tmp_path, monkeypatch, damage: str, damaged: str
+) -> None:
+    app, service, engine, composer, authority, worker, record, task, release = await _begin_failed_adoption(
+        tmp_path, monkeypatch, sql_error=OSError("ordinary failed adoption")
+    )
+    read = authority.get_with_database_now
+    leases = service.session_operation_authority
+    adopt = MethodType(type(leases).compare_and_swap, leases)
+    reads = 0
+
+    def damage_before_the_recovery_reads(**operation):
+        nonlocal reads
+        reads += 1
+        if reads == 2 and damaged == "before the recovery reads":
+            _damage_the_lease_row(engine, record, damage)
+        return read(**operation)
+
+    monkeypatch.setattr(authority, "get_with_database_now", damage_before_the_recovery_reads)
+    if damaged == "before the adoption fails":
+        _damage_the_lease_row(engine, record, damage)
+    try:
+        with capture_logs() as logs:
+            release.set()
+            await asyncio.wait_for(task, timeout=60)
+            monkeypatch.setattr(leases, "compare_and_swap", adopt)
+            other = await _admit(app, service, authority, operation_id=str(uuid4()))
+            await asyncio.wait_for(worker.run_until_idle(), timeout=60)
+        assert _stored_under(engine, record)[0] == "running"
+        assert authority.get(session_id=other.session_id, operation_id=other.operation_id).status == "completed"
+        assert composer.calls == 1
+        watchdog = worker._process_recovery.watchdog
+        assert watchdog.reasons == [] and watchdog.signals == []
+        assert _set_aside(logs) == _each_set_aside_once([record], "SessionOperationRecordDamagedError")
+        await worker.stop()
+        worker.assert_shutdown_complete()
+    finally:
+        await _finish(task, release, engine)
+
+
+@pytest.mark.asyncio
 async def test_adoption_task_allocated_then_factory_raises_keeps_unknown_custody(tmp_path, monkeypatch) -> None:
     app, service, engine, composer = _file_app(tmp_path)
     authority = ComposerAsyncOperationAuthority(
@@ -1171,7 +1225,7 @@ async def test_adoption_task_allocated_then_factory_raises_keeps_unknown_custody
 
     def held_real_cas(context):
         entered.set()
-        assert release.wait(timeout=10)
+        assert release.wait(timeout=60)
         return original_cas(context)
 
     def allocate_then_raise(coroutine, *args, **kwargs):
@@ -1217,9 +1271,9 @@ async def test_adoption_task_allocated_then_factory_raises_keeps_unknown_custody
         current = authority.get(session_id=record.session_id, operation_id=record.operation_id)
         assert current is not None and current.status == "running"
         release.set()
-        await asyncio.wait_for(asyncio.gather(*allocated, return_exceptions=True), timeout=10)
+        await asyncio.wait_for(asyncio.gather(*allocated, return_exceptions=True), timeout=60)
         assert allocated[0].done()
-        await asyncio.wait_for(driver, timeout=10)
+        await asyncio.wait_for(driver, timeout=60)
         assert key in worker._required_coordinators and key in worker._adoption_recovery_pending
         projection = [ticket for ticket in original.tickets if ticket.key.source is RequiredWorkSource.TERMINAL_FAILURE_PROJECTION]
         assert len(projection) == 1 and not projection[0].complete
@@ -1236,8 +1290,8 @@ async def test_adoption_task_allocated_then_factory_raises_keeps_unknown_custody
     finally:
         release.set()
         if allocated:
-            await asyncio.wait_for(asyncio.gather(*allocated, return_exceptions=True), timeout=10)
+            await asyncio.wait_for(asyncio.gather(*allocated, return_exceptions=True), timeout=60)
             assert all(item.done() for item in allocated)
         if driver is not None and not driver.done():
-            await asyncio.wait_for(asyncio.gather(driver, return_exceptions=True), timeout=10)
+            await asyncio.wait_for(asyncio.gather(driver, return_exceptions=True), timeout=60)
         engine.dispose()

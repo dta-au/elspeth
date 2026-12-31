@@ -3,12 +3,16 @@
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import pytest
 
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
+from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.tools import get_tool_definitions
 from elspeth.web.composer.tools._registry import _MUTATION_TOOL_NAMES
 from elspeth.web.credential_guard import CredentialMaterialRefused
+from tests.unit.web.composer._helpers import with_loop_offer
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
 from tests.unit.web.composer.test_tools import _mock_catalog, execute_tool
 
@@ -92,18 +96,18 @@ def test_proposal_replay_rechecks_hash_matches_and_stored_artifact() -> None:
     text = state.nodes[0].options["prompt_template"]
     args = _edit(text, "Classify", "Assess")
     args["expected_sha256"] = "0" * 64
-    stale = execute_tool("change_substring", args, state, _mock_catalog(), executing_proposal_id="proposal-1")
+    stale = execute_tool("change_substring", args, state, _mock_catalog(), effect_origin=ProposalAcceptance(uuid4()))
     assert not stale.success and stale.updated_state is state
     assert stale.validation.errors[0].error_code == "target_changed"
 
     args = _edit(text, "absent", "Assess")
-    unmatched = execute_tool("change_substring", args, state, _mock_catalog(), executing_proposal_id="proposal-1")
+    unmatched = execute_tool("change_substring", args, state, _mock_catalog(), effect_origin=ProposalAcceptance(uuid4()))
     assert not unmatched.success and unmatched.updated_state is state
     assert unmatched.validation.errors[0].error_code == "substring_not_found"
 
     args = _edit(text, "Classify", "Assess")
     corrupt = state.with_node(replace(state.nodes[0], options={**state.nodes[0].options, "approved_prompt_artifact_hash": "a" * 64}))
-    guarded = execute_tool("change_substring", args, corrupt, _mock_catalog(), executing_proposal_id="proposal-1")
+    guarded = execute_tool("change_substring", args, corrupt, _mock_catalog(), effect_origin=ProposalAcceptance(uuid4()))
     assert not guarded.success and guarded.updated_state is corrupt
     assert guarded.validation.errors[0].error_code == "review_reconciliation_failed"
 
@@ -199,7 +203,7 @@ def test_prompt_part_edit_preserves_reference_and_refusal_is_local() -> None:
     assert refused.validation.errors[0].error_code == "interpretation_slot"
 
 
-def test_corrupt_approval_and_blob_arm_refuse_without_text() -> None:
+def test_corrupt_approval_refuses_without_text() -> None:
     assert "change_substring" in _MUTATION_TOOL_NAMES
     state = _approved_state()
     text = state.nodes[0].options["prompt_template"]
@@ -208,12 +212,45 @@ def test_corrupt_approval_and_blob_arm_refuse_without_text() -> None:
     refused = execute_tool("change_substring", args, corrupt, _mock_catalog(), current_state_id="state-1")
     assert not refused.success and refused.updated_state is corrupt
     assert "Assess" not in repr(refused.to_dict())
-    args["target"] = {"kind": "blob", "blob_id": "abc"}
-    blob = execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
-    assert not blob.success and blob.validation.errors[0].error_code == "blob_substring_not_supported"
+
+
+def test_change_substring_advertises_only_inline_targets() -> None:
+    definition = next(tool for tool in get_tool_definitions() if tool["name"] == "change_substring")
+    target_arms = definition["parameters"]["properties"]["target"]["anyOf"]
+    assert [arm["properties"]["kind"]["const"] for arm in target_arms] == ["node_option", "prompt_part"]
+
+
+def test_blob_target_is_refused_at_direct_argument_admission() -> None:
     from elspeth.web.composer.tools._registry import resolve_tool_effects
 
-    assert resolve_tool_effects("change_substring", args).domains == ()
+    state = _approved_state()
+    before = state.to_dict()
+    args = _edit(state.nodes[0].options["prompt_template"], "Classify", "Assess")
+    args["target"] = {"kind": "blob", "blob_id": "abc"}
+
+    with pytest.raises(ToolArgumentError) as caught:
+        execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1")
+
+    assert caught.value.code == "schema_validation"
+    assert [violation.loc for violation in caught.value.schema_violations] == [("target",)]
+    assert state.to_dict() == before
+    with pytest.raises(ToolArgumentError) as unresolved:
+        resolve_tool_effects("change_substring", args)
+    assert unresolved.value.code == "model_validation"
+
+
+def test_blob_target_is_refused_at_audited_schema_admission() -> None:
+    state = _approved_state()
+    before = state.to_dict()
+    args = _edit(state.nodes[0].options["prompt_template"], "Classify", "Assess")
+    args["target"] = {"kind": "blob", "blob_id": "abc"}
+
+    with pytest.raises(ToolArgumentError) as caught:
+        execute_tool("change_substring", args, state, _mock_catalog(), current_state_id="state-1", raise_schema_argument_errors=True)
+
+    assert caught.value.code == "schema_validation"
+    assert caught.value.actual_type == "invalid_schema"
+    assert state.to_dict() == before
 
 
 def test_inspection_returns_hashes_and_part_indexes_without_content() -> None:
@@ -261,6 +298,26 @@ def test_effects_and_proposal_summary_expose_only_target_and_count() -> None:
     }
 
 
+def test_prospective_effects_require_admitted_substring_arguments() -> None:
+    from elspeth.web.composer.tools._registry import resolve_tool_effects
+    from elspeth.web.composer.tools.declarations import EffectDomain
+
+    args = _edit("Classify ", "Classify", "Assess")
+    target = {"kind": "prompt_part", "node_id": "code_themes", "part_index": 0}
+    valid = args | {"target": target}
+    invalid = args | {"target": target | {"part_index": 0.0}}
+
+    assert resolve_tool_effects("change_substring", valid).domains == (
+        EffectDomain.GRAPH,
+        EffectDomain.VALIDATION,
+        EffectDomain.YAML,
+        EffectDomain.INTERPRETATION,
+    )
+    with pytest.raises(ToolArgumentError) as caught:
+        resolve_tool_effects("change_substring", invalid)
+    assert caught.value.code == "model_validation"
+
+
 @pytest.mark.asyncio
 async def test_batch_inspection_refuses_until_checkpoint_then_edit_can_continue(tmp_path: Path) -> None:
     import asyncio
@@ -291,7 +348,7 @@ async def test_batch_inspection_refuses_until_checkpoint_then_edit_can_continue(
     async def batch(calls: list[dict[str, object]], current_state: object, current_id: str) -> object:
         snapshot, policy_catalog = service._policy_context.build(None)
         outcome, _ = await service._dispatch_tool_batch(
-            call_model=_CallModelOutcome(completion=_make_llm_response(tool_calls=calls)),
+            call_model=_CallModelOutcome(completion=with_loop_offer(_make_llm_response(tool_calls=calls))),
             state=current_state,
             last_validation=None,
             last_runtime_preflight=None,
