@@ -1432,7 +1432,8 @@ again. Other rows stay where they are, and the run goes on afterwards.
     once, and the other services use the shorter limit for the fault of one
     request.
   - A 429 from OpenRouter or the gateway whose body repeats an image from the
-    request. It ends the row at once.
+    request. It ends the row at once. A 429 in the gateway's start-up check is
+    not tried again if its body is too large or cannot be decoded.
   - A 502 or 503 from Azure or Bedrock whose text mentions a content policy or
     a context window. It ends the row at once.
   - The row's limit when a row asks more questions than `pool_size` and
