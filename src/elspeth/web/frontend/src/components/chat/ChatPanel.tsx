@@ -982,13 +982,13 @@ export function ChatPanelContent({
 
   const handleSend = useCallback(
     (content: string) => {
-      sendMessage(content);
+      sendMessage(content, () => setInputText((current) => current || content));
       // Explicit send means user has returned to live conversation —
       // force-scroll to bottom and resume auto-scroll.
       setShowScrollButton(false);
       scrollTranscriptToEnd(preferredScrollBehavior());
     },
-    [sendMessage, scrollTranscriptToEnd],
+    [sendMessage, scrollTranscriptToEnd, setInputText],
   );
 
   const handleFork = useCallback(

@@ -330,6 +330,7 @@ async def _run_with_a_held_write(
     through_a_transform: bool = False,
     pipeline: Callable[[Path, Path], CompositionState] | None = None,
     plugins: tuple[str, ...] = (),
+    before_start: Callable[[_HeldRun], Coroutine[Any, Any, None]] | None = None,
 ) -> AsyncIterator[_HeldRun]:
     """Start a run whose first write of the ``hold`` kind is held until ``release`` is set.
 
@@ -536,6 +537,8 @@ async def _run_with_a_held_write(
             real_record_failure(original)
 
         monkeypatch.setattr(lease_registry, "record_failure", record_failure)
+        if before_start is not None:
+            await before_start(run)
         try:
             started = await client.post(f"/api/sessions/{session_id}/execute", headers=headers)
             assert started.status_code == 202, started.text

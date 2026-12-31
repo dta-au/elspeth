@@ -509,6 +509,13 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   let proposals: api.SavedRows<CompositionProposal> | null = null;
   let refreshed = false;
   const error = failure as ApiError | null;
+  const restoreDraft = useSessionStore.getState().composeRequests.get(sessionId)?.restoreDraft;
+  if (submit && localMessageId && restoreDraft && error?.error_type === "session_run_active") {
+    restoreDraft();
+    const messages = messagesAtReadDispatch.filter((row) => row.id !== localMessageId);
+    useSessionStore.setState({ messages, error: error.detail, errorDetails: null, composerProgress: null });
+    return;
+  }
   const terminalFailure = failure instanceof ComposerActiveAttachment ? failure.terminal.status === "failed" ? failure.terminal.error : null : error;
   const inconsistentConversation = inconsistentConversationMessage(terminalFailure);
   const localFailureCode = inconsistentConversation !== null
@@ -753,6 +760,7 @@ export interface ExportedYamlBlobBinding {
 
 interface ComposeRequestOwner {
   current: AbortController | null;
+  restoreDraft?: () => void;
 }
 
 interface SessionState {
@@ -817,7 +825,7 @@ interface SessionState {
   isComposing: boolean;
   /** Ephemeral browser requests, retained across view/session navigation. */
   composeRequests: ReadonlyMap<string, ComposeRequestOwner>;
-  composeRequest: (kind: "send" | "retry", value: string) => Promise<void>;
+  composeRequest: (kind: "send" | "retry", value: string, restoreDraft?: () => void) => Promise<void>;
   cancelComposition: () => void;
   /**
    * Deployment-level composer model identity (ELSPETH_WEB__COMPOSER_MODEL),
@@ -1043,10 +1051,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     }
   },
 
-  async composeRequest(kind, value) {
+  async composeRequest(kind, value, restoreDraft) {
     const { activeSessionId, isComposing, composeRequests } = get();
     if (!activeSessionId || isComposing || !get().compositionStateLoaded || get().unavailableCompositionHead || composeRequests.has(activeSessionId)) return;
-    const owner: ComposeRequestOwner = { current: null };
+    const owner: ComposeRequestOwner = { current: null, restoreDraft };
     set((state) => ({
       composeRequests: new Map(state.composeRequests).set(activeSessionId, owner),
     }));
@@ -2206,6 +2214,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       const inconsistentConversation = inconsistentConversationMessage(err);
       if (inconsistentConversation !== null) {
         set({ inconsistentConversation, error: null });
+      } else if (isHttpConflict(err) && (err as ApiError).error_type === "session_run_active") {
+        set({ compositionStateLoaded: true, error: (err as ApiError).detail });
       } else if (unavailable && isHttpConflict(err)) {
         await get().selectSession(activeSessionId);
       } else {

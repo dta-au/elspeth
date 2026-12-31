@@ -1,6 +1,7 @@
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ChatPanel } from "@/components/chat/ChatPanel";
+import { ProgressView } from "@/components/execution/ProgressView";
 import { SideRailValidationBanner } from "@/components/sidebar/SideRailValidationBanner";
 import { useSessionStore } from "@/stores/sessionStore";
 import { useExecutionStore } from "@/stores/executionStore";
@@ -18,6 +19,7 @@ vi.mock("@/api/interpretationHistory", () => import("@/test/interpretationHistor
 vi.mock("@/api/client", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/api/client")>(),
   submitComposerOperation: vi.fn(), fetchComposerOperation: vi.fn(),
+  cancelRun: vi.fn(), uploadBlob: vi.fn(), revertToVersion: vi.fn(),
   fetchComposerOperationStream: vi.fn(), cancelComposerOperation: vi.fn(),
   fetchCurrentUser: vi.fn(), fetchAuthConfig: vi.fn(),
   sendMessage: vi.fn(), recompose: vi.fn(), fetchMessages: vi.fn(),
@@ -73,6 +75,56 @@ describe("shared composer ownership across authoring surfaces", () => {
     useSessionStore.setState({ activeSessionId: sessionA, compositionStateLoaded: true, compositionState: { ...composition(sessionA), validation_suggestions: [{ component: "source", message: "Use the normalized CSV field", severity: "info" }] } });
   });
   afterEach(() => { detachComposerObservers(); useSessionStore.getState().reset(); purgeComposerCustody(); });
+
+  const refusal = { status: 409, error_type: "session_run_active", detail: "A run is active in this session. Wait for it to finish or stop it, then try again." };
+  it.each(["at admission", "at worker start"])("keeps the draft and permits Cancel and resend %s", async (when) => {
+    if (when === "at admission") vi.mocked(api.submitComposerOperation).mockRejectedValueOnce(refusal);
+    vi.mocked(api.cancelRun).mockResolvedValue({ status: "running", cancel_requested: true });
+    useExecutionStore.setState({ activeRunId: "run", activeRunSessionId: sessionA, progress: {
+      status: "running", accounting: null, recent_errors: [], source_rows_processed: 1, tokens_succeeded: 1,
+      tokens_failed: 0, tokens_quarantined: 0, tokens_routed_success: 0, tokens_routed_failure: 0,
+    } });
+    render(<><ChatPanel /><ProgressView /></>);
+    const input = screen.getByRole("textbox", { name: "Message input" });
+    const send = () => fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    const content = "  Keep this\nexact draft  ";
+    fireEvent.change(input, { target: { value: content } });
+    send();
+    if (when === "at worker start") {
+      await admitted();
+      const job = operation();
+      await act(async () => job.settle({ ...snapshot(job.descriptor, "failed"), cancel_requested: false,
+        error: { http_status: 409, failure_code: "http_error", error_type: refusal.error_type, diagnostic_id: null,
+          body: { detail: refusal.detail, error_type: refusal.error_type } } }));
+    }
+    await waitFor(() => expect(input).toHaveValue(content));
+    expect(screen.getByText(refusal.detail)).toBeVisible();
+    expect(screen.queryByText(/reload/i)).toBeNull();
+    expect(useSessionStore.getState().messages).toHaveLength(0);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel pipeline execution" }));
+    fireEvent.click(screen.getByRole("button", { name: "Cancel pipeline" }));
+    await waitFor(() => expect(useExecutionStore.getState().progress?.cancel_requested).toBe(true));
+    act(() => useExecutionStore.setState({ activeRunId: null, activeRunSessionId: null, progress: null }));
+    send();
+    await admitted(2);
+    expect(operation(1).descriptor.body).toMatchObject({ content });
+    await settle(1, "completed");
+    expect(input).toHaveValue("");
+    expect(screen.getByText(sessionA + " completed")).toBeVisible();
+  });
+
+  it.each(["upload", "restore"])("shows the run refusal on %s", async (action) => {
+    const { container } = render(<ChatPanel />);
+    if (action === "upload") {
+      vi.mocked(api.uploadBlob).mockRejectedValueOnce(refusal);
+      fireEvent.change(container.querySelector('input[type="file"]')!, { target: { files: [new File(["x"], "notes.txt")] } });
+    } else {
+      vi.mocked(api.revertToVersion).mockRejectedValueOnce(refusal);
+      await act(async () => useSessionStore.getState().revertToVersion(composition(sessionA, 2).id));
+    }
+    expect(await screen.findByText(refusal.detail)).toBeVisible();
+    expect(screen.queryByText(/reload/i)).toBeNull();
+  });
 
   it.each(["checks", "chat", "checks_unmounted"])("Chat Stop requests cancellation of the durable action started from %s", async (surface) => {
     const view = render(<><SideRailValidationBanner /><ChatPanel /></>);

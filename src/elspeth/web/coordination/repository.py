@@ -375,8 +375,14 @@ class SessionOperationConflictError(RuntimeError):
     server's next recovery pass releases it.
     """
 
-    def __init__(self, *, session_of_ended_run_lease: str | None = None) -> None:
+    active_run_detail = "A run is active in this session. Wait for it to finish or stop it, then try again."
+    recovering_detail = "The last run in this session was interrupted and is being recovered. Try again shortly."
+
+    def __init__(self, holder: SessionOperationKind | None = None, *, session_of_ended_run_lease: str | None = None) -> None:
         super().__init__("session operation is already active")
+        self.holder = SessionOperationKind.EXECUTE if session_of_ended_run_lease is not None else holder
+        detail = self.recovering_detail if session_of_ended_run_lease is not None else self.active_run_detail
+        self.run_detail = detail if self.holder is SessionOperationKind.EXECUTE else None
         self.session_of_ended_run_lease = session_of_ended_run_lease
 
 
@@ -5812,7 +5818,7 @@ class _SessionOperationAuthorityRepository:
         lease_expires_at = _ensure_utc(row.lease_expires_at)
         if session_row.archived_at is not None:
             if released_at is None and lease_expires_at > database_now:
-                raise SessionOperationConflictError
+                raise SessionOperationConflictError(SessionOperationKind(row.operation_kind))
             raise SessionOperationFenceLost(FenceLossReason.OWNER_INACTIVE)
         if released_at is None:
             if lease_expires_at > database_now:
@@ -5846,7 +5852,7 @@ class _SessionOperationAuthorityRepository:
                         ),
                         operation_kind=operation_kind,
                     )
-                raise SessionOperationConflictError
+                raise SessionOperationConflictError(SessionOperationKind(row.operation_kind))
             if not self._expired_owner_allows_takeover(
                 conn,
                 owner_instance_id=row.owner_instance_id,

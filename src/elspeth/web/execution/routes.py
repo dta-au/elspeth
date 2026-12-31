@@ -1143,15 +1143,16 @@ def create_execution_router() -> APIRouter:
         except SessionOperationRecordDamagedError:
             # Nobody holds the session: there is nothing to try again for.
             raise
-        except SessionOperationConflictError:
+        except SessionOperationConflictError as exc:
             # The owner may have admitted our run between the read and claim.
             replay = await _existing_keyed_execution(session_service, session_id, state_id, requested_run_id)
             if replay is not None:
                 return replay
             if requested_run_id is not None:
+                detail = exc.run_detail or "Session busy. Retry with the same key and revision."
                 raise HTTPException(
                     status_code=409,
-                    detail={"error_type": "execution_admission_busy", "detail": "Session busy. Retry with the same key and revision."},
+                    detail={"error_type": "execution_admission_busy", "detail": detail},
                 ) from None
             raise
         transferred = False
