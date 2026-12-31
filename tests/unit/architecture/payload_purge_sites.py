@@ -1719,6 +1719,11 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_bounded_lock", "filesystem", "path.parent.mkdir(parents=True, exist_ok=True)"),
         ("_bounded_lock", "filesystem", "path.open('a+b')"),
         ("_fsync_directory", "filesystem", "os.open(path, os.O_RDONLY)"),
+        # The access of the file that is replaced, read from it and set on this effect's own staging file, under the lock.
+        ("_copy_replacement_access", "filesystem", "target.open('rb')"),
+        ("_copy_replacement_access", "filesystem", "os.fchmod(fd, prior.st_mode & 511)"),
+        ("commit_local_effect", "filesystem", "staging.open('rb')"),
+        ("commit_local_effect", "filesystem", "os.fchmod(handle.fileno(), 384)"),
         ("commit_local_effect", "filesystem", "staging.open('rb')"),
         ("commit_local_effect", "filesystem", "os.replace(staging, target)"),
         ("iter_path_chunks", "filesystem", "path.open('rb')"),

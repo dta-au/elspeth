@@ -8,12 +8,14 @@ inode.  Reconciliation therefore treats that case as UNKNOWN.
 
 from __future__ import annotations
 
+import errno
 import fcntl
 import glob
 import hashlib
 import logging
 import os
 import stat
+import sys
 import tempfile
 import threading
 import time
@@ -42,6 +44,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectTargetUnavailableError,
     check_publication_wait,
 )
+from elspeth.core.file_queries import stat_if_present
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, parse_diversion_attribution
 
 DEFAULT_MAX_ROWS: Final = 10_000_000
@@ -761,12 +764,46 @@ def _after_replace(_target: Path) -> None:
     """Crash-test seam after the observable rename and before return."""
 
 
+def _no_access_acl(fd: int) -> bool:
+    try:
+        os.getxattr(fd, "system.posix_acl_access")
+    except OSError as exc:
+        return exc.errno == errno.ENODATA
+    return False
+
+
+def _copy_replacement_access(fd: int, target: Path, evidence: LocalFileEffectPlanEvidence) -> None:
+    staged = os.fstat(fd)
+    if _stable_file_id(staged) != evidence.staged_file_id:
+        raise LocalFilePreconditionError("staged file changed before publication")
+    try:
+        with target.open("rb") as source:
+            prior = os.fstat(source.fileno())
+            if not stat.S_ISREG(prior.st_mode) or _stable_file_id(prior) != evidence.predecessor_file_id:
+                raise LocalFilePreconditionError("target changed before publication")
+            if not (prior.st_uid == staged.st_uid == os.geteuid() and _no_access_acl(fd) and _no_access_acl(source.fileno())):
+                return
+        if staged.st_gid != prior.st_gid:
+            os.fchown(fd, -1, prior.st_gid)
+        os.fchmod(fd, prior.st_mode & 0o777)
+    except OSError:
+        return  # Access copying is optional. The staged file stays private.
+
+
 def commit_local_effect(plan: SinkEffectPlan) -> SinkEffectCommitResult:
     """CAS the target from its inspected pre-image to the exact staged inode."""
     evidence, target, staging, lock, expected = _parse_plan(plan)
     if plan.descriptor_mode is SinkEffectDescriptorMode.NO_PUBLICATION:
         raise LocalFilePreconditionError("no-publication local effects must be finalized without commit")
     with _bounded_lock(lock):
+        replacing = plan.input_kind is SinkEffectInputKind.PIPELINE_MEMBERS and evidence.predecessor_exists
+        if replacing:
+            stage = stat_if_present(staging)
+            if stage is not None and stat.S_ISREG(stage.st_mode) and stat.S_IMODE(stage.st_mode) & ~0o600:
+                with staging.open("rb") as handle:
+                    if _stable_file_id(os.fstat(handle.fileno())) != evidence.staged_file_id:
+                        raise LocalFilePreconditionError("staged file changed before access reset")
+                    os.fchmod(handle.fileno(), 0o600)
         current = _snapshot(target)
         if not _matches(
             current,
@@ -787,6 +824,8 @@ def commit_local_effect(plan: SinkEffectPlan) -> SinkEffectCommitResult:
             raise LocalFilePreconditionError("staging hash, size, path, or file identity no longer matches the durable plan")
         with staging.open("rb") as stream:
             os.fsync(stream.fileno())
+            if replacing and sys.platform == "linux":
+                _copy_replacement_access(stream.fileno(), target, evidence)
         os.replace(staging, target)
         _after_replace(target)
         _fsync_directory(target.parent)
