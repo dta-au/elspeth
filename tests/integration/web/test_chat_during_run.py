@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 from pathlib import Path
+from threading import Event
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
 import pytest
@@ -13,6 +15,7 @@ import pytest
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.coordination import composer_operation_authority, repository
 from elspeth.web.coordination.composer_operation_authority import ComposerAsyncOperationAuthority
+from elspeth.web.execution_lease_cleanup import ExecutionLeaseSQLSubmission
 from elspeth.web.sessions.routes.composer.operations import composer_operation_status_response
 from tests.helpers.session_fences import acquire_compose_context
 from tests.integration.web.test_execute_terminal_write_held import _bounded, _HeldRun, _run_with_a_held_write
@@ -147,6 +150,75 @@ async def test_run_conflicts_stop_and_resend(tmp_path: Path, monkeypatch: pytest
         assert [lookup.status_code for lookup in lookups] == [404, 404]
         assert [str(m.id) for m in messages] == [point]
         await _send(run, body)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("expired", [False, True])
+@_bounded
+async def test_message_queues_until_completed_run_releases_lease(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, expired: bool) -> None:
+    async with _run_with_a_held_write(tmp_path, monkeypatch) as run:
+        releasing, resume = Event(), Event()
+        invoke = ExecutionLeaseSQLSubmission.invoke
+
+        def held_release(submission: ExecutionLeaseSQLSubmission) -> Any:
+            if submission is submission.obligation.release_submission:
+                releasing.set()
+                assert resume.wait(30)
+            return invoke(submission)
+
+        monkeypatch.setattr(ExecutionLeaseSQLSubmission, "invoke", held_release)
+        worker = run.app.state.composer_async_worker
+        run.app.state.composer_service = _BudgetedComposer()
+        sid = UUID(run.session_id)
+        head = await run.app.state.session_service.get_current_state(sid)
+        path = f"/api/sessions/{sid}"
+        body = {"content": "Continue", "operation_id": str(uuid4()), "state_id": str(head.id)}
+        try:
+            run.release.set()
+            await run.until(releasing.is_set)
+            assert run.stored_status() == "completed"
+            with monkeypatch.context() as pause:
+                # Drive one real worker attempt while the release is still held.
+                paused_claim = AsyncMock(return_value=0)
+                pause.setattr(worker, "_claim_once", paused_claim)
+                worker.notify_work()
+                await run.until(lambda: paused_claim.await_count > 0)
+                if expired:
+                    pause.setattr(run.app.state, "settings", run.settings.model_copy(update={"composer_timeout_seconds": 5.0}))
+                sent = await run.client.post(f"{path}/messages", json=body, headers=run.headers)
+                assert sent.status_code == 202, sent.text
+                jobs = worker._authority
+                key = {"session_id": sid, "operation_id": body["operation_id"]}
+                queued = jobs.get_for_turn(**key)
+                assert queued.status == "queued"
+                if expired:
+                    assert queued.deadline_at - queued.created_at == timedelta(seconds=5)
+                    pause.setattr(composer_operation_authority, "database_now", lambda conn: queued.deadline_at + timedelta(seconds=1))
+                    await worker.reap_once()
+                    assert jobs.get_for_turn(**key).failure_code == "deadline_expired"
+                    return
+                (claim,) = jobs.claim_next(limit=1)
+                await worker._job(claim)
+                assert jobs.get_for_turn(**key).status == "queued"
+        finally:
+            resume.set()
+            await run.until(lambda: not run.app.state.execution_service.execution_lease_release_registry._pending)
+        await run.until(lambda: jobs.get_for_turn(**key).status == "completed")
+        # The same owner may start another run before its new run record exists.
+        service = run.app.state.session_service
+        leases = service.session_operation_authority
+        await run.until(lambda: leases.unreleased_holder(sid) is None)
+        starting = leases.acquire(
+            session_id=sid,
+            operation_kind=SessionOperationKind.EXECUTE,
+            owner_instance_id=service.session_operation_owner_instance_id,
+            lease_seconds=30,
+        )
+        try:
+            refused = await run.client.post(f"{path}/messages", json={**body, "operation_id": str(uuid4())}, headers=run.headers)
+            assert refused.status_code == 409 and refused.json()["detail"] == ACTIVE
+        finally:
+            leases.release(starting)
 
 
 @pytest.mark.integration

@@ -480,6 +480,15 @@ def read_lease_row(conn: Connection, session_id: str, *, for_update: bool = Fals
         return _lease_row_as_written(conn.execute(statement.with_for_update() if for_update else statement).one_or_none())
 
 
+def run_has_ended(conn: Connection, lease: Row[Any]) -> bool:
+    """Admission and recovery bind the run to this session's exact fence epoch."""
+    runs = runs_table.c
+    query = select(runs.status).where(
+        runs.session_id == lease.session_id, runs.owner_instance_id == lease.owner_instance_id, runs.owner_epoch == lease.operation_epoch
+    )
+    return conn.execute(query).scalar_one_or_none() in SESSION_TERMINAL_RUN_STATUS_VALUES
+
+
 def _report_damaged_record(session_id: str, error_type: str) -> None:
     """Say once in this process, for each session and cause, that the session's lease record cannot be read.
 
@@ -5820,6 +5829,7 @@ class _SessionOperationAuthorityRepository:
         owner_instance_id: str,
         lease_seconds: int,
         identity: OperationIdentity | None = None,
+        composer_job: bool = False,
     ) -> SessionOperationContext:
         session_row = conn.execute(
             select(sessions_table.c.archived_at).where(sessions_table.c.id == session_id_text).with_for_update()
@@ -5868,6 +5878,9 @@ class _SessionOperationAuthorityRepository:
                         ),
                         operation_kind=operation_kind,
                     )
+                if composer_job and row.operation_kind == SessionOperationKind.EXECUTE.value and run_has_ended(conn, row):
+                    # Keep the job queued like any other busy writer until release.
+                    raise SessionOperationConflictError()
                 raise SessionOperationConflictError(SessionOperationKind(row.operation_kind))
             if not self._expired_owner_allows_takeover(
                 conn,
@@ -5951,6 +5964,7 @@ class _SessionOperationAuthorityRepository:
                 operation_kind=SessionOperationKind.COMPOSE,
                 owner_instance_id=owner_instance_id,
                 lease_seconds=lease_seconds,
+                composer_job=True,
             )
             user_message_id = check_composer_operation_preconditions_on_connection(conn, job, auth_provider_type=auth_provider_type)
             start_composer_operation_on_connection(conn, claim, context=context, user_message_id=user_message_id)

@@ -15,9 +15,11 @@ export class ComposerActiveAttachment extends Error {
     this.name = "ComposerActiveAttachment";
   }
 }
-interface ObserverOptions { signal?: AbortSignal; current?: () => boolean; progress?: (snapshot: ComposerProgressSnapshot) => void; timeout?: () => void; reconciliationOnly?: boolean }
+interface ObserverOptions { signal?: AbortSignal; current?: () => boolean; progress?: (snapshot: ComposerProgressSnapshot) => void; timeout?: () => void; reconciliationOnly?: boolean; restoreDraft?: () => void }
 interface ObserverOwner { generation: number; descriptor: OperationCustody; controller: AbortController; stop: boolean; stopRequested: boolean; stopTarget: OperationCustody | null }
 const owners = new Map<string, ObserverOwner>();
+// The submitted descriptor survives selection changes and is shared by resumed observers.
+const draftRestorers = new WeakMap<OperationCustody, () => void>();
 function replayAgeEligible(descriptor: OperationCustody): boolean {
   const age = Date.now() - descriptor.createdAt;
   return age >= 0 && age <= COMPOSER_CUSTODY_LIFETIME_MS;
@@ -55,6 +57,7 @@ export function cancelObservedComposerOperation(sessionId: string): boolean {
 }
 export async function submitAndObserveComposerOperation(descriptor: SubmittedCustody, options: ObserverOptions = {}): Promise<MessageWithStateResponse> {
   const admitted = acquireComposerOperationCustody(descriptor);
+  if (options.restoreDraft) draftRestorers.set(admitted, options.restoreDraft);
   return observeComposerOperation(admitted, { ...options, submit: true });
 }
 export async function observeComposerOperation(initial: OperationCustody, options: ObserverOptions & { submit?: boolean } = {}): Promise<MessageWithStateResponse> {
@@ -109,6 +112,13 @@ export async function observeComposerOperation(initial: OperationCustody, option
           if (ack.operation_id !== owner.descriptor.operationId || ack.kind !== owner.descriptor.kind) throw new Error("Composer acknowledgement identity mismatch");
           ambiguous = false;
         } catch (error) {
+          if (isCurrentAuthGeneration(generation) && findComposerOperationCustody(initial.scope, initial.sessionId).foreground === initial &&
+              api.isDefinitiveComposerRefusal(error) && (error as ApiError).error_type === "session_run_active") {
+            owners.get(key)?.controller.abort(); // A resumed observer will never find a status for this refused POST.
+            settleComposerCustody(initial);
+            draftRestorers.get(initial)?.();
+            throw error;
+          }
           check();
           const active = api.composerActiveOperation(error);
           if (active !== null) {
@@ -170,6 +180,7 @@ export async function observeComposerOperation(initial: OperationCustody, option
           check();
           durableTerminal = true;
           settleComposerCustody(owner.descriptor);
+          if (terminalError?.error_type === "session_run_active") draftRestorers.get(owner.descriptor)?.();
           if (owner.descriptor.mode === "observer" && initial.mode === "submitted") throw new ComposerActiveAttachment(
             snapshot.status === "completed" ? { status: "completed", result: snapshot.result! } : { status: "failed", error: terminalError! },
           );

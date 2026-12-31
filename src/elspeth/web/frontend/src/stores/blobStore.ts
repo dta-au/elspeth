@@ -137,14 +137,18 @@ function focusWhenShown(trigger: HTMLElement): void {
 
 export function canRetryUpload(err: unknown): boolean {
   const { status, error_type: type, storage_quota: quota } = (err ?? {}) as Partial<ApiError>;
-  return status === 413 ? !!quota || type === "storage_quota_exceeded" : type !== "upload_limit" && status !== 415 && status !== 422;
+  if (type === "upload_limit") return false;
+  if (status === 413) return !!quota || type === "storage_quota_exceeded";
+  return status === undefined || status === 408 || status === 409 || status === 429 || (status >= 500 && status < 600);
 }
 /** User-facing reason for a failed upload: storage quota, size, file type, or a generic retry. */
 export function uploadRefusalMessage(err: unknown): string {
   const refusal = (typeof err === "object" && err !== null ? err : {}) as Partial<ApiError>;
   if (err instanceof TypeError) return "Check your connection and try again.";
   if (refusal.status === 408) return "The upload timed out. Try again.";
-  if (refusal.status === 503) return "Uploads are busy. Try again shortly.";
+  if (refusal.status === 503) {
+    return refusal.detail && refusal.detail !== "Service Unavailable" ? refusal.detail : "Uploads are busy. Try again shortly.";
+  }
   if ((refusal.status === 409 || refusal.status === 422 || refusal.error_type === "upload_limit") && refusal.detail) return refusal.detail;
   if (refusal.status === 413 && refusal.storage_quota !== undefined) return storageQuotaMessage(refusal.storage_quota);
   if (refusal.status === 413 && refusal.error_type === "storage_quota_exceeded") {
@@ -152,7 +156,7 @@ export function uploadRefusalMessage(err: unknown): string {
   }
   if (refusal.status === 413) return `${refusal.detail ?? ""} File exceeds the maximum upload size.`.trim();
   if (refusal.status === 415) return "Unsupported file type. Please use CSV, JSON, JSONL, or plain text.";
-  return "Upload failed. Please try again.";
+  return canRetryUpload(err) ? "Upload failed. Please try again." : refusal.detail || "Upload failed.";
 }
 
 interface BlobMutationOwnership {

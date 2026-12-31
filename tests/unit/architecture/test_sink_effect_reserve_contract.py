@@ -95,6 +95,7 @@ def test_actual_sink_receipt_retains_only_its_three_non_web_reserve_calls(sink_u
         (RESUME, "active.authority.token != coordination_token", "False"),
         (EXPORT, "check_coordination_latch=check_export_authority", "check_coordination_latch=None"),
         (COORDINATOR, "hold_sink_member(store, durable)", "hold_sink_member(store, other)"),
+        ("src/elspeth/web/coordination/repository.py", "composer_job=True,", "composer_job=False,"),
     ),
 )
 def test_sink_receipt_requires_exact_staged_or_resumed_store_and_authority(

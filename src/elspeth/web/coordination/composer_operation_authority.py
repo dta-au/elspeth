@@ -1390,12 +1390,14 @@ def require_composer_operation_mutation_on_connection(conn: Connection, context:
 
 
 def _run_conflict(conn: Connection, session_id: str, now: datetime) -> RuntimeError | None:
-    from elspeth.web.coordination.repository import SessionOperationConflictError
+    from elspeth.web.coordination.repository import SessionOperationConflictError, run_has_ended
 
     row = _lease_row(conn, session_id)
     if row is None or row.released_at is not None or row.operation_kind != SessionOperationKind.EXECUTE.value:
         return None
-    return SessionOperationConflictError(SessionOperationKind.EXECUTE) if restore_utc(row.lease_expires_at) > now else None
+    if restore_utc(row.lease_expires_at) <= now or run_has_ended(conn, row):
+        return None
+    return SessionOperationConflictError(SessionOperationKind.EXECUTE)
 
 
 def _lease_row(conn: Connection, session_id: str, *, for_update: bool = False) -> Row[Any] | None:

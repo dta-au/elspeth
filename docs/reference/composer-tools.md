@@ -1161,7 +1161,7 @@ Present only when set:
 | `validation_guidance` | failed mutations | `codes`: each `error_code` → `explanation` and `suggested_fix`; `explain_tool` when a code had no catalogue entry |
 | `applied_component` | successful incremental mutations | The stored `source` / `sources` / `nodes` / `outputs` / `edges` the call touched and any structured `prompt_reviews` identities — the authoritative post-change state, so no confirming read is needed. The mutation echo shows which rows exist. |
 
-**Not yet met in 0.8.22:** ordinary failures report in `validation.errors`, not in `data.error`. The echo gives no review status and is left out when its canonical JSON exceeds 16,384 UTF-8 bytes or it has no exact form. When `get_pipeline_state` is offered, a hint directs you there to read the component.
+**Not yet met in 0.8.22:** ordinary failures report in `validation.errors`, not in `data.error`. `draft_changes` does not list changes to review requirements, so an edit that changes only those returns an empty list. The echo gives no review status and is left out when its canonical JSON exceeds 16,384 UTF-8 bytes or it has no exact form. When `get_pipeline_state` is offered, a hint directs you there to read the component.
 
 `set_pipeline` results additionally carry `pipeline_content_hash_schema` and
 `pipeline_content_hash`, attached after dispatch for recovery.
