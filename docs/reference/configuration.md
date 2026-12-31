@@ -1438,7 +1438,9 @@ again. Other rows stay where they are, and the run goes on afterwards.
     a context window. It ends the row at once.
   - The row's limit when a row asks more questions than `pool_size` and
     `pool_size` is above 1. A question that has to wait for a free place starts
-    its own time, so the row can take a multiple of the limit.
+    its own time, so the row can take a multiple of the limit. The row can then
+    be tried again, and questions already answered are asked and paid for
+    again. Set `pool_size` to 1 or to at least the number of questions.
 - For a gateway response without a gateway error code, the step retries
   only the statuses above plus 504 and 524. It treats 408, 500, 507 and 520
   as final on the first response. The gateway code `internal_error` is also final.
