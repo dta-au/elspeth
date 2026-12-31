@@ -144,7 +144,7 @@ from elspeth.web.blobs.protocol import (
 from elspeth.web.blobs.service import open_source_content
 from elspeth.web.composer._semantic_validator import validate_semantic_contracts
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
-from elspeth.web.composer.state import COMPOSER_NODE_TYPES, CompositionState
+from elspeth.web.composer.state import COMPOSER_NODE_TYPES, CompositionState, SourceSpec
 from elspeth.web.config import WebSettings
 from elspeth.web.coordination.approval_authority import (
     ApprovalBinding,
@@ -2484,20 +2484,20 @@ class ExecutionServiceImpl:
             message = f"Source '{name}' {reason}. Ask Composer to {advice.lower()} to '{name}', then review the rows."
             return refuse(source_component_id(name), "source", "source_file_review_stale", message, advice + ".")
 
-        def source_refusal(name: str, options: Mapping[str, Any]) -> _FileRefusal | None:
+        def source_refusal(name: str, source: SourceSpec) -> _FileRefusal | None:
             """Refuse a file unless this read shows who wrote it and that its rows were reviewed."""
             component = source_component_id(name)
-            authoring = _source_authoring_metadata(options)
+            authoring = _source_authoring_metadata(source.options)
             review = f"Source '{name}' needs review. Ask Composer to connect its file to '{name}', then review the rows."
             review_advice = "Connect the file, then review the rows."
-            if "blob_ref" not in options:
+            if "blob_ref" not in source.options:
                 if authoring is not None:
                     return stale_source_refusal(name, "is missing", "Create a new file and connect it")
-                if source_file_lacks_binding(options):
+                if source_file_lacks_binding(source.options):
                     review += " If the file is not in this session's files, upload it first."
                     return refuse(component, "source", "source_file_review_required", review, review_advice)
                 return None
-            blob = verified_source(options["blob_ref"])
+            blob = verified_source(source.options["blob_ref"])
             if type(blob) is not ResolvedProofBlob:
                 # A later read may succeed, but it does not ask who wrote the file.
                 if type(blob) is not UnresolvedClaimedProofBlob or not blob.missing:
@@ -2528,7 +2528,7 @@ class ExecutionServiceImpl:
             for name, source in state.sources.items():
                 if len(refusals) == _MAX_AUTHORITATIVE_PROOF_DIAGNOSTICS:
                     break
-                refusal = source_refusal(name, source.options)
+                refusal = source_refusal(name, source)
                 if refusal is not None:
                     refusals.append(refusal)
             return refusals
