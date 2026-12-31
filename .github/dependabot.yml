@@ -1,7 +1,7 @@
 version: 2
 # Every entry sets rebase-strategy "disabled". Dependabot otherwise rebases an
 # open update pull request whenever it conflicts with main, and each rebase
-# starts a full CI run on the shared self-hosted runners. To refresh one pull
+# starts a full CI run that other runs wait for. To refresh one pull
 # request, comment "@dependabot rebase" on it.
 updates:
   - package-ecosystem: "uv"

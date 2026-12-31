@@ -1,7 +1,6 @@
 """Dependabot must not rebase its pull requests on its own.
 
-Each rebase of an update pull request starts a full CI run on the shared
-self-hosted runners. With the default strategy, a merge to main that
+Each rebase of an update pull request starts a full CI run. With the default strategy, a merge to main that
 conflicts with open update pull requests rebases all of them at once, so
 their CI competes with the main branch's own post-merge CI. A maintainer
 refreshes one pull request on demand by commenting "@dependabot rebase".
