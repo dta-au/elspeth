@@ -71,7 +71,7 @@ async def test_run_waits_for_and_uses_the_new_definition(
     execution_fixture: ExecutionTestCustody,
     edit: str,
 ) -> None:
-    harness = await _harness(tmp_path, monkeypatch, "auto_commit", seed=_source_and_output)
+    harness = await _harness(tmp_path, monkeypatch, "auto_commit", seed=_source_and_output, rows=b"text\nhello\n")
     sessions, session_id = harness.service, harness.session_id
     await _write(harness, _whole_pipeline(harness.seed_state, _step(_FIRST)))
     cards = await _pending_cards(harness)

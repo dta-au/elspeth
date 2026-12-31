@@ -120,6 +120,7 @@ from tests.helpers.composer_effect_receipts import (
 from tests.helpers.session_fences import ensure_session_fence, fenced_operation_context, seed_session_operation_fence
 from tests.helpers.stage_entry import require_stage_entry
 from tests.helpers.tool_calls import execute_tool as real_execute_tool
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.audit_readiness.test_service import _OK, _ExecutionServiceDouble
 from tests.unit.web.composer.conftest import (
     _fake_llm_response as _raw_fake_llm_response,
@@ -334,16 +335,8 @@ def _harness(
 
 
 def _valid_pipeline_args(tmp_path: Path, *, metadata_name: str = "proposal-valid") -> dict[str, Any]:
-    source_path = tmp_path / "blobs" / _PROPOSAL_SESSION_ID / "input.csv"
-    source_path.parent.mkdir(parents=True, exist_ok=True)
-    source_path.write_text("value\n1\n", encoding="utf-8")
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "main",
-            "options": {"path": str(source_path), "schema": {"mode": "observed"}},
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source("main"),
         "nodes": [],
         "edges": [],
         "outputs": [
@@ -1498,8 +1491,6 @@ async def test_turn_reraises_original_retained_inline_custody_error(
         source.parent.mkdir(parents=True)
         source.write_text("value\n1\n", encoding="utf-8")
         arguments = _inline_pipeline_args(tmp_path) if inline_kind == "source" else _inline_prompt_pipeline_args(tmp_path, prompt)
-        if inline_kind == "prompt":
-            arguments["source"]["options"]["path"] = str(source)
         for output in arguments["outputs"]:
             output["options"]["path"] = output["options"]["path"].replace(_PROPOSAL_SESSION_ID, sid)
         await sessions.update_composer_preferences(session.id, trust_mode="explicit_approve", density_default="high", actor="user:alice")
@@ -3191,7 +3182,7 @@ async def test_semantic_admission_across_incremental_mutation_families(
     state = _stored_pipeline_state(pipeline, sources={"source": pipeline["source"]}, version=7)
     cases = {
         "metadata": ("set_metadata", {"patch": {"name": "changed" if changed else "proposal-valid"}}),
-        "source": ("patch_source_options", {"patch": {"delimiter": ";"} if changed else {}}),
+        "source": ("patch_source_options", {"patch": {"csv_options": {"delimiter": ";"}} if changed else {}}),
         "node": ("patch_node_options", {"node_id": "map", "patch": {"select_only": True} if changed else {}}),
         "output": ("patch_output_options", {"sink_name": "main", "patch": {"format": "json"} if changed else {}}),
         "edge": ("upsert_edge", {**pipeline["edges"][0], "label": "changed" if changed else None}),

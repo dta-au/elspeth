@@ -47,7 +47,6 @@ def test_prompt_custody_preserves_empty_and_inline_receipts(tmp_path: Path, inli
     try:
         if not inline_source:
             args["source"] = _structured_llm_args(tmp_path)["source"]
-            args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
         result = _run_mixed_prompt(engine, session_id, args, context, quota=5_000)
         assert result.success, result.validation.errors
         assert list(result.to_dict()["data"]) == (["inline_blob"] if inline_source else [])

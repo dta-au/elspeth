@@ -39,6 +39,7 @@ from tests.fixtures.identities import ensure_test_identity
 from tests.helpers import execution_custody
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.secret_audit import PROMPT_KEY_RULE, scoped_secret_service_for_inline_prompt, scoped_secret_service_without_secrets
+from tests.helpers.web_sources import graph_source
 
 execution_fixture = execution_custody.execution_fixture
 
@@ -543,6 +544,7 @@ async def test_execution_service_preflight_reads_uploaded_reference_table_under_
             reference_format="csv",
             content={"blob_ref": str(BLOB_ID), "mode": "inline_content", "sha256": digest},
         )
+        state = state.with_source(SourceSpec(**graph_source("classify_input")))
         loop = asyncio.get_running_loop()
         service = execution_fixture.bind(
             ExecutionServiceImpl.for_trained_operator(

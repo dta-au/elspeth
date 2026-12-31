@@ -277,6 +277,9 @@ async def test_gate_removed_and_written_with_the_whole_pipeline_in_one_turn_has_
 def _whole_pipeline(state: CompositionState, *nodes: dict[str, Any]) -> Write:
     stored = deep_thaw(state.to_dict())
     source = {key: stored["sources"]["source"][key] for key in ("plugin", "on_success", "options", "on_validation_failure")}
+    if "blob_ref" in source["options"]:
+        source["blob_id"] = source["options"].pop("blob_ref")
+        del source["options"]["path"]
     outputs = [
         {
             "sink_name": out["name"],
@@ -289,7 +292,7 @@ def _whole_pipeline(state: CompositionState, *nodes: dict[str, Any]) -> Write:
     return (
         "set_pipeline",
         {
-            "sources": {"source": source},
+            "source": source,
             "nodes": list(nodes),
             "edges": [],
             "outputs": outputs,

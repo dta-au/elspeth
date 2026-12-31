@@ -196,7 +196,11 @@ async def test_refused_tool_history_keeps_pipeline_export_and_run_evidence_reada
         assert source.text == input_csv
 
     files = _ok(await client.get(f"{session_url}/shareable-files", headers=alice))
-    assert files["files"] == []
+    # Only the run's input belongs to this draft. The separate rebuild upload stays private.
+    assert files["files"] == [
+        {"filename": "audit_readiness_fixture.csv", "size_bytes": len(input_csv.encode()), "used_by": ["source 'source'"]}
+    ]
+    assert not any(item["filename"] == blob["filename"] for item in files["files"])
     share = _ok(await client.post(f"{session_url}/mark-ready-for-review", headers=alice))
     link = _ok(await client.get(f"{session_url}/shareable-link", headers=alice))
     assert link["state_id"] == state_id and link["payload_digest"] == share["payload_digest"]

@@ -138,6 +138,7 @@ async def _drive(work_dir: Path, edit: StateEdit | None) -> tuple[int, Any, dict
             csv_path = conn.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == uploaded_csv.json()["id"])).scalar_one()
 
         state = _base_state(csv_path=csv_path, session_id=session_id)
+        state["sources"]["source"]["options"]["blob_ref"] = uploaded_csv.json()["id"]
         if edit is not None:
             edit(state, marker, session_id)
         await _save_composition_state_with_compose_authority(

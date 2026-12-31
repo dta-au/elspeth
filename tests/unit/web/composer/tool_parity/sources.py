@@ -15,6 +15,7 @@ from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import blobs_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _blob_operation, _empty_state
 from tests.unit.web.composer.tool_parity import (
@@ -30,7 +31,6 @@ from tests.unit.web.composer.tool_parity import (
 _SESSION = "00000000-0000-4000-8000-000000000010"
 _CSV_ID = "00000000-0000-4000-8000-000000000001"
 _PNG_ID = "00000000-0000-4000-8000-000000000002"
-_OPTIONS = {"path": f"blobs/{_SESSION}/source.csv", "schema": {"mode": "observed"}}
 _GENERIC_EXPECTED = "an object conforming to the declared argument schema"
 
 
@@ -40,7 +40,7 @@ def _plain(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolContex
 
 def _existing(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolContext]:
     state, context = _plain(request)
-    return state.with_named_source("source", SourceSpec("csv", "out", _OPTIONS, on_validation_failure="discard")), context
+    return state.with_named_source("source", SourceSpec(**graph_source("out"))), context
 
 
 def _with_blobs(request: pytest.FixtureRequest) -> tuple[CompositionState, ToolContext]:
@@ -137,14 +137,14 @@ FIXTURES: tuple[ToolParityFixture, ...] = (
         "set_source",
         _missing_field_paths("set_source", "SetSourceArgumentsModel", "options"),
         _plain,
-        {"plugin": "csv", "on_success": "out", "options": _OPTIONS, "on_validation_failure": "discard"},
+        graph_source("out"),
         {"plugin": "csv", "on_success": "out"},
     ),
     ToolParityFixture(
         "patch_source_options",
         _missing_field_paths("patch_source_options", "PatchSourceOptionsArgumentsModel", "patch"),
         _existing,
-        {"patch": {"encoding": "utf-8-sig"}},
+        {"patch": {"csv_options": {"encoding": "utf-8-sig"}}},
         {},
     ),
     ToolParityFixture(

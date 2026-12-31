@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
+from tests.helpers.web_sources import csv_source, upload_source
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.sessions.test_e2e_state_seed_route import _ready_readiness
 from tests.unit.web.sessions.test_routes import (
@@ -55,16 +57,10 @@ def _assert_named_preflight_failure(response: Any) -> None:
     assert "exceeded its budget" not in response.text
 
 
-def _set_pipeline_arguments(input_path: Path) -> dict[str, Any]:
+def _set_pipeline_arguments(app: FastAPI, session_id: uuid.UUID) -> dict[str, Any]:
+    upload = asyncio.run(upload_source(app.state.session_engine, app.state.settings.data_dir, session_id))
     return {
-        "sources": {
-            "primary": {
-                "plugin": "csv",
-                "on_success": "rows",
-                "options": {"path": str(input_path), "schema": {"mode": "observed"}},
-                "on_validation_failure": "discard",
-            }
-        },
+        "source": csv_source(upload.id),
         "nodes": [],
         "edges": [],
         "outputs": [
@@ -93,9 +89,6 @@ def test_legacy_accept_maps_runtime_preflight_failure_and_leaves_proposal_pendin
     client = TestClient(app, raise_server_exceptions=False)
     session = client.post("/api/sessions", json={"title": "Accept preflight"}).json()
     session_id = uuid.UUID(session["id"])
-    input_path = tmp_path / "blobs" / str(session_id) / "input.csv"
-    input_path.parent.mkdir(parents=True, exist_ok=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
     proposal = asyncio.run(
         _create_test_composition_proposal(
             service,
@@ -105,7 +98,7 @@ def test_legacy_accept_maps_runtime_preflight_failure_and_leaves_proposal_pendin
             summary="Replace the pipeline.",
             rationale="Requested by the current composer turn.",
             affects=("graph", "validation", "yaml"),
-            arguments_json=_set_pipeline_arguments(input_path),
+            arguments_json=_set_pipeline_arguments(app, session_id),
             base_state_id=None,
             actor="composer-web:user:alice",
         )
@@ -145,20 +138,8 @@ def test_pipeline_accept_maps_runtime_preflight_failure_and_leaves_proposal_pend
     client = TestClient(app, raise_server_exceptions=False)
     session = client.post("/api/sessions", json={"title": "Pipeline accept preflight"}).json()
     session_id = uuid.UUID(session["id"])
-    input_path = tmp_path / "blobs" / str(session_id) / "canonical.csv"
-    input_path.parent.mkdir(parents=True, exist_ok=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
-    pipeline = {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {"path": str(input_path), "schema": {"mode": "observed"}},
-            "on_validation_failure": "discard",
-        },
-        "nodes": [],
-        "edges": [],
-        "outputs": _set_pipeline_arguments(input_path)["outputs"],
-    }
+    pipeline = _set_pipeline_arguments(app, session_id)
+    del pipeline["metadata"]
     envelope = PipelineProposal.create(
         pipeline=pipeline,
         base=AbsentBase(),

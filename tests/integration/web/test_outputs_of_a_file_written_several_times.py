@@ -16,6 +16,7 @@ from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMet
 from elspeth.web.config import WebSettings
 from elspeth.web.sessions.protocol import SESSION_TERMINAL_RUN_STATUS_VALUES, CompositionStateData
 from tests.fixtures.identities import wire_test_pipeline_user_authority
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 
 _ACCEPTED, _REJECTED = "alpha", "beta"
@@ -54,14 +55,18 @@ async def _listed_and_downloaded(
         headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
         created = await client.post("/api/sessions", headers=headers, json={"title": "several writes"})
         session_id = created.json()["id"]
-        source = tmp_path / "blobs" / session_id / "input.csv"
-        source.parent.mkdir(parents=True)
-        source.write_text(f"id,name\n1,{_ACCEPTED}\nnot-a-number,{_REJECTED}\n")
+        source = await upload_source(
+            app.state.session_engine, tmp_path, session_id, f"id,name\n1,{_ACCEPTED}\nnot-a-number,{_REJECTED}\n".encode()
+        )
         state = CompositionState(
             source=SourceSpec(
                 plugin="csv",
                 on_success="primary",
-                options={"path": str(source), "schema": {"mode": "fixed", "fields": ["id: int", "name: str"]}},
+                options={
+                    "path": source.storage_path,
+                    "blob_ref": str(source.id),
+                    "schema": {"mode": "fixed", "fields": ["id: int", "name: str"]},
+                },
                 on_validation_failure=rejected_to,
             ),
             nodes=(),

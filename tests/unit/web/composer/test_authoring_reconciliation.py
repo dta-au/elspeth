@@ -44,6 +44,8 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.composer_graphs import state_of
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.tool_calls import execute_tool
+from tests.helpers.web_sources import graph_source, upload_source
+from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
 
 
 def _requirement(
@@ -650,37 +652,73 @@ def test_omitted_resolved_source_contract_reopens_when_its_guarantee_is_removed(
     assert reopened["event_id"] is None
 
 
-@pytest.mark.parametrize("compact_shell", [False, True])
-@pytest.mark.parametrize("skip_rows", [0, 1])
-def test_public_set_source_preserves_unchanged_acknowledgement(tmp_path: Path, compact_shell: bool, skip_rows: int) -> None:
+def _reviewed_remote_source() -> CompositionState:
     previous = _resolved_source_contract_state(required_fields=["colour"])
     source = previous.sources["source"]
-    options = deep_thaw(source.options)
-    options["path"] = str(tmp_path / "blobs" / "session" / "rows.csv")
-    previous = previous.with_named_source("source", replace(source, options=options))
+    specimen = graph_source(source.on_success, key="rows.csv")
+    options = {**specimen["options"], **source.options}
+    del options["path"]
+    return previous.with_named_source("source", replace(source, plugin=specimen["plugin"], options=options))
+
+
+harness = plural_blob_tests.harness
+
+
+@pytest.mark.parametrize("compact_shell", [False, True])
+@pytest.mark.parametrize("skip_rows", [0, 1])
+@pytest.mark.parametrize("writer", ["set_source", "set_source_from_blob"])
+def test_public_set_source_preserves_unchanged_acknowledgement(
+    tmp_path: Path, compact_shell: bool, skip_rows: int, writer: str, harness
+) -> None:
+    import asyncio
+
+    from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
+    from tests.helpers.session_fences import fenced_operation_context
+
+    engine, _, session_id = harness
+    if writer == "set_source_from_blob":
+        previous = _resolved_source_contract_state(required_fields=["colour"])
+        source = previous.sources["source"]
+        blob = asyncio.run(upload_source(engine, tmp_path, session_id, b"colour\nred\n", filename="rows.csv"))
+        options = deep_thaw(source.options)
+        del options["path"]
+        stored = {**options, "path": blob.storage_path, "blob_ref": str(blob.id)}
+        previous = previous.with_named_source("source", replace(source, options=stored))
+        binding = {"blob_id": str(blob.id)}
+        change = {"skip_rows": skip_rows}
+    else:
+        previous = _reviewed_remote_source()
+        options = deep_thaw(previous.sources["source"].options)
+        binding = {"plugin": previous.sources["source"].plugin}
+        change = {"csv_options": {"delimiter": ";" if skip_rows else ","}}
     acknowledged = dict(options[INTERPRETATION_REQUIREMENTS_KEY][0])
     supplied = deep_thaw(options)
-    supplied["skip_rows"] = skip_rows
+    supplied.update(change)
     if compact_shell:
         supplied[INTERPRETATION_REQUIREMENTS_KEY] = [{key: acknowledged[key] for key in ("kind", "user_term", "draft")}]
     context = _trained_context()
 
-    result = execute_tool(
-        "set_source",
-        {"plugin": "csv", "options": supplied, "on_success": "in", "on_validation_failure": "discard"},
-        previous,
-        context.catalog,
-        plugin_snapshot=context.plugin_snapshot,
-        data_dir=str(tmp_path),
-        session_id="session",
-        validate_arguments=True,
-        require_data_dir_for_paths=True,
-    )
+    with fenced_operation_context(engine, session_id) as operation:
+        result = execute_tool(
+            writer,
+            {**binding, "options": supplied, "on_success": "in", "on_validation_failure": "discard"},
+            previous,
+            context.catalog,
+            plugin_snapshot=context.plugin_snapshot,
+            data_dir=str(tmp_path),
+            session_id=session_id,
+            session_engine=engine,
+            session_operation_context=operation,
+            session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
+            validate_arguments=True,
+            require_data_dir_for_paths=True,
+        )
 
     assert result.success, result.data
     carried = deep_thaw(result.updated_state.sources["source"].options)[INTERPRETATION_REQUIREMENTS_KEY][0]
     assert carried == acknowledged
-    assert result.updated_state.sources["source"].options["skip_rows"] == skip_rows
+    for key, value in change.items():
+        assert result.updated_state.sources["source"].options[key] == value
     persisted = _state_payload_for_compose_turn(result).data
     assert persisted.sources["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY][0]["event_id"] == "event-1"
     assert persisted.sources["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY][0][
@@ -689,10 +727,9 @@ def test_public_set_source_preserves_unchanged_acknowledgement(tmp_path: Path, c
 
 
 def test_public_set_source_cannot_erase_blocking_corrupt_acknowledgement(tmp_path: Path) -> None:
-    previous = _resolved_source_contract_state(required_fields=["colour"])
+    previous = _reviewed_remote_source()
     source = previous.sources["source"]
     options = deep_thaw(source.options)
-    options["path"] = str(tmp_path / "blobs" / "session" / "rows.csv")
     options[INTERPRETATION_REQUIREMENTS_KEY][0]["accepted_artifact_hash"] = "a" * 64
     previous = previous.with_named_source("source", replace(source, options=options))
     assert len(interpretation_sites(previous)) == 1
@@ -700,7 +737,7 @@ def test_public_set_source_cannot_erase_blocking_corrupt_acknowledgement(tmp_pat
 
     result = execute_tool(
         "set_source",
-        {"plugin": "csv", "options": options, "on_success": "in", "on_validation_failure": "discard"},
+        {"plugin": source.plugin, "options": options, "on_success": "in", "on_validation_failure": "discard"},
         previous,
         context.catalog,
         plugin_snapshot=context.plugin_snapshot,
@@ -717,18 +754,16 @@ def test_public_set_source_cannot_erase_blocking_corrupt_acknowledgement(tmp_pat
 
 
 def test_public_set_source_reopens_acknowledgement_when_guarantee_is_removed(tmp_path: Path) -> None:
-    previous = _resolved_source_contract_state(required_fields=["colour"])
+    previous = _reviewed_remote_source()
     source = previous.sources["source"]
     options = deep_thaw(source.options)
-    options["path"] = str(tmp_path / "blobs" / "session" / "rows.csv")
-    previous = previous.with_named_source("source", replace(source, options=options))
     supplied = deep_thaw(options)
     supplied["schema"] = {"mode": "observed"}
     context = _trained_context()
 
     result = execute_tool(
         "set_source",
-        {"plugin": "csv", "options": supplied, "on_success": "in", "on_validation_failure": "discard"},
+        {"plugin": source.plugin, "options": supplied, "on_success": "in", "on_validation_failure": "discard"},
         previous,
         context.catalog,
         plugin_snapshot=context.plugin_snapshot,
@@ -748,9 +783,9 @@ def test_public_set_source_reopens_acknowledgement_when_guarantee_is_removed(tmp
 
 @pytest.mark.parametrize("row_supplied", [False, True], ids=["omitted", "echoed"])
 def test_public_set_source_drops_source_contract_card_from_explicit_schema(tmp_path: Path, row_supplied: bool) -> None:
-    previous = _resolved_source_contract_state(required_fields=["colour"])
+    previous = _reviewed_remote_source()
     options = {
-        "path": str(tmp_path / "blobs" / "session" / "rows.csv"),
+        **graph_source(key="rows.csv")["options"],
         "schema": {"mode": "flexible", "fields": ["colour: str"]},
     }
     if row_supplied:
@@ -759,7 +794,7 @@ def test_public_set_source_drops_source_contract_card_from_explicit_schema(tmp_p
 
     result = execute_tool(
         "set_source",
-        {"plugin": "csv", "options": options, "on_success": "in", "on_validation_failure": "discard"},
+        {"plugin": previous.sources["source"].plugin, "options": options, "on_success": "in", "on_validation_failure": "discard"},
         previous,
         context.catalog,
         plugin_snapshot=context.plugin_snapshot,

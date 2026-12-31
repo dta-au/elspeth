@@ -122,11 +122,12 @@ class _Session:
         response = await self.client.request(method, path, headers=self.headers, **arguments)
         return response.status_code, response.json()
 
-    async def upload(self, name: str, content: bytes, media_type: str) -> str:
+    async def upload(self, name: str, content: bytes, media_type: str) -> dict[str, str]:
         status, blob = await self.request("POST", f"/api/sessions/{self.session_id}/blobs", files={"file": (name, content, media_type)})
         assert status == 201, blob
         with self.app.state.session_engine.connect() as connection:
-            return str(connection.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == blob["id"])).scalar_one())
+            path = connection.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == blob["id"])).scalar_one()
+        return {"path": str(path), "blob_ref": blob["id"]}
 
     async def accept_the_card(self, plugin: str, options: dict[str, Any]) -> None:
         """Save a graph whose step needs ``colour``, show the card for it, and accept it as the user does."""
@@ -237,8 +238,8 @@ async def _session(work_dir: Path, **settings: Any) -> AsyncIterator[_Session]:
 async def test_a_row_without_the_promised_column_is_discarded_and_named(tmp_path: Path) -> None:
     async with _session(tmp_path) as session:
         content = "".join(json.dumps(row) + "\n" for row in _ROWS).encode()
-        path = await session.upload("rows.jsonl", content, "application/x-ndjson")
-        await session.accept_the_card("json", {"path": path, "format": "jsonl"})
+        source = await session.upload("rows.jsonl", content, "application/x-ndjson")
+        await session.accept_the_card("json", {**source, "format": "jsonl"})
 
         run = await session.finished_run()
 
@@ -258,8 +259,8 @@ async def test_a_row_without_the_promised_column_is_discarded_and_named(tmp_path
 async def test_a_promise_that_the_source_can_never_keep_is_refused_before_a_run(tmp_path: Path) -> None:
     """Every row of a text source has one field, so no user can promise another one."""
     async with _session(tmp_path) as session:
-        path = await session.upload("lines.txt", b"one\ntwo\n", "text/plain")
-        await session.accept_the_card("text", {"path": path, "column": "line"})
+        source = await session.upload("lines.txt", b"one\ntwo\n", "text/plain")
+        await session.accept_the_card("text", {**source, "column": "line"})
 
         status, validation = await session.request("POST", f"/api/sessions/{session.session_id}/validate")
         assert status == 200, validation
@@ -306,13 +307,13 @@ async def test_a_failed_web_run_keeps_a_declared_option_value_out_of_every_recor
         secret_wiring_allowlist=(rule,),
     ) as session:
         row = json.dumps({"id": "whole-run", "token": _ORDINARY_ROW_TOKEN}).encode() + b"\n"
-        path = await session.upload("row.jsonl", row, "application/x-ndjson")
+        source = await session.upload("row.jsonl", row, "application/x-ndjson")
         observed = {"mode": "observed"}
         state = CompositionState(
             source=SourceSpec(
                 plugin="json",
                 on_success="rows",
-                options={"path": path, "format": "jsonl", "schema": observed},
+                options={**source, "format": "jsonl", "schema": observed},
                 on_validation_failure="discard",
             ),
             nodes=(

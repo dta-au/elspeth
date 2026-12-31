@@ -75,6 +75,7 @@ from tests.helpers.composer_fences import fenced_tool_context
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.tool_calls import begin_dispatch, execute_tool
+from tests.helpers.web_sources import graph_source, upload_source
 from tests.unit.web.composer._probe_lifecycle_helpers import DelegatingPluginManagerDouble
 from tests.unit.web.composer.tool_dictionary.drafts import shield_review
 
@@ -304,14 +305,22 @@ def test_blob_binding_context_refusal_does_not_report_saved_graph_errors(tmp_pat
     assert "validation_delta" not in result.to_dict()
 
 
-@pytest.mark.parametrize("surface", ["source", "named_source", "sink"])
+@pytest.mark.parametrize("surface", ["source", "named_source", "connected_source", "sink"])
 def test_candidate_path_refusals_keep_server_roots_out_of_tool_history_and_planner(tmp_path: Path, surface: str) -> None:
     private_root = tmp_path / "NON-AUTHORED-SERVER-ROOT-CANARY"
+    context = _trained_context(data_dir=private_root)
     args = _linear_args(private_root)
-    args["source"]["options"]["path"] = "blobs/test-session/input.csv"
     escaped_path = "/outside-session/authored-path"
-    if surface in {"source", "named_source"}:
-        args["source"]["options"]["path"] = escaped_path
+    if surface == "connected_source":
+        # A genuine upload under a different data root reaches the folder check.
+        engine, session_id, _ = _session_with_user_message()
+        blob = asyncio.run(upload_source(engine, tmp_path, session_id))
+        context = replace(context, session_engine=engine, session_id=session_id)
+        args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}}, blob_id=str(blob.id))
+        raw_message = _validate_source_path({"path": blob.storage_path, "blob_ref": str(blob.id)}, str(private_root), session_id=session_id)
+        code, subject = "source_path_policy_invalid", "source"
+    elif surface in {"source", "named_source"}:
+        args["source"].update(plugin="csv", options={"path": escaped_path, "schema": {"mode": "observed"}})
         raw_message = _validate_source_path(args["source"]["options"], str(private_root), session_id="test-session")
         code, subject = "source_path_policy_invalid", "source"
         if surface == "named_source":
@@ -322,12 +331,15 @@ def test_candidate_path_refusals_keep_server_roots_out_of_tool_history_and_plann
         args["outputs"][0]["options"]["path"] = escaped_path
         raw_message = _validate_sink_path(args["outputs"][0]["options"], str(private_root), session_id="test-session")
         code, subject = "sink_path_policy_invalid", "output:main"
-    # The underlying validator really contains the server-owned root: this is
-    # a disclosure canary, not a test that happens to supply harmless messages.
-    assert raw_message is not None and str(private_root) in raw_message
+    assert raw_message is not None
+    if surface in {"sink", "connected_source"}:
+        assert str(private_root) in raw_message
+    else:
+        assert "set_source_from_blob" in raw_message
+        assert str(private_root) not in raw_message
     assert "NON-AUTHORED-SERVER-ROOT-CANARY" not in str(args)
     state = _empty_state()
-    result = build_set_pipeline_candidate(args, state, _trained_context(data_dir=private_root)).result
+    result = build_set_pipeline_candidate(args, state, context).result
     assert result.updated_state is state
     assert result.affected_nodes == ()
     assert [(entry.error_code, entry.rejected_component) for entry in result.validation.errors] == [(code, subject)]
@@ -408,7 +420,7 @@ def test_bound_source_refusal_keeps_the_actual_request_policy_reason(tmp_path: P
         )
     context = replace(_blocked_context(PluginId("source", "csv"), data_dir=tmp_path), session_engine=engine, session_id=session_id)
     args = _linear_args(tmp_path)
-    args["source"]["blob_id"] = str(blob.id)
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}}, blob_id=str(blob.id))
     state = _empty_state()
     result = build_set_pipeline_candidate(args, state, context).result
     assert result.updated_state is state
@@ -506,7 +518,7 @@ def test_admitted_blob_source_schema_failure_propagates_without_effects(
 def test_postbuilder_inline_quota_refusal_has_no_candidate_effects(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _linear_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": "name,score\nada,42\n"}
     args["outputs"][0]["options"]["path"] = str(tmp_path / "outputs" / session_id / "result.json")
     state = _empty_state()
@@ -817,15 +829,7 @@ def _file_options(path: Path) -> dict[str, Any]:
 
 def _linear_args(tmp_path: Path) -> dict[str, Any]:
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {
-                "path": str(tmp_path / "blobs" / "test-session" / "input.csv"),
-                "schema": {"mode": "observed"},
-            },
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source(),
         "nodes": [
             {
                 "id": "copy",
@@ -1199,8 +1203,11 @@ def test_exact_reviewed_non_blob_path_remains_subject_to_candidate_path_policy(t
 
     assert authority is not None
     assert authority.verified_blob_paths == {}
-    assert candidate.acceptable is True, candidate.result.to_dict()
-    assert candidate.result.updated_state.sources["source"].options["path"] == reviewed_path
+    assert not candidate.acceptable
+    assert not candidate.result.updated_state.sources
+    (error,) = candidate.result.validation.errors
+    assert error.error_code == "source_path_policy_invalid"
+    assert "set_source_from_blob" in error.message
 
 
 def test_exact_owned_raw_storage_path_remains_private_executable_authority(tmp_path: Path) -> None:
@@ -1663,24 +1670,8 @@ def test_normalizer_skips_revalidation_for_a_withheld_rejection_across_snapshots
 def _named_multi_source_queue_args(tmp_path: Path) -> dict[str, Any]:
     return {
         "sources": {
-            "orders": {
-                "plugin": "csv",
-                "on_success": "inbound",
-                "on_validation_failure": "discard",
-                "options": {
-                    "path": str(tmp_path / "blobs" / "test-session" / "orders.csv"),
-                    "schema": {"mode": "observed"},
-                },
-            },
-            "refunds": {
-                "plugin": "csv",
-                "on_success": "inbound",
-                "on_validation_failure": "discard",
-                "options": {
-                    "path": str(tmp_path / "blobs" / "test-session" / "refunds.csv"),
-                    "schema": {"mode": "observed"},
-                },
-            },
+            "orders": graph_source("inbound", key="orders.csv"),
+            "refunds": graph_source("inbound", key="refunds.csv"),
         },
         "nodes": [
             {
@@ -1792,10 +1783,10 @@ def _gate_args(tmp_path: Path) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("trigger", "expected_hash"),
     [
-        ({"count": 5}, "65bbc8229ba5e2c76290681c463404cf50e71f577d3336d79f1f49972b49dccf"),
-        ({"count": 5, "condition": None}, "9e5137d915b85e909cf1942617db4cc576eaa098435deb8f276e7b301f5275a0"),
-        ({"count": 5, "timeout_seconds": None, "condition": None}, "67ea4b208dceb596ae3f3001dd54f7867f4fefc12c832019e652c0d80df37027"),
-        ({}, "e3fde2d3af910973b54ffe94c29b833cfe91ad4ae0ec7c285c90c08d2271b9ac"),
+        ({"count": 5}, "e3fbf412a5ccf909dc5925b40093cc2fe0740324ac6ab373994583a265fd47ec"),
+        ({"count": 5, "condition": None}, "e8e3091e7b9b4ad62154a11814ba4225d84e6ab68d062a5e98037ae54827180c"),
+        ({"count": 5, "timeout_seconds": None, "condition": None}, "79cf975c597ceda47535835d36f4c239a123ae44f698934650813dcc4085d3de"),
+        ({}, "8bd089ce68b70d614f482c4957ce5290b18e3ce53f447478debc27b708a12cff"),
     ],
 )
 def test_full_and_incremental_writes_preserve_authored_trigger(trigger, expected_hash) -> None:
@@ -1973,14 +1964,16 @@ def _multi_output_args(tmp_path: Path) -> dict[str, Any]:
     return args
 
 
+# The graph-only specimens use CSV objects in S3. Restoring just the old
+# source plugin and options reproduced each previous hash.
 _EXPECTED_STATE_HASHES = {
-    "linear": "21dbf5afc36a0cc402394e1c59bfbb58304ea5564930998ab8b1b8851b78d1e9",
-    "named_multi_source_queue": "965e2b3991d2347b633baf4e54e71e37995c10bc386356b547b7a207f8b65f9c",
+    "linear": "b64ad3bbd2bed8bd99ab2b8efda74e2cd6b9a5b99f82718353e2ea2af15a86a3",
+    "named_multi_source_queue": "f0ab6e1bea0b6e9759c4e4a1ebe859075c3d2be00c07eba675b638e046bea63a",
     # Structural coalesces carry no plugin options; the gate is named
     # fork_gate because the bare token "fork" is reserved.
-    "fork_coalesce": "1ddeec3f4651913bbcfab572e27851f9f8311810e7b00fe22bc3aea687f52f39",
-    "gate": "412ce2cb0a7df019adf8d99f34f9e5a9efd2c9502117b8d96102a2e4ce4f6c40",
-    "aggregation": "427cde0492596be8a65cf854e3183de0c868f31fb7a24884d4bd86963fbb22cd",
+    "fork_coalesce": "5bd9d3fe4a2258c90af4b975bd2549c1f113692ae2c588e7534331b71b059d0b",
+    "gate": "f38e9a088ea722b88c7bbd576656ecc6c1236df8bba640acb14856bc3d800ff9",
+    "aggregation": "3cef9f4524bff7ba6a3ecc940720d7bfdcd1b6247bdacf03332397f872d8e90c",
     # Re-pinned 2026-09-14: the multi-query llm node's staged prompt review now
     # drafts the rendered prompt SURFACE (per-query templates, system prompt,
     # node-level in-use status) instead of the node-level prompt_template alone
@@ -1992,8 +1985,8 @@ _EXPECTED_STATE_HASHES = {
     # Control: the same fixture without the system_prompt, on the tree without
     # the rule, reproduces the previous pin 55dd9ee6… exactly.
     # The pending card shows the query input binding, typed answer fields and provider enforcement.
-    "structured_llm": "30bc371ee3d0490b87582348a22306282166777efcb18b82d8ce53447a3ce589",
-    "multi_output": "a8e0698429a06efa22423ebc37033b585f1b6cdc225eb2501b4d69ee6b67ad8a",
+    "structured_llm": "29fe2b78c8633b5ce60777b146cb0904cea0a9ea08d76c980b2027268b0c03df",
+    "multi_output": "7e229637215d9ce4412dd9145dd7d2f8b3737257e8fe51f1e467b9e76d521128",
 }
 
 _EXPECTED_WARNINGS = {
@@ -2123,6 +2116,10 @@ def _semantic_failure_cases(tmp_path: Path) -> list[tuple[str, dict[str, Any], T
     unknown["nodes"][0]["plugin"] = "not_installed"
 
     blocked = _linear_args(tmp_path)
+    engine, session_id, _ = _session_with_user_message()
+    upload = asyncio.run(upload_source(engine, tmp_path, session_id))
+    blocked["source"].update(plugin="csv", blob_id=str(upload.id), options={"schema": {"mode": "observed"}})
+    restricted = _blocked_context(PluginId("transform", "passthrough"), data_dir=tmp_path)
 
     invalid_profile = _linear_args(tmp_path)
 
@@ -2179,7 +2176,7 @@ def _semantic_failure_cases(tmp_path: Path) -> list[tuple[str, dict[str, Any], T
         (
             "blocked_plugin",
             blocked,
-            _blocked_context(PluginId("transform", "passthrough"), data_dir=tmp_path),
+            replace(restricted, session_engine=engine, session_id=session_id),
             "Node 'copy': transform plugin selection is unavailable (plugin_not_enabled): "
             "the plugin is installed but not turned on in this deployment's plugin policy; an operator must enable it",
             "plugin_not_enabled",
@@ -2541,7 +2538,7 @@ def test_later_path_refusal_does_not_persist_a_prepared_inline_source(tmp_path: 
     """A good inline source must not write bytes before all paths are admitted."""
     engine, session_id, message_id = _session_with_user_message()
     args = _linear_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": "name,score\nada,42\n"}
     args["outputs"][0]["options"]["path"] = str(tmp_path / "outside-session.jsonl")
     expected = ("sink_path_policy_invalid", "output:main")
@@ -2830,7 +2827,7 @@ async def test_current_executor_inline_blob_effects_are_single_settlement(tmp_pa
     }
 
 
-def _operator_profile_view(tmp_path: Path) -> ToolContext:
+def _operator_profile_view(tmp_path: Path) -> tuple[ToolContext, str]:
     """Production-path policy wiring with one OpenRouter LLM operator profile.
 
     Mirrors the live deployment posture (ELSPETH_WEB__LLM_PROFILES + a
@@ -2892,19 +2889,20 @@ def _operator_profile_view(tmp_path: Path) -> ToolContext:
         generation_key=b"profile-test-key",
     )
     view = PolicyCatalogView(create_catalog_service(), snapshot, profiles)
-    return ToolContext(catalog=view, plugin_snapshot=snapshot, data_dir=str(tmp_path), session_id="test-session")
+    engine, session_id, _ = _session_with_user_message()
+    blob = asyncio.run(upload_source(engine, tmp_path, session_id, b"color_name,hex,a\nblue,0000ff,1\n"))
+    context = ToolContext(catalog=view, plugin_snapshot=snapshot, data_dir=str(tmp_path), session_id=session_id, session_engine=engine)
+    return context, str(blob.id)
 
 
-def _ab_multi_query_args(tmp_path: Path) -> dict[str, Any]:
+def _ab_multi_query_args(blob_id: str) -> dict[str, Any]:
     """The canonical web A/B shape: ONE llm node, two queries, reconciled row."""
     return {
         "source": {
             "plugin": "csv",
             "on_success": "rows",
-            "options": {
-                "path": str(tmp_path / "blobs" / "test-session" / "colours.csv"),
-                "schema": {"mode": "flexible", "fields": ["color_name: str", "hex: str"]},
-            },
+            "blob_id": blob_id,
+            "options": {"schema": {"mode": "flexible", "fields": ["color_name: str", "hex: str"]}},
             "on_validation_failure": "discard",
         },
         "nodes": [
@@ -2965,10 +2963,10 @@ def test_profile_lowered_llm_multi_query_candidate_is_acceptable(tmp_path: Path)
     unrepairable rejection until REPAIR_EXHAUSTED.
     """
     (tmp_path / "outputs").mkdir(exist_ok=True)
-    context = _operator_profile_view(tmp_path)
+    context, blob_id = _operator_profile_view(tmp_path)
     state = _empty_state()
 
-    candidate = build_set_pipeline_candidate(_ab_multi_query_args(tmp_path), state, context)
+    candidate = build_set_pipeline_candidate(_ab_multi_query_args(blob_id), state, context)
 
     rejection = None if candidate.acceptable else candidate.result.validation.errors[0].message
     assert candidate.acceptable is True, f"canonical A/B shape rejected: {rejection}"
@@ -2981,10 +2979,10 @@ def test_bare_relative_sink_path_canonicalizes_to_outputs_pool(tmp_path: Path) -
     sink form does (elspeth-859e2702dd L3), instead of parking an unrepairable
     S2 rejection: live sessions a5a5f599 (3 sonnet repairs + the opus hatch,
     all rejected on the identical bare filename)."""
-    args = _ab_multi_query_args(tmp_path)
+    context, blob_id = _operator_profile_view(tmp_path)
+    args = _ab_multi_query_args(blob_id)
     args["outputs"][0]["options"]["path"] = "colour_ab.json"
     (tmp_path / "outputs").mkdir(exist_ok=True)
-    context = _operator_profile_view(tmp_path)
     state = _empty_state()
 
     candidate = build_set_pipeline_candidate(args, state, context)
@@ -2996,10 +2994,10 @@ def test_bare_relative_sink_path_canonicalizes_to_outputs_pool(tmp_path: Path) -
 
 
 def test_parent_traversal_sink_path_still_rejected(tmp_path: Path) -> None:
-    args = _ab_multi_query_args(tmp_path)
+    context, blob_id = _operator_profile_view(tmp_path)
+    args = _ab_multi_query_args(blob_id)
     args["outputs"][0]["options"]["path"] = "../escape.json"
     (tmp_path / "outputs").mkdir(exist_ok=True)
-    context = _operator_profile_view(tmp_path)
 
     candidate = build_set_pipeline_candidate(args, _empty_state(), context)
 
@@ -3009,10 +3007,10 @@ def test_parent_traversal_sink_path_still_rejected(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("path", [".", "./"])
 def test_current_directory_sink_path_returns_validation_failure(tmp_path: Path, path: str) -> None:
-    args = _ab_multi_query_args(tmp_path)
+    context, blob_id = _operator_profile_view(tmp_path)
+    args = _ab_multi_query_args(blob_id)
     args["outputs"][0]["options"]["path"] = path
     (tmp_path / "outputs").mkdir(exist_ok=True)
-    context = _operator_profile_view(tmp_path)
 
     candidate = build_set_pipeline_candidate(args, _empty_state(), context)
 
@@ -3158,7 +3156,7 @@ def test_singular_source_prevalidation_carries_plugin_options_invalid(tmp_path: 
     # in the planner view for "Invalid options for source 'csv': path: Field
     # required"). Same check, same code, both branches.
     args = _linear_args(tmp_path)
-    del args["source"]["options"]["path"]
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
 
     candidate = build_set_pipeline_candidate(args, _empty_state(), _trained_context(data_dir=tmp_path))
 
@@ -3176,11 +3174,7 @@ def test_unknown_llm_provider_is_a_coded_rejection_not_an_escape(tmp_path: Path)
     # raised (e.g. unknown LLM provider) — surface it"). Tier-3 input must
     # never escape the candidate boundary: planner path degraded it to the
     # unrepairable CANDIDATE_CONSTRUCTION_ERROR; non-planner tool paths 500'd.
-    csv_path = tmp_path / "blobs" / "test-session" / "in.csv"
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    csv_path.write_text("a\n1\n")
     args = _linear_args(tmp_path)
-    args["source"]["options"]["path"] = str(csv_path)
     args["nodes"] = [
         {
             "id": "summarise",
@@ -3216,12 +3210,9 @@ def test_private_profile_option_rejection_names_the_real_cause(tmp_path: Path) -
     # into the availability message. The profile IS available; the author
     # included an option the operator layer owns. The finding must say so,
     # or no planner can repair it.
-    context = _operator_profile_view(tmp_path)
-    csv_path = tmp_path / "blobs" / "test-session" / "in.csv"
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    csv_path.write_text("a\n1\n")
+    context, blob_id = _operator_profile_view(tmp_path)
     args = _linear_args(tmp_path)
-    args["source"]["options"]["path"] = str(csv_path)
+    args["source"].update(plugin="csv", blob_id=blob_id, options={"schema": {"mode": "observed"}})
     args["nodes"] = [
         {
             "id": "summarise",
@@ -3260,12 +3251,9 @@ def test_query_template_interpretation_token_is_rejected_at_the_compose_gate(tmp
     # in per-query templates passed compose and crash ENGINE BUILD after
     # operator review resolution (the resolver rewrites only the node-level
     # template; no delivery mechanism exists for per-query slots).
-    context = _operator_profile_view(tmp_path)
-    csv_path = tmp_path / "blobs" / "test-session" / "in.csv"
-    csv_path.parent.mkdir(parents=True, exist_ok=True)
-    csv_path.write_text("a\n1\n")
+    context, blob_id = _operator_profile_view(tmp_path)
     args = _linear_args(tmp_path)
-    args["source"]["options"]["path"] = str(csv_path)
+    args["source"].update(plugin="csv", blob_id=blob_id, options={"schema": {"mode": "observed"}})
     args["source"]["options"]["schema"] = {"mode": "flexible", "fields": ["a: str"]}
     args["nodes"] = [
         {
@@ -3871,10 +3859,10 @@ def test_profile_lowering_still_validates_the_lowered_graph(tmp_path: Path, monk
     candidate carries; dropping the provisional walk must not drop this one.
     """
     (tmp_path / "outputs").mkdir(exist_ok=True)
-    context = _operator_profile_view(tmp_path)
+    context, blob_id = _operator_profile_view(tmp_path)
     walked = _record_state_walks(monkeypatch)
 
-    candidate = build_set_pipeline_candidate(_ab_multi_query_args(tmp_path), _empty_state(), context)
+    candidate = build_set_pipeline_candidate(_ab_multi_query_args(blob_id), _empty_state(), context)
 
     assert candidate.acceptable is True
     final = candidate.result.updated_state

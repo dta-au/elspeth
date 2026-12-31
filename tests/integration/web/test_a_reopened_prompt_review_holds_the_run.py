@@ -28,6 +28,7 @@ from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.integration.web.test_secret_reference_scope_routes import _PROFILE_SECRET, _SECRET, _settings, _skip_catalog_prime
 from tests.unit.web.composer.test_tools import execute_tool
@@ -52,9 +53,7 @@ class _Session:
         return response.status_code, response.json()
 
     async def store(self, work_dir: Path, prompt: str, *, own_model: bool = False) -> UUID:
-        rows = work_dir / "blobs" / self.session_id / "input.csv"
-        rows.parent.mkdir(parents=True, exist_ok=True)
-        rows.write_text("text\nalpha\n", encoding="utf-8")
+        rows = await upload_source(self.app.state.session_engine, work_dir, self.session_id, b"text\nalpha\n")
         options: dict[str, Any] = {
             "profile": "text-model",
             "system_prompt": "You rate short texts.",
@@ -93,7 +92,7 @@ class _Session:
             source=SourceSpec(
                 plugin="csv",
                 on_success="rows",
-                options={"path": str(rows), "schema": {"mode": "flexible", "fields": ["text: str"]}},
+                options={"path": rows.storage_path, "blob_ref": str(rows.id), "schema": {"mode": "flexible", "fields": ["text: str"]}},
                 on_validation_failure="discard",
             ),
             nodes=(

@@ -36,6 +36,7 @@ from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, P
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.models import blobs_table
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
 from tests.unit.web.composer import test_splice_transform_tool as splice_fixtures
 
@@ -196,17 +197,10 @@ def _state(*nodes: NodeSpec) -> CompositionState:
 
 def _set_pipeline_arguments(blob_env: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
     data_dir = Path(blob_env["data_dir"])
-    source_dir = data_dir / "blobs" / blob_env["session_id"]
     output_dir = data_dir / "outputs" / blob_env["session_id"]
-    source_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {"path": str(source_dir / "input.csv"), "schema": {"mode": "observed"}},
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source(),
         "nodes": [
             {
                 "id": "inject",

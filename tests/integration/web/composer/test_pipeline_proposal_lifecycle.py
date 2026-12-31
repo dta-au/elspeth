@@ -70,6 +70,7 @@ from tests.helpers.proposal_admission import admitted, stand_in_admission
 from tests.helpers.session_fences import acquire_operation_context, fenced_operation_context
 from tests.helpers.stage_entry import require_stage_entry
 from tests.helpers.tool_calls import begin_dispatch
+from tests.helpers.web_sources import csv_source, graph_source, upload_source
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
@@ -170,15 +171,7 @@ def _plan(base: AbsentBase | PresentBase | None = None, *, pipeline: dict[str, o
 
 def _runnable_pipeline(tmp_path, session_id: UUID) -> dict[str, object]:
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {
-                "path": str(tmp_path / "blobs" / str(session_id) / "input.csv"),
-                "schema": {"mode": "observed"},
-            },
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source(),
         "nodes": [],
         "edges": [],
         "outputs": [
@@ -2229,22 +2222,13 @@ async def test_pipeline_commit_preserves_accepted_proposal_transform_nodes(
     tmp_path,
 ) -> None:
     """The accepted proposal graph reaches the executor with every transform intact."""
-    from elspeth.web.blobs.service import BlobServiceImpl
-
     session_id = uuid4()
     _insert_session(service, session_id)
-    with fenced_operation_context(service._engine, session_id, operation_kind=SessionOperationKind.CREATE) as create_context:
-        blob = await BlobServiceImpl(service._engine, tmp_path).create_blob(
-            session_id,
-            "project_urls.csv",
-            b"url\nhttps://example.gov.au/project-1.html\n",
-            "text/csv",
-            session_operation_context=create_context,
-            origin=UserRequest(),
-        )
+    blob = await upload_source(
+        service._engine, tmp_path, session_id, b"url\nhttps://example.gov.au/project-1.html\n", filename="project_urls.csv"
+    )
     source_options = {
         "schema": {"fields": ["url: str"], "mode": "flexible"},
-        "path": blob.storage_path,
         "delimiter": ",",
         "encoding": "utf-8",
     }
@@ -2255,14 +2239,7 @@ async def test_pipeline_commit_preserves_accepted_proposal_transform_nodes(
         "mode": "write",
     }
     planner_pipeline = {
-        "sources": {
-            "source": {
-                "plugin": "csv",
-                "options": dict(source_options),
-                "on_success": "raw_rows",
-                "on_validation_failure": "discard",
-            }
-        },
+        "source": {**csv_source(blob.id, "raw_rows"), "options": source_options},
         "nodes": [
             {
                 "id": "scrape",
@@ -2382,6 +2359,7 @@ async def test_pipeline_commit_preserves_accepted_proposal_transform_nodes(
         "shape": ("summarised", "output"),
     }
     assert set(committed.sources) == {"source"}
+    assert committed.sources["source"].options["blob_ref"] == str(blob.id)
     assert [output.name for output in committed.outputs] == ["output"]
     assert prepared.candidate_content_hash == prepared.executor_content_hash
 

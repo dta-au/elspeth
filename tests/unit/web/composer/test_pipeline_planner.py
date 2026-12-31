@@ -180,6 +180,7 @@ from tests.helpers.prompt_guard_clients import SingleCallPromptGuardClient
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.stage_entry import require_stage_entry
 from tests.helpers.tool_calls import admit_stand_in
+from tests.helpers.web_sources import graph_source, upload_source
 from tests.unit.web.composer._hint_selection import one_hint
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -775,15 +776,7 @@ _ALL_PROVIDER_DISCLOSURE_CANARIES = (
 
 def _pipeline(data_dir: Path, *, session_id: str = _TEST_SESSION_ID) -> dict[str, Any]:
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {
-                "path": str(data_dir / "blobs" / session_id / "input.csv"),
-                "schema": {"mode": "observed"},
-            },
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source(),
         "nodes": [],
         "edges": [],
         "outputs": [
@@ -833,7 +826,7 @@ def _pipeline_with_bogus_source_option(data_dir: Path) -> dict[str, Any]:
     ``rejected_mutation`` component — the exact failure class observed on the
     AWS acceptance runs (ticket elspeth-5904b1683a, F14).
     """
-    pipeline = _pipeline(data_dir)
+    pipeline = _inline_pipeline(data_dir)
     pipeline["source"]["options"]["bogus_option"] = True
     return pipeline
 
@@ -844,16 +837,10 @@ def _pipeline_with_short_form_llm_review(data_dir: Path) -> dict[str, Any]:
     The composer skill instructs the planner to stage a ``pipeline_decision``
     review as ``{kind, user_term, draft}`` (no server-owned ``id`` / ``status``).
     """
+    source = graph_source()
+    source["options"]["schema"] = {"mode": "flexible", "fields": ["text: str"]}
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {
-                "path": str(data_dir / "blobs" / _TEST_SESSION_ID / "input.csv"),
-                "schema": {"mode": "flexible", "fields": ["text: str"]},
-            },
-            "on_validation_failure": "discard",
-        },
+        "source": source,
         "nodes": [
             {
                 "id": "summarise",
@@ -1064,8 +1051,12 @@ async def _plan(
         raise AssertionError("Caller-owned operation context requires its exact provider engine")
     provider_engine = custody.session_engine
     if provider_engine is None:
-        provider_engine = create_session_engine("sqlite:///:memory:", poolclass=StaticPool, connect_args={"check_same_thread": False})
+        # Parallel discovery calls and upload resolution need independent
+        # transactions in the same session store.
+        provider_engine = create_session_engine(f"sqlite:///{tmp_path / (uuid4().hex + '.sqlite3')}")
         initialize_session_schema(provider_engine)
+        if custody_config is None:
+            custody = replace(custody, session_engine=provider_engine)
     authority = custody.session_operation_authority or SQLiteLocalSessionOperationAuthority(provider_engine)
     with provider_engine.begin() as connection:
         ensure_test_identity(connection, identity_id=origin.user_id)
@@ -2650,20 +2641,14 @@ def test_contract_comparison_rejects_hint_for_unoffered_tool() -> None:
 
 
 def _generic_document_abstract_pipeline(data_dir: Path) -> dict[str, Any]:
+    source = graph_source("documents", key="documents.csv")
+    source["options"]["schema"] = {
+        "mode": "flexible",
+        "fields": ["document_uri: str"],
+        "guaranteed_fields": ["document_uri"],
+    }
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "documents",
-            "options": {
-                "path": str(data_dir / "blobs" / _TEST_SESSION_ID / "documents.csv"),
-                "schema": {
-                    "mode": "flexible",
-                    "fields": ["document_uri: str"],
-                    "guaranteed_fields": ["document_uri"],
-                },
-            },
-            "on_validation_failure": "discard",
-        },
+        "source": source,
         "nodes": [
             {
                 "id": "fetch_document",
@@ -4114,6 +4099,9 @@ async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_au
     """An authored profile rejection keeps the policy code, not raw prose."""
     view, snapshot = _web_authored_policy_pair()
     candidate = _pipeline(tmp_path)
+    engine, origin = await _session_context()
+    blob = await upload_source(engine, tmp_path, origin.session_id, b"name\nAda\n")
+    candidate["source"].update(plugin="csv", blob_id=str(blob.id), options={"schema": {"mode": "observed"}})
     candidate["nodes"] = [
         {
             "id": "assess",
@@ -4143,6 +4131,8 @@ async def test_profile_rejection_keeps_diagnosis_through_feedback_and_attempt_au
             tool_context=tool_context,
             completion=completion,
             recorder=recorder,
+            originating_message=origin,
+            custody_config=replace(_custody(tmp_path), session_engine=engine),
             policy_override=(view, snapshot),
             repair_budget=1,
             model_overrides={"escape_hatch_model": None},
@@ -4195,10 +4185,14 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
 
     view, snapshot = _guardrail_profile_view(tmp_path)
     raw = _bare_llm_candidate()
-    del raw["source"]["inline_blob"]
-    raw["source"]["options"]["path"] = _pipeline(tmp_path)["source"]["options"]["path"]
+    engine, origin = await _session_context()
+    inline = raw["source"].pop("inline_blob")
+    blob = await upload_source(engine, tmp_path, origin.session_id, inline["content"].encode(), filename=inline["filename"])
+    raw["source"]["blob_id"] = str(blob.id)
     covered = _with_authored_controls(raw, llm_id="assess_ticket")
-    before = _stored_pipeline_state(raw, sources={"source": raw["source"]}, version=1) if case == "unrelated" else _empty_state()
+    saved = deepcopy(raw["source"])
+    saved["options"].update(path=blob.storage_path, blob_ref=saved.pop("blob_id"))
+    before = _stored_pipeline_state(raw, sources={"source": saved}, version=1) if case == "unrelated" else _empty_state()
     initial_node_ids = {node.id for node in before.nodes}
     if case == "unrelated":
         expected = deepcopy(raw)
@@ -4218,6 +4212,8 @@ async def test_planner_repairs_new_required_control_gaps_without_rewriting_candi
         completion=completion,
         current_state=before,
         recorder=recorder,
+        originating_message=origin,
+        custody_config=replace(_custody(tmp_path), session_engine=engine),
         policy_override=(view, snapshot),
         candidate_finalizer=_required_controls_candidate_finalizer(policy_catalog=view, plugin_snapshot=snapshot),
     )
@@ -4265,8 +4261,10 @@ async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(
 
     view, snapshot = _guardrail_profile_view(tmp_path)
     raw = _bare_llm_candidate()
-    del raw["source"]["inline_blob"]
-    raw["source"]["options"]["path"] = _pipeline(tmp_path)["source"]["options"]["path"]
+    engine, origin = await _session_context()
+    inline = raw["source"].pop("inline_blob")
+    blob = await upload_source(engine, tmp_path, origin.session_id, inline["content"].encode(), filename=inline["filename"])
+    raw["source"]["blob_id"] = str(blob.id)
     covered = _with_authored_controls(raw, llm_id="assess_ticket")
     completion = _ScriptedCompletion(
         _response_with_call_id("refused-proposal", "emit_pipeline_proposal", {"pipeline": raw}),
@@ -4279,6 +4277,8 @@ async def test_escape_hatch_receives_the_typed_refusal_and_every_aid_it_names(
         completion=completion,
         current_state=_empty_state(),
         repair_budget=0,
+        originating_message=origin,
+        custody_config=replace(_custody(tmp_path), session_engine=engine),
         policy_override=(view, snapshot),
         candidate_finalizer=_required_controls_candidate_finalizer(policy_catalog=view, plugin_snapshot=snapshot),
         model_overrides={
@@ -9455,7 +9455,7 @@ async def test_repair_only_attaches_an_unread_plugin_contract(tmp_path: Path, to
 @pytest.mark.asyncio
 async def test_repair_does_not_reattach_a_contract_from_an_earlier_repair(tmp_path: Path, tool_context: ToolContext) -> None:
     first = _pipeline_with_bogus_source_option(tmp_path)
-    second = _pipeline(tmp_path)
+    second = _inline_pipeline(tmp_path)
     second["source"]["options"]["another_bogus_option"] = True
     completion = _ScriptedCompletion(
         _response_with_call_id("first-rejection", "emit_pipeline_proposal", {"pipeline": first}),
@@ -9582,7 +9582,7 @@ def _bad_source(blobs: Path, **overrides: Any) -> dict[str, Any]:
     return {
         "plugin": "csv",
         "on_success": "clean",
-        "options": {"path": str(blobs / "in.csv"), **overrides},
+        "options": overrides,
         "on_validation_failure": "discard",
     }
 

@@ -8,6 +8,7 @@ import pytest
 
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.dependencies import create_catalog_service
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer.test_tools import _empty_state, execute_tool
 
 _OLD_OUTPUT_RECIPE = (
@@ -30,12 +31,7 @@ def _set_pipeline_with_output(output: dict[str, object], *, data_dir: str | None
     return execute_tool(
         "set_pipeline",
         {
-            "source": {
-                "plugin": "csv",
-                "on_success": "main",
-                "options": {"path": "/data/blobs/test-session/in.csv", "schema": {"mode": "observed"}},
-                "on_validation_failure": "discard",
-            },
+            "source": graph_source("main"),
             "nodes": [],
             "edges": [],
             "outputs": [output],

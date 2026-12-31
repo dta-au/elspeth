@@ -335,6 +335,7 @@ class TestExecutionFlow:
             output_path=output_path,
             nodes=[],
         )
+        state_record, owner = await _service_tests._connect_execution_inputs(service, execution_fixture, state_record, tmp_path)
         mock_session_service.get_current_state.return_value = state_record
         snapshot = PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service())
         service._plugin_snapshot_factory = lambda _user_id: snapshot
@@ -344,7 +345,7 @@ class TestExecutionFlow:
             patch.object(service, "_run_pipeline", return_value=None),
             patch.object(service._executor, "submit", wraps=physical_submit) as submit,
         ):
-            await _execute(service, session_id=session_id, user_id="alice", execution_fixture=execution_fixture)
+            await _execute(service, session_id=session_id, user_id="alice", execution_fixture=execution_fixture, authority=owner)
 
         submitted_args = submit.call_args.args[0].args
         assert submitted_args[3].plugin_snapshot is snapshot
@@ -452,6 +453,7 @@ class TestExecutionFlow:
                 }
             ],
         )
+        state_record, owner = await _service_tests._connect_execution_inputs(service, execution_fixture, state_record, tmp_path)
         state_record = _service_tests._with_accepted_shield_review(state_record, "summarise", snapshot)
         mock_session_service.get_current_state.return_value = state_record
         service._yaml_generator = yaml_generator
@@ -464,7 +466,7 @@ class TestExecutionFlow:
             patch.object(service._executor, "submit", wraps=physical_submit) as submit,
         ):
             with pytest.raises(ExecutionFanoutGuardRequired) as raised:
-                await _execute(service, session_id=session_id, user_id="alice", execution_fixture=execution_fixture)
+                await _execute(service, session_id=session_id, user_id="alice", execution_fixture=execution_fixture, authority=owner)
 
             risk = raised.value.guard.risks[0]
             assert risk.provider == "bedrock"
@@ -487,6 +489,7 @@ class TestExecutionFlow:
 
             await _execute(
                 service,
+                authority=owner,
                 session_id=session_id,
                 user_id="alice",
                 fanout_ack_token=raised.value.guard.ack_token,
@@ -678,12 +681,14 @@ class TestExecutionFlow:
         source_path = tmp_path / "blobs" / "input.txt"
         source_path.write_text("Ada\n", encoding="utf-8")
         mock_settings.data_dir = tmp_path
-        mock_session_service.get_current_state.return_value = _composition_state_record(
+        state_record = _composition_state_record(
             session_id=session_id,
             source_path=source_path,
             output_path=tmp_path / "outputs" / "output.jsonl",
             nodes=[],
         )
+        state_record, owner = await _service_tests._connect_execution_inputs(service, execution_fixture, state_record, tmp_path)
+        mock_session_service.get_current_state.return_value = state_record
         unrestricted = PluginAvailabilitySnapshot.for_trained_operator(create_catalog_service())
         control = PluginCapability.PROMPT_SHIELD
         shield = dict(unrestricted.selected)[control]
@@ -707,7 +712,7 @@ class TestExecutionFlow:
             patch.object(service._executor, "submit") as submit,
             pytest.raises(PipelineValidationError if preflight == "real" else RuntimeError) as refused,
         ):
-            await _execute(service, session_id=session_id, user_id="alice", execution_fixture=execution_fixture)
+            await _execute(service, session_id=session_id, user_id="alice", execution_fixture=execution_fixture, authority=owner)
 
         if isinstance(refused.value, PipelineValidationError):
             assert [error.error_code for error in refused.value.errors] == ["required_control_unavailable"]

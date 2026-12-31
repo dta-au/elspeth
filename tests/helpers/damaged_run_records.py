@@ -42,6 +42,7 @@ from tests.fixtures.identities import grant_test_pipeline_user
 from tests.fixtures.landscape import leader_coordination_token, register_test_node
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.standstill import follow_run, hold_session_leases
+from tests.helpers.web_sources import upload_source
 
 USERNAME = "damaged-record-owner"
 PASSWORD = "damaged record test password"
@@ -492,14 +493,15 @@ async def complete_a_run_in_another_session(app: Any, client: AsyncClient) -> Se
     assert created.status_code == 201, created.text
     session_id = created.json()["id"]
     data_dir = app.state.settings.data_dir
-    source = data_dir / "blobs" / session_id / "input.csv"
-    source.parent.mkdir(parents=True)
-    source.write_text("id,name\n1,first\n2,second\n")
+    source = await upload_source(app.state.session_engine, data_dir, session_id, b"id,name\n1,first\n2,second\n")
     output = data_dir / "outputs" / session_id / "result.csv"
     schema = {"mode": "fixed", "fields": ["id: int", "name: str"]}
     state = CompositionState(
         source=SourceSpec(
-            plugin="csv", on_success="primary", options={"path": str(source), "schema": schema}, on_validation_failure="discard"
+            plugin="csv",
+            on_success="primary",
+            options={"path": source.storage_path, "blob_ref": str(source.id), "schema": schema},
+            on_validation_failure="discard",
         ),
         nodes=(),
         edges=(),

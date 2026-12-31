@@ -24,6 +24,7 @@ from tests.fixtures import composer_operation_store
 from tests.helpers.composer_effect_origins import effect_binder
 from tests.helpers.proposal_admission import current_staged_admission
 from tests.helpers.tool_calls import execute_tool
+from tests.helpers.web_sources import inline_csv_source
 from tests.integration.web.composer.test_pipeline_proposal_lifecycle import _runnable_pipeline
 from tests.unit.web.coordination.test_composer_operation_authority import start
 from tests.unit.web.sessions.test_pipeline_rejection_callers import mounted_app
@@ -48,8 +49,7 @@ async def test_accepting_pipeline_proposal_opens_candidate_interpretation_cards(
     catalog = create_catalog_service()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     pipeline = _runnable_pipeline(tmp_path, sid)
-    del pipeline["source"]["options"]["path"]
-    pipeline["source"]["inline_blob"] = {"filename": "input.csv", "mime_type": "text/csv", "content": "value\n1\n"}
+    pipeline["source"] = inline_csv_source(pipeline["source"], "input.csv", "value\n1\n")
     result = execute_tool(
         "set_pipeline",
         pipeline,

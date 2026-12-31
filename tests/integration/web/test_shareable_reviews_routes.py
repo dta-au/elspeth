@@ -49,6 +49,7 @@ from tests.fixtures.run_payload_admission import _admit
 from .conftest import (
     _TEST_AUTHED_USER_ID,
     _build_audit_readiness_app,
+    _connected_passthrough,
     _lifespan_test_client,
     _passthrough_composition_state,
     _save_composition_state_with_compose_authority,
@@ -193,7 +194,7 @@ def _seed_session_with_blob_subtree_sink(client: TestClient, *, user_id: str) ->
             auth_provider_type=settings.auth_provider,
         )
         (settings.data_dir / "blobs" / str(record.id)).mkdir(parents=True, exist_ok=True)
-        state_d = _passthrough_composition_state(settings.data_dir, record.id).to_dict()
+        state_d = (await _connected_passthrough(client.app, record.id)).to_dict()
         state_d["outputs"][0]["options"]["path"] = str(settings.data_dir / "blobs" / str(record.id) / "review_out.csv")
         await _save_composition_state_with_compose_authority(
             session_service,
@@ -365,7 +366,7 @@ def _seed_session_with_described_state(client: TestClient, *, user_id: str) -> U
         )
         (settings.data_dir / "blobs" / str(record.id)).mkdir(parents=True, exist_ok=True)
         (settings.data_dir / "outputs" / str(record.id)).mkdir(parents=True, exist_ok=True)
-        base = _passthrough_composition_state(settings.data_dir, record.id)
+        base = await _connected_passthrough(client.app, record.id)
         state = replace(
             base,
             sources={name: replace(source, description="Orders export") for name, source in base.sources.items()},
@@ -447,10 +448,13 @@ def test_get_shared_inspect_attributes_the_share_to_the_username(
 def test_shared_route_and_persistence_expose_only_public_projection(
     audit_readiness_client_with_state: tuple[TestClient, UUID],
 ) -> None:
-    """The path-only integration fixture must stay private across every carrier."""
+    """The stored file paths must stay private across every carrier."""
     client, session_id = audit_readiness_client_with_state
     settings = client.app.state.settings
-    private_source_path = str(settings.data_dir / "blobs" / str(session_id) / "audit_readiness_fixture.csv")
+    with client.app.state.session_engine.connect() as conn:
+        private_source_path = conn.execute(
+            select(blobs_table.c.storage_path).where(blobs_table.c.session_id == str(session_id))
+        ).scalar_one()
     private_sink_path = str(settings.data_dir / "outputs" / str(session_id) / "audit_readiness_fixture_out.csv")
 
     marked = client.post(f"/api/sessions/{session_id}/mark-ready-for-review")
@@ -718,8 +722,7 @@ def _seed_uploaded_file_source(client: TestClient, session_id: UUID, content: by
     blob = uploaded.json()
     with client.app.state.session_engine.connect() as conn:
         storage_path = conn.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == blob["id"])).scalar_one()
-    state_d = _passthrough_composition_state(client.app.state.settings.data_dir, session_id).to_dict()
-    state_d["sources"]["source"]["options"].update({"path": storage_path, "blob_ref": blob["id"]})
+    state_d = _passthrough_composition_state(client.app.state.settings.data_dir, session_id, storage_path, blob["id"]).to_dict()
     asyncio.run(
         _save_composition_state_with_compose_authority(
             client.app.state.session_service,
@@ -1104,8 +1107,7 @@ def test_mark_ready_with_import_freezes_an_uploaded_file(
         storage_path = conn.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == blob["id"])).scalar_one()
 
     session_service = client.app.state.session_service
-    state_d = _passthrough_composition_state(client.app.state.settings.data_dir, session_id).to_dict()
-    state_d["sources"]["source"]["options"].update({"path": storage_path, "blob_ref": blob["id"]})
+    state_d = _passthrough_composition_state(client.app.state.settings.data_dir, session_id, storage_path, blob["id"]).to_dict()
     asyncio.run(
         _save_composition_state_with_compose_authority(
             session_service,

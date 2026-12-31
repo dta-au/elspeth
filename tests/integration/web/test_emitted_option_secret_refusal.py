@@ -25,6 +25,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from tests.fixtures.identities import wire_test_pipeline_user_authority
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 
 _SECRET = "EMITTED_PROBE_KEY"
@@ -114,10 +115,7 @@ async def _drive(
         assert created.status_code == 201, created.text
         session_id = created.json()["id"]
 
-        blob_dir = work_dir / "blobs" / session_id
-        blob_dir.mkdir(parents=True, exist_ok=True)
-        csv_in = blob_dir / "input.csv"
-        csv_in.write_text("id,api_key,name\n1,rowval1,alpha\n2,rowval2,beta\n", encoding="utf-8")
+        csv_in = await upload_source(app.state.session_engine, work_dir, session_id, b"id,api_key,name\n1,rowval1,alpha\n2,rowval2,beta\n")
         sink_options: dict[str, Any] = {"path": str(work_dir / "outputs" / session_id / "result.csv"), "schema": {"mode": "observed"}}
         if headers is not None:
             sink_options["headers"] = headers
@@ -125,7 +123,7 @@ async def _drive(
             source=SourceSpec(
                 plugin="csv",
                 on_success="primary",
-                options={"path": str(csv_in), "schema": {"mode": "observed"}, **source_extra},
+                options={"path": csv_in.storage_path, "blob_ref": str(csv_in.id), "schema": {"mode": "observed"}, **source_extra},
                 on_validation_failure="discard",
             ),
             nodes=(),

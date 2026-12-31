@@ -15,6 +15,7 @@ from elspeth.contracts.composer_interpretation import (
     InterpretationKind,
     InterpretationSurfaceOrigin,
 )
+from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.composer import yaml_generator as real_yaml_generator
 from elspeth.web.composer.interpretation_surfacing import surface_pending_interpretation_reviews_for_state
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
@@ -49,6 +50,7 @@ from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.prompt_review import reviewed_anchor_kwargs
 from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
@@ -176,6 +178,7 @@ def _build_execution_service(
             broadcaster=broadcaster,
             settings=settings,
             session_service=sessions_service,
+            blob_service=BlobServiceImpl(sessions_service._engine, tmp_path),
             yaml_generator=real_yaml_generator,
             secret_service=secret_resolver,
             telemetry=build_sessions_telemetry(),
@@ -251,9 +254,7 @@ async def _persist_state_with_unresolved_node(
         auth_provider_type="local",
     )
     session_id = session.id
-    src = tmp_path / "blobs" / str(session_id) / "input.txt"
-    src.parent.mkdir(parents=True, exist_ok=True)
-    src.write_text("hello world\n", encoding="utf-8")
+    src = await upload_source(sessions_service._engine, tmp_path, session_id, b"hello world\n", filename="input.txt")
     out = tmp_path / "outputs" / str(session_id) / "out.jsonl"
     out.parent.mkdir(parents=True, exist_ok=True)
     state = CompositionState(
@@ -268,7 +269,7 @@ async def _persist_state_with_unresolved_node(
         SourceSpec(
             plugin="text",
             on_success="rows",
-            options={"path": str(src), "column": "text", "schema": {"mode": "observed"}},
+            options={"path": src.storage_path, "blob_ref": str(src.id), "column": "text", "schema": {"mode": "observed"}},
             on_validation_failure="discard",
         )
     )

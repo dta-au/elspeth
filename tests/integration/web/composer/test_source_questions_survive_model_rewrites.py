@@ -35,9 +35,12 @@ from elspeth.web.execution.routes import create_execution_router
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, current_source_data_contract_demand
 from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.protocol import CompositionStateData
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers import execution_custody
 from tests.helpers.composer_operations import message_body, submit_and_settle
+from tests.helpers.web_sources import csv_source, graph_source
 from tests.integration.web.composer.test_interpretation_run_backstop import _build_execution_service
+from tests.unit.web.composer.test_tools import _VALID_AWS_S3_PROFILE_OPTIONS, _profiled_s3_policy_pair
 from tests.unit.web.sessions.test_routes import _make_app
 
 execution_fixture = execution_custody.execution_fixture
@@ -231,8 +234,18 @@ async def _session(
         "elspeth.web.composer.service.compute_availability",
         lambda **kwargs: ComposerAvailability(available=True, model=kwargs["model"], provider="test"),
     )
-    composer = ComposerServiceImpl.for_trained_operator(
-        app.state.catalog_service, app.state.settings, sessions_service=sessions, session_engine=engine, blob_service=app.state.blob_service
+    view, snapshot = _profiled_s3_policy_pair()
+    app.state.catalog_service = view._full
+    app.state.operator_profile_registry = view._profiles
+    app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
+    composer = ComposerServiceImpl(
+        app.state.catalog_service,
+        app.state.settings,
+        sessions_service=sessions,
+        session_engine=engine,
+        blob_service=app.state.blob_service,
+        plugin_snapshot_factory=app.state.plugin_snapshot_factory.for_user_id,
+        operator_profile_registry=app.state.operator_profile_registry,
     )
     app.state.composer_service = composer
     app.state.interpretation_surfacing = composer._interpretation_surfacing
@@ -251,27 +264,14 @@ async def _session(
             preferences = {"trust_mode": "auto_commit", "density_default": "high"}
             assert (await client.patch(f"/api/sessions/{session_id}/composer/preferences", json=preferences)).status_code == 200
             blob_id: str | None = None
-            if writer in {"set_source_from_blob", "set_source_from_blobs"}:
+            if writer in {"set_source_from_blob", "set_source_from_blobs", "set_pipeline"}:
                 uploaded = await client.post(f"/api/sessions/{session_id}/blobs", files={"file": ("rows.csv", _ROWS, "text/csv")})
                 assert uploaded.status_code == 201, uploaded.text
                 blob_id = uploaded.json()["id"]
-                source = {
-                    "plugin": "csv",
-                    "blob_id": blob_id,
-                    "on_success": "rows",
-                    "options": {"schema": {"mode": "observed"}},
-                    "on_validation_failure": "discard",
-                }
+                source = csv_source(blob_id)
             else:
-                source_path = tmp_path / "blobs" / str(session_id) / "rows.csv"
-                source_path.parent.mkdir(parents=True, exist_ok=True)
-                source_path.write_bytes(_ROWS)
-                source = {
-                    "plugin": "csv",
-                    "on_success": "rows",
-                    "options": {"path": str(source_path), "schema": {"mode": "observed"}},
-                    "on_validation_failure": "discard",
-                }
+                source = graph_source()
+                source["options"] = dict(_VALID_AWS_S3_PROFILE_OPTIONS)
             pipeline = _pipeline(session_id, source)
             provider.proposal(pipeline)
             settled = await submit_and_settle(
@@ -357,7 +357,10 @@ def _rewrite(writer: str, state: Any, blob_id: str | None) -> tuple[str, dict[st
             arguments["blob_ids"] = [blob_id]
         return (writer, arguments)
     document = state.to_dict()
-    document["sources"]["source"]["options"] = options
+    assert writer == "set_pipeline" and blob_id is not None
+    assert options.pop("blob_ref") == blob_id
+    del options["path"]
+    document["sources"]["source"].update(options=options, blob_id=blob_id)
     outputs = []
     for stored in document["outputs"]:
         output = dict(stored)
@@ -367,7 +370,7 @@ def _rewrite(writer: str, state: Any, blob_id: str | None) -> tuple[str, dict[st
     return (
         writer,
         {
-            "sources": document["sources"],
+            "source": document["sources"]["source"],
             "nodes": document["nodes"],
             "edges": document["edges"],
             "outputs": document["outputs"],
@@ -397,5 +400,5 @@ async def test_same_binding_rewrite_keeps_the_source_question_visible_and_blocks
         rewritten = await session.turn(name, arguments)
         assert rewritten["state"] is not None
         await session.assert_waits_at_run()
-        if writer == "set_source":
+        if writer in {"set_pipeline", "set_source_from_blob"}:
             assert await session.answer_and_run_csv() == [{"colour": "red", "size": "large"}, {"colour": "blue", "size": "small"}]

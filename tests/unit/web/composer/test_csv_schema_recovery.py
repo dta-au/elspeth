@@ -25,6 +25,7 @@ from elspeth.web.sessions.models import blobs_table, composition_rejection_event
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.tool_calls import execute_tool
+from tests.helpers.web_sources import upload_source
 from tests.unit.web.composer._helpers import _composer_service_with_session, _make_llm_response, _make_settings
 
 
@@ -165,7 +166,10 @@ async def test_csv_schema_rejections_repair_without_replacing_prior_scaffold(
         blob_dir.mkdir(parents=True)
         for filename, content in (csv_files | markdown_files).items():
             (blob_dir / filename).write_bytes(content)
-        cases = blob_dir / "case-studies.csv"
+        # Replacing an unconnected scaffold still needs a connected new source.
+        blob = await upload_source(sessions._engine, tmp_path, session_id, csv_files["case-studies.csv"], filename="case-studies.csv")
+        case_blob_id = str(blob.id)
+        cases = Path(blob.storage_path)
         template = blob_dir / "report-template.csv"
     scaffold = _scaffold(template, output_dir / "scaffold.csv")
     if uploaded:
@@ -208,9 +212,8 @@ async def test_csv_schema_rejections_repair_without_replacing_prior_scaffold(
         provenance="session_seed",
     )
     repaired = _assessment(cases, output_dir / "assessment.csv")
-    if uploaded:
-        repaired["source"]["blob_id"] = case_blob_id
-        del repaired["source"]["options"]["path"]
+    repaired["source"]["blob_id"] = case_blob_id
+    del repaired["source"]["options"]["path"]
     invalid_name = deepcopy(repaired)
     invalid_name["source"]["options"]["schema"]["fields"] = ["case_study_: str"]
     unsupported_stamp = deepcopy(repaired)
@@ -320,8 +323,7 @@ async def test_csv_schema_rejections_repair_without_replacing_prior_scaffold(
     assert final is not None
     assert final.id != saved_scaffold.id
     assert final.sources["source"]["options"]["path"] == str(cases)
-    if uploaded:
-        assert final.sources["source"]["options"]["blob_ref"] == case_blob_id
+    assert final.sources["source"]["options"]["blob_ref"] == case_blob_id
     assert [node["plugin"] for node in final.nodes] == ["llm"]
     pending = await sessions.list_interpretation_events(UUID(session_id), status="pending")
     assert any(event.user_term == "llm_model_choice:assess" for event in pending)

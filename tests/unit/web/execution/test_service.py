@@ -21,6 +21,7 @@ import sys
 import threading
 from collections.abc import Callable, Coroutine, Iterator, Mapping
 from concurrent.futures import Future
+from dataclasses import replace
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -75,6 +76,7 @@ from elspeth.web.blobs.protocol import (
     BlobServiceProtocol,
     BlobStateError,
 )
+from elspeth.web.blobs.service import BlobServiceImpl
 from elspeth.web.coordination.approval_authority import ApprovalGateInputs
 from elspeth.web.coordination.contracts import StartPermitState
 from elspeth.web.coordination.lifecycle import SessionOperationLease
@@ -134,6 +136,7 @@ from tests.helpers.session_fences import (
     adopt_execute_lease,
     close_adopted_lease,
 )
+from tests.helpers.web_sources import connect_inputs, graph_source
 
 # ── Fixtures ───────────────────────────────────────────────────────────
 
@@ -989,6 +992,25 @@ async def _join_loop_cleanup_worker(
         if not any(original is retained for retained in originals):
             originals.append(original)
     execution_custody.async_workers._raise_lifecycle_originals([], originals)
+
+
+async def _connect_execution_inputs(
+    service: ExecutionServiceImpl, custody: ExecutionTestCustody, record: CompositionStateRecord, data_dir: Path
+) -> tuple[CompositionStateRecord, CanonicalExecutionAuthorityObservation]:
+    """Use the same session store for uploads, launch and all retries."""
+    owner = custody.observe_authority(record.session_id)
+    engine = owner.authority._engine
+    sources = deep_thaw(record.sources)
+    await connect_inputs(engine, data_dir, record.session_id, sources)
+    # SessionService creates a mock run. Keep the file reads real and record
+    # the run links on the same kind of double as the other run writes.
+    stored = BlobServiceImpl(engine, data_dir)
+    blobs = create_autospec(BlobServiceProtocol, instance=True)
+    blobs.get_blob.side_effect = stored.get_blob
+    blobs.read_blob_content_prefix_verified.side_effect = stored.read_blob_content_prefix_verified
+    blobs.read_blob_content.side_effect = stored.read_blob_content
+    service._blob_service = blobs
+    return replace(record, sources=sources), owner
 
 
 async def _execute(
@@ -6756,14 +6778,7 @@ class TestExecuteUnresolvedInterpretationPlaceholderGate:
         session_id = uuid4()
         prompt = "Rate visually-appealing aspects."
         state = mock_session_service.get_current_state.return_value
-        state.sources = {
-            "source": {
-                "plugin": "csv",
-                "on_success": "rate_in",
-                "options": {"path": f"blobs/{session_id}/rows.csv"},
-                "on_validation_failure": "discard",
-            },
-        }
+        state.sources = {"source": graph_source("rate_in")}
         state.nodes = [
             {
                 "id": "rate_node",
@@ -6820,7 +6835,7 @@ class TestExecuteUnresolvedInterpretationPlaceholderGate:
 
         _accept_shield_card(state, "rate_node")
 
-        # The mock csv source resolves to no real file, so its cardinality is
+        # The remote csv source has no local file, so its cardinality is
         # statically unknown — which now (correctly) trips the conservative
         # fanout guard (elspeth-6421ffa028). This test covers the interpretation
         # placeholder gate, not fanout, so isolate it from the guard here; the
@@ -6875,15 +6890,16 @@ class TestRelativePathResolution:
         assert isinstance(run_id, UUID)
 
     @pytest.mark.asyncio
-    async def test_relative_source_path_resolves_against_data_dir(
+    async def test_relative_source_path_requires_a_connected_file(
         self,
         service: ExecutionServiceImpl,
         mock_session_service: MagicMock,
         mock_settings: MagicMock,
         execution_fixture: ExecutionTestCustody,
+        tmp_path: Path,
     ) -> None:
-        """Source with a relative path under blobs/ passes when resolved against data_dir."""
-        mock_settings.data_dir = "/tmp/elspeth_data"
+        """The same CSV can run once its upload is connected to the session."""
+        mock_settings.data_dir = tmp_path
         session_id = uuid4()
         state = mock_session_service.get_current_state.return_value
         state.sources = {
@@ -6898,8 +6914,18 @@ class TestRelativePathResolution:
         state.nodes = None
         state.edges = None
 
+        with pytest.raises(PipelineValidationError, match="Ask Composer to connect its file"):
+            await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+        mock_session_service.create_run.assert_not_awaited()
+        path = tmp_path / state.sources["source"]["options"]["path"]
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"value\n1\n")
+        state.sources["source"]["options"]["path"] = str(path)
+        state.session_id = session_id
+        record, owner = await _connect_execution_inputs(service, execution_fixture, state.build(), tmp_path)
+        mock_session_service.get_current_state.return_value = record
         with patch.object(service, "_run_pipeline"):
-            run_id = await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+            run_id = await _execute(service, session_id=session_id, execution_fixture=execution_fixture, authority=owner)
         assert isinstance(run_id, UUID)
 
     @pytest.mark.asyncio

@@ -41,7 +41,6 @@ from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.composer.tool_batch import _BatchAssistant, _replace_llm_tool_call_arguments
 from elspeth.web.composer.tools.wire_projection import encode_semantic_arguments
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
-    _PROPOSAL_SESSION_ID,
     _approval_job,
     _harness,
     _incremental_base_state,
@@ -338,24 +337,20 @@ async def test_auto_commit_finalization_replay_keeps_coalesce_order(tmp_path: Pa
     assert list(_node(replayed, "merge")["branches"]) == _MODEL_ORDER
 
 
-def _with_reversed_sources(args: dict[str, Any], tmp_path: Path) -> dict[str, Any]:
-    """Replace the singular inline source with two path sources declared zeta, alpha.
+def _with_reversed_sources(args: dict[str, Any]) -> dict[str, Any]:
+    """Replace the singular inline source with two CSV manifests declared zeta, alpha.
 
-    Inline custody supports only the singular ``source`` (``prepare_pipeline_custody``),
-    so a multi-source finalization fixture must use path sources. Two producers
-    may not share a connection, so ``zeta_src`` feeds the original chain and
+    The named sources use separate keys in the manifest profile.
+    ``zeta_src`` feeds the original chain and
     ``alpha_src`` writes straight to the sink.
     """
     template = args.pop("source")
     sources: dict[str, Any] = {}
     for name, on_success in zip(_SOURCE_ORDER, (template["on_success"], "output_rows"), strict=True):
-        path = tmp_path / "blobs" / _PROPOSAL_SESSION_ID / f"{name}.csv"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("doc_key\ninbox/document.pdf\n", encoding="utf-8")
         sources[name] = {
-            "plugin": template["plugin"],
+            "plugin": "aws_s3",
             "on_success": on_success,
-            "options": {**template["options"], "path": str(path)},
+            "options": {**template["options"], "profile": "manifests", "key": f"{name}.csv", "format": "csv"},
             "on_validation_failure": template["on_validation_failure"],
         }
     args["sources"] = sources
@@ -366,7 +361,7 @@ def _with_reversed_sources(args: dict[str, Any], tmp_path: Path) -> dict[str, An
 async def test_auto_commit_finalization_replay_keeps_sources_order(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Review canonicalization keeps multi-source order in replayed arguments."""
     harness = _harness(tmp_path)
-    view, snapshot = _required_textract_policy(tmp_path)
+    view, snapshot = _required_textract_policy(tmp_path, remote_manifests=True)
     await harness.sessions.update_composer_preferences(
         UUID(harness.session_id),
         trust_mode="auto_commit",
@@ -376,8 +371,7 @@ async def test_auto_commit_finalization_replay_keeps_sources_order(tmp_path: Pat
     args = _with_reversed_sources(
         _with_authored_controls(
             _with_reversed_coalesce(_textract_llm_mapper_args(tmp_path), sink="output_rows"), llm_id="summarise_document"
-        ),
-        tmp_path,
+        )
     )
     llm = _ScriptedProvider(_raw_tool_turn("call_sources", "set_pipeline", args))
     caller_lines = _record_replay_callers(monkeypatch)

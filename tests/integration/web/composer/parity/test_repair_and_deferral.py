@@ -212,9 +212,9 @@ def _assert_allowlisted_feedback_shape(feedback: dict[str, Any], *, error_class:
 @pytest.mark.asyncio
 async def test_freeform_one_repair_converges_to_reference_graph(parity_env: ParityEnv) -> None:
     """A malformed terminal, then a valid one: converges with repair_count == 1."""
-    reference = parity_env.reference_state(_LINEAR)
     session = await parity_env.sessions.create_session("alice", "Alice", "local")
-    valid = _valid_pipeline(parity_env, _LINEAR, str(session.id))
+    valid = await parity_env.connected_arguments(_LINEAR, session.id)
+    reference = parity_env.reference_state(_LINEAR, session.id, valid)
     completion = _ScriptedCompletion(
         emit_proposal_response(_malformed_missing_edges(valid)),
         emit_proposal_response(valid),
@@ -272,9 +272,9 @@ async def test_freeform_repair_exhaustion_is_translated_to_a_safe_disposition(pa
 @pytest.mark.asyncio
 async def test_freeform_policy_denied_candidate_is_rejected_with_allowlisted_shape(parity_env: ParityEnv) -> None:
     """A policy-denied plugin is rejected with the allowlisted candidate feedback, then repaired."""
-    reference = parity_env.reference_state(_LINEAR)
     session = await parity_env.sessions.create_session("alice", "Alice", "local")
-    valid = _valid_pipeline(parity_env, _LINEAR, str(session.id))
+    valid = await parity_env.connected_arguments(_LINEAR, session.id)
+    reference = parity_env.reference_state(_LINEAR, session.id, valid)
     completion = _ScriptedCompletion(
         emit_proposal_response(_policy_denied_variant(valid)),
         emit_proposal_response(valid),

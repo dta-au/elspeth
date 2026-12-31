@@ -32,6 +32,7 @@ from elspeth.engine.orchestrator.types import PipelineConfig
 from elspeth.web.blobs.protocol import BlobFinalizationResult, BlobIntegrityError, BlobNotFoundError, BlobServiceProtocol
 from elspeth.web.composer.state import CompositionRestoreError
 from elspeth.web.coordination.contracts import StartPermitState
+from elspeth.web.coordination.sqlite_authority import SQLiteLocalSessionOperationAuthority
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.execution.errors import ExecutionApprovalRequired, PipelineValidationError
 from elspeth.web.execution.protocol import FrozenRunSettings
@@ -44,6 +45,7 @@ from elspeth.web.sessions.converters import state_from_committed_record
 from tests.helpers.execution_custody import ExecutionTestCustody
 from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.helpers.session_fences import make_blob_read_context
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.execution import test_service as _service_tests
 from tests.unit.web.execution.test_service import (
     _TEST_PIPELINE_YAML,
@@ -55,6 +57,7 @@ from tests.unit.web.execution.test_service import (
     _coalesce_node,
     _collector_marker_node,
     _composition_state_record,
+    _connect_execution_inputs,
     _execute,
     _execute_lease,
     _execution_graph_stub,
@@ -317,6 +320,8 @@ class TestAuthoritativeProofDiagnostics:
         source_path = tmp_path / "queued-amounts.csv"
         source_path.write_text("amount\n250.00\n750.00\n", encoding="utf-8")
         direct_state = _proof_gate_state(source_path=source_path, blob_id=blob_id)
+        other = graph_source("inbound", key="other.csv")
+        other["options"]["schema"] = {"mode": "fixed", "fields": ["amount: float"]}
         state = replace(
             direct_state,
             sources={
@@ -324,15 +329,7 @@ class TestAuthoritativeProofDiagnostics:
                     direct_state.sources["source"],
                     on_success="inbound",
                 ),
-                "other": SourceSpec(
-                    plugin="csv",
-                    on_success="inbound",
-                    options={
-                        "path": str(tmp_path / "other.csv"),
-                        "schema": {"mode": "fixed", "fields": ["amount: float"]},
-                    },
-                    on_validation_failure="discard",
-                ),
+                "other": SourceSpec(**other),
             },
             nodes=(
                 _queue_node("inbound"),
@@ -1339,6 +1336,7 @@ class TestExecutionFanoutGuard:
             ],
         )
 
+        record, owner = await _connect_execution_inputs(service, execution_fixture, record, data_dir)
         mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
             record, "classify_line", service._plugin_snapshot_for_user(None, operation="fanout test")
         )
@@ -1350,10 +1348,11 @@ class TestExecutionFanoutGuard:
             # first (elspeth-f3c1aafd25); acknowledge it to reach the fanout
             # guard under test.
             with pytest.raises(ExecutionSecretApprovalRequired) as secret_raised:
-                await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+                await _execute(service, session_id=session_id, execution_fixture=execution_fixture, authority=owner)
             with pytest.raises(ExecutionFanoutGuardRequired) as raised:
                 await _execute(
                     service,
+                    authority=owner,
                     session_id=session_id,
                     secret_ack_token=secret_raised.value.guard.ack_token,
                     execution_fixture=execution_fixture,
@@ -1419,6 +1418,7 @@ class TestExecutionFanoutGuard:
             ],
         )
 
+        record, owner = await _connect_execution_inputs(service, execution_fixture, record, data_dir)
         mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
             record, "classify_line", service._plugin_snapshot_for_user(None, operation="fanout test")
         )
@@ -1428,10 +1428,11 @@ class TestExecutionFanoutGuard:
         ):
             # Secret approval (elspeth-f3c1aafd25) gates first, then fanout.
             with pytest.raises(ExecutionSecretApprovalRequired) as secret_raised:
-                await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+                await _execute(service, session_id=session_id, execution_fixture=execution_fixture, authority=owner)
             with pytest.raises(ExecutionFanoutGuardRequired) as raised:
                 await _execute(
                     service,
+                    authority=owner,
                     session_id=session_id,
                     secret_ack_token=secret_raised.value.guard.ack_token,
                     execution_fixture=execution_fixture,
@@ -1443,7 +1444,7 @@ class TestExecutionFanoutGuard:
         # line_explode now correctly fails the independent UNKNOWN semantic
         # contract gate, so keep that sibling gate stubbed on the accepted
         # retry just as it is on the initial guard-producing call above.
-        authority = execution_fixture.observe_authority(session_id)
+        authority = execution_fixture.observe_existing_authority(SQLiteLocalSessionOperationAuthority(owner.authority._engine), session_id)
         with (
             patch.object(service, "_run_pipeline") as run_pipeline,
             patch.object(service, "_loop", asyncio.get_running_loop()),
@@ -1520,10 +1521,10 @@ class TestExecutionFanoutGuard:
             ],
         )
 
+        record, owner = await _connect_execution_inputs(service, execution_fixture, record, data_dir)
         mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
             record, "classify_row", service._plugin_snapshot_for_user(None, operation="fanout test")
         )
-        authority = execution_fixture.observe_authority(session_id)
         with (
             patch.object(service, "_run_pipeline"),
             patch.object(service, "_loop", asyncio.get_running_loop()),
@@ -1533,7 +1534,10 @@ class TestExecutionFanoutGuard:
                 # The wired secret still requires its own out-of-band approval
                 # (elspeth-f3c1aafd25); low cardinality only removes the FANOUT ack.
                 with pytest.raises(ExecutionSecretApprovalRequired) as secret_raised:
-                    await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+                    await _execute(service, session_id=session_id, execution_fixture=execution_fixture, authority=owner)
+                authority = execution_fixture.observe_existing_authority(
+                    SQLiteLocalSessionOperationAuthority(owner.authority._engine), session_id
+                )
                 run_id = await _execute(
                     service,
                     session_id=session_id,
@@ -1612,6 +1616,7 @@ class TestExecutionFanoutGuard:
             ],
         )
 
+        record, owner = await _connect_execution_inputs(service, execution_fixture, record, data_dir)
         mock_session_service.get_current_state.return_value = _with_accepted_shield_review(
             record, "classify_refund", service._plugin_snapshot_for_user(None, operation="fanout test")
         )
@@ -1621,10 +1626,11 @@ class TestExecutionFanoutGuard:
         ):
             # Acknowledge the wired-secret approval first (elspeth-f3c1aafd25).
             with pytest.raises(ExecutionSecretApprovalRequired) as secret_raised:
-                await _execute(service, session_id=session_id, execution_fixture=execution_fixture)
+                await _execute(service, session_id=session_id, execution_fixture=execution_fixture, authority=owner)
             with pytest.raises(ExecutionFanoutGuardRequired) as raised:
                 await _execute(
                     service,
+                    authority=owner,
                     session_id=session_id,
                     secret_ack_token=secret_raised.value.guard.ack_token,
                     execution_fixture=execution_fixture,
@@ -2822,6 +2828,10 @@ class TestExecuteSemanticContractViolation:
             session_id=session_id,
             scrape_options={"text_separator": "\n"},
         )
+        state = mock_session_service.get_current_state.return_value
+        entry = graph_source("scrape_in")
+        entry["options"]["schema"] = {"mode": "fixed", "fields": ["url: str"]}
+        state.sources = {"source": entry}
 
         with patch.object(service, "_run_pipeline"):
             run_id = await _execute(service, session_id=session_id, execution_fixture=execution_fixture)

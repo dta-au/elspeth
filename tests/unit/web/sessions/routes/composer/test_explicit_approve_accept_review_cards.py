@@ -41,6 +41,7 @@ from tests.helpers.composer_lease import install_fenced_compose_adapter
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.stage_entry import require_stage_entry
 from tests.helpers.standstill import hold_session_leases
+from tests.helpers.web_sources import graph_source, upload_source
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import _clean_advisor_checkpoint
 from tests.unit.web.composer._helpers import _make_llm_response, _make_settings
 from tests.unit.web.composer.test_prompt_patch_reviews import _approved_state
@@ -419,19 +420,24 @@ async def _empty_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_
     return _TurnHarness(app, service, composer, blob_service, provider, session.id)
 
 
-async def _harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: str, seed: Seed = _seed_resolved) -> _Harness:
+async def _harness(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, trust_mode: str, seed: Seed = _seed_resolved, *, rows: bytes | None = None
+) -> _Harness:
     turn = await _empty_harness(tmp_path, monkeypatch, trust_mode)
 
     # Session-owned paths, so runtime preflight judges the pipeline rather
     # than the fixture's placeholder paths.
-    state = seed(_approved_state())
-    blob_dir = tmp_path / "blobs" / str(turn.session_id)
-    blob_dir.mkdir(parents=True, exist_ok=True)
-    (blob_dir / "input.csv").write_text("text\nhello\n", encoding="utf-8")
+    state = _approved_state()
     output_dir = tmp_path / "outputs" / str(turn.session_id)
     output_dir.mkdir(parents=True, exist_ok=True)
     source = state.sources["source"]
-    state = state.with_source(replace(source, options={**deep_thaw(source.options), "path": str(blob_dir / "input.csv")}))
+    if rows is None:
+        specimen = graph_source(source.on_success)
+        source = replace(source, plugin=specimen["plugin"], options=specimen["options"])
+    else:
+        blob = await upload_source(turn.service._engine, tmp_path, turn.session_id, rows)
+        source = replace(source, options={**source.options, "path": blob.storage_path, "blob_ref": str(blob.id)})
+    state = seed(state.with_source(source))
     output = state.outputs[0]
     state = state.with_output(replace(output, options={**deep_thaw(output.options), "path": str(output_dir / "output.csv")}))
     before = state.to_dict()

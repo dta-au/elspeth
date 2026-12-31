@@ -6,12 +6,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer.protocol import ComposerResult, ComposerService
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.composer_operations import settle_sync
 from tests.helpers.proposal_admission import staged_display
+from tests.helpers.web_sources import csv_source, graph_source, upload_source
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
+from tests.unit.web.composer.test_tools import _VALID_AWS_S3_PROFILE_OPTIONS, _profiled_s3_policy_pair
 from tests.unit.web.sessions.test_routes import (
     ValidationResult,
     _async_return,
@@ -20,30 +22,14 @@ from tests.unit.web.sessions.test_routes import (
 )
 
 
-@pytest.mark.parametrize("tool_name", ["set_source", "set_pipeline"])
+@pytest.mark.parametrize("tool_name", ["set_source", "set_source_from_blob", "set_pipeline"])
 def test_rootless_freeform_proposal_survives_reload(tmp_path, monkeypatch, tool_name) -> None:
-    from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
-
     app, service = _make_app(tmp_path)
     app.state.session_engine = service._engine
-    catalog = MagicMock(spec=CatalogService)
-    catalog.list_sources.return_value = [
-        PluginSummary(name="csv", description="CSV source", plugin_type="source", config_fields=[]),
-    ]
-    catalog.list_transforms.return_value = [
-        PluginSummary(name="passthrough", description="Passthrough", plugin_type="transform", config_fields=[]),
-    ]
-    catalog.list_sinks.return_value = [
-        PluginSummary(name="csv", description="CSV sink", plugin_type="sink", config_fields=[]),
-    ]
-    catalog.get_schema.return_value = PluginSchemaInfo(
-        name="csv",
-        plugin_type="source",
-        description="CSV source",
-        json_schema={"title": "Config", "properties": {}},
-        knob_schema={"fields": []},
-    )
-    app.state.catalog_service = catalog
+    view, snapshot = _profiled_s3_policy_pair()
+    app.state.catalog_service = view._full
+    app.state.operator_profile_registry = view._profiles
+    app.state.plugin_snapshot_factory = StaticPluginSnapshotFactory(snapshot)
     monkeypatch.setattr(
         "elspeth.web.sessions.routes._helpers._runtime_preflight_for_state",
         _async_return(ValidationResult(is_valid=True, checks=[], errors=[])),
@@ -52,27 +38,15 @@ def test_rootless_freeform_proposal_survives_reload(tmp_path, monkeypatch, tool_
     session = client.post("/api/sessions", json={"title": "Accept"}).json()
     session_id = uuid.UUID(session["id"])
     assert asyncio.run(service.get_current_state(session_id)) is None
-    input_path = tmp_path / "blobs" / str(session_id) / "input.csv"
-    input_path.parent.mkdir(parents=True, exist_ok=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
-    arguments = (
-        {
-            "source_name": "primary",
-            "plugin": "csv",
-            "on_success": "source_out",
-            "options": {"path": str(input_path), "schema": {"mode": "observed"}},
-            "on_validation_failure": "quarantine",
-        }
-        if tool_name == "set_source"
-        else {
-            "sources": {
-                "primary": {
-                    "plugin": "csv",
-                    "on_success": "source_out",
-                    "options": {"path": str(input_path), "schema": {"mode": "observed"}},
-                    "on_validation_failure": "quarantine",
-                }
-            },
+    source = {**graph_source("source_out"), "options": dict(_VALID_AWS_S3_PROFILE_OPTIONS), "on_validation_failure": "quarantine"}
+    if tool_name == "set_source_from_blob":
+        upload = asyncio.run(upload_source(service._engine, tmp_path, session_id))
+        arguments = {**csv_source(upload.id, "source_out"), "source_name": "primary", "on_validation_failure": "quarantine"}
+    elif tool_name == "set_source":
+        arguments = {"source_name": "primary", **source}
+    else:
+        arguments = {
+            "sources": {"primary": source},
             "nodes": [
                 {
                     "id": "t1",
@@ -108,7 +82,6 @@ def test_rootless_freeform_proposal_survives_reload(tmp_path, monkeypatch, tool_
             ],
             "metadata": {"name": "accepted-proposal"},
         }
-    )
     proposal = asyncio.run(
         _create_test_composition_proposal(
             service,
@@ -127,14 +100,19 @@ def test_rootless_freeform_proposal_survives_reload(tmp_path, monkeypatch, tool_
 
     response = client.post(f"/api/sessions/{session['id']}/proposals/{proposal.id}/accept")
 
-    assert response.status_code == 200
+    assert response.status_code == 200, response.text
     body = response.json()
     assert body["status"] == "committed"
     assert body["committed_state_id"] is not None
     persisted = asyncio.run(service.get_current_state(session_id))
     assert persisted is not None
-    assert persisted.sources["primary"]["plugin"] == "csv"
-    assert persisted.sources["primary"]["options"]["path"] == str(input_path)
+    if tool_name == "set_source_from_blob":
+        assert persisted.sources["primary"]["plugin"] == "csv"
+        assert persisted.sources["primary"]["options"]["path"] == upload.storage_path
+        assert persisted.sources["primary"]["options"]["blob_ref"] == str(upload.id)
+    else:
+        assert persisted.sources["primary"]["plugin"] == source["plugin"]
+        assert persisted.sources["primary"]["options"]["key"] == source["options"]["key"]
     assert persisted.sources["primary"]["options"]["schema"]["mode"] == "observed"
     if tool_name == "set_pipeline":
         assert [(edge["from_node"], edge["to_node"]) for edge in persisted.edges] == [("primary", "t1")]

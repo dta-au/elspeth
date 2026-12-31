@@ -40,7 +40,6 @@ def test_long_inline_prompt_is_refused(tmp_path: Path) -> None:
 def test_planner_file_member_is_admitted(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "word " * 101}
     }
@@ -59,7 +58,7 @@ def test_planner_file_member_is_admitted(tmp_path: Path) -> None:
 def test_mixed_prompt_resend_reuses_prompt_row_on_public_base(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": "text\nblue\n"}
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "p" * 600}
@@ -240,7 +239,6 @@ def test_long_prompt_identity_follows_list_text_but_not_a_different_step_or_fiel
 def test_invalid_prompt_file_member_destination_is_refused(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     args["nodes"][0]["options"]["queries"] = {
         "bad.name": {"template": {"inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "prompt"}}}
     }

@@ -34,6 +34,7 @@ import pytest
 from fastapi import FastAPI
 from sqlalchemy import select
 
+from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user
@@ -47,6 +48,7 @@ from elspeth.web.sessions.models import blobs_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.identities import wire_test_pipeline_user_authority
 from tests.helpers.prompt_review import accept_body
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import (
     _TEST_AUTHED_USER_ID,
     _lifespan_test_client,
@@ -103,7 +105,7 @@ def clients(tmp_path: Path) -> Iterator[tuple[SyncASGITestClient, SyncASGITestCl
         yield browser, raising
 
 
-def _state(data_dir: Path, session_id: UUID, marker: dict[str, str]) -> CompositionState:
+def _state(data_dir: Path, session_id: UUID, marker: dict[str, str], rows: BlobRecord) -> CompositionState:
     options: dict[str, Any] = {
         "profile": "task-role",
         "prompt_template": marker,
@@ -117,7 +119,8 @@ def _state(data_dir: Path, session_id: UUID, marker: dict[str, str]) -> Composit
             plugin="csv",
             on_success="rows",
             options={
-                "path": str(data_dir / "blobs" / str(session_id) / "input.csv"),
+                "path": rows.storage_path,
+                "blob_ref": str(rows.id),
                 "schema": {"mode": "flexible", "fields": ["text: str"], "guaranteed_fields": ["text"]},
             },
             on_validation_failure="discard",
@@ -171,7 +174,7 @@ def _seed(client: SyncASGITestClient) -> tuple[UUID, dict[str, Any]]:
     session_id = record.id
     (settings.data_dir / "blobs" / str(session_id)).mkdir(parents=True, exist_ok=True)
     (settings.data_dir / "outputs" / str(session_id)).mkdir(parents=True, exist_ok=True)
-    (settings.data_dir / "blobs" / str(session_id) / "input.csv").write_text("text\nhello\n")
+    rows = asyncio.run(upload_source(client.app.state.session_engine, settings.data_dir, session_id, b"text\nhello\n"))
     uploaded = client.post(
         f"/api/sessions/{session_id}/blobs",
         files={"file": ("prompt.txt", io.BytesIO(PROMPT_TEXT.encode()), "text/plain")},
@@ -179,7 +182,7 @@ def _seed(client: SyncASGITestClient) -> tuple[UUID, dict[str, Any]]:
     assert uploaded.status_code == 201, uploaded.text
     blob = uploaded.json()
     marker = {"blob_ref": blob["id"], "mode": "inline_content", "sha256": blob["content_hash"]}
-    document = _state(settings.data_dir, session_id, marker).to_dict()
+    document = _state(settings.data_dir, session_id, marker, rows).to_dict()
     asyncio.run(
         _save_composition_state_with_compose_authority(
             session_service,

@@ -40,7 +40,7 @@ from elspeth.web.sessions.protocol import CompositionStateData
 
 TERM_TEXT = "calm and plain"
 OTHER_SYSTEM = "Be very strict."
-SOURCE_EDIT = ("patch_source_options", {"patch": {"delimiter": ";"}})
+SOURCE_EDIT = ("patch_source_options", {"patch": {"csv_options": {"delimiter": ";"}}})
 
 
 def _with_options(**changes: Any) -> Seed:

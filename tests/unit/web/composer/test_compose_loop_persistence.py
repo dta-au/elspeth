@@ -62,6 +62,7 @@ from tests.helpers.proposal_admission import admitted
 from tests.helpers.session_fences import acquire_compose_context, seed_live_compose_context
 from tests.helpers.stage_entry import require_stage_entry
 from tests.helpers.tool_calls import admit_stand_in
+from tests.helpers.web_sources import graph_source, inline_csv_source
 from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
 
@@ -732,8 +733,7 @@ async def test_private_evidence_keeps_original_inline_blob_content_before_audit_
     base = CompositionState(
         source=SourceSpec.from_dict(pipeline["source"]), nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1
     )
-    pipeline["source"]["options"].pop("path")
-    pipeline["source"]["inline_blob"] = {"filename": "authored.csv", "mime_type": "text/csv", "content": content}
+    pipeline["source"] = inline_csv_source(pipeline["source"], "authored.csv", content)
     sessions_service = composer_service_with_real_sessions._sessions_service
     assert sessions_service is not None
     responses = [_tool_batch_response(("private-inline", "set_pipeline", arguments)), _raw_text_response("Done.")]
@@ -1529,9 +1529,6 @@ async def test_proposal_cap_excludes_schema_errors_and_semantic_refusals(
 
     handler_calls = _record_real_tool_handlers(monkeypatch)
     events = _record_real_batch_progress(monkeypatch)
-    source_path = tmp_path / "blobs" / result_session_id / "input.csv"
-    source_path.parent.mkdir(parents=True, exist_ok=True)
-    source_path.write_text("customer_id\n1\n")
     model_feedback: list[dict[str, Any]] = []
     caught = await _capture_tool_batch_rejection(
         composer_service_with_real_sessions,
@@ -1553,12 +1550,7 @@ async def test_proposal_cap_excludes_schema_errors_and_semantic_refusals(
                     "set_pipeline",
                     ToolContractDialect.NONE,
                     {
-                        "source": {
-                            "plugin": "csv",
-                            "options": {"path": str(source_path), "schema": {"mode": "observed"}},
-                            "on_success": "rows",
-                            "on_validation_failure": "discard",
-                        },
+                        "source": graph_source(),
                         "nodes": [],
                         "edges": [],
                         "outputs": [],

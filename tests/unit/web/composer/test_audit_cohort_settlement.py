@@ -755,6 +755,7 @@ async def test_resource_race_after_planner_admission_preserves_cohort_once_and_n
     from elspeth.web.composer.tools import build_set_pipeline_candidate
     from elspeth.web.sessions.models import blobs_table, composition_states_table, proposal_events_table
     from elspeth.web.sessions.proposal_blob_refs import validate_proposal_blob_references
+    from tests.helpers.web_sources import csv_source
     from tests.integration.web.composer.test_freeform_proposal_prevalidation import _valid_pipeline_args
     from tests.unit.web.composer.test_set_pipeline_candidate import _trained_context
 
@@ -767,8 +768,7 @@ async def test_resource_race_after_planner_admission_preserves_cohort_once_and_n
             UUID(result_session_id), "input.csv", b"value\n1\n", "text/csv", session_operation_context=context, origin=UserRequest()
         )
         arguments = _valid_pipeline_args(tmp_path)
-        arguments["source"]["blob_id"] = str(blob.id)
-        del arguments["source"]["options"]["path"]
+        arguments["source"] = csv_source(blob.id, "main")
         arguments["outputs"][0]["options"]["path"] = str(tmp_path / "outputs" / result_session_id / "result.jsonl")
         built = build_set_pipeline_candidate(
             arguments,

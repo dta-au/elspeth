@@ -29,6 +29,7 @@ from elspeth.web.composer.composition_completion import CompositionCompletion
 from elspeth.web.composer.pipeline_commit import PipelineCommitError
 from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.planning_application import PlanningApplication
+from elspeth.web.composer.reviewed_source_authority import resolve_owned_composition_source_authority
 from elspeth.web.composer.schema_disclosure import SchemaDisclosureTracker
 from elspeth.web.composer.state import MissingRequiredControl
 from elspeth.web.composer.tool_admission import AdmissionCapture
@@ -101,6 +102,7 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
     from elspeth.web.sessions.routes._helpers import _persist_tool_invocations
     from elspeth.web.sessions.schemas import SendMessageRequest
     from tests.helpers.tool_calls import begin_dispatch, execute_tool
+    from tests.helpers.web_sources import csv_source, upload_source
     from tests.integration.web.composer.test_pipeline_proposal_lifecycle import _runnable_pipeline
     from tests.unit.web.coordination.test_composer_operation_authority import start
 
@@ -109,6 +111,7 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     policy = PolicyCatalogView.for_trained_operator(catalog, snapshot)
     public = _runnable_pipeline(tmp_path, sid)
+    public["source"] = csv_source((await upload_source(engine, tmp_path, sid)).id)
     empty = _initial_composition_state()
     # Start the proposal turn against a published draft. A checkpoint
     # created inside the running turn is private to that operation.
@@ -208,6 +211,11 @@ async def test_real_canonical_terminal_refusal_http_rejects_once_without_state_p
                 session_operation_context=context,
                 session_operation_authority=service.session_operation_authority,
                 user_id="alice",
+                reviewed_source_authority=(
+                    resolve_owned_composition_source_authority(engine=engine, session_id=str(sid), user_id="alice", state=proposed)
+                    if owned
+                    else None
+                ),
                 admission=admission,
             )
 

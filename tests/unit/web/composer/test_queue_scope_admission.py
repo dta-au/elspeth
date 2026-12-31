@@ -175,13 +175,8 @@ def test_queue_rename_updates_the_mapped_row_union_branch_and_first_input(tmp_pa
 
 
 def complete_queue(tmp_path: Path, *, session_id: str = "test-session") -> tuple[dict[str, Any], CompositionState, ToolContext]:
-    """Real catalog and complete graph with source paths in the current session."""
+    """Real catalog and complete graph with two independent CSV inputs."""
     args = _named_multi_source_queue_args(tmp_path)
-    for name, source in args["sources"].items():
-        path = tmp_path / "blobs" / session_id / f"{name}.csv"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("value\n1\n", encoding="utf-8")
-        source["options"]["path"] = str(path)
     context = _trained_context(data_dir=tmp_path, session_id=session_id)
     built = dispatch("set_pipeline", args, _empty_state(), context)
     assert built.success and built.validation.is_valid, built.to_dict()
