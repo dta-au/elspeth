@@ -8,6 +8,7 @@ web/ (not composer/ or execution/) to avoid cross-package coupling.
 from __future__ import annotations
 
 import unicodedata
+from collections.abc import Collection
 from pathlib import Path, PurePosixPath
 from typing import Final, Literal
 from uuid import UUID
@@ -25,6 +26,10 @@ SESSION_FOLDERS: tuple[SessionFolder, ...] = ("outputs", "blobs")
 # persist_directory is a local read/write target. No shipped plugin carries
 # one since 0.8.18; the confinement stays so a future one cannot escape it.
 NESTED_LOCAL_PATH_OPTION_KEYS: tuple[str, ...] = ("persist_directory",)
+
+
+def source_file_lacks_binding(options: Collection[str]) -> bool:
+    return any(key in options for key in SOURCE_LOCAL_PATH_OPTION_KEYS) and "blob_ref" not in options
 
 
 def require_mcp_root_context(
