@@ -120,7 +120,7 @@ After every turn it records one JSON verdict (`edit_result`):
 | session files | An edit that asks for a session file by name may add, change or delete files of that name only; any other change is `other_file_changed:` with the file's id |
 | validation | No validation error appeared that was not there before |
 | tools | At least one of the edit's `tools_any` and every one of its `tools_all` was used. A forbidden tool (`set_pipeline`) called and not rejected fails the edit, whatever its stamp |
-| warnings | Tool calls the server rejected inside the turn. On a passing edit they were corrected; they do not fail it. Also `new_component_described:` (the model gave a step or output it created a description) and `new_output_path_placed:` (a new output's path ends with the asked file name but is not that bare name, as when the server writes it into the session's output folder) |
+| warnings | Tool calls the server rejected inside the turn. On a passing edit they were corrected; they do not fail it. Also `new_component_described:` (the model gave a step or output it created a description; a queue keeps its description in its options) and `new_output_path_placed:` (a new output's path ends with the asked file name but is not that bare name, as when the server writes it into the session's output folder) |
 | history shed | Whether any call in the turn left out history or stubbed tool results, and what was newly shed |
 | timing | Wall, span, provider and server time; provider-call and tool-call counts (below) |
 
