@@ -119,12 +119,6 @@ def _redact_sensitive_content(value: str) -> str:
 # Permitted whitespace: horizontal tab (\t), line feed (\n), carriage
 # return (\r). All other ASCII control characters (NUL through ETB except
 # TAB, then VT, FF, then SI through US, plus DEL) remain rejected.
-# Newlines must be permitted because three of the four interpretation
-# kinds carry inherently multi-line content: invented_source drafts are
-# CSV/JSONL artifacts, llm_prompt_template drafts are templates with
-# multi-line instructions, and pipeline_decision drafts are decision
-# rationales that span lines. Aggregate schema and artifact limits bound
-# content; physical line length is not a validity or resource boundary.
 _FORBIDDEN_CONTROL_CHARS_RE: re.Pattern[str] = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 
 
@@ -140,12 +134,6 @@ def _validate_accepted_value_content(value: str) -> None:
       explicitly permitted.
     * A known credential format (delegates to
       :func:`reject_credential_material`).
-
-    Applied at two distinct boundaries (defense-in-depth for F-2):
-
-    * Schema layer — ``InterpretationResolveRequest.amended_value``.
-    * Tool boundary — ``request_interpretation_review`` against
-      ``llm_draft`` for vague_term and pipeline_decision kinds (Task 5).
     """
     if "{{" in value or "}}" in value:
         raise ValueError("accepted_value must not contain template metacharacters {{ or }}")

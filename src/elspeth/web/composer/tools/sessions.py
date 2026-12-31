@@ -348,38 +348,8 @@ class _RequestInterpretationReviewArgumentsModel(BaseModel):
         return value
 
 
-def _validate_source_artifact_review_content(value: str) -> None:
-    """Validate generated source-artifact review text.
-
-    Invented-source reviews carry source artifacts (CSV/JSONL/URL lists), not
-    single-phrase interpretation text. They may be multiline, but still must
-    not carry template metacharacters, credential-shaped content, or
-    non-whitespace control characters.
-    """
-
-    if "{{" in value or "}}" in value:
-        raise ValueError("source artifact review content must not contain template metacharacters {{ or }}")
-    for character in value:
-        codepoint = ord(character)
-        if codepoint == 0x7F or (codepoint < 0x20 and character not in "\t\n\r"):
-            raise ValueError("source artifact review content must not contain non-printable control characters")
-    reject_credential_material(value)
-
-
 def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None:
-    """Tier-3 content gate for a review draft, provided or staged-resolved.
-
-    One dispatch shared by both draft origins (elspeth-9d59c33480): the
-    LLM-submitted ``llm_draft`` and the staged requirement draft the handler
-    resolves server-side when ``llm_draft`` is omitted. Every draft that can
-    become a persisted review event passes this gate, so the origin cannot
-    weaken the invariant. Raises :class:`ToolArgumentError` (ARG_ERROR, not a
-    Tier-1 crash) — the LLM recovers by re-staging compliant content.
-
-    Prompt-template reviews deliberately carry real Jinja such as
-    ``{{ row.html }}``, so they keep only the credential prefilter and skip
-    the accepted-value/source-artifact validators.
-    """
+    """Check credentials in submitted and staged drafts, with plain-text rules for terms and model identifiers."""
     try:
         reject_credential_material(draft)
     except ValueError as exc:
@@ -391,7 +361,6 @@ def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None
         ) from exc
     if kind in {
         InterpretationKind.VAGUE_TERM,
-        InterpretationKind.PIPELINE_DECISION,
         InterpretationKind.LLM_MODEL_CHOICE,
     }:
         # ``llm_model_choice`` drafts are short model identifier strings
@@ -402,16 +371,6 @@ def _validate_review_draft_content(kind: InterpretationKind, draft: str) -> None
         # no control characters, no credential shapes).
         try:
             _validate_accepted_value_content(draft)
-        except ValueError as exc:
-            raise ToolArgumentError(
-                code="semantic_rule",
-                argument="llm_draft",
-                expected="review content that passes the reported rule; correct that issue and request the review again",
-                actual_type=str(exc),
-            ) from exc
-    elif kind is InterpretationKind.INVENTED_SOURCE:
-        try:
-            _validate_source_artifact_review_content(draft)
         except ValueError as exc:
             raise ToolArgumentError(
                 code="semantic_rule",
@@ -1238,13 +1197,6 @@ def _build_set_pipeline_candidate(
                 creating_composer_skill_hash=provenance.creating_composer_skill_hash,
                 creating_arguments_hash=provenance.creating_arguments_hash,
             )
-            header_conflict = _header_only_inline_csv_conflict(
-                prepared_inline_blob,
-                session_engine=session_engine,
-                session_id=session_id,
-            )
-            if header_conflict is not None:
-                return _failure_result(state, header_conflict.message, error_code=header_conflict.error_code, rejected_component="source")
             # A user-verbatim inline blob (paste-through) is sample evidence
             # like an upload; only an LLM-authored one is hash-bound to its
             # author's schema claim.
@@ -1277,6 +1229,9 @@ def _build_set_pipeline_candidate(
                 prepared_inline_blob,
                 existing_options=state.sources["source"].options if "source" in state.sources else None,
             )
+            header_conflict = _header_only_inline_csv_conflict(prepared_inline_blob, session_engine=session_engine, session_id=session_id)
+            if header_conflict is not None:
+                return _failure_result(state, header_conflict.message, error_code=header_conflict.error_code, rejected_component="source")
             # An LLM-AUTHORED inline blob IS the run's data: its CSV content
             # is per-row evidence, so the bound source guarantees the fields
             # it knows (elspeth-da68332faf; same stamp as _resolve_source_blob).

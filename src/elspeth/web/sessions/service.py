@@ -425,6 +425,7 @@ from elspeth.web.sessions.protocol import (
     DamagedRunRow,
     ExpectedStateHead,
     GlobalRunRecoveryAuthority,
+    InterpretationContentError,
     InterpretationEventAlreadyResolvedError,
     InterpretationEventNotFoundError,
     InterpretationPlaceholderConsumedError,
@@ -506,7 +507,7 @@ from elspeth.web.sessions.state_envelope import envelope_state_column, unwrap_st
 from elspeth.web.sessions.telemetry import _SessionsTelemetry
 from elspeth.web.sessions.time_normalization import restore_utc
 from elspeth.web.sessions.transcript_reads import chat_message_from_row, non_private_message_predicate, validate_transcript_private_custody
-from elspeth.web.validation import _validate_accepted_value_content
+from elspeth.web.validation import _validate_accepted_value_content, reject_credential_material
 
 if TYPE_CHECKING:
     from elspeth.web.catalog.protocol import CatalogService
@@ -5591,8 +5592,7 @@ class SessionServiceImpl:
                 different anchor refuses before any write; any other kind
                 refuses a supplied anchor, since it would bind nothing.
             2. Compute ``accepted_value`` per F-14.
-            3. Validate ``accepted_value`` via ``_validate_accepted_value_content``
-               (defence-in-depth against future callers that bypass the route).
+            3. Check credentials in rows and reasons, and all content rules for term definitions and model identifiers.
             4. Call :func:`_patch_llm_transform_prompt` to produce the
                resolved prompt-template string. Keep a local reference; do
                NOT call again in step 5a.
@@ -5763,16 +5763,13 @@ class SessionServiceImpl:
                     raise PromptReviewAnchorUnexpectedError(
                         f"resolve_interpretation_event: {kind.value} has no review snapshot; reviewed_anchor must be omitted"
                     )
-                if kind in {
-                    InterpretationKind.VAGUE_TERM,
-                    InterpretationKind.INVENTED_SOURCE,
-                    InterpretationKind.PIPELINE_DECISION,
-                    InterpretationKind.LLM_MODEL_CHOICE,
-                }:
-                    # Step 3: defence-in-depth validation of user/LLM-supplied
-                    # content. Prompt-template review carries real Jinja and
-                    # deliberately skips this accepted-value validator.
-                    _validate_accepted_value_content(accepted_value)
+                try:
+                    if kind in (InterpretationKind.VAGUE_TERM, InterpretationKind.LLM_MODEL_CHOICE):
+                        _validate_accepted_value_content(accepted_value)
+                    elif kind in (InterpretationKind.INVENTED_SOURCE, InterpretationKind.PIPELINE_DECISION):
+                        reject_credential_material(accepted_value)
+                except ValueError as exc:
+                    raise InterpretationContentError(str(exc)) from exc
 
                 # Step 4: produce kind-specific patched state. Helpers raise
                 # typed interpretation errors on structural anomalies; the

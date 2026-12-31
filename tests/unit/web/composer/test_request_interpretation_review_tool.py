@@ -3927,17 +3927,14 @@ async def test_stale_review_conflict_keeps_safe_reload_action() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("bad_content", "failed_rule"),
-    [("{{ jinja_metacharacters }}", "template metacharacters"), ("bad\x00control", "non-printable control characters")],
-)
-async def test_omitted_draft_still_validates_resolved_content(bad_content: str, failed_rule: str) -> None:
-    """A staged draft that fails the content validators must not ride past them
+async def test_omitted_draft_still_validates_resolved_content() -> None:
+    """A staged draft that fails the content check must not ride past it
     just because it was resolved server-side rather than submitted."""
-    source = _llm_generated_source(draft=f"url\n{bad_content}\n")
+    credential = "AKIA" + "ABCDEFGHIJKLMNOP"
+    source = _llm_generated_source(draft=f"url\n{credential}\n")
     state = _state_with_source(source)
 
-    with pytest.raises(ToolArgumentError, match=failed_rule) as caught:
+    with pytest.raises(ToolArgumentError, match="known credential shape") as caught:
         await _handle_request_interpretation_review(
             {
                 "affected_node_id": SOURCE_COMPONENT_ID,
@@ -3955,9 +3952,7 @@ async def test_omitted_draft_still_validates_resolved_content(bad_content: str, 
             list_interpretation_events=_empty_list_interpretation_events,
             **_provenance_kwargs(),
         )
-    assert "correct that issue and request the review again" in str(caught.value)
-    if "control" in failed_rule:
-        assert "template metacharacters" not in str(caught.value)
+    assert credential not in str(caught.value)
 
 
 @pytest.mark.asyncio

@@ -11,6 +11,14 @@ stays in the commit history.
 
 ---
 
+## 0.8.23 (unreleased)
+
+- **Rows and reasons with braces can be approved.** A card for rows the model made up, or for one of its
+  decisions, can be approved when its text holds braces, as nested JSON does, or a form feed. If an approval
+  is refused, the page says why.
+
+---
+
 ## 0.8.22 - 2027-01-01
 
 This release is about editing a pipeline by chat. Refusals name what fits, a

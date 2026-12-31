@@ -3356,6 +3356,8 @@ def _resolver_owned_interpretation_requirement_error(
                     f"{tool_name} refused the term definition in {INTERPRETATION_REQUIREMENTS_KEY}[{index}].draft. "
                     f"It cannot be approved because {exc}. Send a plain-text definition and keep template expressions in the prompt."
                 )
+        if parsed_kind in (InterpretationKind.PIPELINE_DECISION, InterpretationKind.INVENTED_SOURCE) and "\x00" in draft:
+            return f"Remove NUL (U+0000) from {INTERPRETATION_REQUIREMENTS_KEY}[{index}].draft and retry {tool_name}."
         if parsed_kind is InterpretationKind.PIPELINE_DECISION:
             current_registration_error = composer_pipeline_decision_user_term_error(
                 user_term=user_term,

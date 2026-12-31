@@ -116,6 +116,7 @@ SOURCE_DATA_CONTRACT_DRAFT_EXPECTATION: Final[str] = (
 )
 SOURCE_DATA_CONTRACT_DRAFT_MISMATCH_ACTUAL_TYPE: Final[str] = "caller-supplied draft that does not match the server-computed data contract"
 SOURCE_DATA_CONTRACT_MISSING_SOURCE_ACTUAL_TYPE: Final[str] = "missing source component"
+SOURCE_TEXT_EXPECTATION: Final[str] = "text without NUL (U+0000). Remove NUL and bind a new file"
 
 # Interpretation-review rate-cap repair vocabulary (ADR-037). The caps are
 # coherent only because the planner has a fallback: write a direct
@@ -1124,7 +1125,7 @@ _SAFE_TOOL_ARGUMENT_EXPECTATIONS = (
             "content without template metacharacters, control characters, or credential patterns",
             "id of a node whose plugin is 'llm'",
             "only the optional 'source_name' key",
-            "source artifact content without template metacharacters, credential patterns, or non-printable controls",
+            SOURCE_TEXT_EXPECTATION,
             "review content that passes the reported rule; correct that issue and request the review again",
             "an inline review draft of at most 8192 characters; omit llm_draft to use the exact staged draft (pass null if the schema requires the key), or ask the user for a shorter review draft",
             (
@@ -1177,8 +1178,6 @@ REVIEW_CONTENT_REJECTION_MESSAGES: Final[frozenset[str]] = frozenset(
     {
         "accepted_value must not contain template metacharacters {{ or }}",
         "accepted_value must not contain non-printable control characters (horizontal tab, newline, and carriage return are permitted)",
-        "source artifact review content must not contain template metacharacters {{ or }}",
-        "source artifact review content must not contain non-printable control characters",
         "review draft exceeds the 8192-character inline limit",
     }
 )
@@ -1202,7 +1201,6 @@ _SAFE_TOOL_ARGUMENT_ACTUAL_TYPES = frozenset(
         "pipeline_decision node that failed semantic review",
         "re-staging an already-resolved interpretation review",
         "rejected by accepted-value content validator",
-        "rejected by source-artifact content validator",
         *REVIEW_CONTENT_REJECTION_MESSAGES,
         "omitted llm_draft with no staged requirement draft",
         "stale composition state or reviewed content",

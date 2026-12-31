@@ -11,6 +11,7 @@ from elspeth.web.sessions.http_group_reduction import http_route_template, route
 from elspeth.web.sessions.interpretation_rows import PublishedInterpretations
 from elspeth.web.sessions.prompt_file_approval import PromptFileApprovalStale
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
+from elspeth.web.sessions.protocol import InterpretationContentError
 from elspeth.web.sessions.schemas import DecisionMatterResponse
 
 from ._helpers import (
@@ -212,6 +213,8 @@ def register_interpretation_routes(router: APIRouter) -> None:
                     "message": "Interpretation event not found.",
                 },
             ) from exc
+        except InterpretationContentError as exc:
+            raise HTTPException(status_code=422, detail={"code": "interpretation_content_refused", "message": str(exc)}) from exc
         except InterpretationNodeMissingError as exc:
             raise HTTPException(
                 status_code=422,

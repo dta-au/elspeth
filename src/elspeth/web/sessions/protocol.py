@@ -2149,6 +2149,10 @@ class InterpretationResolveError(ValueError):
     """Base class for expected interpretation-resolution failures."""
 
 
+class InterpretationContentError(InterpretationResolveError):
+    """The proposed review text failed a content rule."""
+
+
 class InterpretationEventNotFoundError(InterpretationResolveError):
     """No event exists for the requested ``(session_id, event_id)`` pair."""
 

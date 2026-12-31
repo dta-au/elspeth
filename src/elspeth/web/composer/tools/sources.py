@@ -34,7 +34,7 @@ from elspeth.web.blobs.service import open_blob_custody_content, read_verified_c
 from elspeth.web.composer._validation_probe import is_inline_content_reference
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT
-from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.protocol import SOURCE_TEXT_EXPECTATION, ToolArgumentError
 from elspeth.web.composer.redaction import (
     PatchSourceOptionsArgumentsModel,
     SetSourceArgumentsModel,
@@ -433,6 +433,8 @@ def _options_with_source_blob_review(
     """Ensure LLM-authored blob-backed sources carry a Class 2 review gate."""
     if SOURCE_AUTHORING_KEY not in options:
         return options
+    if "\x00" in content:
+        raise ToolArgumentError(code="semantic_rule", argument="content", expected=SOURCE_TEXT_EXPECTATION, actual_type="invalid value")
     user_term = _source_blob_review_user_term(mime_type=mime_type, content=content)
     requirement = _pending_interpretation_requirement(
         requirement_id=_source_review_requirement_id(user_term),
