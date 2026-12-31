@@ -1427,9 +1427,17 @@ again. Other rows stay where they are, and the run goes on afterwards.
 - When the service is busy or away (429, 502, 503, 521, 522, 523, 529, or it
   cannot be reached), the row waits up to `max_capacity_retry_seconds`.
   An HTTP 429 is always tried again within that time, whatever its text or any
-  other error code in it says. **Not yet met in 0.8.22:** a 429 whose compressed
-  body cannot be unpacked. Azure ends the row at once, and the other services
-  use the shorter limit for the fault of one request.
+  other error code in it says. **Not yet met in 0.8.22:**
+  - A 429 whose compressed body cannot be unpacked. Azure ends the row at
+    once, and the other services use the shorter limit for the fault of one
+    request.
+  - A 429 from OpenRouter or the gateway whose body repeats an image from the
+    request. It ends the row at once.
+  - A 502 or 503 from Azure or Bedrock whose text mentions a content policy or
+    a context window. It ends the row at once.
+  - The row's limit when a row asks more questions than `pool_size` and
+    `pool_size` is above 1. A question that has to wait for a free place starts
+    its own time, so the row can take a multiple of the limit.
 - For a gateway response without a gateway error code, the step retries
   only the statuses above plus 504 and 524. It treats 408, 500, 507 and 520
   as final on the first response. The gateway code `internal_error` is also final.
@@ -1458,8 +1466,8 @@ last complete round of checks.
 
 **Not yet met in 0.8.22** — A model used as a source can still end the run
 on a refused key or missing credit, even after another source has supplied
-rows. A refused key stops the source immediately. For missing credit the
-source gets only the configured retry attempts.
+rows. A refused key stops the source immediately. For missing credit or a
+busy service (429) the source gets only the configured retry attempts.
 
 **Not yet met in 0.8.22** — The gateway does not pass on a report of missing
 credit from the service behind it. The step follows the gateway's code.
