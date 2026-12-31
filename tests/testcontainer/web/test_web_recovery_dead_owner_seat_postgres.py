@@ -42,6 +42,7 @@ from tests.fixtures.landscape import expire_leader_seat, leader_coordination_tok
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.composer_pg_http import pg_http_settings
 from tests.helpers.process_diagnostics import ProcessDiagnostics, trace_child_process
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.testcontainer.web.test_cross_process_run_reconciliation_postgres import (
     _close_owned_recovery_process,
@@ -49,6 +50,7 @@ from tests.testcontainer.web.test_cross_process_run_reconciliation_postgres impo
     recovery_databases,
 )
 
+from elspeth.contracts.blobs import BlobRecord
 from elspeth.contracts.enums import RunStatus
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
@@ -93,12 +95,12 @@ def _prepare_data_dir(data_dir: Path) -> None:
         directory.chmod(0o700)
 
 
-def _composition(input_path: Path, output_path: Path) -> CompositionStateData:
+def _composition(source: BlobRecord, output_path: Path) -> CompositionStateData:
     state = CompositionState(
         source=SourceSpec(
             plugin="csv",
             on_success="primary",
-            options={"path": str(input_path), "schema": _SCHEMA},
+            options={"path": source.storage_path, "blob_ref": str(source.id), "schema": _SCHEMA},
             on_validation_failure="discard",
         ),
         nodes=(),
@@ -154,15 +156,12 @@ async def _owner(session_url: str, landscape_url: str, data_dir: Path, sender: C
                 created = await client.post("/api/sessions", headers=headers, json={"title": "dead owner recovery"})
                 assert created.status_code == 201, created.text
                 session_id = created.json()["id"]
-                input_dir = data_dir / "blobs" / session_id
-                input_dir.mkdir(parents=True, mode=0o700)
-                input_path = input_dir / "input.csv"
-                input_path.write_bytes(_INPUT_CSV)
+                source = await upload_source(app.state.session_engine, data_dir, session_id, _INPUT_CSV)
                 output_path = data_dir / "outputs" / session_id / "result.csv"
                 await _save_composition_state_with_compose_authority(
                     app.state.session_service,
                     UUID(session_id),
-                    _composition(input_path, output_path),
+                    _composition(source, output_path),
                     provenance="session_seed",
                 )
                 started = await client.post(f"/api/sessions/{session_id}/execute", headers=headers)
