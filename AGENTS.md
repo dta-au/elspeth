@@ -304,6 +304,23 @@ Which tests and whole-tree gates to run is under
 - Never add `# noqa`, `# type: ignore`, or lint suppressions to make a gate
   pass; fix the underlying issue or report it as blocked.
 
+## No brittle text matching
+
+Never decide anything by part of a name or a text: no endings, prefixes, word
+pieces, keywords in prose or guesses at intent, not even as defence in depth.
+`sort_key` is not a secret because it ends in `_key`. Compare only:
+
+- exact whole names from a closed list;
+- fields that their schema or plugin declares;
+- whole known values;
+- key formats that their maker built to be recognised, each with positive and
+  negative tests.
+
+Parsing a defined syntax, such as a file extension or a URL, is not matching.
+If none of these fits, the thing cannot be detected reliably: say so and record
+the accepted risk instead of building a match. When you remove such a match,
+search for its siblings and name the ones that stay.
+
 ## Working alongside other agents
 
 Several agent sessions share this repository and its machine. If you are a

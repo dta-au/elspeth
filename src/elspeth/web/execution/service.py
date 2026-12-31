@@ -31,7 +31,7 @@ from functools import partial, wraps
 from itertools import batched
 from pathlib import Path, PurePath
 from types import CoroutineType, MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, Never, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Never, Protocol, TypeVar, cast
 from uuid import UUID
 
 import structlog
@@ -575,6 +575,13 @@ def _insert_proof_check(
     else:
         result.append(proof_check)
     return result
+
+
+class _FileRefusal(NamedTuple):
+    """One refused file, as the error and the readiness blocker that report it."""
+
+    error: ValidationError
+    blocker: ValidationReadinessBlocker
 
 
 def _merge_authoritative_proof_diagnostics(
@@ -2451,21 +2458,22 @@ class ExecutionServiceImpl:
             state, session_id=session_id, session_operation_context=session_operation_context, blob_reads=blob_reads
         )
 
-        def file_refusal() -> ValidationReadinessBlocker | None:
+        def refuse(component: str | None, kind: str, code: str, message: str, advice: str) -> _FileRefusal:
+            return _FileRefusal(
+                ValidationError(component_id=component, component_type=kind, message=message, suggestion=advice, error_code=code),
+                ValidationReadinessBlocker(
+                    code=code, component_id=component, component_type=kind, detail=message, suggestion=advice, note=None
+                ),
+            )
+
+        def file_refusal() -> _FileRefusal | None:
             """Return the first file whose review does not cover what would run."""
             if session_id is None:
                 return None
             try:
                 self._assert_state_prompt_file_approvals(state, session_id=session_id, session_operation_context=session_operation_context)
             except PromptFileReviewStale as exc:
-                return ValidationReadinessBlocker(
-                    code=exc.error_code,
-                    component_id=None,
-                    component_type="transform",
-                    detail=str(exc),
-                    suggestion="Review the current prompt file card.",
-                    note=None,
-                )
+                return refuse(None, "transform", exc.error_code, str(exc), "Review the current prompt file card.")
 
             def verified_source(blob_id: str) -> ResolvedProofBlob | UnresolvedClaimedProofBlob | None:
                 try:
@@ -2475,16 +2483,17 @@ class ExecutionServiceImpl:
                         blob_reads.mark_uncacheable()
                     return UnresolvedClaimedProofBlob()
 
-            def source_refusal(name: str, code: str, message: str, advice: str) -> ValidationReadinessBlocker:
-                return ValidationReadinessBlocker(
-                    code=code, component_id=source_component_id(name), component_type="source", detail=message, suggestion=advice, note=None
-                )
-
-            def unreviewed_source_refusal(name: str, *, needs_upload: bool = False) -> ValidationReadinessBlocker:
+            def unreviewed_source_refusal(name: str, *, needs_upload: bool = False) -> _FileRefusal:
                 message = f"Source '{name}' needs review. Ask Composer to connect its file to '{name}', then review the rows."
                 if needs_upload:
                     message += " If the file is not in this session's files, upload it first."
-                return source_refusal(name, "source_file_review_required", message, "Connect the file, then review the rows.")
+                return refuse(
+                    source_component_id(name),
+                    "source",
+                    "source_file_review_required",
+                    message,
+                    "Connect the file, then review the rows.",
+                )
 
             for name, source in state.sources.items():
                 blob = verified_source(source.options["blob_ref"]) if "blob_ref" in source.options else None
@@ -2498,9 +2507,9 @@ class ExecutionServiceImpl:
                         reason, advice = "is missing", "Create a new file and connect it"
                     else:
                         message = f"Source '{name}' could not be read now. Try again."
-                        return source_refusal(name, "source_blob_unavailable", message, "Try again.")
+                        return refuse(source_component_id(name), "source", "source_blob_unavailable", message, "Try again.")
                     message = f"Source '{name}' {reason}. Ask Composer to {advice.lower()} to '{name}', then review the rows."
-                    return source_refusal(name, "source_file_review_stale", message, advice + ".")
+                    return refuse(source_component_id(name), "source", "source_file_review_stale", message, advice + ".")
                 if source_file_lacks_binding(source.options):
                     return unreviewed_source_refusal(name, needs_upload=True)
                 if type(blob) is ResolvedProofBlob and CreationModality(blob.metadata["creation_modality"]).requires_llm_provenance():
@@ -2519,19 +2528,12 @@ class ExecutionServiceImpl:
         # The refusal already says what to do about the file. Findings that
         # stand without it must not wait for the next attempt.
         known = result if merged.readiness.authoring_valid else merged
-        error = ValidationError(
-            component_id=refusal.component_id,
-            component_type=refusal.component_type,
-            message=refusal.detail,
-            suggestion=refusal.suggestion,
-            error_code=refusal.code,
-        )
         return known.model_copy(
             update={
                 "is_valid": False,
-                "errors": [*known.errors, error],
+                "errors": [*known.errors, refusal.error],
                 "readiness": known.readiness.model_copy(
-                    update={"execution_ready": False, "completion_ready": False, "blockers": [*known.readiness.blockers, refusal]}
+                    update={"execution_ready": False, "completion_ready": False, "blockers": [*known.readiness.blockers, refusal.blocker]}
                 ),
             }
         )
