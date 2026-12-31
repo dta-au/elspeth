@@ -57,6 +57,7 @@ from elspeth.web.sessions.routes.workflow.library import create_library_router
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.fixtures.identities import ensure_test_identity
+from tests.helpers.library_sessions import LIBRARY_INPUT, seed_library_session
 from tests.helpers.worker_probe import WorkerProbe, answer_during_probe
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority, _seed_session_with_state
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
@@ -73,6 +74,9 @@ class _Actor:
 @pytest.fixture
 def library_client(closed_local_app: SyncASGITestClient, tmp_path: Path) -> tuple[SyncASGITestClient, _Actor, list[str]]:
     client = closed_local_app
+    client.app.state.settings = client.app.state.settings.model_copy(
+        update={"deployment_aws_region": "ap-southeast-2", "aws_s3_source_profiles": (LIBRARY_INPUT,)}
+    )
     actor = _Actor()
     events: list[str] = []
     audit_calls: list[dict[str, object]] = []
@@ -138,7 +142,7 @@ def library_client(closed_local_app: SyncASGITestClient, tmp_path: Path) -> tupl
 
 
 def _publish(client: SyncASGITestClient, *, owner: str = "alice") -> tuple[UUID, dict[str, object]]:
-    session_id = _seed_session_with_state(client, user_id=owner)
+    session_id = seed_library_session(client, user_id=owner)
     published = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "shared pipeline"})
     assert published.status_code == 201, published.text
     return session_id, published.json()
@@ -352,6 +356,18 @@ def _assert_nothing_published(client: SyncASGITestClient, events: list[str]) -> 
         assert conn.execute(select(library_entries_table)).first() is None
 
 
+def test_publish_refuses_a_session_upload_before_writing(library_client: tuple[SyncASGITestClient, _Actor, list[str]]) -> None:
+    client, _, events = library_client
+    session_id = _seed_session_with_state(client, user_id="alice")
+    response = client.post(f"/api/sessions/{session_id}/library/publish", json={"title": "Ratings"})
+    assert response.status_code == 409, response.text
+    detail = response.json()["detail"]
+    assert detail["error_type"] == "library_entry_needs_profile_bound_source"
+    assert detail["sources"] == ["source"]
+    assert "publish a profile-bound source instead" in detail["detail"]
+    _assert_nothing_published(client, events)
+
+
 def _assert_upload_refused(
     client: SyncASGITestClient,
     events: list[str],
@@ -388,7 +404,7 @@ def _assert_upload_refused(
 )
 def test_publish_requires_inline_step_text(library_client: tuple[SyncASGITestClient, _Actor, list[str]], path: str, label: str) -> None:
     client, _actor, events = library_client
-    session_id = _seed_session_with_state(client, user_id="alice")
+    session_id = seed_library_session(client, user_id="alice")
     state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
     url = f"/api/sessions/{session_id}/library/publish"
 
@@ -444,7 +460,7 @@ def test_publish_names_uploaded_step_options(
     library_client: tuple[SyncASGITestClient, _Actor, list[str]], plugin: str, options: dict[str, Any], path: str, label: str
 ) -> None:
     client, _actor, events = library_client
-    session_id = _seed_session_with_state(client, user_id="alice")
+    session_id = seed_library_session(client, user_id="alice")
     state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
     node = replace(state.nodes[0], id="rate", plugin=plugin, options=options)
     _persist_state(client, session_id, replace(state, nodes=(node,)))
@@ -466,11 +482,11 @@ def test_publish_names_uploaded_source_and_output_options(
     library_client: tuple[SyncASGITestClient, _Actor, list[str]], source_plugin: str | None, output_file: bool, description: str
 ) -> None:
     client, _actor, events = library_client
-    session_id = _seed_session_with_state(client, user_id="alice")
+    session_id = seed_library_session(client, user_id="alice")
     state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
     if source_plugin:
         source = state.sources["source"]
-        options = {**source.options, "delimiter": _UPLOAD}
+        options = {"schema": source.options["schema"], "delimiter": _UPLOAD}
         if source_plugin == "llm":
             options = {"profile": "text-model", "prompt_template": "Supply a review.", "system_prompt": _UPLOAD, "response_field": "review"}
         state = replace(state, sources={"source": replace(source, plugin=source_plugin, options=options)})
@@ -489,7 +505,7 @@ def test_publish_names_a_reserved_field_without_claiming_an_upload(
     library_client: tuple[SyncASGITestClient, _Actor, list[str]], field: str
 ) -> None:
     client, _actor, events = library_client
-    session_id = _seed_session_with_state(client, user_id="alice")
+    session_id = seed_library_session(client, user_id="alice")
     state = state_from_committed_record(asyncio.run(client.app.state.session_service.get_current_state(session_id)))
     node = replace(state.nodes[0], id="rate", plugin="field_mapper", options={"mapping": {field: "document"}})
     _persist_state(client, session_id, replace(state, nodes=(node,)))
@@ -552,7 +568,7 @@ def test_publish_waits_for_an_open_review_without_writing_an_entry_payload_or_au
     library_client: tuple[SyncASGITestClient, _Actor, list[str]],
 ) -> None:
     client, _actor, events = library_client
-    session_id = _seed_session_with_state(client, user_id="alice")
+    session_id = seed_library_session(client, user_id="alice")
     event = _open_invented_source_review(client, session_id)
     payload_root = client.app.state.library_authority._payload_store.base_path
 
@@ -691,7 +707,7 @@ def test_publish_waits_for_a_live_state_writer_instead_of_snapshotting_stale_hea
     library_client: tuple[SyncASGITestClient, _Actor, list[str]],
 ) -> None:
     client, _actor, events = library_client
-    session_id = _seed_session_with_state(client, user_id="alice")
+    session_id = seed_library_session(client, user_id="alice")
     service = client.app.state.session_service
     writer = service.session_operation_authority.acquire(
         session_id=session_id,

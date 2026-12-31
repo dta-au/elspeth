@@ -34,6 +34,7 @@ from elspeth.web.sessions.protocol import CompositionStateData
 from elspeth.web.sessions.state_envelope import unwrap_state_column
 from tests.helpers.composer_operations import recompose_body
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _empty_state, _make_llm_response
 from tests.unit.web.composer.conftest import _make_settings
 from tests.unit.web.composer.tool_contracts import test_contracts as read
@@ -87,11 +88,7 @@ async def workspace(client: Any, root: Path, patch: pytest.MonkeyPatch, tool: st
     base: Row = {"kind": "absent"}
     state = _empty_state()
     if tool == EDIT:
-        path = root / "blobs" / str(session.id) / "input.csv"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("value\n1\n")
-        options = {"path": str(path), "schema": {"mode": "observed"}}
-        source = {"plugin": "csv", "on_success": "main", "options": options, "on_validation_failure": "discard"}
+        source = graph_source("main")
         meta = {"name": "Committed pipeline", "description": "Kept description"}
         seed = {"sources": {"source": source}, "nodes": [], "edges": [], "outputs": [], "metadata": meta}
         data = CompositionStateData(sources={"source": source}, nodes=[], edges=[], outputs=[], metadata_=meta)
@@ -114,11 +111,9 @@ async def workspace(client: Any, root: Path, patch: pytest.MonkeyPatch, tool: st
 def document(root: Path, sid: str) -> Row:
     sources = {}
     for name, target in (("zulu", "incoming"), ("alpha", "archive")):
-        path = root / "blobs" / sid / f"{name}.csv"
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(f"value\n{name}\n")
-        options = {"path": str(path), "schema": {"mode": "fixed", "fields": ["value: str"]}}
-        sources[name] = {"plugin": "csv", "on_success": target, "options": options, "on_validation_failure": "discard"}
+        # Named roots exercise declaration order. Only the prompt is a session file.
+        sources[name] = graph_source(target, key=f"{name}.csv")
+        sources[name]["options"]["schema"] = {"mode": "fixed", "fields": ["value: str"]}
     outputs = []
     for sink in ("report", "archive"):
         options = {"path": str(root / "outputs" / sid / f"{sink}.jsonl"), "format": "jsonl", "schema": {"mode": "observed"}}
@@ -457,9 +452,9 @@ def display(staged: Row, seeded: bool) -> Row:
     lines = [SUMMARY]
     suffix = 'on_validation_failure "discard", other settings hidden.'
     if seeded:
-        lines.append(f'Source "source" is removed. It had: plugin "csv", on_success "main", {suffix}')
+        lines.append(f'Source "source" is removed. It had: plugin "aws_s3", on_success "main", {suffix}')
     for name, source in visible["sources"].items():
-        lines.append(f'Source "{name}" is added: plugin "csv", on_success "{source["on_success"]}", {suffix}')
+        lines.append(f'Source "{name}" is added: plugin "aws_s3", on_success "{source["on_success"]}", {suffix}')
     settings = ("node_type", "plugin", "input", "condition", "routes", "fork_to", "on_success", "on_error", "branches", "policy", "merge")
     for node in visible["nodes"]:
         shown = ("node_type", "on_success", "branches", "policy", "merge") if node["node_type"] == "coalesce" else settings

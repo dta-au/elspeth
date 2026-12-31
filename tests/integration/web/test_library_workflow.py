@@ -21,7 +21,8 @@ from elspeth.web.auth.models import UserIdentity
 from elspeth.web.config import WebSettings
 from elspeth.web.sessions.models import identity_roles_table
 from tests.fixtures.identities import ensure_test_identity
-from tests.integration.web.conftest import _lifespan_test_client, _seed_session_with_state
+from tests.helpers.library_sessions import LIBRARY_INPUT, seed_library_session
+from tests.integration.web.conftest import _lifespan_test_client
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 
 
@@ -42,7 +43,9 @@ def test_library_round_trip_preserves_frozen_provenance_and_audit(tmp_path: Path
         composer_rate_limit_per_minute=10,
         composer_boot_probe_enabled=False,
         shareable_link_signing_key=b"\x00" * 32,
-        plugin_allowlist=("transform:passthrough",),
+        plugin_allowlist=("source:aws_s3", "transform:passthrough", "sink:csv"),
+        deployment_aws_region="ap-southeast-2",
+        aws_s3_source_profiles=(LIBRARY_INPUT,),
         registration_mode="closed",
         workflow_governance="on",
         compartment_id="local-team",
@@ -73,7 +76,7 @@ def test_library_round_trip_preserves_frozen_provenance_and_audit(tmp_path: Path
                     )
                 )
 
-        source_session_id = _seed_session_with_state(client, user_id="alice")
+        source_session_id = seed_library_session(client, user_id="alice")
         published = client.post(f"/api/sessions/{source_session_id}/library/publish", json={"title": "shared pipeline"})
         assert published.status_code == 201, published.text
         entry = published.json()
@@ -109,6 +112,9 @@ def test_library_round_trip_preserves_frozen_provenance_and_audit(tmp_path: Path
         state = asyncio.run(client.app.state.session_service.get_current_state(fork_session_id))
         assert state is not None and state.composer_meta is not None
         assert forked.json()["state_id"] == str(state.id)
+        assert state.sources is not None
+        assert state.sources["source"]["options"]["profile"] == "example-inputs"
+        assert state.sources["source"]["options"]["key"] == "input.csv"
         assert deep_thaw(state.composer_meta["library_fork"]) == {
             "entry_id": entry["entry_id"],
             "payload_digest": entry["payload_digest"],
