@@ -108,13 +108,7 @@ class ContextBudgetPolicy:
     def audit_hash(self) -> str:
         return stable_hash(
             {
-                # v3: the token estimate no longer refuses for a caller that sends over it
-                # (``on_over_estimate="send"``); a record's ``over_estimate`` says which happened.
-                # v4: every byte is priced at ``fallback_bytes_per_token``, or at the anchor's
-                # measured density when that is denser; no byte is priced at one token.
-                # v5: a measured same-model density, less the margin, replaces the fallback
-                # rate for admission AND release, in both directions; the anchor arm is unchanged.
-                "schema": "composer.context-budget.v5",
+                "schema": "composer.context-budget.v6",
                 "max_prompt_tokens": self.max_prompt_tokens,
                 "max_request_bytes": self.max_request_bytes,
                 "shed_above": repr(self.shed_above),
@@ -221,10 +215,8 @@ def decide_context_budget(
     judge of its own limit. The default, ``"refuse"``, raises the tokens
     refusal there instead.
 
-    ``previously_shed`` are keys an earlier call shed; they follow the release
-    rule below. ``held`` are keys that must stay shed whatever the size: a
-    caller passes the tool results stubbed earlier in the current turn, which
-    stay stubbed for the rest of that turn.
+    User requests ignore ``previously_shed`` and go oldest first only to meet
+    the ceilings. ``held`` always wins, including on retries and at reply time.
 
     ``request_bytes`` is the wire size of the request as it will be sent: the
     canonical JSON of the body's ``{messages, tools}``, escaping and framing
@@ -296,8 +288,7 @@ def decide_context_budget(
     low = policy.shed_to * policy.max_prompt_tokens
 
     # When the protected prefix makes the low mark unreachable, shed only
-    # to the high mark. If even that is unreachable, exhaust the segments
-    # before judging the hard ceilings. Current requests are never segments.
+    # to the high mark. Neither mark applies to earlier user requests.
     # One byte rate serves admission and release, so the same request is
     # judged alike on every call of the session.
     byte_rate = (
@@ -337,7 +328,7 @@ def decide_context_budget(
 
     tokens_before = tokens(request_bytes)
 
-    # Hysteresis. Segments shed on an earlier call are restored only when the
+    # Hysteresis. Except for user requests, restore segments only when the
     # fully unshed request is back at or below the low mark (and under the byte
     # ceiling). Otherwise they stay shed, and whether MORE must go is judged on
     # the request with that sticky set already shed -- what would be sent if
@@ -348,8 +339,8 @@ def decide_context_budget(
     # priced at the byte rate and ``over`` at the anchor's, so a request can
     # be released yet still over the high mark, and then a released segment
     # is as eligible to be shed again as one never shed.
-    released = fits_low(request_bytes)
-    sticky = [segment for segment in segments if segment.key in held or (segment.key in previously_shed and not released)]
+    previous = frozenset() if fits_low(request_bytes) else previously_shed
+    sticky = [s for s in segments if s.key in held or (s.kind is not SheddableKind.USER_REQUEST and s.key in previous)]
     kept = request_bytes - sum(segment.saving_bytes for segment in sticky)
     over = tokens(kept) > high or kept > policy.max_request_bytes
 
@@ -362,7 +353,8 @@ def decide_context_budget(
         )
         after = kept
         for segment in remaining:
-            if tokens(after) <= target and after <= policy.max_request_bytes:
+            limit = policy.max_prompt_tokens if segment.kind is SheddableKind.USER_REQUEST else target
+            if tokens(after) <= limit and after <= policy.max_request_bytes:
                 break
             shed.append(segment)
             after -= segment.saving_bytes

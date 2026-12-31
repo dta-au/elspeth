@@ -380,7 +380,7 @@ class WebSettings(BaseModel):
     composer_max_discovery_turns: int = Field(..., ge=1)
     composer_max_tool_calls_per_turn: int = Field(default=16, ge=1)
     # Context budget: the operator's gateway prompt-token limit has no safe
-    # default, so it is required. The budgeter sheds history above
+    # default, so it is required. The budgeter sheds prose and hatch events above
     # ``shed_above`` of this cap down to ``shed_to`` of it. Only earlier
     # turns are shed. A request still estimated over this cap with no history
     # left is sent, Advisor checkpoints included: the estimate is not the

@@ -287,16 +287,18 @@ def test_oversize_does_not_end_the_chat(tmp_path: Path, monkeypatch: pytest.Monk
             check_refusal(refused)
 
 
-def check_sticky(questions: list[str], before: Dispatch, after: Dispatch) -> None:
-    prior = [m["content"] for m in before.messages]
-    omitted = [q for q in questions if q not in prior]
-    assert omitted
-    assert not any(m["content"] in omitted for m in after.messages), "omitted request came back"
+def check_reopened(questions: list[str], after: Dispatch) -> None:
+    # Only the reply to the inspection is new. The four earlier replies remain omitted.
+    assert [m["content"] for m in after.messages if m["role"] == "assistant"] == ["Done as you asked."], "old prose came back"
+    assert [m["content"] for m in after.messages if m["content"] in questions] == questions, "missing earlier request"
 
 
-def test_restart_between_compactions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The restarted server keeps earlier omissions between the marks and can compact again on the same draft."""
-    settings = settings_for(tmp_path, monkeypatch, 133_000)
+@pytest.mark.parametrize("byte_pressure", [False, True])
+def test_restart_between_compactions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, byte_pressure: bool) -> None:
+    """On restart prose stays out between the marks, and user messages return when they fit."""
+    # The inspection alone pushes the request above high. With a byte cap it also displaces user messages.
+    options = {"composer_planner_max_request_bytes": 344_500} if byte_pressure else {}
+    settings = settings_for(tmp_path, monkeypatch, 133_000, **options)
     with chat_server(settings, monkeypatch) as chat:
         chat.warm_up(4, 500)
         questions = chat.history[::2]
@@ -304,20 +306,26 @@ def test_restart_between_compactions(tmp_path: Path, monkeypatch: pytest.MonkeyP
         first, pressure, _ = chat.ask("Inspect the graph.", [("get_pipeline_state", {})])
         assert all(q in [m["content"] for m in first.messages] for q in questions)
         old = call_records(chat.run.rows_from(0))[-2]["context_budget"]["shed_history_indices"]
-        assert old
+        omitted = {2 * i for i, q in enumerate(questions) if q not in [m["content"] for m in pressure.messages]}
+        assert bool(omitted) is byte_pressure
+        assert omitted == set(range(0, 2 * len(omitted), 2))
+        prose = set(range(1, 2 * len(questions), 2))
+        assert set(old) == prose | omitted
         state = chat.run.state()
     with chat_server(settings, monkeypatch, session=session) as reopened:
         assert reopened.run.state() == state
         resumed, _ = reopened.ask("Which sources does it have?")
-        check_sticky(questions, pressure, resumed)
+        check_reopened(questions, resumed)
         budget = call_records(reopened.run.rows_from(0))[-2]["context_budget"]
         assert 0.60 * 133_000 < budget["estimated_tokens_before"] < 0.85 * 133_000
-        assert set(old) == set(budget["shed_history_indices"])
+        assert set(budget["shed_history_indices"]) == prose
         reopened.ask("Inspect again.", [("get_pipeline_state", {})])
         latest = call_records(reopened.run.rows_from(0))[-2]["context_budget"]
         assert set(old) < set(latest["shed_history_indices"])
-        with pytest.raises(AssertionError, match="came back"):
-            check_sticky(questions, pressure, first)
+        with pytest.raises(AssertionError, match="old prose came back"):
+            check_reopened(questions, first)
+        with pytest.raises(AssertionError, match="missing earlier request"):
+            check_reopened(questions, Dispatch(resumed.surface, [m for m in resumed.messages if m["content"] != questions[0]]))
 
 
 def tools(call: Dispatch) -> list[str]:

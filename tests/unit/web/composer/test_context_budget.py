@@ -160,21 +160,24 @@ def test_same_input_same_decision_and_policy_hash_changes_with_each_parameter() 
     assert base.audit_hash == _policy().audit_hash
 
 
-def test_at_the_shipped_default_rate_shedding_starts_at_the_high_mark_in_tokens_not_bytes() -> None:
+@pytest.mark.parametrize(("second", "expected"), [(ASSISTANT_PROSE, ("history:0", "history:1")), (USER_REQUEST, ("history:0",))])
+def test_at_the_shipped_default_rate_shedding_starts_at_the_high_mark_in_tokens_not_bytes(
+    second: SheddableKind, expected: tuple[str, ...]
+) -> None:
     """The one test here that runs at the SHIPPED DEFAULT rate: marks are judged on bytes / 3.0."""
     shipped = ContextBudgetPolicy(max_prompt_tokens=1000, max_request_bytes=10**9, shed_above=0.85, shed_to=0.60)
     assert shipped.fallback_bytes_per_token == 3.0
-    segs = [_seg(ASSISTANT_PROSE, "history:0", 600), _seg(USER_REQUEST, "history:1", 600)]
+    segs = [_seg(ASSISTANT_PROSE, "history:0", 600), _seg(second, "history:1", 600)]
 
     # 2,550 bytes is exactly the high mark (850 tokens): nothing is shed.
     at_mark = decide_context_budget(policy=shipped, request_bytes=2550, segments=segs, previously_shed=frozenset())
     assert (at_mark.shed_keys, at_mark.estimated_tokens_after, at_mark.bytes_per_token_used) == ((), 850, 3.0)
 
-    # One byte more crosses it: shed in kind order until at or below the low mark (600 tokens, 1,800 bytes).
+    # One token more crosses it. Only prose goes to reach the low mark (600 tokens, 1,800 bytes).
     over = decide_context_budget(policy=shipped, request_bytes=2553, segments=segs, previously_shed=frozenset())
     assert over.estimated_tokens_before == 851
-    assert over.shed_keys == ("history:0", "history:1")
-    assert over.estimated_tokens_after == math.ceil((2553 - 1200) / 3.0)
+    assert over.shed_keys == expected
+    assert over.estimated_tokens_after == math.ceil((2553 - 600 * len(expected)) / 3.0)
 
 
 def test_policy_rejects_marks_out_of_order_and_non_positive_ceilings() -> None:
@@ -205,17 +208,17 @@ def test_segment_rejects_non_positive_saving() -> None:
         _seg(TOOL_RESULT, "tool:a", -1)
 
 
-def test_sticky_segments_are_shed_before_the_ranked_remainder() -> None:
-    # A previously shed user request outranks nothing by kind, yet it is shed
-    # first: the sticky set is kept whole before any new segment is chosen.
+@pytest.mark.parametrize(("kind", "expected"), [(ASSISTANT_PROSE, ("history:0", "tool:a")), (USER_REQUEST, ("tool:a", "history:1"))])
+def test_sticky_segments_are_shed_before_the_ranked_remainder(kind: SheddableKind, expected: tuple[str, ...]) -> None:
+    # Previously omitted prose stays out before new tool results go. A user request is reconsidered last.
     segs = [
-        _seg(USER_REQUEST, "history:0", 100),
+        _seg(kind, "history:0", 100),
         _seg(TOOL_RESULT, "tool:a", 100),
         _seg(ASSISTANT_PROSE, "history:1", 100),
     ]
     d = decide_context_budget(policy=_policy(), request_bytes=1000, segments=segs, previously_shed=frozenset({"history:0"}))
-    # 1000 - 100 (sticky) = 900 is over the high mark, so shedding continues by kind to the low mark.
-    assert d.shed_keys == ("history:0", "tool:a")
+    # The protected 700 exceeds the low mark, so shedding stops at the high mark.
+    assert d.shed_keys == expected
     assert d.estimated_tokens_after == 800
 
 
@@ -243,8 +246,8 @@ def test_sticky_set_alone_over_the_byte_ceiling_keeps_shedding() -> None:
     assert d.shed_keys == ("tool:a", "tool:b")
 
 
-def _grow_session(turns: int) -> list[tuple[int, int, tuple[str, ...], tuple[str, ...]]]:
-    """Replay a growing session: 300 protected bytes; each turn adds a 60-byte request and a 90-byte reply.
+def _grow_session(turns: int, *, prose_only: bool = False) -> list[tuple[int, int, tuple[str, ...], tuple[str, ...]]]:
+    """Replay a growing session with 300 protected bytes and two messages of 60 and 90 bytes per turn.
 
     Returns per turn (unshed size, size after, shed keys, newly shed keys).
     The shed set carried to the next turn is the one this turn recorded.
@@ -254,7 +257,7 @@ def _grow_session(turns: int) -> list[tuple[int, int, tuple[str, ...], tuple[str
     for turn in range(1, turns + 1):
         segs: list[SheddableSegment] = []
         for prior in range(turn - 1):
-            segs.append(_seg(USER_REQUEST, f"history:{2 * prior}", 60))
+            segs.append(_seg(ASSISTANT_PROSE if prose_only else USER_REQUEST, f"history:{2 * prior}", 60))
             segs.append(_seg(ASSISTANT_PROSE, f"history:{2 * prior + 1}", 90))
         full = 300 + 150 * (turn - 1)
         d = decide_context_budget(policy=_policy(), request_bytes=full, segments=segs, previously_shed=carried)
@@ -275,12 +278,20 @@ def test_growing_session_sheds_once_then_holds_the_band_until_the_kept_size_cros
     assert rows[6] == (1200, 840, rows[4][2], ())
     # The reply produced on turn 5 (history:9) is still sent on turn 6, and turn 6's (history:11) on turn 7.
     assert "history:9" not in rows[5][2] and "history:11" not in rows[6][2]
-    # Turn 8: the kept size 990 crosses the high mark, so it sheds again to the low mark.
-    assert rows[7][0] == 1350 and rows[7][1] == 600
-    assert rows[7][3] == ("history:9", "history:11", "history:13", "history:0", "history:2")
-    # Turn 9 holds; turn 10 (kept 900) sheds again.
-    assert rows[8][3] == () and rows[8][1] == 750
-    assert rows[9][3] != () and rows[9][1] == 600
+    # Turn 8 crosses high again. Reaching low would cost two user requests.
+    assert rows[7][:2] == (1350, 720)
+    assert rows[7][3] == ("history:9", "history:11", "history:13")
+    assert rows[8][3] == ("history:15",) and rows[8][1] == 780
+    assert rows[9][3] == ("history:17",) and rows[9][1] == 840
+
+
+def test_growing_prose_alone_can_still_reach_low_and_hold_the_band() -> None:
+    rows = _grow_session(10, prose_only=True)
+    assert rows[4][1] == 600
+    assert rows[5][3] == () and rows[5][1] == 750
+    assert rows[6][3] == ("history:4", "history:5", "history:6", "history:7") and rows[6][1] == 600
+    assert rows[7][3] == () and rows[7][1] == 750
+    assert rows[8][3] != () and rows[8][1] == 600
 
 
 def test_within_a_turn_tool_stubs_hold_the_band_between_sheds() -> None:
