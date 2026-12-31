@@ -15,6 +15,7 @@ AWS_RUNBOOK = REPO_ROOT / "docs" / "runbooks" / "aws-ecs-deployment.md"
 AWS_COLD_INSTALL_RUNBOOK = REPO_ROOT / "docs" / "runbooks" / "aws-ecs-cold-install.md"
 AWS_TERRAFORM_PACKAGE = REPO_ROOT / "deploy" / "aws-ecs" / "terraform"
 UBUNTU_RUNBOOK = REPO_ROOT / "docs" / "runbooks" / "ansible-ubuntu-deployment.md"
+CHANGELOG = REPO_ROOT / "CHANGELOG.md"
 
 
 def _read(path: Path) -> str:
@@ -263,6 +264,7 @@ def test_aws_docs_distinguish_tracked_cold_install_from_acceptance_inputs() -> N
     assert "DOCTOR_TASK_DEFINITION" in _read(AWS_RUNBOOK)
     assert "PREVIOUS_TASK_DEFINITION" in _read(AWS_RUNBOOK)
     assert "aws-ecs-cold-install.md" in _read(README)
+    assert "AWS ECS Terraform cold-install package" in _normalized(CHANGELOG)
 
 
 def test_environment_reference_documents_deployment_state_settings() -> None:

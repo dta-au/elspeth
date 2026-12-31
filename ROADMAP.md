@@ -14,9 +14,9 @@ is required before any onboarding commitment.
 The archived [application API design](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/specs/application-api-design.md) consolidates
 the web split, API seam and compiler direction and supplements that assessment.
 Multi-replica implementation remediation also draws on the
-[0.8.0 changelog](https://github.com/dta-au/elspeth/blob/v0.8.19/CHANGELOG.md#080---2026-09-07-unified-lineage-and-production-hardening)
+[0.8.0 changelog](CHANGELOG.md#080---2026-09-07-unified-lineage-and-production-hardening)
 and the
-[0.8.1 changelog](https://github.com/dta-au/elspeth/blob/v0.8.19/CHANGELOG.md#081---2026-09-10-replica-recovery-and-deployment-hardening).
+[0.8.1 changelog](CHANGELOG.md#081---2026-09-10-replica-recovery-and-deployment-hardening).
 This roadmap summarises their scope and proposed dependencies. It
 does not report current completion status; work may have progressed since the
 assessment. Delivery dates are not committed. Confirm remaining scope against
@@ -85,7 +85,7 @@ certified as available.
 | **B.4 Multi-replica safety and Azure deployment** | Integrate process coordination, verify safe rollout overlap and takeover, and complete the selected Azure deployment package, runbooks and live acceptance. | The source orders integration before A.1's data-store changes. Select Azure Container Apps or Kubernetes and arrange live access alongside D.5. Safe temporary overlap does not establish horizontal scaling support. |
 | **B.5 Multi-replica pinning and implementation remediation** | Complete the authority checks that bind each mutation to its valid leader or worker membership. Replace remaining plain run-ID write paths in data-flow, execution and scheduler repositories with the required authority, checked in the writing transaction. Pin coverage with regression checks that detect missing enforcement and prove stale owners cannot write. | The 0.8.0 changelog records partial delivery of ADR-048 and targets completion in 0.8.1. Recheck the remaining sites before scheduling. Coordinate with B.1 and B.4; count these implementation repairs here only. Preserve separate leader and worker authority and the database-clock rules. |
 
-The [0.8.0 changelog](https://github.com/dta-au/elspeth/blob/v0.8.19/CHANGELOG.md#080---2026-09-07-unified-lineage-and-production-hardening) identifies incomplete mutation fencing as a
+The [changelog](CHANGELOG.md) identifies incomplete mutation fencing as a
 remaining multi-replica implementation issue. B.5 covers that completion and
 its verification; it does not treat the first tranche as a completed safety
 model. The changelog also records coordination tables without production

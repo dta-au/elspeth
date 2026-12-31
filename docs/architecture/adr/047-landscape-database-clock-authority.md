@@ -100,7 +100,7 @@ custody, aware UTC, separate Landscape/Sessions domains, forensic-clock
 freedom, and the prohibition on caller-clock injection remain in force.
 The implementation and verification plan — "Landscape lease clocks",
 2026-09-08 — has been retired from the active public docs and is retrievable
-from git history. The 0.8.1 entry of the [changelog](https://github.com/dta-au/elspeth/blob/v0.8.19/CHANGELOG.md)
+from git history. The 0.8.1 entry of the [changelog](../../../CHANGELOG.md)
 records the resulting behaviour: lease deadlines are issued after locked
 admission rather than from a clock sampled before it, and sink-effect clocks
 are sampled after their lease locks.

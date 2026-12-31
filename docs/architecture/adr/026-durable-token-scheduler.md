@@ -1152,7 +1152,7 @@ for the move.
 - ADR-030 and ADR-041 — historical SQLite profile and current supported
   state-engine profiles.
 - `docs/reference/configuration.md` — pre-1.0 Landscape schema policy.
-- [`CHANGELOG.md` at v0.8.19](https://github.com/dta-au/elspeth/blob/v0.8.19/CHANGELOG.md) — the 0.6.0 multi-source and scheduler release record.
+- `CHANGELOG.md` — the 0.6.0 multi-source and scheduler release record.
 
 ## Notes
 
