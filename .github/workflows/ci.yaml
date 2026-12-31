@@ -594,7 +594,9 @@ jobs:
       max-parallel: 4
       matrix:
         python-version: ["3.14"]
-        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+        # Sixteen parts, so that two workers stay well inside the runner's
+        # 16 GB: a worker keeps growing with every test it has run.
+        shard: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
         # Python 3.14 is the only supported interpreter, so its lane is also
         # the coverage lane and its XML/threshold report is authoritative.
         include:
@@ -737,7 +739,7 @@ jobs:
           # the checkout's Git repository or pytest settings above its folder.
           uv run python -m pytest tests/ -p scripts.ci_test_shards \
             --ci-partition=ordinary \
-            --ci-shard-count=8 --ci-shard-index=${{ matrix.shard }} \
+            --ci-shard-count=16 --ci-shard-index=${{ matrix.shard }} \
             --ci-shard-report=shard-manifest.json \
             --cov=src/elspeth \
             --cov-report= \
@@ -950,11 +952,11 @@ jobs:
           path: proof-evidence/3.14
 
       - name: Validate Python 3.14 selection and combine coverage
-        run: uv run python scripts/ci_test_shards.py --artifact-dir proof-evidence/3.14 --shard-count 8 --partitioned --python-version 3.14
+        run: uv run python scripts/ci_test_shards.py --artifact-dir proof-evidence/3.14 --shard-count 16 --partitioned --python-version 3.14
 
       - name: Enforce overall and audit-critical coverage floors
         run: |
-          # Floors apply to eight ordinary shards, all three case proofs, and timing tests. Checking
+          # Floors apply to sixteen ordinary shards, all three case proofs, and timing tests. Checking
           # every floor together makes all coverage deficits visible per run.
           status=0
           uv run coverage report --fail-under=85 || status=1
