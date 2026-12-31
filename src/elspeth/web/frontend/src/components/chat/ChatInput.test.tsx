@@ -569,6 +569,8 @@ describe("ChatInput upload identity", () => {
     );
 
     expect(screen.getByRole("status")).toHaveTextContent("Uploading slow.csv…");
+    expect(screen.getByText("The assistant and its advisor can read the files you upload.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Upload file" })).toHaveAccessibleDescription("Upload file. The assistant and its advisor can read the files you upload.");
     expect(screen.getByRole("button", { name: "Upload file" })).toBeDisabled();
     await act(async () => { finishUpload({ status: 503, detail: "unavailable" }); });
     expect(screen.queryByText("Uploading slow.csv…")).not.toBeInTheDocument();

@@ -1,6 +1,7 @@
 // src/components/blobs/BlobManager.tsx
 import { useEffect, useId, useLayoutEffect, useRef, useCallback, useMemo, useState } from "react";
 import { blobBannerMessages, canRetryUpload, useBlobStore } from "@/stores/blobStore";
+import { UPLOAD_READERS_NOTE } from "@/utils/bytes";
 import { useSessionStore } from "@/stores/sessionStore";
 import { sortedSourceEntries, sourceComponentId } from "@/utils/compositionState";
 import { AlertBanner, Button, Icon, Input } from "@/components/ui";
@@ -336,6 +337,7 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
         />
       </div>
 
+      <p className="field-hint">{UPLOAD_READERS_NOTE}</p>
       <p ref={statusRef} tabIndex={-1} className="blob-manager-attached-summary" role="status" aria-live="polite">
         {revealMissMessage ?? (selectedNodeId && attached.size > 0 && listBelongsToSession && listError === null ? <>
           {isLoading ? `Checking files used by ${selectedNodeId}` : `${matchedIds.size} ${matchedIds.size === 1 ? "file" : "files"} used by ${selectedNodeId}`}

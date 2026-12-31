@@ -2,6 +2,7 @@ import { type JSX, useDeferredValue, useEffect, useId, useMemo, useRef, useState
 import { parseDocument } from "yaml";
 import * as api from "@/api/client";
 import { canRetryUpload, uploadRefusalMessage } from "@/stores/blobStore";
+import { UPLOAD_READERS_NOTE } from "@/utils/bytes";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
 import { Button, Input } from "@/components/ui";
 import { useFocusTrap } from "@/hooks/useFocusTrap";
@@ -590,6 +591,7 @@ function ImportYamlSourceBindings({
       <div className="import-yaml-source-bindings-heading">
         Source file bindings
       </div>
+      <p className="field-hint">{UPLOAD_READERS_NOTE}</p>
       {isLoading && (
         <p className="field-hint" role="status">
           Loading uploaded files...

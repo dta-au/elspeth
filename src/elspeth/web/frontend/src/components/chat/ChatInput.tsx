@@ -11,6 +11,7 @@ import {
 import { Button, Icon, Input } from "@/components/ui";
 import { useSessionStore } from "@/stores/sessionStore";
 import { canRetryUpload, uploadRefusalMessage, useBlobStore } from "@/stores/blobStore";
+import { UPLOAD_READERS_NOTE } from "@/utils/bytes";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { PREFILL_CHAT_INPUT_EVENT } from "@/components/catalog/PluginCard";
 import { MessageLengthNotice } from "@/components/chat/MessageLengthNotice";
@@ -404,7 +405,7 @@ export function ChatInput({
       )}
       {uploadingName !== null && (
         <div role="status" className="chat-input-upload-status">
-          Uploading {uploadingName}…
+          Uploading {uploadingName}… <span>{UPLOAD_READERS_NOTE}</span>
         </div>
       )}
       {blockedReason !== null ? (
@@ -442,7 +443,7 @@ export function ChatInput({
               onClick={() => fileInputRef.current?.click()}
               disabled={!activeSessionId || uploadingName !== null}
               className="chat-input-icon-btn chat-input-upload-btn"
-              title="Upload file"
+              title={`Upload file. ${UPLOAD_READERS_NOTE}`}
               aria-label="Upload file"
             >
               <Icon name="upload" className="chat-input-icon" />

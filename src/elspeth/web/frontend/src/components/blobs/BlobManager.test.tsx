@@ -723,6 +723,7 @@ describe("BlobManager upload affordance (elspeth-29eef452a8)", () => {
       upload,
       "an aria-label here can only drift from the visible text",
     ).not.toHaveAttribute("aria-label");
+    expect(screen.getByText("The assistant and its advisor can read the files you upload.")).toBeVisible();
   });
 
   it("shows an upload in progress on the Upload control until it settles", async () => {

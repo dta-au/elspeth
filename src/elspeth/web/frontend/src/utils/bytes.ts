@@ -10,6 +10,9 @@ export function formatBytes(bytes: number | string): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
 }
 
+/** Stands beside every upload control for data. A prompt file is not given to the advisor. */
+export const UPLOAD_READERS_NOTE = "The assistant and its advisor can read the files you upload.";
+
 export function storageQuotaMessage(refusal: StorageQuotaRefusal): string {
   const free = BigInt(refusal.limit) - BigInt(refusal.usage);
   const amount = `${formatBytes(refusal.usage)} used of ${formatBytes(refusal.limit)}` +
