@@ -37,7 +37,6 @@ def _candidate(tmp_path: Path, contents: list[str], *, system: bool = False) -> 
     """One LLM node whose query templates are new inline files holding ``contents``."""
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     (template_query,) = args["nodes"][0]["options"]["queries"]
     args["nodes"][0]["options"]["queries"] = [
         {

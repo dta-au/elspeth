@@ -20,6 +20,7 @@ from elspeth.web.sessions.graph_recovery import checkpoint_data
 from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from tests.helpers.session_fences import acquire_compose_context
+from tests.helpers.web_sources import csv_source, upload_source
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint
 from tests.unit.web.composer.conftest import (
     _empty_composition_state,
@@ -44,6 +45,7 @@ def composer_service_with_real_sessions(tmp_path: Path) -> Iterator[ComposerServ
             catalog=_mock_catalog(),
             settings=_make_settings(tmp_path),
             sessions_service=build_test_sessions_service(engine=engine, data_dir=tmp_path),
+            session_engine=engine,
         )
     finally:
         engine.dispose()
@@ -221,7 +223,8 @@ async def test_refused_atomic_edit_keeps_the_prior_graph_for_the_next_batch(
             "duplicate_edge_id": _duplicate_edge_args,
         }
         arguments = builders.get(reason, _valid_pipeline_args)()
-        arguments["source"]["options"]["path"] = str(tmp_path / "blobs" / result_session_id / "input.csv")
+        upload = await upload_source(sessions._engine, tmp_path, session_id)
+        arguments["source"] = csv_source(upload.id, "source_out")
         for index, sink in enumerate(arguments["outputs"]):
             sink["options"].update(
                 path=str(tmp_path / "outputs" / result_session_id / f"{index}.csv"), mode="write", collision_policy="auto_increment"

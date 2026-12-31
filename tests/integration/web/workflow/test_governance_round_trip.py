@@ -23,7 +23,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.sessions.models import approvals_table, identities_table, identity_relationships_table, identity_roles_table, runs_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.identities import ensure_test_identity
-from tests.integration.web.conftest import _passthrough_composition_state, _save_composition_state_with_compose_authority
+from tests.integration.web.conftest import _connected_passthrough, _save_composition_state_with_compose_authority
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -108,8 +108,7 @@ async def _state(governed: GovernedApp, alice: dict[str, str]) -> tuple[str, str
     blob_dir = governed.settings.data_dir / "blobs" / str(session_id)
     blob_dir.mkdir(parents=True, exist_ok=True)
     (governed.settings.data_dir / "outputs" / str(session_id)).mkdir(parents=True, exist_ok=True)
-    (blob_dir / "audit_readiness_fixture.csv").write_text("id,name,value\n1,one,10\n", encoding="utf-8")
-    state = _passthrough_composition_state(governed.settings.data_dir, session_id)
+    state = await _connected_passthrough(governed.app, session_id)
     payload = state.to_dict()
     record = await _save_composition_state_with_compose_authority(
         governed.app.state.session_service,
@@ -300,7 +299,7 @@ async def test_review_request_for_previous_state_cannot_authorize_new_state(gove
     )
     assert requested.status_code == 201, requested.text
 
-    state = _passthrough_composition_state(governed_app.settings.data_dir, UUID(session_id))
+    state = await _connected_passthrough(governed_app.app, UUID(session_id))
     payload = state.to_dict()
     new_state = await _save_composition_state_with_compose_authority(
         governed_app.app.state.session_service,

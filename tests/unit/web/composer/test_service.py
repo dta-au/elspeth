@@ -142,6 +142,7 @@ from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.stage_entry import require_mock_calls
 from tests.helpers.tool_calls import admit_stand_in
 from tests.helpers.tool_calls import execute_tool as _strict_execute_tool
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer._advisor_request_builders import advisor_request
 from tests.unit.web.composer._helpers import (
     FakeChoice,
@@ -819,12 +820,11 @@ async def test_guard_refusal_retains_committed_effect_integrity(
             origin=UserRequest(),
         )
     blob_id = str(upload.id)
-    with engine.connect() as connection:
-        source_path = connection.execute(select(blobs_table.c.storage_path).where(blobs_table.c.id == blob_id)).scalar_one()
     source_arguments = {
         "plugin": "csv",
         "on_success": "rows",
-        "options": {"path": source_path, "schema": {"mode": "observed"}},
+        "blob_id": blob_id,
+        "options": {"schema": {"mode": "observed"}},
         "on_validation_failure": "discard",
     }
     pipeline = {
@@ -2097,15 +2097,7 @@ class TestComposerSingleToolCall:
                 {
                     "id": "call_1",
                     "name": "set_source",
-                    "arguments": {
-                        "plugin": "csv",
-                        "on_success": "t1",
-                        "options": {
-                            "path": f"/data/blobs/{session_id}/data.csv",
-                            "schema": {"mode": "observed"},
-                        },
-                        "on_validation_failure": "quarantine",
-                    },
+                    "arguments": {**graph_source("t1"), "on_validation_failure": "quarantine"},
                 }
             ],
         )
@@ -2122,7 +2114,7 @@ class TestComposerSingleToolCall:
 
         _assert_checkpoint_reply(result, "I've set up a CSV source.", count=1, changed=True)
         assert result.state.sources["source"] is not None
-        assert result.state.sources["source"].plugin == "csv"
+        assert result.state.sources["source"].plugin == "aws_s3"
         assert result.state.version == 2
 
     @pytest.mark.asyncio
@@ -2351,15 +2343,7 @@ class TestComposerMultiTurnToolCalls:
                 {
                     "id": "call_1",
                     "name": "set_source",
-                    "arguments": {
-                        "plugin": "csv",
-                        "on_success": "t1",
-                        "options": {
-                            "path": f"/data/blobs/{session_id}/input.csv",
-                            "schema": {"mode": "observed"},
-                        },
-                        "on_validation_failure": "quarantine",
-                    },
+                    "arguments": {**graph_source("t1"), "on_validation_failure": "quarantine"},
                 }
             ],
         )
@@ -4575,15 +4559,7 @@ class TestComposerMultipleToolCallsPerTurn:
                 {
                     "id": "call_1",
                     "name": "set_source",
-                    "arguments": {
-                        "plugin": "csv",
-                        "on_success": "t1",
-                        "options": {
-                            "path": f"/data/blobs/{session_id}/input.csv",
-                            "schema": {"mode": "observed"},
-                        },
-                        "on_validation_failure": "quarantine",
-                    },
+                    "arguments": {**graph_source("t1"), "on_validation_failure": "quarantine"},
                 },
                 {
                     "id": "call_2",
@@ -4773,12 +4749,7 @@ class TestDiscoveryCache:
                         {
                             "id": "mutation",
                             "name": "set_source",
-                            "arguments": {
-                                "plugin": "csv",
-                                "on_success": "out",
-                                "options": {"path": f"/data/blobs/{session_id}/input.csv", "schema": {"mode": "observed"}},
-                                "on_validation_failure": "quarantine",
-                            },
+                            "arguments": {**graph_source("out"), "on_validation_failure": "quarantine"},
                         }
                     ]
                 ),
@@ -4862,15 +4833,7 @@ class TestDiscoveryCache:
                 {
                     "id": "c2",
                     "name": "set_source",
-                    "arguments": {
-                        "plugin": "csv",
-                        "on_success": "out",
-                        "options": {
-                            "path": f"/data/blobs/{session_id}/input.csv",
-                            "schema": {"mode": "observed"},
-                        },
-                        "on_validation_failure": "quarantine",
-                    },
+                    "arguments": {**graph_source("out"), "on_validation_failure": "quarantine"},
                 }
             ],
         )
@@ -5796,15 +5759,7 @@ class TestPartialStatePreservation:
                 {
                     "id": "c1",
                     "name": "set_source",
-                    "arguments": {
-                        "plugin": "csv",
-                        "on_success": "t1",
-                        "options": {
-                            "path": f"/data/blobs/{session_id}/input.csv",
-                            "schema": {"mode": "observed"},
-                        },
-                        "on_validation_failure": "quarantine",
-                    },
+                    "arguments": {**graph_source("t1"), "on_validation_failure": "quarantine"},
                 }
             ],
         )
@@ -5826,7 +5781,7 @@ class TestPartialStatePreservation:
 
             assert exc_info.value.partial_state is not None
             assert exc_info.value.partial_state.sources["source"] is not None
-            assert exc_info.value.partial_state.sources["source"].plugin == "csv"
+            assert exc_info.value.partial_state.sources["source"].plugin == "aws_s3"
             assert exc_info.value.partial_state.version == 2
 
     @pytest.mark.asyncio

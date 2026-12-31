@@ -21,6 +21,7 @@ from elspeth.web.config import WebSettings
 from elspeth.web.sessions.models import runs_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.identities import wire_test_pipeline_user_authority
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 
 SCHEMA = {"mode": "observed"}
@@ -78,16 +79,17 @@ async def start_and_wait(client: AsyncClient, headers: dict[str, str], session: 
     return started, run
 
 
-def _draft(folder: Path, session_id: str, names: tuple[str, str]) -> CompositionStateData:
+async def _draft(app: FastAPI, session_id: str, names: tuple[str, str]) -> CompositionStateData:
     """Two sources, each with its own file, that send to one output."""
-    uploads = folder / "blobs" / session_id
-    uploads.mkdir(parents=True, exist_ok=True)
+    folder = app.state.settings.data_dir
     sources = {}
     for name, rows in zip(names, ROWS.values(), strict=True):
-        path = uploads / f"{len(sources)}.csv"
-        path.write_text(rows)
+        blob = await upload_source(app.state.session_engine, folder, session_id, rows.encode(), filename=f"{len(sources)}.csv")
         sources[name] = SourceSpec(
-            plugin="csv", on_success="main", options={"path": str(path), "schema": SCHEMA}, on_validation_failure="discard"
+            plugin="csv",
+            on_success="main",
+            options={"path": blob.storage_path, "blob_ref": str(blob.id), "schema": SCHEMA},
+            on_validation_failure="discard",
         )
     output = {"path": str(folder / "outputs" / session_id / "main.jsonl"), "schema": SCHEMA, "collision_policy": "auto_increment"}
     state = CompositionState(
@@ -128,7 +130,7 @@ async def test_a_stored_draft_runs_with_every_source_or_not_at_all(
 ) -> None:
     async with signed_in(tmp_path) as (app, client, headers, session_id):
         await _save_composition_state_with_compose_authority(
-            app.state.session_service, UUID(session_id), _draft(tmp_path, session_id, names), provenance="session_seed"
+            app.state.session_service, UUID(session_id), await _draft(app, session_id, names), provenance="session_seed"
         )
         started, run = await start_and_wait(client, headers, f"/api/sessions/{session_id}")
         with app.state.session_engine.connect() as connection:

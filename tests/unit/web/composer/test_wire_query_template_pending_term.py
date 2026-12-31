@@ -936,7 +936,6 @@ async def test_an_already_stranded_session_with_no_card_gives_the_user_nothing_t
 def _session_arguments(env: dict[str, Any], tmp_path: Path) -> dict[str, Any]:
     """The admitted pipeline restated for the tool session (the source path is session-scoped)."""
     arguments = _arguments(tmp_path)
-    arguments["source"]["options"]["path"] = str(tmp_path / "blobs" / env["session_id"] / "input.csv")
     return arguments
 
 

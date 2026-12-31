@@ -24,6 +24,7 @@ from elspeth.web.sessions.models import session_operation_fences_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures import composer_operation_store
 from tests.helpers.proposal_admission import current_staged_admission
+from tests.helpers.web_sources import csv_source, upload_source
 from tests.integration.web.composer.test_pipeline_proposal_lifecycle import _plan, _runnable_pipeline
 from tests.unit.web.sessions.test_pipeline_rejection_callers import mounted_app, originals
 
@@ -62,11 +63,9 @@ def group_route_app(operation_store, tmp_path):
 
 @pytest_asyncio.fixture
 async def accept_request(operation_store, tmp_path):
-    _, repository, _, service, sid = operation_store
+    engine, repository, _, service, sid = operation_store
     pipeline = _runnable_pipeline(tmp_path, sid)
-    source_file = tmp_path / "blobs" / str(sid) / "input.csv"
-    source_file.parent.mkdir(parents=True, exist_ok=True)
-    source_file.write_text("value\n1\n", encoding="utf-8")
+    pipeline["source"] = csv_source((await upload_source(engine, tmp_path, sid)).id)
     plan = _plan(pipeline=pipeline)
     plan = replace(plan, admission=await current_staged_admission(service, "set_pipeline", pipeline, session_id=sid))
     context = repository.acquire(

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 from uuid import UUID
@@ -112,7 +111,6 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
     parity_env: Any, execution_fixture: ExecutionTestCustody
 ) -> None:
     fixture = _structured_llm_fixture()
-    committed = parity_env.reference_state(fixture)
 
     session = await parity_env.sessions.create_session(
         user_id="alice",
@@ -120,18 +118,10 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
         auth_provider_type="local",
     )
     session_id = session.id
-    committed_data = committed.to_dict()
-    for source in committed_data["sources"].values():
-        path = Path(source["options"]["path"])
-        admitted_path = parity_env.data_dir / "blobs" / str(session_id) / path.name
-        admitted_path.parent.mkdir(parents=True, exist_ok=True)
-        # Keep the separate fanout acknowledgement real with known cardinality.
-        admitted_path.write_text(
-            "color_name,hex\n" + "blue,#0000ff\n" * (LLM_FANOUT_HIGH_CALL_THRESHOLD + 1),
-            encoding="utf-8",
-        )
-        source["options"]["path"] = str(admitted_path)
-    committed = CompositionState.from_dict(committed_data)
+    # Keep the separate fanout acknowledgement real with known cardinality.
+    content = b"color_name,hex\n" + b"blue,#0000ff\n" * (LLM_FANOUT_HIGH_CALL_THRESHOLD + 1)
+    pipeline = await parity_env.connected_arguments(fixture, session_id, content)
+    committed = parity_env.reference_state(fixture, session_id, pipeline)
 
     # The authored node retains the profile alias and omits private pacing options.
     assess = next(node for node in committed.to_dict()["nodes"] if node["id"] == "assess_blue")
@@ -192,7 +182,7 @@ async def test_committed_profiled_multi_query_llm_passes_readiness_preflight(
             secret_service=scoped_secret_service_without_secrets(app_state.session_engine),
             yaml_generator=real_yaml_generator,
             telemetry=build_sessions_telemetry(),
-            blob_service=None,
+            blob_service=app_state.blob_service,
             plugin_snapshot_factory=lambda user_id: app_state.plugin_snapshot_factory(UserIdentity(user_id=user_id, username=user_id)),
             operator_profile_registry=app_state.operator_profile_registry,
             web_plugin_policy=app_state.web_plugin_policy,

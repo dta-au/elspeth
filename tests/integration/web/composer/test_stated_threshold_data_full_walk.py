@@ -38,6 +38,7 @@ from elspeth.web.sessions.models import (
 )
 from tests.helpers.composer_operations import message_body, submit_and_settle
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_wire_payload
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.composer.test_freeform_pipeline_planner import _routing_terminal_response
 from tests.unit.web.sessions.test_routes import _make_app
 from tests.unit.web.sessions.test_run_composer_turn import _TestSnapshotFactory
@@ -183,9 +184,7 @@ async def test_referential_planner_threshold_retirement_preserves_first_candidat
     app.state.plugin_snapshot_factory = _TestSnapshotFactory(app.state.plugin_snapshot_factory)
     session = await sessions.create_session("alice", "Synthetic ST-02 retirement session", "local")
     await sessions.update_composer_preferences(session.id, trust_mode=trust_mode, density_default="high", actor="test")
-    source_dir = tmp_path / "blobs" / str(session.id)
-    source_dir.mkdir(parents=True, exist_ok=True)
-    (source_dir / "input.csv").write_text("amount,note\n600,synthetic\n100,ordinary\n", encoding="utf-8")
+    source = await upload_source(engine, tmp_path, session.id, b"amount,note\n600,synthetic\n100,ordinary\n")
     (tmp_path / "outputs" / str(session.id)).mkdir(parents=True, exist_ok=True)
     prior = await sessions.add_message(session.id, "user", prior_request, writer_principal="route_user_message")
     await sessions.add_message(session.id, "assistant", _ASSISTANT_DISTRACTOR, writer_principal="compose_loop")
@@ -261,7 +260,7 @@ async def test_referential_planner_threshold_retirement_preserves_first_candidat
         assert events == [event for _ in range(ordinal) for event in ("guard", "sdk")] + ["guard"]
         events.append("sdk")
         sdk_requests.append((custody.attempt.attempt_id, deepcopy(kwargs)))
-        scripted = _routing_terminal_response(tmp_path, str(session.id), condition=conditions[ordinal])
+        scripted = _routing_terminal_response(tmp_path, str(session.id), condition=conditions[ordinal], blob_id=str(source.id))
         call = scripted.choices[0].message.tool_calls[0]
         authored_pipelines.append(json.loads(call.function.arguments)["pipeline"])
         return litellm.ModelResponse(

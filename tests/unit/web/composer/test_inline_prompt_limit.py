@@ -203,7 +203,6 @@ def test_dispatch_refuses_long_prompt(tmp_path: Path, tool_name: str) -> None:
 def test_inline_blob_member_builds_a_candidate(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "word " * 101}
     }
@@ -223,7 +222,6 @@ def test_inline_blob_member_builds_a_candidate(tmp_path: Path) -> None:
 def test_set_pipeline_directly_creates_and_binds_prompt_file(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     content = "file-backed prompt " * 60
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "direct-prompt.txt", "mime_type": "text/plain", "content": content}
@@ -277,7 +275,6 @@ def test_set_pipeline_directly_creates_and_binds_prompt_file(tmp_path: Path) -> 
 def test_direct_multi_file_custody_reuses_deterministic_ids(tmp_path: Path, first_quota: int) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     for field in ("prompt_template", "system_prompt"):
         args["nodes"][0]["options"][field] = {
             "inline_blob": {"filename": f"{field}.txt", "mime_type": "text/plain", "content": field[0] * 600}
@@ -330,7 +327,6 @@ def test_direct_multi_file_custody_reuses_deterministic_ids(tmp_path: Path, firs
 def test_direct_changed_call_resends_same_prompt_file_with_new_identity(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "generated prompt " * 60}
     }
@@ -373,7 +369,7 @@ def test_source_multibyte_csv_keeps_existing_byte_boundary(tmp_path: Path, size:
     content = "name\n" + "é\n" * ((size - 6) // 3) + "a" * ((size - 6) % 3) + "\n"
     assert len(content.encode()) == size
     args = _linear_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": content}
     context = _trained_context(
         data_dir=tmp_path,
@@ -403,7 +399,7 @@ def test_source_multibyte_csv_keeps_existing_byte_boundary(tmp_path: Path, size:
 def test_complete_source_inline_blob_returns_original_envelope(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _linear_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": "name,score\nada,42\n"}
     context = _trained_context(
         data_dir=tmp_path,
@@ -428,7 +424,7 @@ def test_complete_source_inline_blob_returns_original_envelope(tmp_path: Path) -
 def test_source_and_prompt_member_keep_source_envelope(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": "text\nblue\n"}
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "prompt.txt", "mime_type": "text/plain", "content": "classify the row"}
@@ -465,7 +461,7 @@ def test_source_and_prompt_member_keep_source_envelope(tmp_path: Path) -> None:
 def _mixed_prompt_call(tmp_path: Path, *, two_prompts: bool = False):
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"] = {"schema": {"mode": "observed"}}
+    args["source"].update(plugin="csv", options={"schema": {"mode": "observed"}})
     args["source"]["inline_blob"] = {"filename": "data.csv", "mime_type": "text/csv", "content": "text\nblue\n"}
     fields = ("prompt_template", "system_prompt") if two_prompts else ("prompt_template",)
     for field in fields:
@@ -644,7 +640,6 @@ def test_mixed_source_inline_field_changes_prompt_identity_and_creating_hash(tmp
 def test_multiple_prompt_members_settle_and_bind(tmp_path: Path) -> None:
     engine, session_id, message_id = _session_with_user_message()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
     contents = {"prompt_template": "first prompt " * 60, "system_prompt": "second prompt " * 60}
     for field, content in contents.items():
         args["nodes"][0]["options"][field] = {"inline_blob": {"filename": f"{field}.txt", "mime_type": "text/plain", "content": content}}
@@ -748,7 +743,6 @@ async def test_explicit_approval_staging_refuses_long_prompt(
         UUID(result_session_id), trust_mode="explicit_approve", density_default="high", actor="user:alice"
     )
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / result_session_id / "input.csv")
     args["nodes"][0]["options"]["prompt_template"] = "word " * 101
     llm = _FakeComposeLLM(
         (
@@ -779,7 +773,6 @@ def test_tutorial_prompts_fit_both_limits() -> None:
 async def test_planner_candidate_with_prompt_member_gets_file_and_full_review_snapshot(tmp_path: Path) -> None:
     engine, origin = await _session_context()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / origin.session_id / "input.csv")
     content = "planner-authored prompt " * 60
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "planner-prompt.txt", "mime_type": "text/plain", "content": content}
@@ -823,7 +816,6 @@ async def test_planner_candidate_with_prompt_member_gets_file_and_full_review_sn
 async def test_planner_changed_call_resends_same_prompt_file_with_new_identity(tmp_path: Path) -> None:
     engine, origin = await _session_context()
     args = _structured_llm_args(tmp_path)
-    args["source"]["options"]["path"] = str(tmp_path / "blobs" / origin.session_id / "input.csv")
     args["nodes"][0]["options"]["prompt_template"] = {
         "inline_blob": {"filename": "planner-prompt.txt", "mime_type": "text/plain", "content": "generated prompt " * 60}
     }

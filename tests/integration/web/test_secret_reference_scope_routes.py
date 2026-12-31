@@ -27,7 +27,7 @@ from httpx import ASGITransport, AsyncClient
 from sqlalchemy import MetaData, select
 
 from tests.fixtures.identities import wire_test_pipeline_user_authority
-from tests.integration.web.conftest import _save_composition_state_with_compose_authority
+from tests.helpers.web_sources import upload_source
 
 _SECRET = "GATE_SECRET"
 _PROFILE_SECRET = "PROFILE_TEST_KEY"
@@ -187,31 +187,6 @@ async def _approve_own_prompt_cards(app: Any, session_id: UUID) -> list[str]:
     raise AssertionError("prompt cards did not settle")
 
 
-async def _point_source_at(app: Any, session_id: UUID, csv_path: str) -> None:
-    """Re-save the current state with the source reading the user's own file, as an uploaded file would."""
-    from elspeth.contracts.freeze import deep_thaw
-    from elspeth.web.sessions.protocol import CompositionStateData
-
-    service = app.state.session_service
-    current = await service.get_current_state(session_id)
-    sources = deep_thaw(current.sources)
-    sources["source"]["options"]["path"] = csv_path
-    await _save_composition_state_with_compose_authority(
-        service,
-        session_id,
-        CompositionStateData(
-            sources=sources,
-            nodes=deep_thaw(current.nodes),
-            edges=deep_thaw(current.edges or []),
-            outputs=deep_thaw(current.outputs),
-            metadata_=deep_thaw(current.metadata_) if current.metadata_ is not None else None,
-            is_valid=current.is_valid,
-            validation_errors=None,
-        ),
-        provenance="session_seed",
-    )
-
-
 def _files_containing(root: Path, needle: bytes) -> list[str]:
     return sorted(str(path.relative_to(root)) for path in root.rglob("*") if path.is_file() and needle in path.read_bytes())
 
@@ -261,17 +236,17 @@ async def _drive(
         created = await client.post("/api/sessions", headers=auth, json={"title": "secret reference scope"})
         assert created.status_code == 201, created.text
         session_id = created.json()["id"]
-        csv_in = work_dir / "blobs" / session_id / "input.csv"
-        csv_in.parent.mkdir(parents=True, exist_ok=True)
-        csv_in.write_text("text\nalpha\nbeta\n", encoding="utf-8")
+        csv_in = await upload_source(app.state.session_engine, work_dir, session_id, b"text\nalpha\nbeta\n")
         imported = await client.post(
             f"/api/sessions/{session_id}/state/yaml",
             headers=auth,
-            json={"yaml": _pipeline_yaml(position, str(work_dir / "outputs" / session_id), "${" + planted + "}")},
+            json={
+                "yaml": _pipeline_yaml(position, str(work_dir / "outputs" / session_id), "${" + planted + "}"),
+                "source_blob_ids": {"source": str(csv_in.id)},
+            },
         )
         assert imported.status_code == 200, imported.text
         assert await _approve_own_prompt_cards(app, UUID(session_id)), "the user approved their own prompt card"
-        await _point_source_at(app, UUID(session_id), str(csv_in))
         validated = await client.post(f"/api/sessions/{session_id}/validate", headers=auth)
         assert validated.status_code == 200, validated.text
         observed["validate"] = validated.json()

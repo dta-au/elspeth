@@ -16,6 +16,7 @@ from elspeth.web.composer.tools.sessions import build_set_pipeline_candidate
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from tests.helpers.tool_calls import execute_tool
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer.test_pipeline_planner import (
     _plan,
     _response,
@@ -42,15 +43,7 @@ def _empty_state() -> CompositionState:
 
 def _pipeline(tmp_path: Path, *, on_error: str) -> dict[str, object]:
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {
-                "path": str(tmp_path / "blobs" / _SESSION_ID / "input.csv"),
-                "schema": {"mode": "observed"},
-            },
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source(),
         "nodes": [
             {
                 "id": "protect",

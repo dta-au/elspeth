@@ -42,6 +42,7 @@ from elspeth.web.sessions.routes import _helpers
 from elspeth.web.sessions.transcript_reads import validate_transcript_private_custody
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.tool_calls import begin_dispatch
+from tests.helpers.web_sources import inline_csv_source
 from tests.unit.web.composer._helpers import _empty_state, _make_llm_response
 from tests.unit.web.composer.conftest import _make_settings, _mock_catalog
 from tests.unit.web.composer.test_compose_loop_persistence import _tool_batch_response
@@ -1045,8 +1046,7 @@ async def test_aborted_batch_after_prior_checkpoint_retains_original_inline_rece
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
     pipeline = arguments["pipeline"]
     inline_content = "value\noriginal failed batch receipt\n"
-    pipeline["source"]["options"].pop("path")
-    pipeline["source"]["inline_blob"] = {"filename": "original.csv", "mime_type": "text/csv", "content": inline_content}
+    pipeline["source"] = inline_csv_source(pipeline["source"], "original.csv", inline_content)
     responses = [
         _tool_batch_response(
             ("prior-durable", "set_metadata", {"patch": {"name": "Prior durable mutation", "description": "Synthetic description"}})
@@ -1158,12 +1158,7 @@ async def test_actual_child_cancellation_joins_private_display_cohort_before_rou
     original = fake_llm_one_set_pipeline_tool_call.take_response()
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
     pipeline = arguments["pipeline"]
-    pipeline["source"]["options"].pop("path")
-    pipeline["source"]["inline_blob"] = {
-        "filename": "authored.csv",
-        "mime_type": "text/csv",
-        "content": "value\nroute cancellation receipt\n",
-    }
+    pipeline["source"] = inline_csv_source(pipeline["source"], "authored.csv", "value\nroute cancellation receipt\n")
     original_cancel = asyncio.CancelledError()
 
     async def completion(**kwargs):
@@ -1329,8 +1324,7 @@ async def test_rejected_receipt_then_fatal_assertion_drains_private_audit_before
     original = fake_llm_one_set_pipeline_tool_call.take_response()
     arguments = json.loads(original.tool_batch.calls[0].function.arguments)
     pipeline = arguments["pipeline"]
-    pipeline["source"]["options"].pop("path")
-    pipeline["source"]["inline_blob"] = {"filename": "authored.csv", "mime_type": "text/csv", "content": "value\nfatal batch receipt\n"}
+    pipeline["source"] = inline_csv_source(pipeline["source"], "authored.csv", "value\nfatal batch receipt\n")
     original_failure = AssertionError("private primary assertion detail")
     original_cause = ValueError("original cause")
     original_failure.__cause__ = original_cause

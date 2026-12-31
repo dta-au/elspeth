@@ -66,7 +66,7 @@ class _ProfileInventory:
         return None
 
 
-def _required_textract_policy(tmp_path: Path) -> tuple[PolicyCatalogView, PluginAvailabilitySnapshot]:
+def _required_textract_policy(tmp_path: Path, *, remote_manifests: bool = False) -> tuple[PolicyCatalogView, PluginAvailabilitySnapshot]:
     settings = WebSettings(
         data_dir=tmp_path,
         composer_model="test/planner",
@@ -77,6 +77,7 @@ def _required_textract_policy(tmp_path: Path) -> tuple[PolicyCatalogView, Plugin
         composer_rate_limit_per_minute=10,
         shareable_link_signing_key=SecretBytes(b"0" * 32),
         deployment_aws_region="ap-southeast-2",
+        aws_s3_source_profiles=({"alias": "manifests", "bucket": "example-inputs", "prefix": "incoming"},) if remote_manifests else (),
         aws_textract_profiles=({"alias": "acceptance-docs", "bucket": "operator-owned-docs", "key_prefix": "org/acme"},),
         llm_profiles={
             "sonnet": {
@@ -88,6 +89,7 @@ def _required_textract_policy(tmp_path: Path) -> tuple[PolicyCatalogView, Plugin
         },
         default_llm_profile="sonnet",
         plugin_allowlist=(
+            *(("source:aws_s3",) if remote_manifests else ()),
             "transform:aws_textract_document_analysis",
             "transform:aws_bedrock_prompt_shield",
             "transform:aws_bedrock_content_safety",

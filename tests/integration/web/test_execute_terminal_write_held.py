@@ -46,6 +46,7 @@ from elspeth.web.sessions.models import run_events_table, runs_table, session_op
 from elspeth.web.sessions.protocol import SESSION_TERMINAL_RUN_STATUS_VALUES, CompositionStateData
 from elspeth.web.sessions.telemetry import _FakeCounter
 from tests.fixtures.identities import wire_test_pipeline_user_authority
+from tests.helpers.web_sources import connected_draft
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.unit.web.execution.test_loop_bridge import _ImpatientFuture
 
@@ -428,7 +429,7 @@ async def _run_with_a_held_write(
         if pipeline is not None:
             declared = pipeline(blob_dir, output_file.parent)
             output_file = Path(declared.outputs[0].options["path"])
-        state = declared.to_dict()
+        state = await connected_draft(app.state.session_engine, tmp_path, session_id, declared)
         session_service = app.state.session_service
         await _save_composition_state_with_compose_authority(
             session_service,

@@ -92,10 +92,7 @@ def test_proposal_accept_rechecks_content_protection_routes(tmp_path: Path) -> N
     app, service = _make_app(tmp_path)
     client = TestClient(app)
     session_id = UUID(client.post("/api/sessions", json={"title": "Protection route"}).json()["id"])
-    input_path = tmp_path / "blobs" / str(session_id) / "input.csv"
-    input_path.parent.mkdir(parents=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
-    arguments = _set_pipeline_arguments(input_path)
+    arguments = _set_pipeline_arguments(app, session_id)
     arguments["nodes"] = [
         {
             "id": "protect",
@@ -212,10 +209,7 @@ def test_content_identity_controls_legacy_accept(
     app, service = _make_app(tmp_path)
     client = TestClient(app)
     session_id = UUID(client.post("/api/sessions", json={"title": "Terminal no-op"}).json()["id"])
-    input_path = tmp_path / "blobs" / str(session_id) / "input.csv"
-    input_path.parent.mkdir(parents=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
-    seed = _proposal(service, session_id, "set_pipeline", _set_pipeline_arguments(input_path))
+    seed = _proposal(service, session_id, "set_pipeline", _set_pipeline_arguments(app, session_id))
     seeded = client.post(f"/api/sessions/{session_id}/proposals/{seed.id}/accept")
     assert seeded.status_code == 200, seeded.text
     before = asyncio.run(service.get_current_state(session_id))
@@ -274,10 +268,7 @@ def test_replay_that_changes_content_without_advancing_version_is_an_integrity_f
     app, service = _make_app(tmp_path)
     client = TestClient(app)
     session_id = UUID(client.post("/api/sessions", json={"title": "Version invariant"}).json()["id"])
-    input_path = tmp_path / "blobs" / str(session_id) / "input.csv"
-    input_path.parent.mkdir(parents=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
-    seed = _proposal(service, session_id, "set_pipeline", _set_pipeline_arguments(input_path))
+    seed = _proposal(service, session_id, "set_pipeline", _set_pipeline_arguments(app, session_id))
     assert client.post(f"/api/sessions/{session_id}/proposals/{seed.id}/accept").status_code == 200
     before = asyncio.run(service.get_current_state(session_id))
     assert before is not None

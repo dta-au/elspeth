@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import shutil
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -15,6 +14,7 @@ from httpx import ReadError, Response
 from elspeth.web.composer.state import CompositionState, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.coordination import repository
 from elspeth.web.sessions.protocol import DAMAGED_SESSION_DETAIL, CompositionStateData
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.conftest import _save_composition_state_with_compose_authority
 from tests.integration.web.test_execute_terminal_write_held import TEST_CSV, _bounded, _run_with_a_held_write
 from tests.unit.web.coordination.test_ended_run_leases import damage_the_record
@@ -41,15 +41,14 @@ async def test_queued_run_routes_advance_only_after_the_single_worker_starts(tmp
             created = await first.client.post("/api/sessions", headers=first.headers, json={"title": "next run"})
         assert created.status_code == 201, created.text
         session_id = created.json()["id"]
-        blob_dir = tmp_path / "blobs" / session_id
-        blob_dir.mkdir(parents=True)
-        shutil.copy(TEST_CSV, blob_dir / "input.csv")
+        source = await upload_source(first.app.state.session_engine, tmp_path, session_id, TEST_CSV.read_bytes())
         state = CompositionState(
             source=SourceSpec(
                 plugin="csv",
                 on_success="primary",
                 options={
-                    "path": str(blob_dir / "input.csv"),
+                    "path": source.storage_path,
+                    "blob_ref": str(source.id),
                     "schema": {"mode": "fixed", "fields": ["id: int", "name: str", "value: int"]},
                 },
                 on_validation_failure="discard",

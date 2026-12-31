@@ -8,6 +8,7 @@ from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools.declarations import GRAPH_EFFECTS
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_parity import (
@@ -34,12 +35,7 @@ def _write_context(request: pytest.FixtureRequest) -> tuple[CompositionState, To
 
 def _pipeline() -> dict[str, object]:
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "results",
-            "on_validation_failure": "discard",
-            "options": {"path": "blobs/test-session/input.csv", "schema": {"mode": "observed"}},
-        },
+        "source": graph_source("results"),
         "nodes": [],
         "edges": [],
         "outputs": [

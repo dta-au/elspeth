@@ -38,6 +38,7 @@ from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginI
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from tests.helpers.composer_graphs import state_of
 from tests.helpers.tool_calls import begin_dispatch, execute_tool
+from tests.helpers.web_sources import upload_source
 from tests.integration.web.composer.test_freeform_proposal_prevalidation import (
     _fake_llm_response,
     _harness,
@@ -429,15 +430,14 @@ def test_approval_accepts_logical_splice_without_creating_visual_edges(tmp_path:
     app, sessions = _make_app(tmp_path)
     client = SyncASGITestClient(app)
     session_id = UUID(client.post("/api/sessions", json={"title": "Logical splice"}).json()["id"])
-    source_path = tmp_path / "blobs" / str(session_id) / "rows.csv"
-    source_path.parent.mkdir(parents=True, exist_ok=True)
-    source_path.write_text("value\n1\n", encoding="utf-8")
+    upload = asyncio.run(upload_source(app.state.session_engine, tmp_path, session_id, filename="rows.csv"))
     arguments = {
         "source": {
             "plugin": "csv",
             "on_success": "rows",
             "on_validation_failure": "discard",
-            "options": {"path": str(source_path), "schema": {"mode": "observed"}},
+            "blob_id": str(upload.id),
+            "options": {"schema": {"mode": "observed"}},
         },
         "nodes": [
             {

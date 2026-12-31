@@ -109,8 +109,7 @@ def test_direct_dispatch_commits_only_the_admitted_source(tmp_path: Path, blob_i
 async def test_planner_accepts_prompt_file_with_null_source_inline_blob(tmp_path: Path) -> None:
     engine, origin = await _session_context()
     args = _structured_llm_args(tmp_path)
-    source_path = str(tmp_path / "blobs" / origin.session_id / "input.csv")
-    args["source"]["options"]["path"] = source_path
+    source_options = deep_thaw(args["source"]["options"])
     args["source"]["inline_blob"] = None
     prompt = "Classify this source field. " * 30
     args["nodes"][0]["options"]["prompt_template"] = {
@@ -127,7 +126,7 @@ async def test_planner_accepts_prompt_file_with_null_source_inline_blob(tmp_path
 
     assert result.proposal.repair_count == 0
     pipeline = deep_thaw(result.proposal.pipeline)
-    assert pipeline["source"]["options"]["path"] == source_path
+    assert pipeline["source"]["options"] == source_options
     assert "blob_ref" not in result.candidate_state.sources["source"].options
     marker = pipeline["nodes"][0]["options"]["prompt_template"]
     assert marker["mode"] == "inline_content"
@@ -301,7 +300,8 @@ def test_plain_source_accepts_null_blob_id_without_inline_member(tmp_path: Path)
     assert candidate.acceptable, candidate.result.validation.errors
     assert candidate.prepared_inline_blob is None
     options = candidate.result.updated_state.sources["source"].options
-    assert options["path"] == args["source"]["options"]["path"]
+    assert options["key"] == args["source"]["options"]["key"]
+    assert options["bucket"] == args["source"]["options"]["bucket"]
     assert "blob_ref" not in options
 
 

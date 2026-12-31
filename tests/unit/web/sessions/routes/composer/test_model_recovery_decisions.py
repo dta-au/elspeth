@@ -386,7 +386,7 @@ async def _approve_prompt(harness: _Harness) -> None:
 
 async def _approved_draft(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, prompt: bool) -> _Harness:
     if prompt:
-        harness = await _session(tmp_path, monkeypatch, seed=_with_file_policy)
+        harness = await _session(tmp_path, monkeypatch, seed=_with_file_policy, rows=b"text\nhello\n")
         await _write(harness, PLAIN)
         await _accept_shield_review(harness, PROMPT_SITE)
         await _approve_prompt(harness)

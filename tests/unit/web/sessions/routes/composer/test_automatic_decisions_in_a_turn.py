@@ -138,8 +138,12 @@ async def _session(
     mode: str = "auto_commit",
     during_review: Callable[[_Harness, SessionOperationContext], Awaitable[Any]] | None = None,
     seed: Callable[[CompositionState], CompositionState] | None = None,
+    *,
+    rows: bytes | None = None,
 ) -> _Harness:
-    harness = await (_harness(tmp_path, monkeypatch, mode) if seed is None else _harness(tmp_path, monkeypatch, mode, seed=seed))
+    harness = await (
+        _harness(tmp_path, monkeypatch, mode, rows=rows) if seed is None else _harness(tmp_path, monkeypatch, mode, seed=seed, rows=rows)
+    )
     _install_advisor(harness, monkeypatch, during_review)
     return harness
 

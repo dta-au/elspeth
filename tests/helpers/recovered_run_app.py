@@ -42,6 +42,7 @@ from tests.fixtures.identities import grant_test_pipeline_user
 from tests.fixtures.landscape import expire_leader_seat
 from tests.fixtures.process_watchdog import OwnedTestProcessWatchdog
 from tests.helpers.standstill import follow_run, hold_session_leases
+from tests.helpers.web_sources import upload_source
 
 _USER = "recovery-user"
 _PASSWORD = "recovery local test password"
@@ -121,17 +122,15 @@ async def admit_runs(app: FastAPI, data_dir: Path, count: int, *, with_step: boo
     async with _client(app, token) as client:
         for number in range(count):
             session = await sessions.create_session(principal.user_id, f"run {number}", "local")
-            source = data_dir / "blobs" / str(session.id) / "input.csv"
+            source = await upload_source(app.state.session_engine, data_dir, session.id, f"value\nrow-of-run-{number}\n".encode())
             output = data_dir / "outputs" / str(session.id) / "output.csv"
-            source.parent.mkdir(parents=True)
             output.parent.mkdir(parents=True)
-            source.write_text(f"value\nrow-of-run-{number}\n")
             schema = {"mode": "fixed", "fields": ["value: str"]}
             state = CompositionState(
                 source=SourceSpec(
                     plugin="csv",
                     on_success="rows" if with_step else "primary",
-                    options={"path": str(source), "schema": schema},
+                    options={"path": source.storage_path, "blob_ref": str(source.id), "schema": schema},
                     on_validation_failure="discard",
                 ),
                 nodes=(_STEP,) if with_step else (),

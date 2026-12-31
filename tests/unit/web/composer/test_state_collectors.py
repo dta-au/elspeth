@@ -42,9 +42,6 @@ from tests.unit.web.composer.test_tools import _empty_state, execute_tool
 
 def _unscoped_expansion_args(tmp_path: Path) -> dict[str, Any]:
     args = _linear_args(tmp_path)
-    source_path = Path(args["source"]["options"]["path"])
-    source_path.parent.mkdir(parents=True)
-    source_path.write_text("content\nhello\n", encoding="utf-8")
     args["source"]["options"]["schema"] = {"mode": "flexible", "fields": ["content: str"]}
     args["edges"] = []
     args["nodes"] = [

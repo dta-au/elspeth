@@ -52,7 +52,7 @@ from tests.helpers.call_arguments import stand_in_reviewed
 from tests.helpers.session_fences import fenced_operation_context
 from tests.helpers.tool_calls import execute_tool as _execute_tool
 from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
-from tests.unit.web.composer.test_authoring_reconciliation import _resolved_source_contract_state
+from tests.unit.web.composer.test_authoring_reconciliation import _resolved_source_contract_state, _reviewed_remote_source
 from tests.unit.web.composer.test_set_source_from_blobs import _create_ready_blob
 
 harness = plural_blob_tests.harness
@@ -149,19 +149,14 @@ def test_source_writers_admit_only_exact_current_or_full_review_echoes(
     catalog = _catalog()
     snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
     policy = PolicyCatalogView.for_trained_operator(catalog, snapshot)
-    state = _resolved_source_contract_state(required_fields=["colour"])
+    state = _reviewed_remote_source()
     record = _sync_get_blob(engine, blob_id, session_id)
     assert record is not None and record["status"] == "ready"
     assert Path(record["storage_path"]).is_file()
-    source = state.sources["source"]
     state = replace(
         state,
-        sources={"source": replace(source, options={**source.options, "path": record["storage_path"]})},
         outputs=tuple(replace(output, options={**output.options, "path": f"outputs/{session_id}/out.jsonl"}) for output in state.outputs),
     )
-    # This borrowed contract fixture originally had an unscoped display path.
-    # Use the actual ready artifact and prove both real session path guards.
-    assert common_tools._validate_source_path(state.sources["source"].options, str(tmp_path), session_id=session_id) is None
     assert all(
         common_tools._validate_sink_path(dict(output.options), str(tmp_path), session_id=session_id) is None for output in state.outputs
     )
@@ -211,6 +206,7 @@ def test_source_writers_admit_only_exact_current_or_full_review_echoes(
             state = replace(state, sources={"orders": state.sources["source"]})
         source_name = next(iter(state.sources))
         source = state.sources[source_name]
+        assert common_tools._validate_source_path(source.options, str(tmp_path), session_id=session_id) is None
         rows = deep_thaw(source.options[INTERPRETATION_REQUIREMENTS_KEY])
         supplied = rows if echo == "full" else [project_planner_context_interpretation_requirement(row) for row in rows]
         assert supplied[0]["status"] == "resolved"
@@ -235,9 +231,7 @@ def test_source_writers_admit_only_exact_current_or_full_review_echoes(
             args = {"plugin": source.plugin, "on_success": source.on_success, "on_validation_failure": "discard", "options": options}
             tool = writer
         else:
-            # The convenience exporter cannot reconstruct named blob paths.
-            # Keep its exact node/output payload and exercise the public source
-            # shape with the actual saved path/options, as the writer accepts.
+            # Supply each public source shape alongside the exported nodes and outputs.
             args, error = _serialize_set_pipeline_arguments(replace(state, sources={}))
             assert error is None and args is not None
             del args["sources"]

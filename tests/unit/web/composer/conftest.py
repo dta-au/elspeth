@@ -139,6 +139,7 @@ from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, grant_test_pipeline_user
 from tests.helpers.composer_lease import install_fenced_compose_adapter
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
 
 
@@ -834,8 +835,10 @@ def composer_service_with_real_sessions(tmp_path: Path) -> ComposerServiceImpl:
     """Return ``ComposerServiceImpl`` wired to a real SQLite sessions service."""
 
     sessions_service = build_test_sessions_service(data_dir=tmp_path)
+    catalog = _mock_catalog()
+    catalog.list_sources.return_value.append(PluginSummary(name="aws_s3", description="S3 source", plugin_type="source", config_fields=[]))
     service = ComposerServiceImpl.for_trained_operator(
-        catalog=_mock_catalog(),
+        catalog=catalog,
         settings=_make_settings(tmp_path),
         sessions_service=sessions_service,
     )
@@ -878,10 +881,6 @@ def fake_llm_two_tool_calls(fake_llm_emitting_n_tool_calls: Any) -> _FakeCompose
 def fake_llm_one_set_pipeline_tool_call(tmp_path: Path, result_session_id: str) -> _FakeComposeLLM:
     """Fake LLM that proposes one valid full-pipeline replacement."""
 
-    input_path = tmp_path / "blobs" / result_session_id / "input.csv"
-    input_path.parent.mkdir(parents=True, exist_ok=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
-
     return _FakeComposeLLM(
         (
             _fake_llm_response(
@@ -890,12 +889,7 @@ def fake_llm_one_set_pipeline_tool_call(tmp_path: Path, result_session_id: str) 
                         "id": "call_set_pipeline",
                         "name": "set_pipeline",
                         "arguments": {
-                            "source": {
-                                "plugin": "csv",
-                                "on_success": "source_out",
-                                "options": {"path": str(input_path), "schema": {"mode": "observed"}},
-                                "on_validation_failure": "discard",
-                            },
+                            "source": graph_source("source_out"),
                             "nodes": [
                                 {
                                     "id": "t1",
@@ -957,12 +951,6 @@ def fake_llm_create_blob_then_set_pipeline(tmp_path: Path, result_session_id: st
     valid set_pipeline becomes a pending proposal awaiting operator approval.
     """
 
-    input_path = tmp_path / "blobs" / result_session_id / "agency_urls.csv"
-    input_path.parent.mkdir(parents=True, exist_ok=True)
-    input_path.write_text(
-        "url\nhttps://www.example.gov\nhttps://www.example2.gov\n",
-        encoding="utf-8",
-    )
     output_path = tmp_path / "outputs" / result_session_id / "review.csv"
 
     return _FakeComposeLLM(
@@ -983,15 +971,7 @@ def fake_llm_create_blob_then_set_pipeline(tmp_path: Path, result_session_id: st
                         "id": "call_set_pipeline_with_blob",
                         "name": "set_pipeline",
                         "arguments": {
-                            "source": {
-                                "plugin": "csv",
-                                "on_success": "url_rows",
-                                "options": {
-                                    "path": str(input_path),
-                                    "schema": {"mode": "observed"},
-                                },
-                                "on_validation_failure": "discard",
-                            },
+                            "source": graph_source("url_rows", key="agency_urls.csv"),
                             "nodes": [
                                 {
                                     "id": "t1",

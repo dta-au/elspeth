@@ -19,6 +19,7 @@ from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools._common import rejected_component_prefix
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.sessions.models import blobs_table
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer import test_blob_inline_tools as blob_tools
 from tests.unit.web.composer import test_splice_transform_tool as splice_fixtures
 
@@ -63,17 +64,10 @@ def _options(field: str, marker: dict[str, str]) -> dict[str, Any]:
 def _set_pipeline_arguments(blob_env: dict[str, Any], options: dict[str, Any]) -> dict[str, Any]:
     """A whole pipeline with one ``llm`` node; paths sit inside the session's allowed roots."""
     data_dir = Path(blob_env["data_dir"])
-    source_dir = data_dir / "blobs" / blob_env["session_id"]
     output_dir = data_dir / "outputs" / blob_env["session_id"]
-    source_dir.mkdir(parents=True, exist_ok=True)
     output_dir.mkdir(parents=True, exist_ok=True)
     return {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {"path": str(source_dir / "input.csv"), "schema": {"mode": "observed"}},
-            "on_validation_failure": "discard",
-        },
+        "source": graph_source(),
         "nodes": [
             {
                 "id": "classify",
@@ -150,6 +144,7 @@ def _run(
             "node": {"id": node_id, "plugin": "llm", "options": options, "on_error": "discard"},
         }
     elif tool == "set_pipeline":
+        catalog = create_catalog_service()
         state = blob_tools._empty_state()
         node_id = "classify"
         arguments = _set_pipeline_arguments(blob_env, options)
@@ -299,7 +294,7 @@ def test_authoring_tool_leaves_llm_authored_blob_outside_the_prompt_surface_alon
         tool,
         arguments,
         state,
-        create_catalog_service() if tool == "splice_transform" else blob_tools._catalog(),
+        create_catalog_service() if tool in {"splice_transform", "set_pipeline"} else blob_tools._catalog(),
         data_dir=blob_env["data_dir"],
         session_engine=blob_env["engine"],
         session_id=blob_env["session_id"],

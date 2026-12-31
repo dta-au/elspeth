@@ -15,8 +15,8 @@ from tests.integration.web.composer.test_freeform_proposal_prevalidation import 
 from tests.integration.web.composer.test_proposal_admission import _accept, _compose, _executed_dispatch, _pipeline_args, _workspace
 
 
-def _threshold_pipeline(tmp_path: Path, session_id: UUID, threshold: float) -> dict[str, Any]:
-    pipeline = _pipeline_args(tmp_path, session_id)
+def _threshold_pipeline(tmp_path: Path, session_id: UUID, blob_id: UUID, threshold: float) -> dict[str, Any]:
+    pipeline = _pipeline_args(tmp_path, session_id, blob_id)
     schema = {"mode": "fixed", "fields": ["value: float"]}
     pipeline["source"]["options"]["schema"] = schema
     pipeline["source"]["on_success"] = "rows"
@@ -53,7 +53,7 @@ def _threshold_pipeline(tmp_path: Path, session_id: UUID, threshold: float) -> d
 @pytest.mark.parametrize("threshold", [1e15, float(2**53), 1e17, -1e17, 1e21])
 async def test_accept_and_reload_threshold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, threshold: float) -> None:
     async with _workspace(tmp_path, monkeypatch) as ws:
-        pipeline = _threshold_pipeline(tmp_path, ws.session.id, threshold)
+        pipeline = _threshold_pipeline(tmp_path, ws.session.id, ws.source_id, threshold)
         await _compose(ws, _raw_tool_turn("pipeline", "set_pipeline", pipeline))
         (proposal,) = await ws.sessions.list_composition_proposals(ws.session.id)
         response = _accept(ws, proposal)
@@ -81,7 +81,7 @@ async def test_accept_and_reload_threshold(tmp_path: Path, monkeypatch: pytest.M
 @pytest.mark.parametrize("integer", [100000000000000000, 100000000000000001])
 async def test_tool_integer_outside_the_safe_range_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, integer: int) -> None:
     async with _workspace(tmp_path, monkeypatch) as ws:
-        pipeline = _threshold_pipeline(tmp_path, ws.session.id, integer)
+        pipeline = _threshold_pipeline(tmp_path, ws.session.id, ws.source_id, integer)
         result = await _compose(ws, _raw_tool_turn("pipeline", "set_pipeline", pipeline))
         (call,) = result.tool_invocations
         assert call.error_class == "IntegerDomainError"

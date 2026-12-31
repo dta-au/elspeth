@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import replace
 from hashlib import sha256
@@ -20,6 +21,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginSummary
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import ToolContext, _apply_merge_patch, _credential_wiring_contract_failure
+from elspeth.web.composer.tools._common import _validate_source_path
 from elspeth.web.composer.tools.sources import _options_with_source_blob_review, _planner_guarantee_stamp_error
 from elspeth.web.config import WebSettings
 from elspeth.web.credential_guard import CredentialMaterialRefused
@@ -28,6 +30,7 @@ from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, PR
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
 from tests.helpers.composer_tool_calls import call_declared_tool
+from tests.helpers.web_sources import graph_source, upload_source
 from tests.unit.web.composer import test_set_source_from_blobs as plural_blob_tests
 from tests.unit.web.composer.test_set_source_from_blobs import _create_ready_blob
 from tests.unit.web.composer.test_tools import (
@@ -39,6 +42,7 @@ from tests.unit.web.composer.test_tools import (
     _assert_credential_material_refusal,
     _aws_s3_output_state,
     _aws_s3_source_state,
+    _blob_operation,
     _default_source,
     _empty_state,
     _llm_options_with_api_key,
@@ -2952,7 +2956,7 @@ class TestRemoveOutput:
 class TestSetSourcePathSecurity:
     """S2: Source paths must stay inside the caller's blob subtree."""
 
-    def test_path_under_blobs_succeeds(self) -> None:
+    def test_bare_path_under_blobs_requires_an_upload(self) -> None:
         state = _empty_state()
         catalog = _mock_catalog()
         result = execute_tool(
@@ -2967,7 +2971,10 @@ class TestSetSourcePathSecurity:
             catalog,
             data_dir="/data",
         )
-        assert result.success is True
+        assert not result.success
+        assert result.updated_state is state
+        assert result.validation.errors[0].error_code == "source_path_policy_invalid"
+        assert "set_source_from_blob" in result.validation.errors[0].message
 
     def test_path_outside_blobs_fails(self) -> None:
         state = _empty_state()
@@ -3067,8 +3074,7 @@ class TestSetSourcePathSecurity:
         assert "traversal" not in result.validation.errors[0].message.lower()
         assert "allowed" not in result.validation.errors[0].message.lower()
 
-    def test_relative_path_resolves_against_data_dir(self) -> None:
-        """blobs/input.csv should resolve under {data_dir}/blobs/."""
+    def test_bare_relative_path_requires_an_upload(self) -> None:
         state = _empty_state()
         catalog = _mock_catalog()
         result = execute_tool(
@@ -3083,7 +3089,48 @@ class TestSetSourcePathSecurity:
             catalog,
             data_dir="/data",
         )
-        assert result.success is True
+        assert not result.success
+        assert result.updated_state is state
+        assert result.validation.errors[0].error_code == "source_path_policy_invalid"
+        assert "set_source_from_blob" in result.validation.errors[0].message
+
+    def test_connected_source_resolves_only_inside_its_session(self, harness, tmp_path: Path) -> None:
+        engine, _, session_id = harness
+        blob = asyncio.run(upload_source(engine, tmp_path, session_id))
+        with _blob_operation(engine, session_id) as (authority, operation):
+            result = execute_tool(
+                "set_source_from_blob",
+                {
+                    "blob_id": str(blob.id),
+                    "on_success": "t1",
+                    "on_validation_failure": "quarantine",
+                    "options": {"schema": {"mode": "observed"}},
+                },
+                _empty_state(),
+                _mock_catalog(),
+                session_id=session_id,
+                data_dir=str(tmp_path),
+                session_engine=engine,
+                session_operation_context=operation,
+                session_operation_authority=authority,
+            )
+        assert result.success, result.validation.errors
+        options = result.updated_state.sources["source"].options
+        assert options["blob_ref"] == str(blob.id)
+        assert options["path"] == blob.storage_path
+        path = Path(blob.storage_path)
+        relative = path.relative_to(tmp_path)
+        for allowed in (path, relative):
+            assert _validate_source_path({**options, "path": str(allowed)}, str(tmp_path), session_id=session_id) is None
+        other = tmp_path / "blobs" / "another-session" / path.name
+        other.parent.mkdir()
+        other.write_bytes(path.read_bytes())
+        link = path.parent / "linked.csv"
+        link.symlink_to(other)
+        for key in ("path", "file"):
+            for escaped in (other, relative.parent / ".." / "another-session" / path.name, link):
+                message = _validate_source_path({**options, key: str(escaped)}, str(tmp_path), session_id=session_id)
+                assert message is not None and "outside the allowed directories" in message
 
     def test_relative_traversal_still_blocked(self) -> None:
         """../etc/passwd relative to data_dir must still be blocked."""
@@ -4101,12 +4148,7 @@ class TestTransformProviderConfigPathSecurity:
         state = _empty_state()
         view, snapshot = self._azure_ai_search_without_a_profile()
         args = {
-            "source": {
-                "plugin": "csv",
-                "on_success": "source_out",
-                "options": {"path": "/data/blobs/test-session/in.csv", "schema": {"mode": "observed"}},
-                "on_validation_failure": "quarantine",
-            },
+            "source": {**graph_source("source_out"), "on_validation_failure": "quarantine"},
             "nodes": [self._azure_ai_search_managed_identity_node(input_name="source_out", on_success="main")],
             "edges": [{"id": "e1", "from_node": "source", "to_node": "rag", "edge_type": "on_success", "label": None}],
             "outputs": [
@@ -4398,12 +4440,7 @@ class TestTransformLlmRetryBudgetPolicy:
 
     def test_set_pipeline_accepts_default_sequential_multi_query_retry_budget(self) -> None:
         args = {
-            "source": {
-                "plugin": "csv",
-                "on_success": "source_out",
-                "options": {"path": "/data/blobs/test-session/in.csv", "schema": {"mode": "observed"}},
-                "on_validation_failure": "discard",
-            },
+            "source": graph_source("source_out"),
             "nodes": [
                 {
                     "id": "llm_review",

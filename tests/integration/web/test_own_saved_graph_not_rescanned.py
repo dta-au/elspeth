@@ -39,7 +39,7 @@ from elspeth.web.app import create_app
 from elspeth.web.composer.protocol import ComposerResult
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerAvailability
-from elspeth.web.composer.state import CompositionState, PipelineMetadata
+from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec
 from elspeth.web.config import WebSettings
 from elspeth.web.credential_guard import (
     CredentialMaterialRefused,
@@ -50,7 +50,8 @@ from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.models import identity_roles_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.fixtures.identities import ensure_test_identity
-from tests.integration.web.conftest import _passthrough_composition_state, _save_composition_state_with_compose_authority
+from tests.helpers.web_sources import graph_source
+from tests.integration.web.conftest import _connected_passthrough, _save_composition_state_with_compose_authority
 from tests.unit.web.composer._helpers import _composer_service_with_session, _make_llm_response, _make_settings, _mock_catalog
 from tests.unit.web.sessions.test_import_scans_bound_state import FIRST_OVER_SCAN, _import_body
 from tests.unit.web.sessions.test_import_source_binding_prompt_file import _Env
@@ -134,9 +135,8 @@ async def _bearer(planted: _PlantedApp, identity_id: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {response.json()['access_token']}"}
 
 
-def _planted_state(data_dir: Path, session_id: uuid.UUID) -> CompositionState:
+def _planted_state(state: CompositionState) -> CompositionState:
     """The passthrough fixture graph with the token planted in its pipeline description."""
-    state = _passthrough_composition_state(data_dir, session_id)
     return replace(state, metadata=PipelineMetadata(name=state.metadata.name, description=PLANTED_TOKEN))
 
 
@@ -149,7 +149,7 @@ def _assert_the_removed_scan_would_refuse(state: CompositionState) -> None:
         require_no_credential_material_in_state(state, surface="composer_library_fork_state")
 
 
-async def _planted_session(planted: _PlantedApp, alice: dict[str, str]) -> tuple[str, str]:
+async def _planted_session(planted: _PlantedApp, alice: dict[str, str], *, for_library: bool = False) -> tuple[str, str]:
     """Create a session through the route and save the planted graph straight into it."""
     created = await planted.client.post("/api/sessions", headers=alice, json={"title": "planted state"})
     assert created.status_code == 201, created.text
@@ -157,8 +157,10 @@ async def _planted_session(planted: _PlantedApp, alice: dict[str, str]) -> tuple
     blob_dir = planted.settings.data_dir / "blobs" / str(session_id)
     blob_dir.mkdir(parents=True, exist_ok=True)
     (planted.settings.data_dir / "outputs" / str(session_id)).mkdir(parents=True, exist_ok=True)
-    (blob_dir / "audit_readiness_fixture.csv").write_text("id,name,value\n1,one,10\n", encoding="utf-8")
-    state = _planted_state(planted.settings.data_dir, session_id)
+    state = _planted_state(await _connected_passthrough(planted.app, session_id))
+    if for_library:
+        # Library entries cannot depend on a private session upload.
+        state = state.with_named_source("source", SourceSpec(**graph_source("src_out")))
     _assert_the_removed_scan_would_refuse(state)
     payload = state.to_dict()
     record = await _save_composition_state_with_compose_authority(
@@ -255,7 +257,7 @@ async def test_mark_ready_for_review_validates_a_saved_graph_holding_a_planted_t
 @pytest.mark.asyncio
 async def test_library_publish_accepts_a_saved_graph_holding_a_planted_token(planted_app: _PlantedApp) -> None:
     alice = await _bearer(planted_app, "alice")
-    session_id, _state_id = await _planted_session(planted_app, alice)
+    session_id, _state_id = await _planted_session(planted_app, alice, for_library=True)
 
     response = await planted_app.client.post(
         f"/api/sessions/{session_id}/library/publish", headers=alice, json={"title": "planted pipeline"}

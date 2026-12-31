@@ -144,6 +144,7 @@ from tests.helpers.earlier_release_reviews import EARLIER_RELEASE_USER_TERM
 from tests.helpers.prompt_guard_audit import assert_prompt_guard_check_shape, assert_prompt_guard_wire_payloads
 from tests.helpers.proposal_admission import admitted, staged_display
 from tests.helpers.secret_audit import recorded_scoped_secret_accesses
+from tests.helpers.web_sources import csv_source, upload_source
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
 from tests.unit.web.composer.test_context_budget_history import stored_budget
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
@@ -1466,11 +1467,9 @@ def test_accept_proposal_executes_tool_and_commits_state(tmp_path, monkeypatch) 
     client = TestClient(app)
     session = client.post("/api/sessions", json={"title": "Accept"}).json()
     session_id = uuid.UUID(session["id"])
+    upload = asyncio.run(upload_source(app.state.session_engine, tmp_path, session_id))
     submitted = "Build the pipeline\r\n# compartment_id: foreign"
     user_message = asyncio.run(service.add_message(session_id, "user", submitted, writer_principal="route_user_message"))
-    input_path = tmp_path / "blobs" / str(session_id) / "input.csv"
-    input_path.parent.mkdir(parents=True, exist_ok=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
     proposal = asyncio.run(
         _create_test_composition_proposal(
             service,
@@ -1481,14 +1480,7 @@ def test_accept_proposal_executes_tool_and_commits_state(tmp_path, monkeypatch) 
             rationale="Requested by the current composer turn.",
             affects=("graph", "validation", "yaml"),
             arguments_json={
-                "sources": {
-                    "primary": {
-                        "plugin": "csv",
-                        "on_success": "source_out",
-                        "options": {"path": str(input_path), "schema": {"mode": "observed"}},
-                        "on_validation_failure": "quarantine",
-                    }
-                },
+                "source": {**csv_source(upload.id, "source_out"), "on_validation_failure": "quarantine"},
                 "nodes": [
                     {
                         "id": "t1",
@@ -1672,16 +1664,9 @@ async def _prepare_canonical_pipeline_route_proposal(
         if origin_text is not None
         else None
     )
-    input_path = tmp_path / "blobs" / str(session_id) / f"{tool_call_id}.csv"
-    input_path.parent.mkdir(parents=True, exist_ok=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
+    upload = await upload_source(app.state.session_engine, tmp_path, session_id, filename=f"{tool_call_id}.csv")
     pipeline: dict[str, Any] = {
-        "source": {
-            "plugin": "csv",
-            "on_success": "rows",
-            "options": {"path": str(input_path), "schema": {"mode": "observed"}},
-            "on_validation_failure": "discard",
-        },
+        "source": csv_source(upload.id),
         "nodes": [],
         "edges": [],
         "outputs": [
@@ -3703,14 +3688,13 @@ def test_canonical_pipeline_accept_requires_and_echoes_draft_hash(tmp_path, monk
     client = TestClient(app)
     session = client.post("/api/sessions", json={"title": "Canonical accept"}).json()
     session_id = uuid.UUID(session["id"])
-    input_path = tmp_path / "blobs" / str(session_id) / "canonical.csv"
-    input_path.parent.mkdir(parents=True, exist_ok=True)
-    input_path.write_text("value\n1\n", encoding="utf-8")
+    upload = asyncio.run(upload_source(app.state.session_engine, tmp_path, session_id, filename="canonical.csv"))
     pipeline = {
         "source": {
             "plugin": "csv",
             "on_success": "rows",
-            "options": {"path": str(input_path), "schema": {"mode": "observed"}},
+            "blob_id": str(upload.id),
+            "options": {"schema": {"mode": "observed"}},
             "on_validation_failure": "discard",
         },
         "nodes": [],
@@ -6992,17 +6976,10 @@ class TestMessageRoutes:
         session_response = client.post("/api/sessions", json={"title": "Planner redaction matrix"})
         assert session_response.status_code == 201, session_response.json()
         session_id = session_response.json()["id"]
+        upload = asyncio.run(upload_source(app.state.session_engine, tmp_path, session_id))
 
         rejected_pipeline = {
-            "source": {
-                "plugin": "csv",
-                "on_success": "rows",
-                "options": {
-                    "path": str(tmp_path / "blobs" / session_id / "input.csv"),
-                    "schema": {"mode": "observed"},
-                },
-                "on_validation_failure": "discard",
-            },
+            "source": csv_source(upload.id),
             "nodes": [
                 {
                     "id": "map_fields",

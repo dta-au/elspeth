@@ -16,6 +16,7 @@ from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.web.composer.state import CompositionState, OutputSpec
 from elspeth.web.dependencies import create_catalog_service
 from tests.helpers.tool_calls import execute_tool
+from tests.helpers.web_sources import graph_source
 from tests.unit.composer_mcp.test_call_tool_audit import _call_handler
 from tests.unit.web.composer.test_output_rejection_contracts import _context
 from tests.unit.web.composer.test_tools import _empty_state
@@ -39,12 +40,7 @@ def _candidate(case: str) -> tuple[str, dict[str, Any], CompositionState]:
         target = "absent" if case == "patch-missing" else "main"
         return "patch_output_options", {"sink_name": target, "patch": patch}, state.with_output(saved)
     if case.startswith("bulk"):
-        source = {
-            "plugin": "csv",
-            "on_success": "main",
-            "options": {"path": "blobs/test-session/input.csv", "schema": {"mode": "observed"}},
-            "on_validation_failure": "discard",
-        }
+        source = graph_source("main")
         if case == "bulk-omitted":
             del sink["options"]
         elif case == "bulk-empty":

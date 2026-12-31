@@ -37,9 +37,9 @@ async def session_with_output(data: Path, plugin: str, option: str, options: dic
         "secret_wiring_allowlist": (rule,),
     }
     async with _session(data, **settings) as session:
-        path = await session.upload("in.csv", b"email,name\na,A\nb,B\n", "text/csv")
+        source = await session.upload("in.csv", b"email,name\na,A\nb,B\n", "text/csv")
         state = CompositionState(
-            source=SourceSpec(plugin="csv", on_success="out", options={"path": path, "schema": FIELDS}, on_validation_failure="discard"),
+            source=SourceSpec(plugin="csv", on_success="out", options={**source, "schema": FIELDS}, on_validation_failure="discard"),
             nodes=(),
             edges=(),
             outputs=(OutputSpec(name="out", plugin=plugin, options=options, on_write_failure="discard"),),

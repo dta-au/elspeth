@@ -29,6 +29,7 @@ from elspeth.web.interpretation_state import (
     approved_prompt_artifact_hash_from_options,
 )
 from elspeth.web.sessions.models import blobs_table
+from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer.test_tools import (
     _STUB_SHA256,
     _STUB_SHA256_ALT,
@@ -342,7 +343,7 @@ class TestSetPipeline:
         state = _empty_state()
         catalog = self._catalog_with_json_sink() if plugin == "json" else self._catalog_with_text_sink()
         args = _valid_pipeline_args()
-        args["source"]["options"]["path"] = "/data/blobs/test-session/in.csv"
+        args["source"] = graph_source("source_out")
         del args["outputs"][0]["options"]
         args["outputs"][0]["plugin"] = plugin
 
@@ -398,7 +399,7 @@ class TestSetPipeline:
         state = _empty_state()
         catalog = self._catalog_with_json_sink()
         args = _valid_pipeline_args()
-        args["source"]["options"]["path"] = "/data/blobs/test-session/in.csv"
+        args["source"] = graph_source("source_out")
         del args["outputs"][0]["options"]
         args["outputs"][0]["plugin"] = "json"
 
@@ -418,7 +419,7 @@ class TestSetPipeline:
         state = _empty_state()
         catalog = self._catalog_with_json_sink()
         args = _valid_pipeline_args()
-        args["source"]["options"]["path"] = str(tmp_path / "blobs" / "test-session" / "input.csv")
+        args["source"] = graph_source("source_out")
         args["nodes"][0]["on_error"] = "failures"
         args["outputs"] = [
             {

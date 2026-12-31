@@ -401,7 +401,6 @@ def test_the_bare_name_repair_works_for_a_query_in_a_real_session(tmp_path: Path
 
     def codes(template: str) -> list[str | None]:
         args = _structured_llm_args(tmp_path)
-        args["source"]["options"]["path"] = str(tmp_path / "blobs" / session_id / "input.csv")
         options = args["nodes"][0]["options"]
         (query,) = options["queries"]
         query |= {"input_fields": {"body": "text"}, "template": template}
