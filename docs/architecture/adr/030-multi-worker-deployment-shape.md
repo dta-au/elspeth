@@ -119,15 +119,13 @@ preceded by a filesystem-writability preflight. No supervisor daemon.
 > refuses runs with a count trigger (including a condition that reads
 > `batch_count`), an aggregation or collector fed by a split, one aggregation
 > feeding another, or a merge that can finish without all branches.
+> It also refuses runs where a step after a split, fork or group sends
+> ordinary rows to a local CSV output with an observed or flexible schema,
+> even in append mode. To use several workers, declare all the output
+> fields in a fixed schema.
 > See [which runs can take another
 > worker](../../guides/user-manual.md#adding-a-worker). Let the running worker finish
 > alone. If it has stopped, use `elspeth resume <run_id> --settings <settings_file>` to check how to continue.
->
-> **Not yet met in 0.8.22.** A second worker can reorder rows at steps
-> between a split or group and a CSV output. With an observed or flexible
-> schema, the first writable ordinary row sets the columns, so later rows
-> with extra fields can be refused. Use one worker or a fixed schema that
-> declares all the fields.
 
 Identity is `worker:{run_id}:{uuid4().hex}`, registered in `run_workers` and
 used as the scheduler `lease_owner` — extending, never reshaping, ADR-026's

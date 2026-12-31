@@ -26,9 +26,10 @@ from elspeth.contracts.coordination import (
     WorkerMembershipToken,
     mint_worker_id,
 )
-from elspeth.contracts.enums import NodeType, RunMode
+from elspeth.contracts.enums import NodeType, RoutingMode, RunMode
 from elspeth.contracts.errors import AuditIntegrityError, JoinNotReadyError, JoinRefusedError
 from elspeth.contracts.payload_policy import RunPayloadPolicy
+from elspeth.contracts.sink_effects import SinkEffectAuditContextCapability
 from elspeth.core.canonical import stable_hash
 from elspeth.core.config import resolve_config
 from elspeth.core.landscape.factory import LandscapeReadRepositories, RecorderFactory
@@ -73,17 +74,31 @@ def _arrival_risk(settings: ElspethSettings, config: PipelineConfig, graph: Exec
             return f'The step "{merge.name}" can finish before all branches arrive. A second worker could change which branches it uses'
     if settings.collectors:
         return f'The step "{settings.collectors[0].name}" collects parts of a split row. A second worker could change their arrival order'
-    if settings.aggregations:
+    if settings.aggregations or settings.transforms or settings.gates:
         groups = {str(node): name for name, node in graph.get_aggregation_id_map().items()}
         # A fork can feed a transform by MOVE as well as a barrier by COPY.
         branches = set(graph.get_branch_first_nodes().values())
         releases = set(groups)
         releases.update(node for i, node in graph.get_transform_id_map().items() if config.transforms[i].creates_tokens)
+        # A direct handoff to an output leaves no intervening work for a follower.
+        claimable: set[str] = set()
         for node in graph.topological_order():
             if node in branches or any(edge.from_node in releases for edge in graph.get_incoming_edges(node)):
                 if node in groups:
                     return f'The step "{groups[node]}" groups rows released together. A second worker could change their order'
                 releases.add(node)
+                claimable.add(node)
+        for name, sink_id in graph.get_sink_id_map().items():
+            sink = config.sinks[name]
+            # Local CSV requests terminal paths precisely when ordinary rows set the columns.
+            if not isinstance(sink, SinkEffectAuditContextCapability) or not sink.requires_terminal_path:
+                continue
+            if any(edge.from_node in claimable and edge.mode is not RoutingMode.DIVERT for edge in graph.get_incoming_edges(sink_id)):
+                return (
+                    f'The output "{name}" takes its columns from the first ordinary row it writes to a new file. '
+                    "A fixed schema declaring all its fields allows several workers. "
+                    "A second worker could change which row arrives first"
+                )
     return None
 
 
