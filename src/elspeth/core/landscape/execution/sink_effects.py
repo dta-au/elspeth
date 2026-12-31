@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import deque
 from collections.abc import Sequence
 from datetime import timedelta
 from typing import TYPE_CHECKING
@@ -10,6 +11,7 @@ from sqlalchemy import select
 
 from elspeth.contracts.audit import SinkEffect, SinkEffectAttempt, SinkEffectMemberRecord, SinkEffectStream
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.enums import TerminalPath
 from elspeth.contracts.results import ArtifactDescriptor
 from elspeth.contracts.sink_effect_timing import MemberCallTiming
 from elspeth.contracts.sink_effects import (
@@ -89,6 +91,8 @@ class SinkEffectRepository:
         self._reservation = SinkEffectReservation(db, effect_loader=effect_loader, payload_store=payload_store)
         self._lifecycle = SinkEffectLifecycle(db, effect_loader=effect_loader)
         self._finalization = SinkEffectFinalization(db, ops, effect_loader=effect_loader)
+        # Coordinators share only verified, uniform routes of finalized effects, never per-row data.
+        self.recent_uniform_paths: deque[tuple[str, TerminalPath]] = deque(maxlen=64)
 
     def reserve(
         self,

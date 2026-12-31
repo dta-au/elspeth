@@ -8,6 +8,7 @@ import threading
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 from sqlalchemy import update
@@ -1349,6 +1350,29 @@ def test_a_precomputed_descriptor_carrying_a_double_beyond_2_53_finalizes_agains
         assert target.descriptor.metadata == {"mean": float(2**60)}
     finally:
         db.close()
+
+
+def test_csv_reads_a_completed_group_once_and_reloads_after_reopen(tmp_path: Path) -> None:
+    with make_landscape_db() as db:
+        store = MockPayloadStore()
+        factory = make_factory(db, payload_store=store)
+        run_id, sink_id, members = _pipeline_members(factory, 4)
+        target = tmp_path / "out.csv"
+        config = {"path": str(target), "schema": {"mode": "observed"}}
+
+        def publish(owner: RecorderFactory, index: int) -> None:
+            coordinator = SinkEffectCoordinator(factory=owner, worker_id="worker-a", coordination_token=leader_token_for(db, run_id))
+            coordinator.execute(_execution_request(run_id, sink_id, members[index : index + 1]), CSVSink(config))
+
+        with patch.object(factory.query, "get_token_outcomes_for_tokens", wraps=factory.query.get_token_outcomes_for_tokens) as reads:
+            for index in range(3):
+                publish(factory, index)
+            assert [call.args[1] for call in reads.call_args_list] == [(member.token_id,) for member in members[:2]]
+        reopened = make_factory(db, payload_store=store)
+        with patch.object(reopened.query, "get_token_outcomes_for_tokens", wraps=reopened.query.get_token_outcomes_for_tokens) as reads:
+            publish(reopened, 3)
+            assert [call.args[1] for call in reads.call_args_list] == [(member.token_id,) for member in members[:3]]
+        assert target.read_text() == "ordinal\n0\n1\n2\n3\n"
 
 
 def test_append_mode_successor_preserves_pre_run_baseline(tmp_path: Path) -> None:
