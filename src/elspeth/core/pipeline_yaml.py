@@ -1,13 +1,15 @@
 from functools import cache
 from typing import Any
 
+import yaml
+
 
 def pipeline_text(loader: Any, node: Any, *, errors: str = "strict") -> str:
     text: str = loader.construct_scalar(node)
     try:
         return text.encode("utf-16", "surrogatepass").decode("utf-16", errors)
     except UnicodeDecodeError as exc:
-        raise ValueError("YAML text contains half of a surrogate pair.") from exc
+        raise yaml.constructor.ConstructorError(None, None, "found half of a surrogate pair", node.start_mark) from exc
 
 
 @cache

@@ -28,7 +28,7 @@ from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
-from elspeth.web.composer.tools import _dispatch, blobs
+from elspeth.web.composer.tools import _common, _dispatch, blobs
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.discovery import is_mutation_tool
@@ -298,6 +298,10 @@ async def test_source_edge_to_step_reports_unchanged_route(live: Any, tmp_path: 
     notice = "Source 'orders' still sends rows to 'archive'. Only its on_success setting changes that."
     assert result.approval_notes == (notice,)
     assert result.to_dict()["post_call_hints"][0]["text"] == notice
+    with monkeypatch.context() as small:
+        small.setattr(_common, "_APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES", 8)
+        hints = execute_tool("upsert_edge", args, state, live[1], plugin_snapshot=live[1].snapshot).to_dict()["post_call_hints"]
+    assert len(hints) == 2 and hints[1]["text"] == notice
     monkeypatch.setattr(routes, "create_catalog_service", lambda: live[1]._full)
     async with approval.approval_session(tmp_path, ToolContractDialect.NONE, state) as s:
         seed(s)

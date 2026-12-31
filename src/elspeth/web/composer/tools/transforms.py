@@ -2133,7 +2133,7 @@ def _execute_upsert_edge(
         route = new_state.sources[from_node].on_success
         if old_edge.to_node == route and any(output.name == route for output in state.outputs):
             hint = _source_route_hint(from_node, route)
-            return replace(result, post_call_hints=(hint,), approval_notes=(hint.text,))
+            return replace(result, post_call_hints=(*result.post_call_hints, hint), approval_notes=(hint.text,))
     return result
 
 

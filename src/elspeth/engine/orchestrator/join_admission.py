@@ -90,7 +90,7 @@ class JoinAdmissionService:
                 run_id,
                 f"{subject} rows by count. A second worker could change the groups and the results, "
                 "so this run takes one worker only. The worker that is running finishes it alone. "
-                f"If that worker has stopped, use `elspeth resume {run_id}`.",
+                f"If that worker has stopped, wait {DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:.0f} seconds, then use `elspeth resume {run_id}`.",
             )
         if run.canonical_version != hashing.CANONICAL_VERSION:
             raise JoinRefusedError(

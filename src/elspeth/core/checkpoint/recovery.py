@@ -202,7 +202,7 @@ def check_run_status_resumable(
             reason = (
                 f"Run is in progress under live leader {leader.leader_worker_id!r} "
                 f"(seat expires {leader.leader_heartbeat_expires_at.isoformat()}) — "
-                "use `elspeth join` to attach as a follower"
+                "use `elspeth join` to attach as a follower, or wait for the seat to lapse"
             )
             return run_status, ResumeCheck(can_resume=False, reason=reason, cause=ResumeRefusalCause.LEADER_LIVE)
     if rate_limit_policy is not None:

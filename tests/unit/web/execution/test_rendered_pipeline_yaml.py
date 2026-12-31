@@ -71,7 +71,7 @@ def test_rendered_code_units_stay_exact_while_supplied_escapes_are_decoded(value
     if len(value) == 2:
         assert supplied.load()["value"] == "😀"
     else:
-        with pytest.raises(ValueError, match="half of a surrogate pair"):
+        with pytest.raises(ValueError, match="YAML parse failed: ConstructorError"):
             supplied.load()
 
 

@@ -230,7 +230,7 @@ def test_join_while_grouping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tr
                 reason = (
                     'The step "pairs" groups rows by count. A second worker could change the groups and the results, '
                     "so this run takes one worker only. The worker that is running finishes it alone. "
-                    f"If that worker has stopped, use `elspeth resume {run_id}`."
+                    f"If that worker has stopped, wait 80 seconds, then use `elspeth resume {run_id}`."
                 )
                 assert result.exit_code == 1, result.output
                 assert f"Cannot join run {run_id}: {reason}" in result.stderr
