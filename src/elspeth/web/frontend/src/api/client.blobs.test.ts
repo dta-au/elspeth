@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { listBlobs, previewBlobContentSnippet, savePromptFile } from "./client";
+import { fetchSystemStatus, listBlobs, previewBlobContentSnippet, savePromptFile, uploadBlob } from "./client";
+import { uploadRefusalMessage } from "@/stores/blobStore";
 import { blobListRouteDouble, makeSessionBlobs, ROUTE_DEFAULT_LIMIT, ROUTE_MAX_LIMIT } from "@/test/blobListRouteDouble";
 
 describe("api/client blob preview", () => {
@@ -11,6 +12,29 @@ describe("api/client blob preview", () => {
 
   afterEach(() => {
     fetchSpy.mockRestore();
+  });
+
+  it.each([
+    ["pending", { detail: "File exceeds maximum size of 1048576 bytes" }, "File exceeds maximum size of 1048576 bytes"],
+    ["missing field", { error: "Request body too large (max 10 MB)" }, "Request body too large (max 10 MB)"],
+  ] as const)("sends one upload and shows the server refusal with status %s", async (state, refusal, reason) => {
+    let answer!: (response: Response) => void;
+    const status = new Promise<Response>(resolve => { answer = resolve; });
+    fetchSpy.mockResolvedValueOnce(status).mockResolvedValueOnce(Response.json(refusal, { status: 413 }));
+    const loading = fetchSystemStatus();
+    if (state === "missing field") {
+      answer(Response.json({ composer_available: true }));
+      await loading;
+    }
+    try {
+      const message = await uploadBlob("s1", new File(["x"], "rows.csv")).catch(uploadRefusalMessage);
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      expect(fetchSpy).toHaveBeenLastCalledWith("/api/sessions/s1/blobs", expect.objectContaining({ method: "POST" }));
+      expect(message).toContain(reason);
+    } finally {
+      if (state === "pending") answer(Response.json({ composer_available: true }));
+      await loading;
+    }
   });
 
   it("fetches the bounded preview endpoint instead of full blob content", async () => {

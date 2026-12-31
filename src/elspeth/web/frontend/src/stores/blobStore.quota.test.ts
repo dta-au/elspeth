@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import * as api from "@/api/client";
-import { useBlobStore } from "./blobStore";
+import { canRetryUpload, useBlobStore } from "./blobStore";
 import { createElement } from "react";
 import { render, screen } from "@testing-library/react";
 import { BlobManager } from "@/components/blobs/BlobManager";
@@ -8,6 +8,25 @@ import { useSessionStore } from "./sessionStore";
 
 vi.mock("@/api/client", () => ({ uploadBlob: vi.fn() }));
 vi.mock("@/api/workflow", () => ({ fetchMyQuota: vi.fn().mockReturnValue(new Promise(() => {})) }));
+
+describe("retrying the same file", () => {
+  it.each([
+    ["busy session", { status: 409 }, true],
+    ["timeout", { status: 408 }, true],
+    ["busy service", { status: 503 }, true],
+    ["lost connection", new TypeError("Failed to fetch"), true],
+    ["storage full", { status: 413, error_type: "storage_quota_exceeded" }, true],
+    ["measured storage", { status: 413, storage_quota: { scope: "session" } }, true],
+    ["unknown failure", new Error("unexpected"), true],
+    ["unknown value", null, true],
+    ["page size check", { error_type: "upload_limit" }, false],
+    ["server size check", { status: 413 }, false],
+    ["unsupported type", { status: 415 }, false],
+    ["refused name", { status: 422 }, false],
+  ])("%s", (_reason, failure, retry) => {
+    expect(canRetryUpload(failure)).toBe(retry);
+  });
+});
 
 describe("upload refusal copy", () => {
   beforeEach(() => {

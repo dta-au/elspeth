@@ -11,12 +11,17 @@ with the data-file limit.
 from __future__ import annotations
 
 import hashlib
+from functools import partial
 from pathlib import Path
+from uuid import UUID
 
 import pytest
 
 from elspeth.contracts.binary_documents import BINARY_DOCUMENT_MAX_BYTES, BINARY_DOCUMENT_MIME_BY_FORMAT
+from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.auth.middleware import get_current_user, require_pipeline_user
+from elspeth.web.config import WebSettings
+from tests.integration.web import conftest
 from tests.integration.web.conftest import _build_audit_readiness_app, _lifespan_test_client, _seed_session_without_state
 
 _MIB = 1024 * 1024
@@ -37,6 +42,41 @@ def _csv(size: int) -> bytes:
     row = b"1," + b"x" * 90 + b"\n"
     body = head + row * ((size - len(head)) // len(row))
     return body + b"z" * (size - len(body))
+
+
+def test_page_knows_the_file_limit_before_posting(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(conftest, "WebSettings", partial(WebSettings, max_upload_bytes=_MIB))
+    app = _build_audit_readiness_app(tmp_path, authed_user_id="uploader")
+    app.dependency_overrides[require_pipeline_user] = app.dependency_overrides[get_current_user]
+    with _lifespan_test_client(app) as client:
+        session = _seed_session_without_state(client, user_id="uploader")
+        status = client.get("/api/system/status").raise_for_status().json()
+        assert app.state.settings.max_upload_bytes == _MIB
+        for size in (_MIB + 1, 11 * _MIB):
+            refused = client.post(f"/api/sessions/{session}/blobs", files={"file": ("rows.csv", _csv(size), "text/csv")})
+            print(size, refused.status_code, refused.text)
+            assert refused.status_code == 413
+        assert status["max_upload_bytes"] == _MIB
+
+
+def test_file_upload_names_a_busy_composer_and_accepts_the_same_file_after_release(upload_client) -> None:
+    client, path, _ = upload_client
+    service = client.app.state.session_service
+    writer = service.session_operation_authority.acquire(
+        session_id=UUID(path.split("/")[3]),
+        operation_kind=SessionOperationKind.COMPOSE,
+        owner_instance_id=service.session_operation_owner_instance_id,
+        lease_seconds=30,
+    )
+    files = {"file": ("new.txt", b"notes", "text/plain")}
+    try:
+        refusal = client.post(path, files=files)
+        print(refusal.status_code, refusal.text)
+        assert refusal.status_code == 409
+        assert refusal.json()["detail"] == "Composer is busy in this session. Wait for the turn or edit to finish, then try again."
+    finally:
+        service.session_operation_authority.release(writer)
+    assert client.post(path, files=files).status_code == 201
 
 
 def test_a_data_file_over_the_old_10_mib_wall_is_stored_intact(upload_client) -> None:

@@ -29,6 +29,7 @@ from elspeth.web.blobs.protocol import (
 )
 from elspeth.web.blobs.replacement import BlobReplacementCoordinator
 from elspeth.web.blobs.routes import _get_owned_blob, _verify_session_and_get_blob_service
+from elspeth.web.blobs.schemas import session_storage_quota_detail
 from elspeth.web.blobs.service import content_hash
 from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.contracts import SessionOperationKind
@@ -162,7 +163,7 @@ def create_prompt_text_router() -> APIRouter:
             except UnicodeEncodeError as exc:
                 raise _prompt_save_refusal(422, "prompt_file_not_text", "Enter valid UTF-8 text.") from exc
             if len(new_bytes) > _MAX_PROMPT_FILE_BYTES:
-                raise _prompt_save_refusal(413, "prompt_file_too_large", "Keep this prompt file at or below 256 KiB.")
+                raise _prompt_save_refusal(413, "prompt_file_too_large", f"{len(new_bytes):,} bytes. Use 256 KiB or less.")
             # Best effort, on arrival: user-typed text is refused when it matches a
             # credential format. The bound equals the file cap above, so every text
             # that reaches here is scanned whole; a scan limit never refuses a save.
@@ -476,7 +477,7 @@ def create_prompt_text_router() -> APIRouter:
             except (BlobActiveRunError, BlobPendingProposalError, BlobInProgressForkError) as exc:
                 raise _prompt_save_refusal(409, "prompt_file_retained", str(exc)) from exc
             except BlobQuotaExceededError as exc:
-                raise _prompt_save_refusal(413, "prompt_file_too_large", "This save exceeds the session storage limit.") from exc
+                raise HTTPException(status_code=413, detail=session_storage_quota_detail(exc, len(new_bytes) - len(old_bytes))) from exc
             return SavePromptFileResponse(changed=True, content_sha256=replacement.content_hash)
         finally:
             close_error: BaseExceptionGroup[BaseException] | None = None

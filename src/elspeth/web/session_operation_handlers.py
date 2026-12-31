@@ -15,7 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.web.coordination.contracts import SessionOperationFenceLost
+from elspeth.web.coordination.contracts import SessionOperationFenceLost, SessionOperationKind
 from elspeth.web.coordination.repository import SessionOperationConflictError, SessionOperationRecordDamagedError
 from elspeth.web.execution_lease_cleanup import ExecutionLeaseReleaseRegistry
 from elspeth.web.sessions.protocol import DAMAGED_SESSION_DETAIL
@@ -34,6 +34,8 @@ def _conflict_detail(request: Request, exc: SessionOperationConflictError) -> st
         return DAMAGED_SESSION_DETAIL
     session_id = exc.session_of_ended_run_lease
     if session_id is None:
+        if exc.holder is SessionOperationKind.COMPOSE and "/blobs" in request.url.path:
+            return "Composer is busy in this session. Wait for the turn or edit to finish, then try again."
         return _ACTIVE_DETAIL
     # The lifespan sets the registry before the first request is served.
     registry: ExecutionLeaseReleaseRegistry = request.app.state.execution_lease_release_registry

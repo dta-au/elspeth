@@ -931,6 +931,26 @@ describe("ImportYamlModal", () => {
       }));
     });
 
+    it("does not offer Retry for a refused source file name", async () => {
+      vi.mocked(api.uploadBlob).mockRejectedValueOnce({ status: 422, detail: "Invalid filename" });
+      await open({ sources: [{ name: "letters", takes: "files", path: null }] });
+      await userEvent.upload(await screen.findByLabelText("Upload files for source letters"), new File(["x"], "bad.pdf"));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Invalid filename");
+      expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+    });
+
+    it("retries only the outstanding source files when the session is busy", async () => {
+      vi.mocked(api.uploadBlob).mockResolvedValueOnce(makeBlob({id:"a",filename:"a.pdf"}))
+        .mockRejectedValueOnce({ status: 409, detail: "Composer is busy." }).mockResolvedValueOnce(makeBlob({id:"b",filename:"b.pdf"}));
+      await open({ sources: [{ name: "letters", takes: "files", path: null }] });
+      const files = ["a.pdf", "b.pdf"].map(name => new File(["x"], name));
+      await userEvent.upload(await screen.findByLabelText("Upload files for source letters"), files);
+      expect(await screen.findByRole("alert")).toHaveTextContent("Composer is busy.");
+      await userEvent.click(screen.getByRole("button", {name: /Retry/}));
+      expect(await screen.findByText("2 files: a.pdf, b.pdf")).toBeInTheDocument();
+      expect(vi.mocked(api.uploadBlob).mock.calls.map(call => call[1].name)).toEqual(["a.pdf","b.pdf","b.pdf"]);
+    });
+
     it("gives a source that reads several files its list, in the order added", async () => {
       vi.mocked(api.uploadBlob).mockImplementation((_session, file) => Promise.resolve(makeBlob({ id: `file-${file.name}`, filename: file.name })));
       await open({ sources: [{ name: "letters", takes: "files", path: null }] });
@@ -940,6 +960,35 @@ describe("ImportYamlModal", () => {
       await waitFor(() => expect(api.importCompositionYaml).toHaveBeenCalledWith("sess-1", PIPELINE_YAML, undefined, {
         source_blob_rows: { letters: { blob_ids: ["file-b.pdf", "file-a.pdf"] } },
       }));
+    });
+
+    it("keeps failed prompt files for retry without duplicating accepted ones", async () => {
+      vi.mocked(api.uploadBlob).mockResolvedValueOnce(makeBlob({ id: "a", filename: "q01.txt" }))
+        .mockRejectedValueOnce({ status: 409, detail: "Composer is busy." }).mockResolvedValueOnce(makeBlob({ id: "b", filename: "q02.txt" }));
+      await open({ prompts: [query("q01"), query("q02")] });
+      const picker = screen.getByLabelText("Add files for prompts and other options");
+      await waitFor(() => expect(picker).toBeEnabled());
+      await userEvent.upload(picker, ["q01.txt", "q02.txt"].map(name => new File(["x"], name)));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Composer is busy.");
+      await userEvent.click(screen.getByRole("button", { name: /Retry/ }));
+      expect(vi.mocked(api.uploadBlob).mock.calls.map(call => call[1].name)).toEqual(["q01.txt", "q02.txt", "q02.txt"]);
+    });
+
+    it("retries only the timed-out prompt in a batch with a size refusal", async () => {
+      let timedOut = false;
+      vi.mocked(api.uploadBlob).mockImplementation(async (_session, file) => {
+        if (file.name === "q01.txt") throw { error_type: "upload_limit", detail: "Too large." };
+        if (timedOut) return makeBlob({ id: "b", filename: file.name });
+        timedOut = true;
+        throw { status: 408 };
+      });
+      await open({ prompts: [query("q01"), query("q02")] });
+      const picker = screen.getByLabelText("Add files for prompts and other options");
+      await waitFor(() => expect(picker).toBeEnabled());
+      await userEvent.upload(picker, ["q01.txt", "q02.txt"].map(name => new File(["x"], name)));
+      expect(await screen.findByRole("alert")).toHaveTextContent("q01.txt: Too large.");
+      await userEvent.click(screen.getByRole("button", { name: /Retry/ }));
+      expect(vi.mocked(api.uploadBlob).mock.calls.map(call => call[1].name)).toEqual(["q01.txt", "q02.txt", "q02.txt"]);
     });
 
     it("names the files that could not be uploaded and keeps the others", async () => {
@@ -953,6 +1002,7 @@ describe("ImportYamlModal", () => {
       await waitFor(() => expect(picker).toBeEnabled());
       await userEvent.upload(picker, ["q01.txt", "q02.txt"].map((name) => new File(["x"], name, { type: "text/plain" })));
       expect(await screen.findByRole("alert")).toHaveTextContent("1 file was not uploaded. q02.txt: Too large.");
+      expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Match by file name" }));
       expect(screen.getByRole("combobox", { name: "File for q01 in rate" })).toHaveValue("file-q01");
       expect(screen.getByRole("combobox", { name: "File for q02 in rate" })).toHaveValue("");

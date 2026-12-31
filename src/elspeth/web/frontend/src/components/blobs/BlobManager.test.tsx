@@ -67,6 +67,25 @@ function selectedState(options: Record<string, unknown>): CompositionState {
 }
 
 describe("BlobManager selected-node highlighting", () => {
+  it("does not offer Retry for an unsupported file type", async () => {
+    const upload = vi.spyOn(api, "uploadBlob").mockRejectedValueOnce({ status: 415 });
+    onTestFinished(() => { upload.mockRestore(); });
+    render(<BlobManager onUseAsInput={vi.fn()} />);
+    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, new File(["x"], "wrong.csv"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Unsupported file type");
+    expect(screen.queryByRole("button", { name: /Retry/ })).not.toBeInTheDocument();
+  });
+
+  it("keeps the chosen file for a retry when the session is busy", async () => {
+    const upload = vi.spyOn(api, "uploadBlob").mockRejectedValueOnce({ status: 409, detail: "Composer is busy." }).mockResolvedValue(makeBlob());
+    onTestFinished(() => { upload.mockRestore(); });
+    render(<BlobManager onUseAsInput={vi.fn()} />);
+    const file = new File(["x"], "keep.csv");
+    await userEvent.upload(document.querySelector<HTMLInputElement>('input[type="file"]')!, file);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Composer is busy.");
+    await userEvent.click(screen.getByRole("button", { name: /Retry keep.csv/ }));
+    expect(upload.mock.calls[1][1]).toBe(file);
+  });
   beforeEach(() => {
     vi.clearAllMocks();
     useSessionStore.setState({ activeSessionId: "session-1", selectedNodeId: "llm", compositionState: selectedState({

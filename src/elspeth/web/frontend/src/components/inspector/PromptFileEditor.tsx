@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { fetchCompositionState, readPromptFileText, savePromptFile } from "@/api/client";
 import { AlertBanner, Button } from "@/components/ui";
 import { useBlobFilename } from "@/components/blobs/BlobFileName";
-import { useBlobStore } from "@/stores/blobStore";
+import { uploadRefusalMessage, useBlobStore } from "@/stores/blobStore";
 import { captureSessionPublicationGuard, useSessionStore } from "@/stores/sessionStore";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { promptFileEditability } from "@/lib/blobBindings";
@@ -294,7 +294,7 @@ export function PromptFileEditor({ nodeId, blobId, fieldPath, queryName }: Promp
             ? "Complete the existing node review before editing its files."
             : typed.error_type === "prompt_file_review_pending_inline"
               ? "Approve the review card first, then edit the file."
-              : typed.detail as string });
+              : typed.error_type === "storage_quota_exceeded" ? uploadRefusalMessage(failure) : typed.detail as string });
         } else {
           setStatus({ tone: "error", refused: true,
             text: "Could not save this prompt file. Your text is still here. Try Save again; "

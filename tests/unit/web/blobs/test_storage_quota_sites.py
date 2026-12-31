@@ -221,6 +221,7 @@ def test_full_session_storage_refusal_has_its_own_typed_scope(
     )
     assert response.status_code == 413
     assert response.json()["detail"] == {
+        "needed": "2",
         "error_type": "storage_quota_exceeded",
         "dimension": "storage",
         "scope": "session",
@@ -253,6 +254,7 @@ def test_upload_http_refusal_carries_identity_storage_measurement(
         "detail": {
             "error_type": "storage_quota_exceeded",
             "detail": "Identity test-user blob storage (90 bytes) plus 11 bytes would exceed its storage quota (100 bytes)",
+            "needed": "11",
             "dimension": "storage",
             "scope": "identity",
             "limit": "100",
@@ -308,6 +310,7 @@ def test_shared_storage_refusal_binds_aggregate_usage_to_shared_limit(
         "limit": "1000",
     }
     assert "Shared container" in detail["detail"]
+    assert detail["needed"] == "10"
     assert [(row.usage, row.scope) for row in recorded] == [(995, "container")]
 
 
