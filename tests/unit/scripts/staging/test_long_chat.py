@@ -374,6 +374,11 @@ class AdvisorModel(RecordingModel):
         return response
 
 
+def request_price(transcript: JsonObject) -> int:
+    """Tokens of one shown request with everything that is sent beside its text."""
+    return len(json.dumps(next(event for event in transcript["events"] if event["authorship"] == "human"))) // 3
+
+
 def check_advisor(transcript: JsonObject, earlier: list[str], limit: int) -> None:
     counts = transcript["earlier_turns_shown_by_age"]
     size = counts["request_size"]
@@ -386,10 +391,10 @@ def check_advisor(transcript: JsonObject, earlier: list[str], limit: int) -> Non
     assert 1 < counts["not_shown"] == len(earlier) - len(shown)
     assert shown == earlier[counts["not_shown"] :]
     # All requests are short enough to go whole, and together fit the older-request allowance.
-    # Adding the next one would leave both gap notices in place. Its text alone must cost
-    # more than the remaining space, allowing two tokens for count digits and rounding.
+    # Adding the next one would leave both gap notices in place. It is as long as the ones shown,
+    # with one token more for its separator, and must cost more than the remaining space.
     remaining = limit - size["estimated_prompt_tokens"]
-    assert 0 <= remaining < len(earlier[0]) // 3 - 2, "unnecessary omission"
+    assert 0 <= remaining < request_price(transcript) + 2, "unnecessary omission"
     print("advisor", counts)
 
 
@@ -409,12 +414,13 @@ def test_advisor_keeps_the_longest_recent_history(tmp_path: Path, monkeypatch: p
         earlier = chat.history[:-2:2]
         check_advisor(review, earlier, limit)
         # Drop one extra older request, updating the reported counts and price to match.
+        price = request_price(review)
         counts = review["earlier_turns_shown_by_age"]
         event = next(e for e in review["events"] if e["authorship"] == "human")
         review["events"].remove(event)
         counts["shown_request_only"] -= 1
         counts["not_shown"] += 1
-        counts["request_size"]["estimated_prompt_tokens"] -= len(event["content"]) // 3
+        counts["request_size"]["estimated_prompt_tokens"] -= price
         with pytest.raises(AssertionError, match="unnecessary omission"):
             check_advisor(review, earlier, limit)
 
