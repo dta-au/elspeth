@@ -921,7 +921,8 @@ export interface RunWaitingFrame {
 }
 
 export type ModelWait =
-  | { kind: "key_refused" | "no_credit"; since: string; until: string | null; step: string }
+  | { kind: "key_refused"; since: string; until: string | null; step: string | null; key_entry: string | null }
+  | { kind: "no_credit"; since: string; until: string | null; step: string | null }
   | { kind: "service_away" | "one_request"; since: string; until: string }
   | { kind: "startup"; since: string; until: null };
 
@@ -1011,6 +1012,7 @@ export interface RunDiagnosticLineageFrame {
 export interface RunDiagnosticToken {
   token_id: string;
   row_id: string;
+  source_node_id: string;
   row_index: number | null;
   lineage: RunDiagnosticLineageFrame[];
   join_group_id: string | null;

@@ -611,7 +611,7 @@ function RunDiagnosticsPanel({
                 <div key={token.token_id}>
                   <span>{token.token_id}</span>{" "}
                   <span>
-                    row {token.row_index ?? "-"}
+                    {token.source_node_id}, source row index {token.row_index ?? "-"}
                     {token.terminal_outcome ? `, ${token.terminal_outcome}` : ""}
                     {token.states.map((state) => (
                       <span key={state.state_id}>

@@ -63,6 +63,30 @@ def _departure_summary(error: Exception) -> str:
     return f"{type(error).__name__}: {error}"
 
 
+def _arrival_risk(settings: ElspethSettings, config: PipelineConfig, graph: ExecutionGraph) -> str | None:
+    names = [f'"{step.name}"' for step in settings.aggregations if step.trigger.groups_by_count]
+    if names:
+        subject = f"The step {names[0]} groups" if len(names) == 1 else f"The steps {', '.join(names[:-1])} and {names[-1]} group"
+        return f"{subject} rows by count. A second worker could change the groups and the results"
+    for merge in settings.coalesce:
+        if not merge.has_all_branch_semantics:
+            return f'The step "{merge.name}" can finish before all branches arrive. A second worker could change which branches it uses'
+    if settings.collectors:
+        return f'The step "{settings.collectors[0].name}" collects parts of a split row. A second worker could change their arrival order'
+    if settings.aggregations:
+        groups = {str(node): name for name, node in graph.get_aggregation_id_map().items()}
+        # A fork can feed a transform by MOVE as well as a barrier by COPY.
+        branches = set(graph.get_branch_first_nodes().values())
+        releases = set(groups)
+        releases.update(node for i, node in graph.get_transform_id_map().items() if config.transforms[i].creates_tokens)
+        for node in graph.topological_order():
+            if node in branches or any(edge.from_node in releases for edge in graph.get_incoming_edges(node)):
+                if node in groups:
+                    return f'The step "{groups[node]}" groups rows released together. A second worker could change their order'
+                releases.add(node)
+    return None
+
+
 class JoinAdmissionService:
     """Owns the cooperative follower attach path (NOT a ``resume()`` variant)."""
 
@@ -83,12 +107,10 @@ class JoinAdmissionService:
     ) -> None:
         if run.run_mode is not RunMode.LIVE:
             raise JoinRefusedError(run_id, f"{run.run_mode.value} runs require a single worker")
-        names = [f'"{step.name}"' for step in settings.aggregations if step.trigger.groups_by_count]
-        if names:
-            subject = f"The step {names[0]} groups" if len(names) == 1 else f"The steps {', '.join(names[:-1])} and {names[-1]} group"
+        if risk := _arrival_risk(settings, config, graph):
             raise JoinRefusedError(
                 run_id,
-                f"{subject} rows by count. A second worker could change the groups and the results, "
+                f"{risk}, "
                 "so this run takes one worker only. The worker that is running finishes it alone. "
                 f"If that worker has stopped, wait {DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:.0f} seconds, then use `elspeth resume {run_id}`.",
             )

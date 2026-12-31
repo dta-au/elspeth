@@ -43,6 +43,7 @@ function makeDiagnostics(overrides: Partial<RunDiagnostics> = {}): RunDiagnostic
       {
         token_id: "token-1",
         row_id: "row-1",
+        source_node_id: "source_primary",
         row_index: 0,
         lineage: [],
         join_group_id: null,
@@ -417,6 +418,7 @@ describe("RunsHistoryDrawer", () => {
       "max_output_tokens below minimum value",
     );
     expect(screen.getByText("token-1")).toBeInTheDocument();
+    expect(screen.getByText(/source_primary, source row index 0/)).toBeInTheDocument();
     expect(screen.getByTestId("run-outputs-panel")).toHaveAttribute("data-run-id", "r2");
   });
 

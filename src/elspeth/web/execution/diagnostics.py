@@ -407,7 +407,8 @@ def load_run_diagnostics_from_db(
             select(
                 tokens_table.c.token_id,
                 tokens_table.c.row_id,
-                rows_table.c.row_index,
+                rows_table.c.source_node_id,
+                rows_table.c.source_row_index,
                 tokens_table.c.join_group_id,
                 tokens_table.c.step_in_pipeline,
                 tokens_table.c.created_at,
@@ -430,7 +431,7 @@ def load_run_diagnostics_from_db(
                 )
             )
             .where(tokens_table.c.run_id == landscape_run_id)
-            .order_by(rows_table.c.row_index.asc(), tokens_table.c.created_at.asc(), tokens_table.c.token_id.asc())
+            .order_by(rows_table.c.ingest_sequence.asc(), tokens_table.c.created_at.asc(), tokens_table.c.token_id.asc())
             .limit(preview_limit)
         )
         token_rows = list(conn.execute(token_stmt))
@@ -791,7 +792,8 @@ def load_run_diagnostics_from_db(
             RunDiagnosticToken(
                 token_id=row.token_id,
                 row_id=row.row_id,
-                row_index=row.row_index,
+                source_node_id=row.source_node_id,
+                row_index=row.source_row_index,
                 lineage=lineage_by_token[row.token_id],
                 join_group_id=row.join_group_id,
                 step_in_pipeline=row.step_in_pipeline,
