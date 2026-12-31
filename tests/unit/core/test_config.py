@@ -1010,6 +1010,101 @@ sinks:
         assert fingerprint is not None
 
 
+class TestTelemetryExporterAuditSettings:
+    """Exporter option placement determines the recorded nested-string form."""
+
+    VALUES = ("invented-route-value", "invented-workload-value")
+
+    @staticmethod
+    def _settings(options: dict[str, object]) -> Any:
+        from elspeth.core.config import ElspethSettings
+
+        return ElspethSettings.model_validate(
+            {
+                "sources": {"primary": {"plugin": "csv_source", "on_success": "output"}},
+                "sinks": {"output": {"plugin": "csv_sink", "on_write_failure": "discard"}},
+                "telemetry": {"enabled": True, "exporters": [{"name": "otlp", "options": options}]},
+            }
+        )
+
+    @classmethod
+    def _options(cls) -> dict[str, object]:
+        return {
+            "endpoint": "https://telemetry.example.test:4317",
+            "batch_size": 25,
+            "headers": {"x-invented-route": cls.VALUES[0], "x-invented-workload": cls.VALUES[1]},
+        }
+
+    def test_nested_header_strings_are_fingerprinted_by_place(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.core.config import resolve_config
+
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
+        recorded = resolve_config(self._settings(self._options()))
+        options = recorded["telemetry"]["exporters"][0]["options"]
+        headers = options["headers"]
+
+        assert set(headers) == {"x-invented-route_fingerprint", "x-invented-workload_fingerprint"}
+        assert all(value not in repr(recorded) for value in self.VALUES)
+        assert options["endpoint"] == "https://telemetry.example.test:4317"
+        assert options["batch_size"] == 25
+
+    def test_nested_list_strings_are_fingerprinted_by_place(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.core.config import resolve_config
+
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
+        options = self._options()
+        options["invented_nested_values"] = [{"first": self.VALUES[0]}, self.VALUES[1]]
+        recorded = resolve_config(self._settings(options))
+        nested = recorded["telemetry"]["exporters"][0]["options"]["invented_nested_values"]
+
+        assert set(nested[0]) == {"first_fingerprint"}
+        assert len(nested[1]) == 64
+        assert all(value not in repr(recorded) for value in self.VALUES)
+
+    def test_nested_strings_without_fingerprint_key_are_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.core.config import SecretFingerprintError, resolve_config
+
+        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+        monkeypatch.delenv("ELSPETH_ALLOW_RAW_SECRETS", raising=False)
+
+        with pytest.raises(SecretFingerprintError, match="ELSPETH_FINGERPRINT_KEY"):
+            resolve_config(self._settings(self._options()))
+
+    def test_raw_secret_override_keeps_nested_strings(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.core.config import resolve_config
+
+        monkeypatch.delenv("ELSPETH_FINGERPRINT_KEY", raising=False)
+        monkeypatch.setenv("ELSPETH_ALLOW_RAW_SECRETS", "true")
+        recorded = resolve_config(self._settings(self._options()))
+
+        assert recorded["telemetry"]["exporters"][0]["options"]["headers"] == {
+            "x-invented-route": self.VALUES[0],
+            "x-invented-workload": self.VALUES[1],
+        }
+
+    def test_nested_string_and_fingerprint_twin_are_refused(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.core.config import SecretFingerprintError, resolve_config
+
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
+        options = self._options()
+        options["headers"] = {
+            "x-invented-route": self.VALUES[0],
+            "x-invented-route_fingerprint": "invented-twin-value",
+        }
+
+        with pytest.raises(SecretFingerprintError, match=r"x-invented-route.*x-invented-route_fingerprint"):
+            resolve_config(self._settings(options))
+
+    def test_join_and_resume_settings_hash_is_repeatable_for_same_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.core.canonical import stable_hash
+        from elspeth.core.config import resolve_config
+
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
+        settings = self._settings(self._options())
+
+        assert stable_hash(resolve_config(settings)) == stable_hash(resolve_config(settings))
+
+
 class TestAuditRedactionSectionCoverage:
     """Reflection pin: EVERY free-form mapping in the settings tree is redacted.
 
