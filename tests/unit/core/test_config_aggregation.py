@@ -10,6 +10,26 @@ class TestTriggerConfig:
     Per plugin-protocol.md: Multiple triggers can be combined (first one to fire wins).
     """
 
+    @pytest.mark.parametrize(
+        ("trigger", "expected"),
+        [
+            ({}, False),
+            ({"timeout_seconds": 10}, False),
+            ({"condition": "row['batch_age_seconds'] > 1"}, False),
+            ({"condition": "'batch_count' == 'batch_count'"}, False),
+            ({"count": 1}, True),
+            ({"count": 2, "timeout_seconds": 10}, True),
+            ({"condition": "row['batch_count'] >= 2"}, True),
+            ({"condition": "row.get('batch_count') >= 2"}, True),
+            ({"condition": "not (row['batch_count'] < 2)"}, True),
+            ({"condition": "row['batch_age_seconds'] > 1 and (False or not (row.get('batch_count') < 3))"}, True),
+        ],
+    )
+    def test_groups_by_count(self, trigger: dict[str, object], expected: bool) -> None:
+        from elspeth.core.config import TriggerConfig
+
+        assert TriggerConfig.model_validate(trigger).groups_by_count is expected
+
     def test_count_trigger_only(self) -> None:
         """Count-only trigger configuration."""
         from elspeth.core.config import TriggerConfig
@@ -161,6 +181,8 @@ class TestTriggerConfig:
 
         with pytest.raises(ValidationError, match="must be string literals"):
             TriggerConfig(condition="row.get(123) == 1")
+        with pytest.raises(ValidationError, match="must be string literals"):
+            TriggerConfig(condition="row[123] == 1")
 
 
 class TestAggregationSettings:

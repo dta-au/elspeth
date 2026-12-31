@@ -34,6 +34,7 @@ from sqlalchemy.pool import ConnectionPoolEntry
 from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.url import require_sqlite_filename
 from elspeth.core.landscape.connection_keepalive import keep_connections_alive
+from elspeth.core.landscape.unanswered import record_write_refusal
 from elspeth.core.sqlite_inspection import static_sqlite_read
 
 _SESSION_WRITE_INTENT_OPTION = "elspeth_session_write_intent"
@@ -129,6 +130,7 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
     engine = create_engine(parsed, **kwargs)
 
     try:
+        event.listen(engine, "handle_error", record_write_refusal)
         if engine.dialect.name != "sqlite":
             keep_connections_alive(engine)
             return engine

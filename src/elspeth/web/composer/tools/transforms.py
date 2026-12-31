@@ -2128,12 +2128,12 @@ def _execute_upsert_edge(
     reconciled = _reconcile_graph_mutation_reviews(state, new_state, turn_start=context.turn_start_state)
     if type(reconciled) is ToolResult:
         return reconciled
-    result = _mutation_result(cast(CompositionState, reconciled), (from_node, to_node))
+    result = _mutation_result(cast(CompositionState, reconciled), (from_node, to_node), edge_origins=(from_node,))
     if old_edge and from_node == old_edge.from_node and from_node in state.sources and to_kind not in (None, "output"):
         route = new_state.sources[from_node].on_success
         if old_edge.to_node == route and any(output.name == route for output in state.outputs):
             hint = _source_route_hint(from_node, route)
-            return replace(result, post_call_hints=(hint,), approval_notes=(hint.text,))
+            return replace(result, post_call_hints=(*result.post_call_hints, hint), approval_notes=(hint.text,))
     return result
 
 
@@ -2214,7 +2214,7 @@ def _execute_remove_edge(
     reconciled = _reconcile_graph_mutation_reviews(state, new_state, turn_start=context.turn_start_state)
     if type(reconciled) is ToolResult:
         return reconciled
-    return _mutation_result(cast(CompositionState, reconciled), affected)
+    return _mutation_result(cast(CompositionState, reconciled), affected, edge_origins=(edge.from_node,))
 
 
 def _execute_set_metadata(

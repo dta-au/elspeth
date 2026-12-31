@@ -236,12 +236,11 @@ already read. It still reports any source that stopped early.
 ### A CSV output refused to append
 
 If the file ends inside a quoted cell, the CSV output leaves it unchanged.
-Close the quoted cell, ask an operator to repair the file, or choose a new
-destination in Composer or your settings.
-
-After a repair, a resume that passes the initial checks and reuses the
-recorded file inspection ends with `UNKNOWN`. Check which rows each output
-already received and [preserve the evidence for reconciliation](sink-effect-recovery.md#finish-the-work-after-unknown).
+Close the quoted cell in the file and resume the same run with unchanged settings.
+Use `elspeth resume <run_id> --settings <settings.yaml> --execute`.
+If you resume at once, the command can wait up to about five minutes. Let it wait.
+The output inspects the repaired file again. Completed writes stay complete. If a write
+still reports `UNKNOWN`, [preserve the evidence and check the target](sink-effect-recovery.md#finish-the-work-after-unknown).
 
 ### A row raised an unexpected error
 
@@ -338,6 +337,10 @@ elspeth resume <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --ex
 ```
 
 A web run that is already `failed` or `interrupted` needs no `abandon`.
+
+**Not yet met in 0.8.22.** If the web server freezes or its host sleeps,
+the session lease expires 30 seconds after its last renewal by default.
+If a source is still loading, recovery can then end the run.
 
 ---
 
@@ -493,6 +496,11 @@ start came and exits with code 3:
   `elspeth resume` again.
 - `Stopped before this worker joined run <run>`: run the same `elspeth join`
   again.
+
+> **Not yet met in 0.8.22:** If any aggregation uses `trigger.count` or reads
+> `batch_count` in its condition, `elspeth join` refuses a second worker to keep
+> the groups stable. Let the running worker finish alone, or if it has stopped,
+> use `elspeth resume <run_id>` to check how to continue.
 
 The web service records a run that was cancelled during its start at its next
 recovery pass.

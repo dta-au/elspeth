@@ -6805,7 +6805,9 @@ _reserve_CANCEL_CONSUMERS = {
     # The settled log line also names the HTTP status and a listed error type.
     # A claimed request whose stored body cannot be read is settled as failed
     # before it takes a lease. No cancellation or history step changed.
-    "src/elspeth/web/sessions/composer_async_worker.py": "d83d78a00a60d83b34cd73adf67571aa1861c05758d525880a86923eef3ac7a5",
+    # A poll whose store refuses the write waits like one that got no answer, under its own log name.
+    # No cancellation, custody or history step changed.
+    "src/elspeth/web/sessions/composer_async_worker.py": "712e7389119a2b12fc3b02b1edfde1d91c743e38fbf35df818a3a34f6b795394",
 }
 
 
@@ -11250,7 +11252,9 @@ _reserve_SINK_OWNER_DIGESTS = {
     # An error that ends a member pass carries the uncertain writes as a note. Reservation and write authority are unchanged.
     # Reviewed: a returned answer is recorded by _record_returned, which renews the lease first and keeps a late answer beside the new owner's intent.
     # A refused answer is still recorded by _build_returned_record. Reservation is unchanged.
-    "SinkEffectCoordinator": "8e5b25da59f5ee880daea570ec7404f239799192ed8e52e9cceb71b773b97d17",
+    # Pipeline claims inspect afresh. A recorded commit can keep a write on hold before restaging.
+    # The same fenced begin_attempt checks first publication for both scopes.
+    "SinkEffectCoordinator": "b22757dcce89f439072f9ac150b8726ee3f982cb5fc7ff6430a2e20b8cf55078",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -16304,7 +16308,10 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # The schema names the secret access and call columns, and opening an existing store says whether one was found.
     # A missing SQLite store is refused when creation is off. Stamping, guards and clock issuance are unchanged.
     # The trigger list has a public name, and the audit query profile reads it. The SQL, stamping, guards and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "d7663122c2914aa98b131b72c772df402fae31a978e51b6e296f07c616ee4099",
+    # Both constructors and the read-only engine note the driver's code of a refused write, and a failed
+    # SQLCipher connect is reported as sqlite3 reports it. No statement, schema entry or guard changed.
+    # Locked EMPTY admission and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "54c0689f8bd72a707ea032ca515f3df7aabcbb65fe3e92081977c6472b3cc4dd",
     # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
     "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
 }
@@ -18504,7 +18511,10 @@ _REVIEWED_REGISTRY_MODULES = {
     # The schema names the secret access and call columns, and opening an existing store says whether one was found.
     # A missing SQLite store is refused when creation is off. Stamping, guards and clock issuance are unchanged.
     # The trigger list has a public name, and the audit query profile reads it. The SQL, stamping, guards and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "ab75bbf13a86408bfc1257e0d4d911d990c889071cd870de43925699903e736f",
+    # Both constructors and the read-only engine note the driver's code of a refused write, and a failed
+    # SQLCipher connect is reported as sqlite3 reports it. No statement, schema entry or guard changed.
+    # Guard installation and order, write intent and clock issuance are unchanged.
+    "src/elspeth/core/landscape/database.py": "7eebf3ee8e6b7a75625763f105f47e260af29a582ae43e26f8dde3c98f8f4a7f",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the

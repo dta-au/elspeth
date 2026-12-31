@@ -1117,6 +1117,8 @@ def _build_set_pipeline_candidate(
         )
         if authoring_echo:
             echoed_metadata_notes.append(_ECHOED_SOURCE_AUTHORING_NOTE)
+        source_blob_id = legacy_source_model.blob_id
+        inline_blob = legacy_source_model.inline_blob
         manual_authoring_error = _reject_manual_source_authoring(legacy_src_options, tool_name="set_pipeline")
         if manual_authoring_error is not None:
             return _failure_result(
@@ -1149,8 +1151,6 @@ def _build_set_pipeline_candidate(
                 source=True,
                 existing_options=state.sources["source"].options if "source" in state.sources else None,
             )
-        source_blob_id = legacy_source_model.blob_id
-        inline_blob = legacy_source_model.inline_blob
         src_on_vf = source_failure_routes["source"].value
         if source_blob_id is not None and inline_blob is not None:
             return _failure_result(
@@ -1167,6 +1167,7 @@ def _build_set_pipeline_candidate(
                 stored_options=stored_legacy_options,
                 llm_authored=stored_legacy_options is not None and SOURCE_AUTHORING_KEY in stored_legacy_options,
                 tool_name="set_pipeline",
+                inherit_missing_shape=False,
             )
             if guarantee_stamp_error is not None:
                 return _failure_result(
@@ -1251,6 +1252,7 @@ def _build_set_pipeline_candidate(
                 stored_options=stored_legacy_options,
                 llm_authored=is_llm_authored_creation_modality(prepared_inline_blob.creation_modality),
                 tool_name="set_pipeline",
+                inherit_missing_shape=False,
             )
             if guarantee_stamp_error is not None:
                 return _failure_result(
@@ -1288,10 +1290,7 @@ def _build_set_pipeline_candidate(
                 content=inline_blob.content,
             )
 
-        canonical_error = _canonical_interpretation_requirement_error(
-            legacy_src_options,
-            tool_name="set_pipeline",
-        )
+        canonical_error = _canonical_interpretation_requirement_error(legacy_src_options, tool_name="set_pipeline", source=True)
         if canonical_error is not None:
             return _failure_result(
                 state,
@@ -1474,10 +1473,7 @@ def _build_set_pipeline_candidate(
                         existing_options=state.sources[source_name].options if source_name in state.sources else None,
                     )
                 )
-            canonical_error = _canonical_interpretation_requirement_error(
-                src_options,
-                tool_name="set_pipeline",
-            )
+            canonical_error = _canonical_interpretation_requirement_error(src_options, tool_name="set_pipeline", source=True)
             if canonical_error is not None:
                 _record_component_rejection(
                     _failure_result(
@@ -1522,6 +1518,7 @@ def _build_set_pipeline_candidate(
                     stored_options=stored_source_options,
                     llm_authored=stored_source_options is not None and SOURCE_AUTHORING_KEY in stored_source_options,
                     tool_name="set_pipeline",
+                    inherit_missing_shape=False,
                 )
             )
             if guarantee_stamp_error is not None:

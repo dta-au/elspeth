@@ -208,7 +208,7 @@ async def test_the_planner_and_the_approver_are_told_when_kept_options_were_not_
     # The planner reads the sentence with its note; the approval card shows the same one, then a line per change.
     sentence, *changes = shown["summary"].split("\n")
     assert answer["data"]["summary"] == sentence
-    assert changes == ['Source "source": options change (values not shown).']
+    assert changes == ['Source "source": other settings change. Their values are hidden.']
     assert "set_source_from_blob" in shown["summary"]
     if note is None:
         assert "checked" not in shown["summary"]

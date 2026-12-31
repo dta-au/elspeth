@@ -29,6 +29,7 @@ from tests.unit.web.sessions.test_routes import _make_app
 from elspeth.contracts.blobs import BlobServiceProtocol
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.hashing import stable_hash
+from elspeth.web.composer.yaml_importer import RuntimeYamlImportError, composition_state_from_runtime_yaml
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_USER_TERM,
@@ -171,6 +172,58 @@ async def test_import_keeps_a_character_that_is_written_as_two_escapes(tmp_path:
     record = await service.get_current_state(session.id)
     assert record is not None
     assert _state_from_record(record).outputs[0].options["note"] == "\U0001f600"
+
+
+_GATE_YAML = """
+sources:
+  source:
+    plugin: csv
+    on_success: rows
+    on_validation_failure: discard
+    options: {schema: {mode: observed}}
+gates:
+  - name: split
+    input: rows
+    condition: "row['value'] == 'TEXT'"
+    routes: {"true": main, "false": main}
+    on_error: discard
+sinks:
+  main: {plugin: csv, on_write_failure: discard, options: {path: outputs/out.csv, schema: {mode: observed}}}
+"""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/state/yaml", "/state/yaml/missing-files"])
+@pytest.mark.parametrize(
+    ("text", "status"), [("\U0001f600", 200), (r"\ud83d\ude00", 200), (r"\ud83d", 400)], ids=["character", "two-escapes", "one-half"]
+)
+async def test_import_reads_a_gate_condition_with_escapes_as_json_does(tmp_path: Path, route: str, text: str, status: int) -> None:
+    app, service = _make_app(tmp_path)
+    client = TestClient(app, raise_server_exceptions=False)
+    session = await service.create_session("alice", "Gate", "local")
+
+    with patch("elspeth.web.sessions.routes.composer.state._runtime_preflight_for_state", side_effect=_pass_preflight):
+        response = client.post(f"/api/sessions/{session.id}{route}", json={"yaml": _GATE_YAML.replace("TEXT", text)})
+
+    assert response.status_code == status, response.text
+    record = await service.get_current_state(session.id)
+    if status == 200 and route == "/state/yaml":
+        assert record is not None
+        [gate] = _state_from_record(record).nodes
+        assert gate.condition == "row['value'] == '\U0001f600'"
+    else:
+        assert record is None
+    if status == 400:
+        assert "condition is not valid Unicode text" in response.json()["detail"]
+
+
+def test_an_imported_name_in_two_spellings_is_one_name() -> None:
+    path = "path: outputs/out.csv"
+    twice = _GATE_YAML.replace(path, f'{path}, "\U0001f600": a, "\\ud83d\\ude00": b')
+    with pytest.raises(RuntimeYamlImportError, match="duplicate YAML mapping key"):
+        composition_state_from_runtime_yaml(twice)
+    once = composition_state_from_runtime_yaml(_GATE_YAML.replace(path, f'{path}, "\\ud83d\\ude00": [b, "\\ud83d\\ude00"]'))
+    assert dict(once.outputs[0].options)["\U0001f600"] == ("b", "\U0001f600")
 
 
 @pytest.mark.asyncio

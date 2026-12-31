@@ -48,7 +48,9 @@ from tests.unit.plugins.sources.test_dataverse_source import _client_secret_cred
 __all__ = ["setup"]
 
 _CUT = "cut"
+_STORED_THEN_CUT = "stored_then_cut"
 _EARLIER = {"emailaddress1": _KEY, "fullname": "Earlier Name"}
+_NEXT = f"{dataverse._ENV_URL}/api/data/v9.2/contacts?page=2"
 
 
 class _Table(httpx.BaseTransport):
@@ -58,21 +60,26 @@ class _Table(httpx.BaseTransport):
         self.record = record
         self.answers: list[int | str | httpx.TransportError] = []
         self.lookup: httpx.Response | None = None
+        self.pages: list[httpx.Response] = []
+        self.gets: list[httpx.Request] = []
         self.sent = 0
 
     def handle_request(self, request: httpx.Request) -> httpx.Response:
-        if request.method == "GET" and self.lookup is not None:
-            return self.lookup
         if request.method == "GET":
+            self.gets.append(request)
+            if self.pages:
+                return self.pages.pop(0)
+            if self.lookup is not None:
+                return self.lookup
             return httpx.Response(404) if self.record is None else httpx.Response(200, json=self.record)
         answer = self.answers.pop(0) if self.answers else 204
         if isinstance(answer, httpx.TransportError):
             raise answer
         self.sent += 1
-        if answer == _CUT:
-            raise httpx.ReadTimeout("no answer")
-        if answer == 204:
+        if answer in (204, _STORED_THEN_CUT):
             self.record = json.loads(request.content)
+        if answer in (_CUT, _STORED_THEN_CUT):
+            raise httpx.ReadTimeout("no answer")
         return httpx.Response(int(answer))
 
 
@@ -316,6 +323,69 @@ def test_a_lookup_that_says_nothing_about_a_sent_row_stays_unknown(
     with pytest.raises(SinkEffectUnknownError):
         _coordinator(setup).execute(request, sink)
     assert (table.sent, table.record) == (1, _EARLIER)
+
+
+def _lookup_page(*rows: dict[str, str], link: str | None = None) -> httpx.Response:
+    return httpx.Response(200, json={"value": rows, **({"@odata.nextLink": link} if link else {})})
+
+
+def test_paged_lookup_finds_applied_write_after_empty_page(setup: RecorderSetup, sink: DataverseSink, table: _Table) -> None:
+    request = _request(setup, sink.name, dict(_ROW))
+    _write_fails(setup, sink, request, table, _STORED_THEN_CUT)
+    assert table.record == _EXPECTED_RECORD
+    assert (len(table.gets), table.sent) == (1, 1)
+    table.pages = [_lookup_page(link=_NEXT), _lookup_page(table.record)]
+
+    _coordinator(setup).execute(request, sink)
+
+    assert (len(table.gets), table.sent) == (3, 1)
+    assert table.gets[-1].url.params["page"] == "2"
+    assert table.gets[-1].headers["prefer"] == table.gets[0].headers["prefer"]
+
+
+def test_paged_lookup_is_missing_only_after_empty_last_page(setup: RecorderSetup, sink: DataverseSink, table: _Table) -> None:
+    table.record = None
+    table.pages = [_lookup_page(link=_NEXT), _lookup_page()]
+    _coordinator(setup).execute(_request(setup, sink.name, dict(_ROW)), sink)
+
+    assert (len(table.gets), table.sent) == (2, 1)
+    (attempt,) = _attempts(setup, SinkEffectAttemptAction.RECONCILE)
+    assert attempt.evidence_json is not None
+    result = decode_sink_effect_returned_result(attempt.action, attempt.evidence_json)
+    assert result.kind is SinkEffectReconcileKind.NOT_APPLIED
+    assert result.evidence["classification"] == "missing"
+
+
+@pytest.mark.parametrize("fresh", [True, False], ids=["fresh", "uncertain"])
+@pytest.mark.parametrize("reason", ["empty_limit", "repeated_link", "refused_link", "no_link", "continuation_404"])
+def test_refused_paged_lookup_never_authorizes_a_write(
+    setup: RecorderSetup, sink: DataverseSink, table: _Table, fresh: bool, reason: str
+) -> None:
+    request = _request(setup, sink.name, dict(_ROW))
+    if not fresh:
+        _write_fails(setup, sink, request, table, _CUT)
+    table.pages = {
+        "empty_limit": [_lookup_page(link=f"{_NEXT}&step={i}") for i in range(3)],
+        "repeated_link": [_lookup_page(link=_NEXT), _lookup_page(link=_NEXT)],
+        "refused_link": [_lookup_page(link="/contacts?page=2")],
+        "no_link": [httpx.Response(200, json={"value": [], "@Microsoft.Dynamics.CRM.morerecords": True})],
+        "continuation_404": [_lookup_page(link=_NEXT), httpx.Response(404)],
+    }[reason]
+    expected_gets = len(table.pages) + (0 if fresh else 1)
+    with pytest.raises(SinkEffectTargetUnavailableError if fresh else SinkEffectUnknownError):
+        _coordinator(setup).execute(request, sink)
+    assert (len(table.gets), table.sent) == (expected_gets, 0 if fresh else 1)
+
+
+def test_paged_lookup_with_one_record_per_page_is_ambiguous(setup: RecorderSetup, sink: DataverseSink, table: _Table) -> None:
+    table.pages = [_lookup_page(_EXPECTED_RECORD, link=_NEXT), _lookup_page(_EARLIER)]
+    with pytest.raises(SinkEffectUnknownError):
+        _coordinator(setup).execute(_request(setup, sink.name, dict(_ROW)), sink)
+    assert (len(table.gets), table.sent) == (2, 0)
+    (attempt,) = _attempts(setup, SinkEffectAttemptAction.RECONCILE)
+    assert attempt.evidence_json is not None
+    result = decode_sink_effect_returned_result(attempt.action, attempt.evidence_json)
+    assert result.evidence["classification"] == "ambiguous"
 
 
 def test_two_records_for_an_unsent_row_stay_unknown(setup: RecorderSetup, sink: DataverseSink, table: _Table) -> None:

@@ -2031,7 +2031,6 @@ aggregations:
     input: lifted
     on_success: output
     on_error: discard
-    trigger: {count: 100}
     options:
       value_field: n
       schema: {mode: observed}

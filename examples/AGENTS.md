@@ -5,9 +5,12 @@ Instructions for running the examples in this directory. To run every offline ex
 ## Prerequisites
 
 ```bash
+uv sync --frozen --all-extras
 source .venv/bin/activate
-uv pip install -e ".[all]"
 ```
+
+This installs the versions in `uv.lock`. In a worktree, `.venv` is a link to the
+main checkout: do not install there.
 
 Ensure `errorworks` is installed with its entry points (`chaosllm`, `chaosweb` are standalone commands, NOT `elspeth` subcommands).
 

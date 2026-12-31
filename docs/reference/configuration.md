@@ -812,6 +812,8 @@ directing the operator to rewrite it as `sources: { <name>: { ... } }`.
 | `power_automate` | Read pages of rows from a [Power Automate flow](power-automate.md) |
 | `"null"` | Empty source for resume |
 
+If a key appears twice in one JSON object, `json`, `aws_s3` and `azure_blob` reject that line in JSON Lines or stop reading the array document.
+
 ### CSV field and record limits
 
 The `csv`, `azure_blob` and `aws_s3` sources accept up to 1,000,000
@@ -1171,6 +1173,10 @@ for the comparison. Two `aws_s3` or `azure_blob` outputs always need different
 objects. The audit export always needs its own path. One output can still receive rows from several steps and serve as the
 `on_write_failure` destination of others.
 
+**Not yet met in 0.8.22.** When two outputs take turns appending to one file,
+the run can stop after some rows have been written. Use numbered files
+(`auto_increment`) for both outputs or give each a separate path.
+
 ### Available Sink Plugins
 
 | Plugin | Purpose |
@@ -1400,9 +1406,15 @@ Options common to all providers:
 **When the model service gives no answer**, the row waits in this step and asks
 again. Other rows stay where they are, and the run goes on afterwards.
 
+- A row waits up to `max_capacity_retry_seconds` when the service refuses
+  the key (401 or the gateway codes `inbound_authentication_failed` and
+  `upstream_unauthorized`) or reports no credit (402). The step also reports
+  no credit for a direct provider's 429 when the code is
+  `insufficient_quota`, `credit_balance_exhausted`, `organization_spend_limit_exceeded`,
+  `project_spend_limit_exceeded`, `api_key_spend_limit_exceeded` or `organization_usage_limit_exceeded`.
 - When the service is busy or away (429, 502, 503, 521, 522, 523, 529, or it
   cannot be reached), the row waits up to `max_capacity_retry_seconds`.
-  With Azure OpenAI or Bedrock, a 429 that says “request too large” sends
+  With Azure OpenAI or Bedrock, a 429 without a credit code that says “request too large” sends
   the row to `on_error` immediately.
 - For a gateway response without a gateway error code, the step retries
   only the statuses above plus 504 and 524. It treats 408, 500, 507 and 520
@@ -1414,16 +1426,31 @@ again. Other rows stay where they are, and the run goes on afterwards.
 - With `pool_size: 1` the pauses grow from one second to 30 seconds.
 
 A row that is still without an answer goes to `on_error` with the reason
-`retry_timeout`. `retry.max_attempts` does not limit these tries. It counts
+`retry_timeout`. The next row gets its own wait, even if the service still
+refuses the key or reports no credit. `retry.max_attempts` does not limit these tries. It counts
 answers that the step cannot use, such as text where JSON was asked for.
 For a single question, a malformed answer after a wait gives the next attempt
 a fresh wait, so three attempts with the default settings can hold the step
 for about three hours on one row.
 Stopping the run ends the wait at once.
 
-When a run continues after an interruption, it repeats its start-up check
-while the service failure is retryable, with pauses from five seconds to five
-minutes. You can stop the run at any time.
+A new run stops immediately if a model step's start-up check reports a
+refused key or no credit. When a run continues after an interruption, it
+repeats its start-up checks for either refusal or a retryable service failure.
+While a later step is refused, each healthy model step before it makes one small, billable check per round.
+Pauses grow from five seconds to five minutes. The checks do not count
+against any row's time limit. You can stop the run at any time. Replay and verify use the
+last complete round of checks.
+
+**Not yet met in 0.8.22** — A model used as a source can still end the run
+on a refused key or missing credit, even after another source has supplied
+rows. A refused key stops the source immediately. For missing credit the
+source gets only the configured retry attempts.
+
+**Not yet met in 0.8.22** — The gateway does not pass on a report of missing
+credit from the service behind it. The step follows the gateway's code.
+`upstream_rate_limited` makes the row wait for a busy service and
+`upstream_request_rejected` ends the row immediately.
 
 The web server runs one pipeline at a time per process, so a run waiting for
 its service holds up the runs behind it until it finishes or you stop it.
@@ -2570,10 +2597,12 @@ among untrusted-content producers.
 When a control mode is `required`, the web surface checks each `llm` source or
 transform separately. A required prompt shield stands directly before each
 model transform. A required content-safety control stands directly after each
-model source or transform. A gate, queue, row union or another pass-through
-prompt/content check may stand between the model and its required control;
-ordinary processing may not. Every fork branch, gate route and queue input
-must satisfy the same rule.
+model source or transform. Before a model, gates, queues, row unions,
+coalesces with `merge: union`, `passthrough`, `keyword_filter` and pass-through
+checks may intervene
+only when every arm is covered and no step adds fields or changes values. After
+a model, only gates, queues, row unions and pass-through checks may intervene.
+Every fork branch, gate route and queue input must satisfy the same rule.
 Every intervening step uses `on_error: discard`, except that a content-safety
 check may route its own rejected rows separately.
 
@@ -2850,6 +2879,11 @@ batch-aware plugin under `transforms:`, because a batch plugin processes a list
 of rows and cannot run one row at a time.
 
 ### Trigger Configuration
+
+> **Not yet met in 0.8.22:** If any aggregation uses `trigger.count` or reads
+> `batch_count` in its condition, `elspeth join` refuses a second worker to keep
+> the groups stable. Let the running worker finish alone, or if it has stopped,
+> use `elspeth resume <run_id>` to check how to continue.
 
 Every trigger type is optional. Configure any combination for early flushes, or
 omit `trigger` (or use `{}`) to flush only at end of source, which is always
@@ -3658,7 +3692,7 @@ rate_limit:
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `enabled` | bool | `true` | Enable rate limiting |
-| `default_requests_per_minute` | int | `60` | Positive rate for any service without its own rate |
+| `default_requests_per_minute` | int | `200` | Positive rate for any service without its own rate |
 | `default_limiter_wait_seconds` | float | `null` | Maximum seconds a call may wait for capacity. Use a finite positive value or leave unset for no cap. |
 | `persistence_path` | string | - | SQLite path for cross-process rate limit state |
 | `services` | object | `{}` | Per-service rate limit configurations |
@@ -3694,9 +3728,14 @@ ELSPETH's built-in plugins use these service names for rate limiting:
 | `gateway` | `llm` (provider: gateway) | Model gateway calls |
 | `azure_content_safety` | `azure_content_safety` | Azure Content Safety API |
 | `azure_prompt_shield` | `azure_prompt_shield` | Azure Prompt Shield API |
+| `web_scrape` | `web_scrape` | Page requests to all sites together |
 
 Match the plugin's service name exactly. For example, an entry named
 `azure-openai` leaves `azure_openai` on the defaults.
+
+`web_scrape` has one rate for every site a pipeline reads. With the default, a
+single site can receive up to 200 requests per minute. Set a lower rate for
+`web_scrape` when a site asks for one.
 
 ### How Rate Limiting Works
 
@@ -3990,7 +4029,7 @@ telemetry:
 | `drop` | Evict the oldest queued event to admit the newest when full | No pipeline impact, lossy telemetry |
 | `slow` | Reserved | Refused at runtime |
 
-**Not yet met in 0.8.21:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
+**Not yet met in 0.8.22:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
 
 **Recommendation:** Use `block` for debugging sessions (complete data), `drop` for production (no pipeline impact).
 
@@ -4450,7 +4489,7 @@ retry:
 
 rate_limit:
   enabled: true
-  default_requests_per_minute: 60
+  default_requests_per_minute: 200
   services:
     azure_openai:
       requests_per_minute: 100

@@ -11,6 +11,7 @@ import json
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from datetime import date
+from functools import partial
 from math import isfinite
 from typing import Any, Literal, cast
 
@@ -23,6 +24,7 @@ from elspeth.contracts.enums import OutputMode
 from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.core.config import MAX_IN_MEMORY_PIPELINE_YAML_DEPTH
+from elspeth.core.pipeline_yaml import pipeline_text
 from elspeth.web.composer.state import (
     CompositionState,
     NodeSpec,
@@ -294,6 +296,7 @@ class _UniqueKeySafeLoader(yaml.SafeLoader):
         return super().construct_yaml_timestamp(node)
 
 
+_UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:str", partial(pipeline_text, errors="surrogatepass"))
 _UniqueKeySafeLoader.add_constructor("tag:yaml.org,2002:timestamp", _UniqueKeySafeLoader.construct_yaml_timestamp)
 
 
@@ -440,9 +443,7 @@ def _reject_values_without_canonical_form(state: CompositionState) -> None:
     runs on the finished state, so it covers every stored value; the search
     asks the same authority about each value alone.
 
-    It looks at the pipeline as the session store reads it back. YAML reads a
-    character that is written as two escapes, as JSON writes an emoji, as two
-    halves, and the store's JSON joins them again.
+    It looks at the pipeline as the session store reads it back.
     """
     document = json.loads(json.dumps(state.to_dict()))
     try:
@@ -1159,8 +1160,6 @@ def composition_state_from_runtime_yaml(pipeline_yaml: str, *, version: int = 1)
         raise RuntimeYamlImportError(f"pipeline YAML exceeds the {MAX_RUNTIME_YAML_IMPORT_CHARS} character import limit")
     try:
         _reject_yaml_aliases(pipeline_yaml)
-        # Explicit Loader= is intentional: _UniqueKeySafeLoader subclasses
-        # SafeLoader and only tightens mapping construction.
         parsed = yaml.load(pipeline_yaml, Loader=_UniqueKeySafeLoader)
     except _DuplicateYamlKeyError as exc:
         raise RuntimeYamlImportError(str(exc)) from exc

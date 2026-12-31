@@ -10,6 +10,52 @@ import yaml
 from pydantic import ValidationError
 
 
+@pytest.mark.parametrize("character", [r"\ud83d\ude00", r"\ud83d", r"\ude00", "😀"])
+def test_unicode_gate_in_pipeline_yaml(tmp_path: Path, character: str) -> None:
+    from elspeth.cli import _load_raw_yaml
+    from elspeth.config_loading import load_settings, load_settings_from_yaml_string
+    from elspeth.core.config import TemplateFileError, _expand_template_files
+    from elspeth.engine.dependency_resolver import _hash_settings_file, _load_depends_on
+
+    document = """\
+sources: {primary: {plugin: csv, on_success: incoming}}
+sinks: {output: {plugin: csv, on_write_failure: discard}}
+gates:
+  - name: check_name
+    input: incoming
+    condition: "row['name'] == 'CHARACTER'"
+    routes: {'true': output, 'false': discard}
+    on_error: discard
+"""
+    path = tmp_path / "settings.yaml"
+    text = document.replace("CHARACTER", character)
+    path.write_text(text, encoding="utf-8")
+    (tmp_path / "names.yaml").write_text(f'name: "{character}"\n', encoding="utf-8")
+    options = {"prompt_template": "test", "lookup_file": "names.yaml"}
+    if character in (r"\ud83d", r"\ude00"):
+        for load in (_load_raw_yaml, load_settings):
+            with pytest.raises(yaml.YAMLError, match=r"(?s)half of a surrogate pair.*line 6"):
+                load(path)
+        # The reader for text in memory names only the kind of every YAML fault.
+        with pytest.raises(ValueError, match="YAML parse failed: ConstructorError"):
+            load_settings_from_yaml_string(text)
+        with pytest.raises(ValueError, match=r"(?s)settings\.yaml.*half of a surrogate pair.*line 6"):
+            _load_depends_on(path)
+        with pytest.raises(TemplateFileError, match=r"(?s)lookup file.*half of a surrogate pair.*line 1"):
+            _expand_template_files(options, path)
+        return
+    condition = "row['name'] == '😀'"
+    assert _load_raw_yaml(path)["gates"][0]["condition"] == condition
+    assert load_settings(path).gates[0].condition == condition
+    assert load_settings_from_yaml_string(text).gates[0].condition == condition
+    literal = tmp_path / "literal.yaml"
+    literal.write_text(document.replace("CHARACTER", "😀"), encoding="utf-8")
+    assert _hash_settings_file(path) == _hash_settings_file(literal)
+    assert _expand_template_files(options, path)["lookup"] == {"name": "😀"}
+    path.write_text('depends_on: [{name: "\\ud83d\\ude00", settings: other.yaml}]\n', encoding="utf-8")
+    assert _load_depends_on(path)[0]["name"] == "😀"
+
+
 class TestSettingsFileSelection:
     @pytest.fixture
     def named_file(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:

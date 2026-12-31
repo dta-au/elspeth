@@ -236,7 +236,9 @@ def retained_operation_context_message(context: RetainedOperationContext | None)
 # ride the structural ``ComposerResult.runtime_preflight`` field instead. That
 # keeps them bare constants rather than wrapped diagnostics, so they need no
 # ``_wrapped_diagnostic_template`` shape or trusted-suffix registration.
-PIPELINE_STAGED_AUTO_COMMIT_MESSAGE: Final[str] = "I prepared and validated the requested pipeline. ELSPETH will commit it atomically."
+PIPELINE_STAGED_AUTO_COMMIT_MESSAGE: Final[str] = (
+    "I prepared and validated the requested pipeline. ELSPETH will apply all changes together."
+)
 PIPELINE_STAGED_REVIEW_MESSAGE: Final[str] = (
     "I prepared and validated the requested pipeline for your review. The proposal has not been applied. "
     "Review and accept it to apply the pipeline, or reject it if it is not what you want."
@@ -268,7 +270,7 @@ PIPELINE_STAGED_REVIEW_PREFLIGHT_NOT_RUN_MESSAGE: Final[str] = (
 # It still blocks auto-commit — an unresolved review must not become canonical
 # state unreviewed.
 PIPELINE_STAGED_REVIEW_PENDING_INTERPRETATION_MESSAGE: Final[str] = (
-    "The pipeline proposal needs your acceptance. Review and accept it to open its interpretation cards, "
+    "The pipeline proposal needs your acceptance. Accept it to open the review cards, "
     "then resolve those cards before running. Reject the proposal if it is not what you want."
 )
 

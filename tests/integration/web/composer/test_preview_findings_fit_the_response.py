@@ -7,7 +7,7 @@ plugin, so a finding without a failed sample row has to leave the row out.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -325,6 +325,39 @@ _CASES = (
 def test_the_response_admits_each_finding(case: _Case) -> None:
     findings = case.produce()
     assert set(case.finds) <= {(found["code"], found["severity"]) for found in findings}
+
+
+@pytest.mark.parametrize(
+    "produce",
+    [
+        _file(b'[{"only_in_rows": {"a": "only_in_rows"}}]', "json", "a.json", "application/json"),
+        _file(b'[{"x": 1, "only_in_rows": 2}]', "json", "a.json", "application/json", schema={"mode": "fixed", "fields": ["x: int"]}),
+        _file(
+            b'[{"x": 1, "only_in_rows": 2}, {"x": 1}]', "json", "a.json", "application/json", schema={"mode": "fixed", "fields": ["x: int"]}
+        ),
+        _file(b'[{"only_in_rows": 1, "only_in_rows": 2}]', "unknown_plugin", "a.json", "application/json"),
+        _file(b'{"only_in_rows": 1, "only_in_rows": 2}\n', "unknown_plugin", "a.jsonl", "application/x-ndjson"),
+        _file(b"https://example.com/only_in_rows\n", "text", "a.txt", "text/plain", column="line"),
+        _csv(b"x,only_in_rows\nonly_in_rows\n"),
+        _csv(b"only_in_rows,2\n3,4\n5\n"),
+        _csv(b"only_in_rows,only_in_rows\nonly_in_rows,2\n"),
+    ],
+    ids=[
+        "nested_json",
+        "undeclared_json",
+        "undeclared_in_some_rows",
+        "key_twice_other_plugin",
+        "key_twice_lines",
+        "link",
+        "short_csv_row",
+        "csv_without_header",
+        "csv_duplicate",
+    ],
+)
+def test_a_finding_on_the_source_repeats_nothing_from_its_rows(produce: Callable[[], Sequence[Mapping[str, object]]]) -> None:
+    findings = produce()
+    assert findings
+    assert "only_in_rows" not in repr(findings)
 
 
 def test_the_helper_refuses_a_finding_that_the_response_refuses() -> None:

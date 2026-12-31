@@ -41,6 +41,14 @@ describe("upload refusal copy", () => {
     expect(useBlobStore.getState().error).not.toContain("maximum upload size");
   });
 
+  it("says the file does not fit and tells the user to delete files from that session", async () => {
+    vi.mocked(api.uploadBlob).mockRejectedValue({ status: 413, error_type: "storage_quota_exceeded", storage_quota: {
+      scope: "session", limit: "100", cap: null, ceiling: null, usage: "90",
+    } });
+    await expect(useBlobStore.getState().uploadBlob("session", new File(["x"], "data.csv"))).rejects.toBeDefined();
+    expect(useBlobStore.getState().error).toBe("This file does not fit in this session's file storage: 90 B used of 100 B. Delete files from this session, then try again.");
+  });
+
   it("keeps a plain file-size 413 distinct", async () => {
     vi.mocked(api.uploadBlob).mockRejectedValue({ status: 413 });
     await expect(useBlobStore.getState().uploadBlob("session", new File(["x"], "data.csv"))).rejects.toBeDefined();

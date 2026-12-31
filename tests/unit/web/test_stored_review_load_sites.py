@@ -694,8 +694,12 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"_state_from_record"}),
         Refuses(),
     ),
+    "web/sessions/routes/composer/state.py:open_cards_of_a_copied_session": (
+        frozenset({"get_current_state"}),
+        RefusesThrough("web/sessions/routes/composer/state.py:_surface_reverted_interpretation_reviews"),
+    ),
     "web/sessions/routes/composer/state.py:revert_state": (
-        frozenset({"get_state"}),
+        frozenset({"get_state", "get_current_state"}),
         Refuses(),
     ),
     "web/sessions/routes/composer/state.py:revert_state._repair_reverted_surfacing_debt": (
@@ -1024,6 +1028,9 @@ _ARM_REASONS: dict[str, tuple[str, ...]] = {
     "web/sessions/routes/composer/proposals.py:accept_composition_proposal": (
         "closes the required lease and re-raises the original (grouped only with lease-close failures)",
         "closes the proposal lease and re-raises",
+    ),
+    "web/sessions/routes/composer/state.py:open_cards_of_a_copied_session": (
+        "the fork is committed and its response is owed; a refusal wrote no card, and the copied session's own turn refuses it again",
     ),
     "web/sessions/routes/composer/state.py:revert_state": (
         "captures the reservation failure and raises reduce_for_http(error) at once, with no intervening work; a single error "

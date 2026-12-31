@@ -689,6 +689,55 @@ transforms:
         }
 
     @pytest.mark.asyncio
+    async def test_revert_answers_with_the_final_version(self, tmp_path: Path) -> None:
+        app, service = _make_app(tmp_path)
+        client = TestClient(app)
+        _install_review_policy(app, service)
+        session = await service.create_session("alice", "Final revert version", "local")
+        imported = client.post(
+            f"/api/sessions/{session.id}/state/yaml",
+            json={
+                "yaml": """
+transforms:
+- name: label_record
+  plugin: llm
+  input: source
+  on_success: main
+  on_error: discard
+  options:
+    model: anthropic/claude-haiku-4.5
+    prompt_template: 'Label {{ row.label }}'
+"""
+            },
+        )
+        assert imported.status_code == 200, imported.text
+        assert client.post(f"/api/sessions/{session.id}/interpretations/opt_out").status_code == 200
+        await _save_test_composition_state(
+            service,
+            session.id,
+            CompositionStateData(metadata_={"name": "Later", "description": ""}, is_valid=True),
+            provenance="session_seed",
+        )
+        before_ids = {event.id for event in await service.list_interpretation_events(session.id, status="all")}
+        body = {"operation_id": str(uuid.uuid4()), "state_id": imported.json()["id"]}
+
+        first = client.post(f"/api/sessions/{session.id}/state/revert", json=body)
+        first_head = await service.get_current_state(session.id)
+        events_after_first = await service.list_interpretation_events(session.id, status="all")
+        replay = client.post(f"/api/sessions/{session.id}/state/revert", json=body)
+
+        assert first.status_code == replay.status_code == 200
+        assert first_head is not None and first.json()["id"] == str(first_head.id)
+        events = await service.list_interpretation_events(session.id, status="all")
+        created = [event for event in events if event.id not in before_ids]
+        assert created and {event.choice for event in created} <= {
+            InterpretationChoice.PENDING,
+            InterpretationChoice.OPTED_OUT,
+        }
+        assert InterpretationChoice.OPTED_OUT in {event.choice for event in created}
+        assert {event.id for event in events} == {event.id for event in events_after_first}
+
+    @pytest.mark.asyncio
     async def test_revert_replay_writes_nothing_when_the_stored_response_hash_mismatches(self, tmp_path: Path) -> None:
         """Response-hash verification must precede every state_revert replay write.
 
@@ -2529,7 +2578,7 @@ transforms:
       resolved_prompt_template_hash: null
 """,
                 "Imported YAML contains pending interpretation review site(s) that cannot be surfaced: score:llm_prompt_template. "
-                "Every prompt of such a step must be text, and a hand-written interpretation_requirements entry must fit its step. "
+                "Each listed step cannot be imported as written. Every prompt of such a step must be text, and a hand-written interpretation_requirements entry must fit its step. "
                 "Repair the step and import again.",
                 id="malformed-prompt-template",
             ),

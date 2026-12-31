@@ -20,7 +20,7 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginSummary
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools import ToolContext, _apply_merge_patch, _credential_wiring_contract_failure
-from elspeth.web.composer.tools.sources import _options_with_source_blob_review
+from elspeth.web.composer.tools.sources import _options_with_source_blob_review, _planner_guarantee_stamp_error
 from elspeth.web.config import WebSettings
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.dependencies import create_catalog_service
@@ -790,6 +790,45 @@ class TestAwsS3SourceComposerPolicy:
         assert [(output.name, output.plugin) for output in result.updated_state.outputs] == [("archive", "aws_s3")]
 
 
+@pytest.mark.parametrize(
+    ("case", "supplied", "stored", "llm_authored", "inherit_missing_shape", "refused"),
+    [
+        ("replacement", {"schema": {"guaranteed_fields": ["a"]}}, {"schema": {"fields": ["a: str"]}}, False, False, True),
+        ("merge_patch", {"schema": {"guaranteed_fields": ["a"]}}, {"schema": {"fields": ["a: str"]}}, False, True, False),
+        ("explicit_fields", {"schema": {"fields": ["a: str"], "guaranteed_fields": ["a"]}}, None, False, False, False),
+        ("fixed_mode", {"schema": {"mode": "fixed", "guaranteed_fields": ["a"]}}, None, False, False, False),
+        ("structural_columns", {"columns": ["a"], "schema": {"guaranteed_fields": ["a"]}}, None, False, False, False),
+        ("hash_bound", {"schema": {"guaranteed_fields": ["a"]}}, None, True, False, False),
+        ("exact_stamp", {"schema": {"guaranteed_fields": ["a"]}}, {"schema": {"guaranteed_fields": ["a"]}}, False, False, False),
+        (
+            "model_authored_contract_is_not_an_echo",
+            {"schema": {"mode": "observed", "guaranteed_fields": ["a"]}},
+            {"schema": {"mode": "flexible", "fields": ["a: str"], "guaranteed_fields": ["a"]}},
+            False,
+            False,
+            True,
+        ),
+    ],
+)
+def test_every_guarantee_stamp_admission_condition_is_explicit(
+    case: str,
+    supplied: dict[str, Any],
+    stored: dict[str, Any] | None,
+    llm_authored: bool,
+    inherit_missing_shape: bool,
+    refused: bool,
+) -> None:
+    error = _planner_guarantee_stamp_error(
+        supplied,
+        stored_options=stored,
+        llm_authored=llm_authored,
+        tool_name=case,
+        inherit_missing_shape=inherit_missing_shape,
+    )
+
+    assert (error is not None) is refused
+
+
 class TestSetSource:
     def test_sets_source(self) -> None:
         state = _empty_state()
@@ -810,6 +849,56 @@ class TestSetSource:
         assert _default_source(result.updated_state).plugin == "csv"
         assert result.updated_state.version == 2
         assert "source" in result.affected_nodes
+
+    def test_full_replacement_does_not_borrow_stored_schema_fields(self) -> None:
+        stored = SourceSpec(
+            plugin="csv",
+            on_success="t1",
+            options={"path": "/data/old.csv", "schema": {"mode": "flexible", "fields": ["colour: str"]}},
+            on_validation_failure="quarantine",
+        )
+        state = replace(_empty_state(), source=stored)
+        replacement = {
+            "plugin": "csv",
+            "on_success": "t1",
+            "options": {"path": "/data/new.csv", "schema": {"mode": "observed", "guaranteed_fields": ["colour"]}},
+            "on_validation_failure": "quarantine",
+        }
+
+        refused = execute_tool("set_source", replacement, state, _mock_catalog())
+
+        assert refused.success is False
+        assert refused.updated_state is state
+        message = refused.validation.errors[0].message
+        assert "request the data-contract review" in message
+        assert "schema mode 'flexible'/'fixed' with 'fields'" in message
+
+        replacement["options"]["schema"] = {
+            "mode": "flexible",
+            "fields": ["colour: str"],
+            "guaranteed_fields": ["colour"],
+        }
+        fixed = execute_tool("set_source", replacement, state, _mock_catalog())
+        assert fixed.success is True, fixed.validation.errors
+
+    def test_full_replacement_keeps_an_exact_server_stamp(self) -> None:
+        options = {"path": "/data/orders.csv", "schema": {"mode": "observed", "guaranteed_fields": ["order_id"]}}
+        stored = SourceSpec(plugin="csv", on_success="rows", options=options, on_validation_failure="discard")
+        state = replace(_empty_state(), source=stored)
+
+        result = execute_tool(
+            "set_source",
+            {
+                "plugin": "csv",
+                "on_success": "rows",
+                "options": options,
+                "on_validation_failure": "discard",
+            },
+            state,
+            _mock_catalog(),
+        )
+
+        assert result.success is True, result.validation.errors
 
     def test_set_source_with_source_name_adds_named_source(self) -> None:
         state = _empty_state()

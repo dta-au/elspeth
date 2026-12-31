@@ -52,6 +52,7 @@ from elspeth.plugins.sinks import _local_file_effects
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.e2e.recovery.test_follower_eof_convergence import join_as_follower
 from tests.fixtures.landscape import expire_leader_seat
+from tests.helpers.count_group_followers import at_source_end
 from tests.integration.pipeline.test_nested_loss_stop_and_crash import _HEAD, _SHAPES, _build, _mark
 from tests.integration.pipeline.test_stop_probe_sweep import _resume, _run, _status
 from tests.unit.core.landscape.test_claim_writes_after_lost_authority import _contents
@@ -60,7 +61,7 @@ _DOCS = [{"id": number, "text": "t"} for number in range(1, 13)]
 # The buffer releases its rows at end of input only, so the source is read to
 # its end before any row reaches the transform, and the run can be resumed.
 _SHAPE = (
-    _HEAD.partition("gates:")[0].replace("on_success: fork_input", "on_success: released")
+    at_source_end(_HEAD).partition("gates:")[0].replace("on_success: fork_input", "on_success: released")
     + "transforms:"
     + _mark("mark", "released", "out", "b")
 )

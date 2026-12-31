@@ -66,11 +66,6 @@ class Store:
         """What a refused BEGIN of a fail-fast writer arrives as."""
         return SQLiteBeginBusy if self.sealed else OperationalError
 
-    @property
-    def storage_error(self) -> type[Exception]:
-        """SQLCipher's own errors pass through the pysqlite dialect unwrapped."""
-        return self.driver.OperationalError if self.sealed else OperationalError
-
 
 @pytest.fixture(params=["plain", "sqlcipher"])
 def store(request: pytest.FixtureRequest, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Store]:
@@ -157,7 +152,7 @@ def test_a_storage_failure_still_ends_the_run(store: Store, leader: Coordination
     thread = RunHeartbeatThread(RunCoordinationRepository(store.db.engine), member_token=leader.membership, answered_beats=AnsweredBeats())
     thread._step_beat()
     assert thread._consecutive_busy == 0
-    with pytest.raises(store.storage_error, match="readonly database"):
+    with pytest.raises(OperationalError, match="readonly database"):
         thread.check_and_raise()
 
 

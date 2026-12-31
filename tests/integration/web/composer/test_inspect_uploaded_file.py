@@ -25,12 +25,19 @@ from tests.unit.web.sessions.test_routes import _make_app
 from tests.unit.web.sessions.test_run_composer_turn import _seed_output_only_draft
 
 _CSV = b"city,population\nHobart,197451\n"
+_JSON = json.dumps([{"city": "Hobart", "population": 197451}, {"later": "x" * 9000}]).encode()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("route", ["messages", "recompose"])
 @pytest.mark.parametrize("seeded", [False, True], ids=["planner", "loop"])
-async def test_model_inspects_an_uploaded_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seeded: bool, route: str) -> None:
+@pytest.mark.parametrize(
+    "upload",
+    [pytest.param(("cities.csv", _CSV, "text/csv"), id="csv"), pytest.param(("cities.json", _JSON, "application/json"), id="long-json")],
+)
+async def test_model_inspects_an_uploaded_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, seeded: bool, route: str, upload: tuple[str, bytes, str]
+) -> None:
     app, sessions = _make_app(tmp_path)
     engine = app.state.session_engine
     app.state.settings = app.state.settings.model_copy(update={"composer_prompt_guard_mode": "debug-when-unconfigured"})
@@ -78,7 +85,7 @@ async def test_model_inspects_an_uploaded_file(tmp_path: Path, monkeypatch: pyte
         async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             session_id = (await client.post("/api/sessions", json={"title": "Uploaded rows"})).json()["id"]
             url = f"/api/sessions/{session_id}"
-            uploaded = await client.post(f"{url}/blobs", files={"file": ("cities.csv", _CSV, "text/csv")})
+            uploaded = await client.post(f"{url}/blobs", files={"file": upload})
             assert uploaded.status_code == 201, uploaded.text
             blob_id = uploaded.json()["id"]
             # A draft with only an output sends the request to the compose loop, not the planner.
@@ -101,3 +108,8 @@ async def test_model_inspects_an_uploaded_file(tmp_path: Path, monkeypatch: pyte
     assert observation["success"] is True
     assert "population" in json.dumps(observation["data"])
     assert "Hobart" not in json.dumps(observation)
+    if upload[2] == "application/json":
+        facts = observation["data"]
+        assert facts["sample_row_count"] == 1
+        assert facts["inferred_types"] == {"city": "str", "population": "int"}
+        assert facts["warnings"] == ["Only the beginning of the file was inspected."]

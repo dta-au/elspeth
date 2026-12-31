@@ -37,7 +37,7 @@ from elspeth.web.composer.authority_hashing import (
     project_composer_authority_payload,
     restore_composer_authority_payload,
 )
-from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_json_loads
+from elspeth.web.composer.bounded_json import bounded_json_loads
 from elspeth.web.composer.call_arguments import CustodySafeArguments
 from elspeth.web.composer.pipeline_proposal import (
     AbsentBase,
@@ -78,18 +78,18 @@ def _reject_duplicate_json_object_keys(pairs: list[tuple[str, object]]) -> dict[
 
 
 def _validate_exact_canonical_json(payload: str) -> dict[str, JsonValue]:
-    # Persisted canonical text is re-read from audit storage: decode it under
-    # the shared JSON bounds so a deep or oversized payload is a typed
-    # AuditIntegrityError rather than a raw RecursionError escaping the
-    # integrity boundary (elspeth-b944d2324a, forensic audit G14).
+    # Every reader refusal of our persisted canonical text is an audit integrity error.
     try:
         restored = bounded_json_loads(
             payload,
             label="persisted pipeline dispatch canonical payload",
             object_pairs_hook=_reject_duplicate_json_object_keys,
+            canonical_numbers=True,
         )
-    except JsonBoundaryError as exc:
-        raise AuditIntegrityError("persisted pipeline dispatch canonical payload exceeds the JSON resource bounds") from exc
+    except ValueError as exc:
+        raise AuditIntegrityError(
+            "Persisted pipeline dispatch payload cannot be read under the JSON resource bounds and canonical number rules."
+        ) from exc
     if type(restored) is not dict:
         raise AuditIntegrityError("persisted pipeline dispatch canonical payload must be a JSON object")
     if primitive_canonical_json(restored) != payload:

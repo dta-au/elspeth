@@ -35,6 +35,7 @@ from elspeth.core.config import (
     load_bounded_pipeline_yaml,
 )
 from elspeth.core.dynaconf_normalization import USER_DATA_KEYS, refuse_names_dynaconf_joins
+from elspeth.core.pipeline_yaml import pipeline_loader
 
 _EXACT_ENV_SECRET = re.compile(r"\$\{[A-Za-z_][A-Za-z0-9_]*\}\Z")
 
@@ -423,10 +424,7 @@ def _reject_sensitive_plugin_env_placeholders_before_expansion(raw_config: Mappi
 
 @trust_boundary(
     tier=3,
-    source=(
-        "operator pipeline YAML on disk at config_path — parsed for Dynaconf and checked with "
-        "yaml.safe_load so that only keys originating from the file are validated"
-    ),
+    source="operator pipeline YAML on disk at config_path — PyYAML checks file keys before Dynaconf applies variables",
     source_param="config_path",
     suppresses=("R5",),
     invariant=(
@@ -462,7 +460,7 @@ def _merge_file_and_variables(
         exc.filename = str(requested_path)
         raise
     contents.name = str(requested_path)  # Both YAML parsers use this in diagnostics.
-    _yaml_loaded = yaml.safe_load(contents)
+    _yaml_loaded = yaml.load(contents, Loader=pipeline_loader(yaml.SafeLoader))
     # ONLY an empty document (None) means "no keys". Every other falsy document
     # (false, 0, "", []) is a non-mapping that must be REJECTED below — the old
     # `or {}` coerced those into a valid-looking empty mapping (fail-open).
@@ -488,7 +486,7 @@ def _merge_file_and_variables(
     if _yaml_only:
         contents.seek(0)
         try:
-            document = dynaconf_yaml.safe_load(contents)
+            document = dynaconf_yaml.load(contents, Loader=pipeline_loader(dynaconf_yaml.SafeLoader))
         except DuplicateKeyError as exc:
             # The text of the library shows the value.
             line = exc.problem_mark.line + 1

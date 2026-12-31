@@ -50,6 +50,7 @@ from elspeth.core.landscape.scheduler.work_items import item_from_mapping
 from elspeth.core.landscape.schema import (
     artifacts_table,
     calls_table,
+    coalesce_effects_table,
     node_states_table,
     routing_events_table,
     rows_table,
@@ -66,7 +67,7 @@ from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.core.payload_ledger.inspection import DiagnosticPayloadStore
 from elspeth.core.payload_ledger.row_references import require_direct_on
 from elspeth.core.payload_ledger.runtime import RunPayloadStore
-from elspeth.core.payload_ledger.uses import site_prefix
+from elspeth.core.payload_ledger.uses import require_coalesce_hashes, site_prefix
 
 logger = structlog.get_logger(__name__)
 
@@ -389,6 +390,21 @@ class QueryRepository:
         query = select(token_parents_table).where(token_parents_table.c.token_id == token_id).order_by(token_parents_table.c.ordinal)
         db_rows = self._ops.execute_fetchall(query)
         return [self._token_parent_loader.load(r) for r in db_rows]
+
+    def require_coalesce_parents(self, token: Token, parent_ids: tuple[str, ...]) -> None:
+        """Both materialized and completed merges have a durable parent identity."""
+        e = coalesce_effects_table.c
+        query = select(e.step_in_pipeline, e.expected_token_data_ref, e.parent_set_hash, e.effect_hash).where(
+            e.run_id == token.run_id, e.result_token_id == token.token_id
+        )
+        effect = self._ops.execute_fetchone(query)
+        step, ref = token.step_in_pipeline, token.token_data_ref
+        if effect is None or step is None or ref is None or (step, ref) != (effect.step_in_pipeline, effect.expected_token_data_ref):
+            raise AuditIntegrityError(f"Cannot check token_parents for '{token.token_id}' without a matching coalesce_effects row.")
+        try:
+            require_coalesce_hashes(parent_ids, step, ref, effect.parent_set_hash, effect.effect_hash)
+        except AuditIntegrityError as exc:
+            raise AuditIntegrityError(f"Ordered token_parents for '{token.token_id}' do not match the hashes in coalesce_effects.") from exc
 
     def get_scheduler_events(
         self,

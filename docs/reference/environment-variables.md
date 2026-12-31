@@ -391,7 +391,7 @@ provider, auth, or network failures do not block boot; they are logged as
 conformance unverified at boot), and the Composer is exercised again at
 first use.
 
-**Not yet met in 0.8.21:** startup builds these requests but sends none of
+**Not yet met in 0.8.22:** startup builds these requests but sends none of
 them, and logs `composer_boot_probe_not_qualified`. It does not verify
 provider access or tool contract acceptance. Check both yourself before you
 open the service to users.
@@ -581,7 +581,7 @@ establishes on-box egress, so only the numeric form is accepted.
 
 The startup boot probe covers whichever endpoint is configured for each role,
 so a misconfigured endpoint fails at startup rather than at a user's first
-turn. **Not yet met in 0.8.21:** the probe sends no requests to these endpoints.
+turn. **Not yet met in 0.8.22:** the probe sends no requests to these endpoints.
 
 Before configuring either role this way, read
 [Custom LLM Endpoints](#custom-llm-endpoints) — it sets out what ELSPETH can

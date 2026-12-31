@@ -1489,6 +1489,41 @@ sinks:
         mode: observed
 """
 
+    def test_worker_binds_the_admitted_key_to_the_model_before_execution(self, service: ExecutionServiceImpl, file_pipeline: str) -> None:
+        from elspeth.contracts.secrets import AdmittedSecretSite, AdmittedSecretSites, NamedListEntry
+        from elspeth.core.config import load_bounded_pipeline_yaml
+        from elspeth.plugins.transforms.llm.transform import LLMTransform
+        from tests.unit.plugins.llm.test_transform import _make_config
+
+        config = load_bounded_pipeline_yaml(file_pipeline)
+        assert isinstance(config, dict)
+        config["sources"]["primary"]["on_success"] = "input_rows"
+        options = _make_config(
+            provider="openrouter", required_input_fields=["value"], prompt_template="Classify {{ row.value }}", api_key="${MODEL}"
+        )
+        config["transforms"] = [
+            {"name": "score", "plugin": "llm", "input": "input_rows", "on_success": "output", "on_error": "discard", "options": options}
+        ]
+        site = AdmittedSecretSite(("transforms", NamedListEntry("score"), "options", "api_key"), "MODEL", None, "env", "operator_profile")
+        frozen = FrozenRunSettings(
+            plugin_snapshot=service._plugin_snapshot_for_user("alice", operation="execution"),
+            executable_config=config,
+            audit_safe_config=config,
+            admitted_secret_sites=AdmittedSecretSites((site,)),
+        )
+        options["api_key"] = "test-key"
+        with (
+            patch("elspeth.core.secrets.resolve_secret_refs", return_value=(config, ())),
+            patch(
+                "elspeth.web.execution.service.preflight_runtime_sink_effects", side_effect=RuntimeError("reached sink check")
+            ) as sink_check,
+            pytest.raises(RuntimeError, match="reached sink check"),
+        ):
+            service._run_pipeline(str(uuid4()), file_pipeline, threading.Event(), frozen_run_settings=frozen, **_worker_args())
+        step = sink_check.call_args.args[1].transforms[0].plugin
+        assert isinstance(step, LLMTransform)
+        assert (step.step_name, step.key_entry) == ("score", "MODEL")
+
     @pytest.mark.parametrize(("user_id", "auth_provider_type"), [(None, "local"), ("alice", None)])
     def test_run_pipeline_refuses_incomplete_identity(
         self, service: ExecutionServiceImpl, file_pipeline: str, user_id: str | None, auth_provider_type: str | None
@@ -1529,7 +1564,7 @@ sinks:
             db.close()
 
         settings_json = json.loads(run_row.settings_json)
-        assert settings_json["rate_limit"]["default_requests_per_minute"] == 60
+        assert settings_json["rate_limit"]["default_requests_per_minute"] == 200
         policy = json.loads(run_row.rate_limit_policy_json)
         assert policy["default_requests_per_minute"] == 731
         assert policy["default_limiter_wait_seconds"] == 3.25
@@ -1914,7 +1949,7 @@ class TestB3Construction:
 
         A composition cannot carry ``rate_limit``, so the loaded pipeline's value
         is only ever the engine default; building the limiter from it pinned
-        every web run to 60 calls/minute with no operator override.
+        every web run to that rate with no operator override.
         """
         _configure_runtime_success(
             mock_load=mock_load,
@@ -7148,11 +7183,17 @@ class TestSanitizeErrorForClient:
 
     def test_model_check_reports_the_refusal(self) -> None:
         from elspeth.contracts.errors import RuntimePreflightFailedError
-        from elspeth.contracts.generation import LLMClientError, ModelKeyRefused
+        from elspeth.contracts.generation import LLMClientError, ModelCheckRefused
         from elspeth.web.execution.service import _sanitize_error_for_client
 
-        refused = RuntimePreflightFailedError(plugin_name="llm", provider="gateway", cause=ModelKeyRefused())
+        refused = RuntimePreflightFailedError(
+            plugin_name="llm", provider="gateway", cause=ModelCheckRefused("key_refused", "score", "MODEL")
+        )
         assert _sanitize_error_for_client(refused) == "The model service refused the key."
+        depleted = RuntimePreflightFailedError(
+            plugin_name="llm", provider="openrouter", cause=ModelCheckRefused("no_credit", "score", "MODEL")
+        )
+        assert _sanitize_error_for_client(depleted) == "The model service reports no credit."
         other = RuntimePreflightFailedError(plugin_name="llm", provider="gateway", cause=LLMClientError("provider detail"))
         assert _sanitize_error_for_client(other) == "Pipeline execution failed (RuntimePreflightFailedError)"
 

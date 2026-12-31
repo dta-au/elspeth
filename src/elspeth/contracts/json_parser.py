@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 import math
 import sys
+from collections.abc import Callable
 from json import JSONDecodeError
 from typing import Any
+
+DUPLICATE_JSON_KEY = "Duplicate JSON key: "
 
 
 class DuplicateJSONKeyError(ValueError):
@@ -18,9 +21,16 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     result: dict[str, Any] = {}
     for key, value in pairs:
         if key in result:
-            raise DuplicateJSONKeyError(f"Duplicate JSON key: {key!r}")
+            raise DuplicateJSONKeyError(f"{DUPLICATE_JSON_KEY}{key!r}")
         result[key] = value
     return result
+
+
+def load_source_json(text: str, *, parse_constant: Callable[[str], None]) -> Any:
+    try:
+        return json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=parse_constant)
+    except DuplicateJSONKeyError as exc:
+        raise ValueError(f"{exc} appears twice in one object") from exc
 
 
 def _reject_non_finite(constant: str) -> None:

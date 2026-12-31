@@ -216,6 +216,9 @@ def test_oversized_projection_omits_the_echo_whole(tmp_path: Path, monkeypatch: 
 
     assert result.success is True
     assert "applied_component" not in result.to_dict()
+    assert tools_common._ECHO_OMITTED_HINT in result.post_call_hints
+    read = _run("get_pipeline_state", {"component": "source"}, result.updated_state)
+    assert read.success is True and "in.csv" in str(read.to_dict()["data"])
 
 
 @pytest.fixture

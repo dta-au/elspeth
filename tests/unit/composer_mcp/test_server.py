@@ -1025,6 +1025,11 @@ class TestDispatchTool:
                     options={
                         "file": "/private/path-only.csv",
                         SOURCE_AUTHORING_KEY: {
+                            # Listing open decisions reads the authored source. Keep the nested private values below.
+                            "modality": "llm_generated",
+                            "content_hash": "a" * 64,
+                            "review_event_id": None,
+                            "resolved_kind": None,
                             "path": "/private/nested.csv",
                             "blob_ref": "20b944e3-fd46-434f-b9a2-4fb508db30f0",
                         },
@@ -1110,6 +1115,7 @@ class TestDispatchTool:
         serialized = yaml.safe_dump(result)
 
         assert result["success"] is True, result
+        assert any("generated source" in line for line in result["open_decisions"])
         assert all(value not in serialized for value in private_values)
         assert "blob_ref" not in serialized
         assert "blob_id" not in serialized

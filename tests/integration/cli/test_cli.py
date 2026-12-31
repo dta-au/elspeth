@@ -107,7 +107,7 @@ class TestCLIIntegration:
         result = runner.invoke(app, ["run", "-s", str(pipeline_config), "--execute"])
         assert result.exit_code == 0
         assert "completed" in result.stdout.lower()
-        assert result.stdout.splitlines().count("Rate limits: 60/min default, no wait cap; 0 services configured") == 1
+        assert result.stdout.splitlines().count("Rate limits: 200/min default, no wait cap; 0 services configured") == 1
 
         # Step 3: Check output exists and is valid
         output_file = tmp_path / "output.json"

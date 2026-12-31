@@ -35,6 +35,7 @@ from elspeth.contracts.sink_effects import (
     SINK_EFFECT_PROTOCOL_VERSION,
     AuditExportFormat,
     RestrictedSinkEffectContext,
+    SinkEffectAttemptAction,
     SinkEffectAuditExportSnapshotInput,
     SinkEffectCommitResult,
     SinkEffectDescriptorMode,
@@ -880,6 +881,7 @@ def test_rotated_store_reuses_prior_winner_only_through_persistent_resolver(
 @pytest.mark.parametrize(
     "seam",
     (
+        SinkEffectExecutionSeam.AFTER_INSPECTION,
         SinkEffectExecutionSeam.BEFORE_EFFECT,
         SinkEffectExecutionSeam.AFTER_EFFECT_BEFORE_RETURN,
         SinkEffectExecutionSeam.AFTER_RETURN_BEFORE_FINALIZE,
@@ -947,7 +949,8 @@ def test_interrupted_audit_export_effect_reuses_snapshot_and_publishes_once(
             assert operation_before.status == "completed"
             assert operation_before.completed_at is not None
         else:
-            assert effect_before.state is SinkEffectState.IN_FLIGHT
+            expected = SinkEffectState.RESERVED if seam is SinkEffectExecutionSeam.AFTER_INSPECTION else SinkEffectState.IN_FLIGHT
+            assert effect_before.state is expected
             assert operation_before.status == "open"
             assert operation_before.completed_at is None
 
@@ -971,6 +974,8 @@ def test_interrupted_audit_export_effect_reuses_snapshot_and_publishes_once(
         )
         assert effect_after.state is SinkEffectState.FINALIZED
         assert effect_after.effect_id == effect_before.effect_id
+        attempts = factory.execution.sink_effects.get_attempts(effect_after.effect_id)
+        assert [a.generation for a in attempts if a.action is SinkEffectAttemptAction.INSPECT] == [1]
         assert effect_after.artifact_id == effect_before.artifact_id
         assert operation_after.operation_id == operation_before.operation_id
         assert operation_after.sink_effect_id == effect_after.effect_id

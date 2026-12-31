@@ -76,7 +76,33 @@ Investigate and resolve production pipeline issues.
    server: it continues the run. `elspeth resume` refuses such a run until you
    end it with `elspeth abandon <RUN_ID> --execute`.
 
+   A web run that cannot start or continue at this moment is not lost. The
+   server logs `run_recovery_deferred` once for each run and cause, looks at
+   the run again on each recovery pass, and logs
+   `run_recovery_no_longer_deferred` when the cause is gone:
+
+   | `cause` | What it means | What to do |
+   |---------|---------------|------------|
+   | `audit_store_unanswered` | The audit database gave no answer | Check the database if the cause stays |
+   | `session_store_unanswered` | The Sessions database gave no answer | Check the database if the cause stays |
+   | `pool_unanswered` | All database connections of the server were in use | Check the load if the cause stays |
+   | `store_write_refused` | A database can be read but refuses writes | See **If disk full** below |
+   | `file_store_unanswered` | The run's input, output or payload folder could not be read | Restore the file store |
+   | `session_lease_lost` | The server lost its hold on the session during the pass | Nothing |
+   | `secret_unavailable` | A credential or a local package of the run is missing | Restore it |
+
+   `run_cancel_audit_record_not_read` means that a cancelled run could not be
+   confirmed in the audit database. The cancel is kept, and a recovery pass
+   finishes it. `run_recovery_candidate_failed` names any other error. It
+   needs a repair if it stays.
+
 2. **If disk full:**
+   For `run_recovery_deferred` with cause `store_write_refused`, check free
+   space and write rights on both the audit and session databases. The web
+   server checks the run again on each recovery pass.
+   `composer_operation.worker_poll_write_refused` says the same about the
+   Sessions database: Composer requests wait until it can be written again.
+
    Stop writers and follow [Disk Full](database-maintenance.md#disk-full).
    Extend storage or move backups. Keep the payload files intact.
 

@@ -125,6 +125,7 @@ from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
     DISPLAY_TITLE_MAX_LENGTH,
     INTERPRETATION_REQUIREMENTS_KEY,
+    PENDING_INTERPRETATION_AUTHORING_TEXT,
     SOURCE_AUTHORING_KEY,
     SOURCE_COMPONENT_ID,
     AuthoredReviewRow,
@@ -201,6 +202,21 @@ _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELD_ORDER: Final[tuple[str, ...]] = (
     "draft",
 )
 _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELDS: Final[frozenset[str]] = frozenset(_AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELD_ORDER)
+_SOURCE_INTERPRETATION_KINDS: Final = frozenset({InterpretationKind.INVENTED_SOURCE, InterpretationKind.SOURCE_DATA_CONTRACT})
+
+
+def _source_review_owner_error(tool_name: str, index: int, kind: InterpretationKind) -> str:
+    repair = (
+        "Remove this row. The server adds it when applicable."
+        if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE)
+        else "Move this row to its owning node and retry."
+    )
+    return (
+        f"{tool_name} options.interpretation_requirements[{index}] kind {kind.value} is owned by a node. "
+        f"Source review rows may only be invented_source or source_data_contract. {repair}"
+    )
+
+
 _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELDS_TEXT: Final[str] = (
     ", ".join(
         (
@@ -212,7 +228,7 @@ _AUTHOR_OWNED_INTERPRETATION_REQUIREMENT_FIELDS_TEXT: Final[str] = (
 )
 _INTERPRETATION_REVIEW_FOLLOWUP: Final[str] = (
     "Author only vague_term and registered pipeline_decision rows; never author invented_source, "
-    "llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. "
+    "llm_prompt_template, llm_model_choice or source_data_contract rows. Remove any such row; the server owns it and adds it when applicable. "
     "Where request_interpretation_review is offered, call it as the review ownership rules direct; on a "
     "proposal-only surface the rows you author ride in the proposal and there is no review call."
 )
@@ -223,7 +239,7 @@ _INTERPRETATION_REQUIREMENTS_OWNERSHIP_SCHEMA_NOTE: Final[str] = (
     "Resolver-owned fields are not settable: "
     + ", ".join(sorted(_RESOLVER_OWNED_INTERPRETATION_REQUIREMENT_FIELDS))
     + ". Omit those fields. Author only vague_term and registered pipeline_decision rows; never author "
-    "invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. "
+    "invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows. Remove any such row; the server owns it and adds it when applicable. "
     "Where request_interpretation_review is offered, call it as the review ownership rules direct; on a "
     "proposal-only surface the rows you author ride in the proposal and there is no review call."
 )
@@ -1844,6 +1860,7 @@ def _mutation_result(
     post_call_hints: tuple[ComposerHint, ...] = (),
     full_replacement: bool = False,
     component_echo: bool = True,
+    edge_origins: tuple[str, ...] = (),
     catalog: PolicyCatalogView | None = None,
 ) -> ToolResult:
     """Build a ToolResult for a successful mutation.
@@ -1889,9 +1906,9 @@ def _mutation_result(
     else:
         validation = catalog.validate_composition_state(new_state).validation
         validation_snapshot_hash = catalog.snapshot.snapshot_hash
-    echo = None if full_replacement or not component_echo else _applied_component_echo(new_state, affected)
-    if echo == ECHO_OMITTED_NO_EXACT_FORM:
-        # The graph has no exact set_pipeline form, so no mutation on it can echo.
+    echo = None if full_replacement or not component_echo else _applied_component_echo(new_state, affected, edge_origins)
+    if echo == ECHO_OMITTED:
+        # The graph has no exact set_pipeline form, or the component is over the ceiling.
         echo = None
         post_call_hints = (*post_call_hints, _ECHO_OMITTED_HINT)
     return ToolResult(
@@ -2978,7 +2995,7 @@ def _mask_pending_interpretation_placeholders_for_authoring_validation(
     if not isinstance(prompt_template, str):
         return
     options["prompt_template"] = INTERPRETATION_PLACEHOLDER_RE.sub(
-        "pending interpretation",
+        PENDING_INTERPRETATION_AUTHORING_TEXT,
         prompt_template,
     )
 
@@ -3259,6 +3276,7 @@ def _resolver_owned_interpretation_requirement_error(
     seen_kind_terms: set[tuple[str, str]] = set()
     seen_normalized_user_terms: set[str] = set()
     seen_projected_ids: set[str] = set()
+    owner_error: str | None = None
     collision_error = (
         f"{tool_name} options.{INTERPRETATION_REQUIREMENTS_KEY} contains duplicate or "
         "colliding interpretation requirement identities. Each authored row must "
@@ -3311,6 +3329,8 @@ def _resolver_owned_interpretation_requirement_error(
             parsed_kind = InterpretationKind(kind)
         except ValueError:
             return malformed_error
+        if source and parsed_kind not in (*_SOURCE_INTERPRETATION_KINDS, InterpretationKind.PIPELINE_DECISION) and owner_error is None:
+            owner_error = _source_review_owner_error(tool_name, index, parsed_kind)
         if parsed_kind is InterpretationKind.VAGUE_TERM:
             try:
                 _validate_accepted_value_content(draft)
@@ -3346,7 +3366,7 @@ def _resolver_owned_interpretation_requirement_error(
             if projected_id in seen_projected_ids:
                 return collision_error
             seen_projected_ids.add(projected_id)
-    return registration_error
+    return registration_error or owner_error
 
 
 @observation_boundary(
@@ -3363,6 +3383,7 @@ def _canonical_interpretation_requirement_error(
     options: Mapping[str, Any],
     *,
     tool_name: str,
+    source: bool = False,
 ) -> str | None:
     """Enforce the canonical per-component interpretation-review invariant.
 
@@ -3384,13 +3405,17 @@ def _canonical_interpretation_requirement_error(
 
     seen_ids: set[str] = set()
     seen_kind_terms: set[tuple[str, str]] = set()
-    for requirement in requirements:
+    owner_error: str | None = None
+    for index, requirement in enumerate(requirements):
         requirement_id = requirement["id"]
-        kind_term = (requirement["kind"], requirement["user_term"].strip())
+        kind = InterpretationKind(requirement["kind"])
+        kind_term = (kind.value, requirement["user_term"].strip())
         if requirement_id in seen_ids or kind_term in seen_kind_terms:
             return error
         seen_ids.add(requirement_id)
         seen_kind_terms.add(kind_term)
+        if source and kind not in (*_SOURCE_INTERPRETATION_KINDS, InterpretationKind.PIPELINE_DECISION) and owner_error is None:
+            owner_error = _source_review_owner_error(tool_name, index, kind)
 
         if requirement["status"] == "pending":
             if type(requirement["draft"]) is not str or not requirement["draft"].strip():
@@ -3408,10 +3433,10 @@ def _canonical_interpretation_requirement_error(
             return error
         if type(requirement["accepted_value"]) is not str:
             return error
-        if not resolved_review_evidence_is_coherent(requirement, InterpretationKind(requirement["kind"])):
+        if not resolved_review_evidence_is_coherent(requirement, kind):
             return error
 
-    return None
+    return owner_error
 
 
 def _composition_canonical_interpretation_requirement_error(
@@ -3424,6 +3449,7 @@ def _composition_canonical_interpretation_requirement_error(
         error = _canonical_interpretation_requirement_error(
             source.options,
             tool_name=tool_name,
+            source=True,
         )
         if error is not None:
             return error
@@ -4381,7 +4407,7 @@ def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[_SetPipe
 # WHOLE state in the wider diagnostic serialization, so the cap bounds a
 # pathological single response — it is not a parsimony budget.
 _APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES: Final[int] = 16 * 1024
-ECHO_OMITTED_NO_EXACT_FORM: Final = "no_exact_form"
+ECHO_OMITTED: Final = "omitted"
 _ECHO_OMITTED_HINT: Final = ComposerHint(
     "The applied_component echo is omitted for this graph; get_pipeline_state for the component shows what was stored.",
     requires_tools=frozenset({"get_pipeline_state"}),
@@ -4391,7 +4417,8 @@ _ECHO_OMITTED_HINT: Final = ComposerHint(
 def _applied_component_echo(
     state: CompositionState,
     affected: tuple[str, ...],
-) -> AppliedComponentEcho | Literal["no_exact_form"] | None:
+    edge_origins: tuple[str, ...],
+) -> AppliedComponentEcho | Literal["omitted"] | None:
     """Project the components a successful mutation applied, post-finalizer.
 
     Alongside identities of structured prompt reviews, the echo gives the exact ``set_pipeline`` arguments that
@@ -4411,11 +4438,10 @@ def _applied_component_echo(
     exists to avoid.
 
     Returns ``None`` when nothing resolves (a removal whose subject is gone
-    from the new state) or when the canonical projection exceeds
-    ``_APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES``, and
-    ``ECHO_OMITTED_NO_EXACT_FORM`` when a component resolves but the state
-    cannot be represented as exact ``set_pipeline`` arguments (the caller
-    says so in one hint line). An oversized echo is dropped WHOLE, never
+    from the new state), and ``ECHO_OMITTED`` when a component resolves but the
+    state cannot be represented as exact ``set_pipeline`` arguments or the
+    canonical projection exceeds ``_APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES``
+    (the caller says so in one hint line). An oversized echo is dropped WHOLE, never
     truncated: half a component reads as a complete one and would author a
     wrong repair.
     """
@@ -4435,6 +4461,9 @@ def _applied_component_echo(
             if source_name in state.sources and source_name not in source_names:
                 source_names.append(source_name)
             continue
+        # A drawn edge names a source by its plain key. A step of the same name is shown beside it.
+        if component in edge_origins and component in state.sources and component not in source_names:
+            source_names.append(component)
         if component in state_node_ids:
             node_ids.add(component)
         elif component in state_output_names:
@@ -4448,7 +4477,7 @@ def _applied_component_echo(
         # The public authoring payload is unavailable for this state; the
         # model can still get the diagnostic view (and the exact reason) from
         # get_pipeline_state. An echo is never worth a second projection.
-        return ECHO_OMITTED_NO_EXACT_FORM
+        return ECHO_OMITTED
     assert payload is not None
     # Storage-path redaction runs on the full authoring payload before the echo
     # is narrowed: same bytes redacted, and the echo is then assembled directly
@@ -4494,5 +4523,5 @@ def _applied_component_echo(
         return None
 
     if len(canonical_json(echo).encode("utf-8")) > _APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES:
-        return None
+        return ECHO_OMITTED
     return echo

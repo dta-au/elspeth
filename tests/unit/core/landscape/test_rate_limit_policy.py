@@ -50,7 +50,7 @@ def test_run_policy_defaults_disabled_and_absent_preserve_pipeline_hash() -> Non
                 {
                     "version": 1,
                     "enabled": registry is enabled,
-                    "default_requests_per_minute": 60,
+                    "default_requests_per_minute": 200,
                     "default_limiter_wait_seconds": None,
                     "persistence_enabled": False,
                     "services": [],

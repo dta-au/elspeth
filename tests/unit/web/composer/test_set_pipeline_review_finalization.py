@@ -65,7 +65,11 @@ def _pending_arguments(tmp_path: Path, container: str) -> dict[str, Any]:
     _wire_pending_tone_review(arguments["nodes"][0])
     source = arguments["source"]
     source["options"][INTERPRETATION_REQUIREMENTS_KEY] = [
-        {"kind": "vague_term", "user_term": "source_contract", "draft": "The text column contains operator-supplied statements."}
+        {
+            "kind": "source_data_contract",
+            "user_term": "source_data_contract",
+            "draft": "The text column contains operator-supplied statements.",
+        }
     ]
     if container == "sources":
         arguments["sources"] = {"statements": arguments.pop("source")}
@@ -94,7 +98,7 @@ async def test_finalization_preserves_actual_candidate_reviews_and_other_authore
     state = _empty_state()
     context = _trained_context(data_dir=tmp_path)
     public = build_set_pipeline_candidate(arguments, state, context)
-    assert public.acceptable is True, public.result.to_dict()
+    assert public.acceptable is True, [(entry.error_code, entry.message) for entry in public.result.validation.errors]
     capture = open_call("set_pipeline", state, context)
     result = await _finalize_complete_set_pipeline_candidate(
         ReceivedToolArguments(arguments),
@@ -121,15 +125,69 @@ async def test_finalization_preserves_actual_candidate_reviews_and_other_authore
     assert "steer the model" in card["draft"]
     source_name = "source" if container == "source" else "statements"
     source = reviewed["source"] if container == "source" else reviewed["sources"][source_name]
-    assert source["options"][INTERPRETATION_REQUIREMENTS_KEY] == deep_thaw(
-        public.result.updated_state.sources[source_name].options[INTERPRETATION_REQUIREMENTS_KEY]
-    )
+    assert INTERPRETATION_REQUIREMENTS_KEY not in source["options"]
+    assert INTERPRETATION_REQUIREMENTS_KEY not in public.result.updated_state.sources[source_name].options
     trusted = build_set_pipeline_candidate(reviewed, state, result.context)
     assert trusted.acceptable is True, trusted.result.to_dict()
     assert trusted.result.updated_state == public.result.updated_state == result.candidate.result.updated_state
     refused = build_set_pipeline_candidate(reviewed, state, context)
     assert refused.acceptable is False
     assert {entry.error_code for entry in refused.result.validation.errors} == {"interpretation_requirements_invalid"}
+
+
+@pytest.mark.asyncio
+async def test_finalization_drops_a_source_review_the_accepted_candidate_cannot_carry(tmp_path: Path) -> None:
+    arguments = _pending_arguments(tmp_path, "source")
+    arguments["source"]["options"]["schema"] = {
+        "mode": "flexible",
+        "fields": ["text: str"],
+        "guaranteed_fields": ["text"],
+    }
+    state = _empty_state()
+    context = _trained_context(data_dir=tmp_path)
+    result = await _finalize_complete_set_pipeline_candidate(
+        ReceivedToolArguments(arguments),
+        state,
+        context,
+        plugin_snapshot=context.plugin_snapshot,
+        policy_catalog=context.catalog,
+        admission=open_call("set_pipeline", state, context),
+    )
+
+    assert result.candidate.acceptable is True
+    assert result.reviewed is not None
+    assert INTERPRETATION_REQUIREMENTS_KEY not in result.reviewed.to_wire()["source"]["options"]
+    assert INTERPRETATION_REQUIREMENTS_KEY not in result.candidate.result.updated_state.sources["source"].options
+
+
+@pytest.mark.asyncio
+async def test_finalization_preserves_an_applicable_product_written_source_review(tmp_path: Path) -> None:
+    arguments = _linear_args(tmp_path)
+    arguments["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY] = [
+        {
+            "kind": "source_data_contract",
+            "user_term": "source_data_contract",
+            "draft": "The source fields are supplied by the operator.",
+        }
+    ]
+    state = _empty_state()
+    context = _trained_context(data_dir=tmp_path)
+    public = build_set_pipeline_candidate(arguments, state, context)
+    assert public.acceptable is True
+    result = await _finalize_complete_set_pipeline_candidate(
+        ReceivedToolArguments(arguments),
+        state,
+        context,
+        plugin_snapshot=context.plugin_snapshot,
+        policy_catalog=context.catalog,
+        admission=open_call("set_pipeline", state, context),
+    )
+
+    assert result.candidate.acceptable is True
+    assert result.reviewed is not None
+    assert result.reviewed.to_wire()["source"]["options"][INTERPRETATION_REQUIREMENTS_KEY] == deep_thaw(
+        public.result.updated_state.sources["source"].options[INTERPRETATION_REQUIREMENTS_KEY]
+    )
 
 
 @pytest.mark.asyncio

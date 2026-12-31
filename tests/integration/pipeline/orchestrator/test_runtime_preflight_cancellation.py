@@ -44,7 +44,7 @@ from tests.fixtures.plugins import CollectSink, ListSource, PassTransform
 from tests.fixtures.provider_runs import make_provider_run
 from tests.integration.pipeline.test_replay_failed_rows import _Pipeline
 from tests.integration.pipeline.test_replay_resumed_rows import _LLM, _NAMES, _ROWS, _answer, _checks, _completed, _is_check, _resume
-from tests.unit.plugins.llm.test_provider_gateway import _completion_body, _gateway_response, _readyz_body
+from tests.unit.plugins.llm.test_provider_gateway import _completion_body, _error_body, _gateway_response, _readyz_body
 
 
 class _Readiness(PassTransform):
@@ -591,7 +591,7 @@ def test_cancelled_resume_readiness_preserves_snapshot_suffix_and_old_outcomes(
     assert set(old_outcomes).issubset(final_outcomes)
 
 
-@pytest.mark.parametrize(("status", "message"), [(401, "Unauthorized"), (403, "Input flagged by moderation")])
+@pytest.mark.parametrize(("status", "message"), [(401, "Unauthorized"), (402, "Declined"), (403, "Input flagged by moderation")])
 def test_openrouter_row_keeps_http_reason_and_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, message: str) -> None:
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
     pipeline = _Pipeline(tmp_path, "llm", {**_LLM}, _ROWS[:2])
@@ -601,17 +601,21 @@ def test_openrouter_row_keeps_http_reason_and_audit(tmp_path: Path, monkeypatch:
             side_effect=[
                 completion("ready"),
                 httpx.Response(status, text=body, headers={"content-type": "application/json"}),
+                *([completion("6")] if status != 403 else []),
                 completion("7"),
             ]
         )
         run_id = pipeline.live({**_NAMES})
-        assert route.call_count == 3
-    assert pipeline.live_exit_code == 1
-    assert [row["n"] for row in json.loads(pipeline.artifacts[0].read_text())] == [1]
+        assert route.call_count == (3 if status == 403 else 4)
+    assert pipeline.live_exit_code == (1 if status == 403 else 0)
+    assert [row["n"] for row in json.loads(pipeline.artifacts[0].read_text())] == ([1] if status == 403 else [0, 1])
     expected = f"HTTP {status} | provider error body redacted (body_present=true; chars={len(body)})"
-    [(index, destination, details)] = pipeline.failures(run_id)
-    assert (index, destination) == (0, "failed")
-    assert details["reason"] == "llm_call_failed" and details["error"] == expected
+    if status == 403:
+        [(index, destination, details)] = pipeline.failures(run_id)
+        assert (index, destination) == (0, "failed")
+        assert details["reason"] == "llm_call_failed" and details["error"] == expected
+    else:
+        assert pipeline.failures(run_id) == []
     with pipeline.database() as db, db.connection() as connection:
         error = connection.execute(
             select(calls_table.c.error_json).where(
@@ -620,6 +624,34 @@ def test_openrouter_row_keeps_http_reason_and_audit(tmp_path: Path, monkeypatch:
         ).scalar_one()
     recorded = json.loads(error)
     assert (recorded["type"], recorded["message"], recorded["retryable"]) == ("LLMClientError", expected, False)
+    assert recorded["category"] == {401: "key_refused", 402: "no_credit", 403: "client"}[status]
+    if status != 403:
+        _completed(pipeline.replay())
+
+
+def test_foreign_gateway_refusal_waits_past_ordinary_attempts(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
+    options = {**_LLM, "provider": "gateway", "endpoint": "https://gateway.example/v1", "model": "standard"}
+    pipeline = _Pipeline(tmp_path, "llm", options, _ROWS[:2])
+    pipeline.settings["rate_limit"] = {"enabled": False}
+    row_calls = 0
+
+    def answer(request: httpx.Request) -> httpx.Response:
+        nonlocal row_calls
+        if request.url.path == "/readyz":
+            return _gateway_response(_readyz_body())
+        if not _is_check(request):
+            row_calls += 1
+            if row_calls <= 3:
+                return _gateway_response(_error_body("upstream_unauthorized"), status_code=403, contract_header=None)
+        return _gateway_response(_completion_body(content="7"))
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as router:
+        router.route().mock(side_effect=answer)
+        run_id = pipeline.live({**_NAMES})
+    assert pipeline.live_exit_code == 0 and pipeline.failures(run_id) == []
+    assert row_calls == 5
+    assert [row["n"] for row in json.loads(pipeline.artifacts[0].read_text())] == [0, 1]
 
 
 class _RoundClock(threading.Event):
@@ -637,11 +669,33 @@ class _RoundClock(threading.Event):
         return self.is_set()
 
 
-@pytest.mark.parametrize("case", ["returns", "fresh", "refused", "moderated", "cancel", "long", "audit", "gateway", "gateway-refused"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "returns",
+        "fresh",
+        "fresh-refused",
+        "fresh-credit",
+        "refused",
+        "credit",
+        "moderated",
+        "cancel",
+        "cancel-refused",
+        "cancel-credit",
+        "long",
+        "audit",
+        "audit-refused",
+        "gateway",
+        "gateway-refused",
+        "gateway-credit",
+    ],
+)
 def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     """Only the last complete check is needed to replay or verify the resumed rows."""
     monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "replay-test-key")
     options: dict[str, object] = {**_LLM}
+    if case == "refused":
+        options["api_key"] = "test-key-of-the-provider"
     gateway = case.startswith("gateway")
     if gateway:
         options.update(provider="gateway", endpoint="https://gateway.example/v1", model="standard")
@@ -651,22 +705,28 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     pipeline.settings["sources"]["primary"]["options"]["snapshot_for_resume"] = True
     for sink in pipeline.settings["sinks"].values():
         sink["options"]["format"] = "jsonl"
-    clock = _RoundClock(cancel=case == "cancel")
-    starting = case != "fresh"
+    refusal = 401 if case.endswith("refused") else 402 if case.endswith("credit") else None
+    clock = _RoundClock(cancel=case.startswith("cancel"))
+    audit = case.startswith("audit")
+    starting = not case.startswith("fresh")
     failures = 0
+    repeated_key: str | None = None
 
     def stop_after_row(*args: Any, **kwargs: Any) -> None:
         accumulate_row_outcomes(*args, **kwargs)
         clock.set()
 
     def answer(request: httpx.Request) -> httpx.Response:
-        nonlocal failures
+        nonlocal failures, repeated_key
         check = request.url.path == "/readyz" if gateway else _is_check(request)
-        if not starting and check and failures < {"long": 122, "gateway": 3}.get(case, 4):
+        if not starting and check and failures < {"long": 122, "gateway": 3}.get(case, 2 if refusal else 4):
             failures += 1
             if case == "moderated":
                 return httpx.Response(403, json={"error": {"message": "Input flagged by moderation"}})
-            return httpx.Response(401 if case.endswith("refused") else 503)
+            if refusal == 401 and case == "refused":
+                repeated_key = request.headers["authorization"].removeprefix("Bearer ")
+                return httpx.Response(refusal, json={"error": {"message": repeated_key}})
+            return httpx.Response(refusal or 503)
         if gateway:
             return _gateway_response(_readyz_body() if check else _completion_body(content="7"))
         return _answer(request)
@@ -679,9 +739,14 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         with patch("elspeth.engine.orchestrator.source_iteration.accumulate_row_outcomes", autospec=True, side_effect=stop_after_row):
             initial = pipeline.invoke()
         run_id = pipeline.last_run()
-        if case == "fresh":
+        if case.startswith("fresh"):
             assert initial.exit_code != 0, initial.output
-            assert failures == 2 and clock.pauses == []
+            assert failures == (1 if refusal else 2) and clock.pauses == []
+            if refusal:
+                assert ("model service refused the key" if refusal == 401 else "model service reports no credit") in initial.output
+                with pipeline.database() as db, db.connection() as conn:
+                    refused = conn.execute(select(calls_table.c.error_json).where(calls_table.c.call_type == "llm")).scalar_one()
+                assert json.loads(refused)["category"] == ("key_refused" if refusal == 401 else "no_credit")
             assert _checks(pipeline, run_id) == ["failed"]
             return
         assert initial.exit_code == 3, initial.output
@@ -690,7 +755,7 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         starting = False
         clock.clear()
         with monkeypatch.context() as fault:
-            if case == "audit":
+            if audit:
 
                 def fail_close(*args: Any, **kwargs: Any) -> None:
                     raise RuntimeError("controlled audit write failure")
@@ -698,7 +763,11 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
                 fault.setattr(ExecutionRepository, "complete_operation", fail_close)
             resumed = _resume(tmp_path, run_id)
         checks = _checks(pipeline, run_id)[1:]
-        if case in ("returns", "gateway", "long"):
+        if refusal and not clock.cancel and not audit:
+            _completed(resumed)
+            assert failures == 2 and checks == ["failed", "failed", "completed"] and clock.pauses == [5, 10]
+            assert ("The model service refuses the key" if refusal == 401 else "The model service reports no credit") in resumed.output
+        elif case in ("returns", "gateway", "long"):
             _completed(resumed)
             rounds = {"returns": 2, "gateway": 1, "long": 61}[case]
             assert checks == ["failed"] * rounds + ["completed"]
@@ -718,29 +787,41 @@ def test_model_readiness_rounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             assert [json.loads(payloads.retrieve(ref))["attempt_count"] for ref in refs] == [1] + [2] * rounds + [2 if gateway else 1]
         else:
             assert resumed.exit_code != 0, resumed.output
-            assert failures == (1 if case.endswith("refused") or case == "moderated" else 2)
-            assert checks == ["open" if case == "audit" else "failed"]
-            assert clock.pauses == ([5] if case == "cancel" else [])
-            if case.endswith("refused"):
-                assert "model service refused the key" in resumed.output
+            assert failures == (1 if case == "moderated" or refusal else 2)
+            assert checks == ["open" if audit else "failed"]
+            assert clock.pauses == ([5] if clock.cancel else [])
+            if audit:
+                assert resumed.exit_code == 4 and "was not recorded" in resumed.output
             if case == "moderated":
                 assert "HTTP 403 | provider error body redacted" in resumed.output
                 assert "refused the key" not in resumed.output
-            if case == "cancel":
-                assert resumed.exit_code == 3 and "model service did not answer" in resumed.output
+            if clock.cancel:
+                assert resumed.exit_code == 3
+                if refusal:
+                    reason = "refused the key" if refusal == 401 else "reported no credit"
+                    assert f"The model service {reason} during the start-up check. The run was stopped." in resumed.output
+                    assert "model service did not answer" not in resumed.output
+                else:
+                    assert "model service did not answer" in resumed.output
             with pipeline.database() as db, db.connection() as conn:
                 status = conn.execute(select(runs_table.c.status)).scalar_one()
-            assert status == (RunStatus.INTERRUPTED if case == "cancel" else RunStatus.FAILED).value
+            assert status == (RunStatus.INTERRUPTED if clock.cancel else RunStatus.FAILED).value
             return
         assert pipeline.attempts(run_id) == [(row, 0, "completed", 2) for row in range(3)]
         assert [json.loads(line)["n"] for line in pipeline.artifacts[0].read_text().splitlines()] == [0, 1, 2]
         pipeline.settings["replay_from"] = run_id
         _completed(pipeline.replay())
         assert _checks(pipeline, pipeline.last_run()) == ["completed"]
-        if gateway:
+        if case == "refused":
+            assert repeated_key is not None
+            with pipeline.database() as db, db.connection() as conn:
+                response_refs = conn.execute(select(calls_table.c.response_ref).where(calls_table.c.response_ref.is_not(None))).scalars()
+                retained = [FilesystemPayloadStore(tmp_path / "payloads").retrieve(ref) for ref in response_refs]
+            assert retained and all(repeated_key.encode() not in payload for payload in retained)
+        if case == "gateway":
             # Verify must see the same final round: one 503, then readiness and a smoke completion.
             failures = 2
         _completed(pipeline.verify({**_NAMES}))
         assert _checks(pipeline, pipeline.last_run()) == ["completed"]
-        if gateway:
+        if case == "gateway":
             assert failures == 3

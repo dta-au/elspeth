@@ -6,7 +6,7 @@ construction the skill text names, with the real ``field_mapper`` and
 ``batch_stats`` config models (``create_catalog_service()``, not the mock
 catalog), and pin the exact error codes the model sees after every call:
 
-* the relay options ``{"schema": {"mode": "observed"}, "mapping": {}}``;
+* the taught relay options ``{"schema": {"mode": "observed"}}`` and ``on_error: discard``;
 * an aggregation reader and a coalesce reader, each behind one relay, in
   more than one call order, every in-between error cleared by the last call;
 * a coalesce re-pointed with and without resetting its ``input``;
@@ -28,7 +28,7 @@ from elspeth.web.composer.yaml_generator import generate_yaml
 from elspeth.web.dependencies import create_catalog_service
 from tests.unit.web.composer.test_tools import _empty_state, _valid_pipeline_args, execute_tool
 
-RELAY_OPTIONS: dict[str, Any] = {"schema": {"mode": "observed"}, "mapping": {}}
+RELAY_OPTIONS: dict[str, Any] = {"schema": {"mode": "observed"}}
 
 _CATALOG = create_catalog_service()
 

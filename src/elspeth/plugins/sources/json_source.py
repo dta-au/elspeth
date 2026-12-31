@@ -19,7 +19,7 @@ from elspeth.contracts import Determinism, PluginSchema, SourceRow
 from elspeth.contracts.audit import ValidationErrorSchemaMode
 from elspeth.contracts.contexts import SourceContext
 from elspeth.contracts.contract_builder import ContractBuilder, ContractFieldLimitExceeded, ContractRowRejected
-from elspeth.contracts.json_parser import check_json_depth
+from elspeth.contracts.json_parser import check_json_depth, load_source_json
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.schema_contract_factory import create_contract_from_config
@@ -164,7 +164,7 @@ class JSONSource(BaseSource):
     name = "json"
     determinism = Determinism.IO_READ
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d8e8396912c881af"
+    source_file_hash: str | None = "sha256:a6ba948650af4005"
     config_model = JSONSourceConfig
     # Override parent type - SourceDataConfig requires this to be set
     _on_validation_failure: str
@@ -334,7 +334,7 @@ class JSONSource(BaseSource):
                         # row too deep for the schema walker and audit hashing, so
                         # it must quarantine here as its raw line.
                         check_json_depth(line, max_depth=MAX_JSON_DEPTH)
-                        row = json.loads(line, parse_constant=reject_nonfinite_constant)
+                        row = load_source_json(line, parse_constant=reject_nonfinite_constant)
                     except (json.JSONDecodeError, ValueError) as e:
                         # External data parse failure - quarantine, don't crash
                         # Store raw line + metadata for audit traceability
@@ -377,7 +377,7 @@ class JSONSource(BaseSource):
                     # Same nesting bound as the JSONL path, over the whole file.
                     text = f.read()
                     check_json_depth(text, max_depth=MAX_JSON_DEPTH)
-                    data = json.loads(text, parse_constant=reject_nonfinite_constant)
+                    data = load_source_json(text, parse_constant=reject_nonfinite_constant)
                 except ValueError as e:
                     # File-level fault (bytes, structure, depth, NaN/Infinity) - treat as
                     # Tier 3 boundary. External data can be malformed; don't crash the pipeline

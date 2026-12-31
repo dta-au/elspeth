@@ -21,7 +21,7 @@ from elspeth.contracts.contract_builder import ContractBuilder
 from elspeth.contracts.declaration_contracts import resolve_payload_schema_key_sets
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw, freeze_fields
-from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.json_parser import DUPLICATE_JSON_KEY, parse_json_strict
 from elspeth.contracts.plugin_assistance import ComposerHint, ComposerHintWire, PluginAssistanceExample
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.plugin_roles import require_output_declaring_plugin
@@ -59,6 +59,7 @@ from elspeth.web.composer.hint_requirements import validate_hint_requirements
 from elspeth.web.composer.redaction import _JsonInteger, _OmittableString
 from elspeth.web.composer.response_contracts import SelectedResponseContract
 from elspeth.web.composer.source_inspection import (
+    NESTED_FIELD_WARNING,
     ConfiguredJsonInspection,
     SourceInspectionFacts,
     derive_extra_column_risk,
@@ -1082,7 +1083,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "A node's interpretation_requirements entry is malformed. interpretation_requirements is a list of review entry objects, each carrying string fields kind, user_term, and draft; the server-owned id and status fields are filled automatically.",
         "Correct the malformed entry and send it again: each entry is an object {kind, user_term, draft} with non-empty string values and optional display_title "
         f"(a human-readable name of 1-{DISPLAY_TITLE_MAX_LENGTH} characters)"
-        ' — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata. Leave out only the reviews of an LLM prompt template and model choice, which the server stages. '
+        ' — e.g. {"kind": "pipeline_decision", "user_term": "prompt_injection_shield_recommendation", "draft": "<recommendation text>"} — and never author id, status, or resolved review metadata. Leave out only the server-owned reviews of an LLM prompt template and model choice; the server adds them when applicable. '
         "Leaving out a gate, web request identity or prompt shield decision does not settle it: it stays open until the user decides on its card.",
     ),
     (
@@ -4592,14 +4593,15 @@ def _compute_proof_diagnostics_for_source(
         fetch_transform_names = http_fetch_transform_names()
         downstream_nodes = _runtime_nodes_downstream_of_connection(source.on_success, state.nodes)
         if not any(node.plugin in fetch_transform_names for node in downstream_nodes):
+            url_candidate_count = len(facts.url_candidates)
+            link_word = "link" if url_candidate_count == 1 else "links"
             diagnostics.append(
                 {
                     "code": "text_source_url_without_web_scrape",
                     "severity": "warning",
                     "message": (
-                        f"The source text contains URL candidates {list(facts.url_candidates)}. "
-                        "No compatible HTTP fetch transform is wired downstream from this source, "
-                        "so a link goes on as the text it is. This does not stop the run."
+                        f"The text source contains {url_candidate_count} possible {link_word} and no compatible HTTP fetch transform. "
+                        "If the request needs the page, add one; otherwise change nothing."
                     ),
                     "suggested_repair": (
                         "If the request needs the content of the page, discover an available compatible HTTP fetch transform, "
@@ -4609,7 +4611,7 @@ def _compute_proof_diagnostics_for_source(
                     "evidence_locator": {
                         "source": "blob",
                         "blob_id": str(blob_id),
-                        "url_candidates": list(facts.url_candidates),
+                        "url_candidate_count": url_candidate_count,
                     },
                 }
             )
@@ -4700,13 +4702,21 @@ def _compute_proof_diagnostics_for_source(
             {
                 "code": "source_inspection_warning",
                 "severity": "info",
-                "message": warning,
+                "message": _without_row_text(warning),
                 "suggested_repair": None,
                 "evidence_locator": {"source": "blob", "blob_id": str(blob_id)},
             }
         )
 
     return diagnostics
+
+
+def _without_row_text(warning: str) -> str:
+    """The two warnings that name a JSON field, without the name: it comes from the rows. inspect_source shows it."""
+    if warning.endswith(NESTED_FIELD_WARNING):
+        return f"A source field {NESTED_FIELD_WARNING}"
+    problem, duplicate, _key = warning.partition(DUPLICATE_JSON_KEY)
+    return f"{problem}an object names the same key twice; inspect_source shows which" if duplicate else warning
 
 
 def _with_listed_type_findings(diagnostics: list[ProofDiagnosticPayload]) -> list[ProofDiagnosticPayload]:
@@ -5155,7 +5165,7 @@ _PREVIEW_PIPELINE_DECLARATION = ToolDeclaration(
     "list is not proof of a satisfied contract: `from`, `to` which is "
     "`output:<name>` for a sink, the `producer_guarantees` and "
     "`consumer_requires` field names, the `missing_fields` between them, "
-    "and `satisfied`), `proof_diagnostics` (may include source URLs), "
+    "and `satisfied`), `proof_diagnostics` (never row data), "
     "`structural_preview` when present (an advisory re-check whose "
     "`is_valid` is not the verdict), and a read-only overview: `sources` "
     "(keyed by source name, each with `plugin`, `on_success` and "

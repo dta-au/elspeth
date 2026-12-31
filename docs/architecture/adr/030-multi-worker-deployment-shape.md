@@ -112,6 +112,13 @@ individually under a grace period and a no-unexpired-leases precondition.
 admission (status RUNNING + live seat + matching `runs.config_hash`),
 preceded by a filesystem-writability preflight. No supervisor daemon.
 
+> **31 December 2026**
+>
+> **Not yet met in 0.8.22:** If any aggregation uses `trigger.count` or reads
+> `batch_count` in its condition, `elspeth join` refuses a second worker to keep
+> the groups stable. Let the running worker finish alone, or if it has stopped,
+> use `elspeth resume <run_id>` to check how to continue.
+
 Identity is `worker:{run_id}:{uuid4().hex}`, registered in `run_workers` and
 used as the scheduler `lease_owner` — extending, never reshaping, ADR-026's
 opaque-owner-string scheme. Identities are single-use: `departed`/`evicted`

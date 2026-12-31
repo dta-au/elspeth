@@ -267,7 +267,9 @@ class _HeldRun:
         """The run's status in the audit store, as recovery reads it."""
         from elspeth.web.execution.recovery import observe_run
 
-        observation = observe_run(str(self.settings.landscape_url), self.run_id, create_tables=False)
+        observation = observe_run(
+            str(self.settings.landscape_url), self.run_id, create_tables=False, passphrase=self.settings.landscape_passphrase
+        )
         return None if observation.status is None else observation.status.value
 
     def terminal_writes(self) -> list[tuple[str, str]]:
@@ -324,6 +326,7 @@ async def _run_with_a_held_write(
     give_up_seconds: float | None = None,
     deployment: ActivationTarget | None = None,
     snapshot_for_resume: bool = False,
+    passphrase: str | None = None,
     through_a_transform: bool = False,
     pipeline: Callable[[Path, Path], CompositionState] | None = None,
     plugins: tuple[str, ...] = (),
@@ -350,6 +353,7 @@ async def _run_with_a_held_write(
     settings = WebSettings(
         data_dir=tmp_path,
         landscape_url=f"sqlite:///{tmp_path}/runs/audit.db",
+        landscape_passphrase=passphrase,
         payload_store_path=tmp_path / "payloads",
         deployment_target="linux-systemd" if deployment else "default",
         deployment_state_mode="sqlite-single" if deployment else "auto",
@@ -367,7 +371,7 @@ async def _run_with_a_held_write(
         if deployment is not None:
             enroll(settings, deployment)
             active = app_lifetime.enter_context(deployment.launch())
-            active.verify_existing(landscape_url=settings.get_landscape_url())
+            active.verify_existing(landscape_url=settings.get_landscape_url(), passphrase=settings.landscape_passphrase)
         app = create_app(settings=settings)
         app.state.auth_provider.create_user("testuser", "testpass123", display_name="Test User")
         wire_test_pipeline_user_authority(app, identity_id="testuser", engine=app.state.session_engine)

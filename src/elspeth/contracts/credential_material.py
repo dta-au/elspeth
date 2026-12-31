@@ -6,10 +6,9 @@ keys, and credentials embedded in HTTP URLs.  It does not decode arbitrary
 base64, hex, compressed, encrypted, or cross-field content and is not a
 general-purpose DLP system.
 
-One set serves every consumer: refusing at an authoring or model-output
-boundary, audit scrubbing, redaction, withholding and engine evidence checks.
-The set names known credential formats. The words around a value and shapes
-of personal data play no part in it.
+Declared credential fields serve detection boundaries; audit scrubbing and
+the other consumers use the closed formats, private keys, and credential-bearing
+URLs. The words around a value and shapes of personal data play no part in it.
 """
 
 from __future__ import annotations
@@ -810,7 +809,7 @@ def _scrubs_text(value: str) -> bool:
     )
 
 
-def scrub_credential_material(value: Any, *, parent_key: str | None = None) -> Any:
+def scrub_credential_material(value: Any) -> Any:
     """Return a deep credential-redacted copy using the detector authority.
 
     Audit scrubbing is a non-raising backstop.  Unsupported objects pass
@@ -818,7 +817,7 @@ def scrub_credential_material(value: Any, *, parent_key: str | None = None) -> A
     fixed sentinel, avoiding partial disclosure through preserved structure.
     """
     try:
-        return _scrub(value, parent_key=parent_key, active_ids=set(), depth=0, nodes=[0])
+        return _scrub(value, active_ids=set(), depth=0, nodes=[0])
     except Exception:
         # This is the final audit-persistence backstop for hostile external
         # containers. Never preserve a value from a traversal that did not
@@ -867,7 +866,6 @@ def _scrub_mapping(
             scrubbed_key = REDACTED_CREDENTIAL_TEXT if isinstance(key, str) and _scrubs_text(key) else key
             result[scrubbed_key] = _scrub(
                 child,
-                parent_key=key if isinstance(key, str) else None,
                 active_ids=active_ids,
                 depth=depth + 1,
                 nodes=nodes,
@@ -900,7 +898,7 @@ def _scrub_sequence(
         for item_index, child in enumerate(value):
             if item_index >= 512:
                 return REDACTED_CREDENTIAL_TEXT
-            result.append(_scrub(child, parent_key=None, active_ids=active_ids, depth=depth + 1, nodes=nodes))
+            result.append(_scrub(child, active_ids=active_ids, depth=depth + 1, nodes=nodes))
         return result
     except Exception:
         return REDACTED_CREDENTIAL_TEXT
@@ -926,7 +924,7 @@ def _scrub_set(
         for item_index, child in enumerate(value):
             if item_index >= 512:
                 return REDACTED_CREDENTIAL_TEXT
-            result.append(_scrub(child, parent_key=None, active_ids=active_ids, depth=depth + 1, nodes=nodes))
+            result.append(_scrub(child, active_ids=active_ids, depth=depth + 1, nodes=nodes))
         return sorted(result, key=repr)
     except Exception:
         return REDACTED_CREDENTIAL_TEXT
@@ -937,15 +935,12 @@ def _scrub_set(
 def _scrub(
     value: Any,
     *,
-    parent_key: str | None,
     active_ids: set[int],
     depth: int,
     nodes: list[int],
 ) -> Any:
     nodes[0] += 1
     if depth > 32 or nodes[0] > 4096:
-        return REDACTED_CREDENTIAL_TEXT
-    if parent_key is not None and is_secret_field(parent_key):
         return REDACTED_CREDENTIAL_TEXT
     shape = _audit_scrub_shape(value)
     if shape == "mapping":

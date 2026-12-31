@@ -15,7 +15,6 @@ snapshot is taken from ``settings.model_dump()`` in ``resolve_config()``, so the
 residual mutability window is first-party in-process only.
 """
 
-import ast
 import re
 import warnings
 from collections.abc import Callable, Mapping
@@ -43,6 +42,7 @@ from elspeth.contracts.config.runtime import ResolvedServiceRateLimit
 from elspeth.contracts.emitted_option import ENV_VAR_REFERENCE_PATTERN
 from elspeth.contracts.enums import UNIQUE_NODE_NAMES_RULE, OutputMode, RunMode
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.rate_limit import DEFAULT_REQUESTS_PER_MINUTE
 from elspeth.contracts.security import SecretFingerprintError as SecretFingerprintError
 from elspeth.contracts.sink import FAILSINK_ELIGIBLE_PLUGIN_TEXT, validate_raw_csv_headers
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -58,6 +58,7 @@ from elspeth.core.llm_profiles import (
     require_lowered_llm_profile_alias,
     validate_profile_alias,
 )
+from elspeth.core.pipeline_yaml import pipeline_loader
 from elspeth.core.secrets import is_secret_field
 
 DynaconfKeyNormalizer = dynaconf_normalization.DynaconfKeyNormalizer
@@ -178,7 +179,7 @@ def load_bounded_pipeline_yaml(yaml_content: str) -> Any:
     """Parse in-memory pipeline YAML with safe construction and local limits."""
     if len(yaml_content.encode("utf-8")) > MAX_IN_MEMORY_PIPELINE_YAML_BYTES:
         raise ValueError(f"YAML content exceeds the {MAX_IN_MEMORY_PIPELINE_YAML_BYTES} byte YAML limit")
-    return _load_within_structure_limits(yaml_content)
+    return _load_within_structure_limits(yaml_content, pipeline_loader(_BoundedInMemoryYamlLoader))
 
 
 RenderedPipelineYamlText = NewType("RenderedPipelineYamlText", str)
@@ -208,14 +209,12 @@ def load_rendered_pipeline_yaml(rendered: RenderedPipelineYamlText) -> Any:
     produced only by :func:`render_pipeline_yaml`, so YAML a user or the CLI
     supplied cannot reach this loader without a visible cast.
     """
-    return _load_within_structure_limits(rendered)
+    return _load_within_structure_limits(rendered, _BoundedInMemoryYamlLoader)
 
 
-def _load_within_structure_limits(yaml_content: str) -> Any:
+def _load_within_structure_limits(yaml_content: str, loader: type[yaml.SafeLoader]) -> Any:
     try:
-        # Explicit Loader= is intentional: _BoundedInMemoryYamlLoader subclasses
-        # SafeLoader and only tightens alias/depth/node limits.
-        return yaml.load(yaml_content, Loader=_BoundedInMemoryYamlLoader)
+        return yaml.load(yaml_content, Loader=loader)
     except (yaml.YAMLError, RecursionError) as exc:
         raise ValueError(f"YAML parse failed: {exc.__class__.__name__}") from exc
 
@@ -583,46 +582,12 @@ class TriggerConfig(BaseModel):
         # Trigger conditions are batch-level only: row may only expose these keys.
         allowed_row_keys = frozenset({"batch_count", "batch_age_seconds"})
 
-        def _extract_string_key(node: ast.AST) -> str | None:
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                return node.value
-            return None
-
-        parsed = ast.parse(v, mode="eval")
-        invalid_keys: set[str] = set()
-
-        for node in ast.walk(parsed):
-            key: str | None = None
-
-            # row['key']
-            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "row":
-                key = _extract_string_key(node.slice)
-                if key is None:
-                    raise ValueError(
-                        "Trigger condition row keys must be string literals. Allowed keys: row['batch_count'], row['batch_age_seconds']."
-                    )
-
-            # row.get('key') / row.get('key', default)
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "row"
-                and node.func.attr == "get"
-                and node.args
-            ):
-                key = _extract_string_key(node.args[0])
-                if key is None:
-                    raise ValueError(
-                        "Trigger condition row.get() keys must be string literals. "
-                        "Allowed keys: row['batch_count'], row['batch_age_seconds']."
-                    )
-
-            if key is None:
-                continue
-            if key not in allowed_row_keys:
-                invalid_keys.add(key)
-
+        reads = parser.static_field_reads()
+        if not reads.complete:
+            raise ValueError(
+                "Trigger condition row keys must be string literals. Allowed keys: row['batch_count'], row['batch_age_seconds']."
+            )
+        invalid_keys = reads.fields - allowed_row_keys
         if invalid_keys:
             invalid_display = ", ".join(sorted(repr(key) for key in invalid_keys))
             raise ValueError(
@@ -642,6 +607,13 @@ class TriggerConfig(BaseModel):
                 f"to create conditions like: row['batch_count'] >= 100"
             )
         return v
+
+    @property
+    def groups_by_count(self) -> bool:
+        from elspeth.core.expression_parser import ExpressionParser
+
+        condition = self.condition
+        return self.has_count or (condition is not None and "batch_count" in ExpressionParser(condition).static_field_reads().fields)
 
     @property
     def has_count(self) -> bool:
@@ -1949,7 +1921,7 @@ class RateLimitSettings(BaseModel):
     Example YAML:
         rate_limit:
           enabled: true
-          default_requests_per_minute: 60
+          default_requests_per_minute: 200
           persistence_path: ./rate_limits.db
           services:
             openai:
@@ -1961,7 +1933,9 @@ class RateLimitSettings(BaseModel):
     model_config = {"frozen": True, "extra": "forbid"}
 
     enabled: bool = Field(default=True, description="Enable rate limiting for external calls")
-    default_requests_per_minute: int = Field(default=60, gt=0, description="Requests per minute unless overridden for a service")
+    default_requests_per_minute: int = Field(
+        default=DEFAULT_REQUESTS_PER_MINUTE, gt=0, description="Requests per minute unless overridden for a service"
+    )
     default_limiter_wait_seconds: float | None = Field(
         default=None,
         strict=True,

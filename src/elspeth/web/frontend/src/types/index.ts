@@ -921,6 +921,7 @@ export interface RunWaitingFrame {
 }
 
 export type ModelWait =
+  | { kind: "key_refused" | "no_credit"; since: string; until: string | null; step: string }
   | { kind: "service_away" | "one_request"; since: string; until: string }
   | { kind: "startup"; since: string; until: null };
 
@@ -1350,7 +1351,7 @@ export interface ApiError {
 }
 
 export interface StorageQuotaRefusal {
-  scope: "identity" | "container";
+  scope: "identity" | "container" | "session";
   limit: string | number;
   cap: string | number | null;
   ceiling: string | number | null;

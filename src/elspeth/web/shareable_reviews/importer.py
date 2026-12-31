@@ -50,6 +50,7 @@ from elspeth.contracts.payload_store import PayloadNotFoundError
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.core.payload_ledger.files import MissingPayloadError
 from elspeth.web.auth.models import UserIdentity
+from elspeth.web.blobs.schemas import session_storage_quota_detail
 from elspeth.web.composer.state import CompositionMetadataNameError, CompositionRestoreError, CompositionState
 from elspeth.web.composer.yaml_generator import generate_public_yaml
 from elspeth.web.config import WebSettings
@@ -308,7 +309,7 @@ async def _copy_files(
             except StorageAccountingUnavailableError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from None
             except BlobQuotaExceededError as exc:
-                raise HTTPException(status_code=413, detail=str(exc)) from None
+                raise HTTPException(status_code=413, detail=session_storage_quota_detail(exc)) from None
             # The copy must be the frozen file the sharer shared (spec §2 step 4).
             if record.content_hash != entry["sha256"]:
                 raise AuditIntegrityError(

@@ -756,6 +756,11 @@ audit-integrity / framework error is **exit 4**.)
 
 ### Attach a follower (`elspeth join`)
 
+> **Not yet met in 0.8.22:** If any aggregation uses `trigger.count` or reads
+> `batch_count` in its condition, `elspeth join` refuses a second worker to keep
+> the groups stable. Let the running worker finish alone, or if it has stopped,
+> use `elspeth resume <run_id>` to check how to continue.
+
 ```bash
 elspeth join <RUN_ID> --settings <SETTINGS_FILE>
 ```

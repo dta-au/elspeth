@@ -3,8 +3,7 @@
 The properties under test:
 
 * ``_resolved(doc).load()`` returns or raises exactly what the deleted round
-  trip did, kept here as a test-local reference implementation,
-  ``load_bounded_pipeline_yaml(yaml.dump(doc, default_flow_style=False, sort_keys=False))``,
+  trip did, using the product writer and the reader for its rendered text,
   for every document that round trip admitted by size;
 * a plain document is neither rendered nor parsed;
 * the resolved configuration's size is judged as text bytes of its data
@@ -34,6 +33,8 @@ from elspeth.core.config import (
     MAX_IN_MEMORY_PIPELINE_YAML_DEPTH,
     MAX_IN_MEMORY_PIPELINE_YAML_NODES,
     load_bounded_pipeline_yaml,
+    load_rendered_pipeline_yaml,
+    render_pipeline_yaml,
 )
 
 _MODULE = "elspeth.web.execution._rendered_pipeline_yaml"
@@ -55,8 +56,23 @@ def _of_text(text: str) -> Any:
 
 
 def _reference_round_trip(document: object) -> object:
-    """The deleted path: dump the document, then parse the text back."""
-    return load_bounded_pipeline_yaml(yaml.dump(document, default_flow_style=False, sort_keys=False))
+    """Round-trip an in-memory value without interpreting it as user-authored text."""
+    rendered = render_pipeline_yaml(document)
+    loaded = load_rendered_pipeline_yaml(rendered)
+    assert _identical(loaded, yaml.safe_load(rendered))
+    return loaded
+
+
+@pytest.mark.parametrize("value", ["\ud800", "\udfff", "\ud83d\ude00"])
+def test_rendered_code_units_stay_exact_while_supplied_escapes_are_decoded(value: str) -> None:
+    document = {"value": value, "when": datetime.date(2000, 1, 1)}
+    assert _resolved(document).load() == document
+    supplied = _of_text(render_pipeline_yaml(document))
+    if len(value) == 2:
+        assert supplied.load()["value"] == "😀"
+    else:
+        with pytest.raises(ValueError, match="YAML parse failed: ConstructorError"):
+            supplied.load()
 
 
 def _identical(left: object, right: object) -> bool:
@@ -221,7 +237,7 @@ def test_shared_container_is_refused_as_an_alias_exactly_as_before() -> None:
     shared = {"k": "v"}
     document = {"a": shared, "b": shared}
     with pytest.raises(ValueError) as reference:
-        _reference_round_trip(document)
+        load_bounded_pipeline_yaml(render_pipeline_yaml(document))
     with pytest.raises(ValueError) as rendered:
         _resolved(document).load()
     assert str(rendered.value) == str(reference.value) == "YAML parse failed: ComposerError"
@@ -374,7 +390,7 @@ def test_a_resolved_document_outside_plain_data_has_no_rendered_text_limit() -> 
     assert len(rendered.encode("utf-8")) > MAX_IN_MEMORY_PIPELINE_YAML_BYTES
     # The deleted path refused it on the length of the escaped rendering.
     with pytest.raises(ValueError, match="byte YAML limit"):
-        _reference_round_trip(document)
+        load_bounded_pipeline_yaml(rendered)
     assert _resolved(document).load() == yaml.load(rendered, Loader=yaml.SafeLoader)
 
 
@@ -442,9 +458,9 @@ def test_limit_passes_at_the_boundary_and_refuses_one_over_exactly_as_before(
 ) -> None:
     at_limit = builder(limit)
     over_limit = builder(limit + 1)
-    reference_ok = _reference_round_trip(at_limit)
+    reference_ok = load_bounded_pipeline_yaml(render_pipeline_yaml(at_limit))
     with pytest.raises(ValueError) as reference_refusal:
-        _reference_round_trip(over_limit)
+        load_bounded_pipeline_yaml(render_pipeline_yaml(over_limit))
     assert type(reference_refusal.value) is ValueError
     assert str(reference_refusal.value) == "YAML parse failed: ComposerError"
 

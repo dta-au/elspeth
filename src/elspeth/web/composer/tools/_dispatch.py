@@ -46,7 +46,7 @@ from elspeth.web.composer.state import (
 from elspeth.web.composer.tool_admission import AdmissionCapture
 from elspeth.web.composer.tools._common import (
     _ECHO_OMITTED_HINT,
-    ECHO_OMITTED_NO_EXACT_FORM,
+    ECHO_OMITTED,
     ReviewedSourceAuthority,
     RuntimePreflight,
     ToolContext,
@@ -1122,8 +1122,9 @@ def execute_tool(
             if reviewed is not result.updated_state:
                 result = replace(result, updated_state=reviewed, _validation_snapshot_hash=None)
                 if result.applied_component is not None:
-                    echo = _applied_component_echo(reviewed, result.affected_nodes)
-                    if echo is None or echo == ECHO_OMITTED_NO_EXACT_FORM:
+                    origins = tuple(result.applied_component["sources"]) if "sources" in result.applied_component else ()
+                    echo = _applied_component_echo(reviewed, result.affected_nodes, origins)
+                    if echo is None or echo == ECHO_OMITTED:
                         result = replace(result, applied_component=None, post_call_hints=(*result.post_call_hints, _ECHO_OMITTED_HINT))
                     else:
                         result = replace(result, applied_component=echo)

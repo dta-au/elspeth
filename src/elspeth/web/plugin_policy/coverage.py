@@ -265,9 +265,23 @@ def _is_transparent_check(node: NodeSpec) -> bool:
 
 
 def _is_adjacent_passthrough(node: NodeSpec) -> bool:
-    """The closed set allowed between a model and its required control."""
+    """The closed set allowed after a model and before its required control."""
     structural = node.node_type in ("queue", "row_union") or (node.node_type == "gate" and node.plugin is None)
     return structural or _is_transparent_check(node)
+
+
+def _is_input_adjacent_passthrough(node: NodeSpec) -> bool:
+    """The closed set allowed after a required control and before its model.
+
+    A union is allowed because the walk follows every branch into it and each
+    field keeps its name. A nested merge puts a whole branch row under a new
+    name, so fields the control did not name come along. A transform belongs
+    here only when it changes no value and adds no field.
+    """
+    if node.node_type == "coalesce":
+        return node.merge == "union"
+    unchanged = node.node_type == "transform" and node.plugin in ("passthrough", "keyword_filter")
+    return unchanged or _is_adjacent_passthrough(node)
 
 
 def control_coverage_findings(state: CompositionState, capability: PluginCapability) -> tuple[ControlCoverageFinding, ...]:
@@ -531,7 +545,7 @@ def prompt_shield_input_gap(node: NodeSpec, graph: OutputStreamGraph) -> InputCo
                 missing = incomplete_controls.setdefault(producer.id, set())
                 if field is not None:
                     missing.add(field)
-            if not _is_adjacent_passthrough(producer):
+            if not _is_input_adjacent_passthrough(producer):
                 neighbor_steps.add(producer.id)
                 continue
             active.add(key)

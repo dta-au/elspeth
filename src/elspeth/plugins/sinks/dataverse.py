@@ -420,7 +420,7 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
 
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:1b85bf17615a10ab"
+    source_file_hash: str | None = "sha256:8d9b71b5bba1859f"
     determinism = Determinism.EXTERNAL_CALL
     config_model = DataverseSinkConfig
     idempotent = True  # PATCH upsert is idempotent — safe for retries and crash recovery (engine does not yet read this flag)
@@ -962,26 +962,39 @@ class DataverseSink(BaseSink, MemberSinkEffectCapability, FreshMemberReconcileCa
         if self._client is None:
             raise FrameworkBugError("Dataverse client is unavailable — on_start() was not called")
         url, expected, descriptor = self._validate_member_effect(plan, member, effect_input)
+        first = response = None
+        annotations = (_NAVIGATION_PROPERTY_ANNOTATION,)
+        check = _member_authority(ctx)
         try:
-            response = self._client.get_page(url, annotations=(_NAVIGATION_PROPERTY_ANNOTATION,), before_send=_member_authority(ctx))
+            first = self._client.get_page(url, annotations=annotations, before_send=check)
+            pages = self._client.paginate_odata(first, annotations=annotations, before_send=check) if first.announces_more else (first,)
+            for page in pages:
+                if page.rows:
+                    if response is not None or len(page.rows) != 1:
+                        return SinkEffectReconcileResult.unknown(evidence=self._member_group_evidence(plan, "ambiguous"))
+                    response = page
+                if page.next_link is not None:
+                    page.for_source_read()
+                elif page.announces_more:
+                    raise DataverseClientError("Lookup lacks a usable next link", retryable=False, status_code=page.status_code)
         except DataverseHeaderRefusal:
             reject_http_header()
         except DataverseLimiterRefusal as exc:
             # An unsent lookup cannot establish whether a prior PATCH succeeded.
             raise exc.refusal from None
         except DataverseClientError as exc:
-            if exc.status_code == 404:
+            if first is None and exc.status_code == 404:
                 return SinkEffectReconcileResult.not_applied(evidence=self._member_group_evidence(plan, "missing"))
-            if _lookup_was_not_answered(exc):
+            refused_link = first is not None and exc.error_category == "ssrf_rejected"
+            if not refused_link and _lookup_was_not_answered(exc):
                 raise SinkEffectTargetUnavailableError(self.name, exc) from exc
             if fresh:
                 # No write of this row can have been applied, so nothing is uncertain: the next resume asks again.
-                raise SinkEffectTargetUnavailableError(self.name, exc, answer=_unhelpful_lookup_answer(exc)) from exc
+                answer = "with an unusable next link" if refused_link else _unhelpful_lookup_answer(exc)
+                raise SinkEffectTargetUnavailableError(self.name, exc, answer=answer) from exc
             return SinkEffectReconcileResult.unknown(evidence=self._member_group_evidence(plan, "unverifiable"))
-        if len(response.rows) == 0:
+        if response is None:
             return SinkEffectReconcileResult.not_applied(evidence=self._member_group_evidence(plan, "missing"))
-        if len(response.rows) != 1:
-            return SinkEffectReconcileResult.unknown(evidence=self._member_group_evidence(plan, "ambiguous"))
         exact = all(_reconciled_property_matches(response, key, value) for key, value in expected.items())
         if not exact:
             if fresh:

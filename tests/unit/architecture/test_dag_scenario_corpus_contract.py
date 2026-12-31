@@ -1173,7 +1173,15 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # digest moves in seventeen places, and with it the reopen-resume full history
 # (bddb92f6... -> a8f8d27a..., measured by the production harness; with the former
 # digest put back the former history holds). Previous registry pin 788700b5...
-EXPECTED_CASE_REGISTRY_SHA256 = "935370f7949b8af354e0d699cb4f904ed1b3c892311e130534ca5e80b3b743a1"
+# The default call rate is 200 a minute: fourteen settings digests move, and with
+# them the reopen-resume full history (a8f8d27a... -> 41447968..., measured by the
+# production harness; with a default of 60 put back every former value holds).
+# Previous registry pin 935370f7...
+# The JSON source refuses repeated keys and the JSON output checks how a file
+# ends: two plugin digests move, and with the output's the reopen-resume full
+# history (41447968... -> b5415421..., measured by the production harness).
+# Previous registry pin c29e26dd...
+EXPECTED_CASE_REGISTRY_SHA256 = "82b3b83a2759ac41c24a7370e2fa76a1efae4b3b7a8bd3caf382642121d81c84"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

@@ -145,12 +145,10 @@ class TestSourceKindDetection:
 
     @pytest.mark.parametrize("encoding", ["utf-8", "utf-16-le", "utf-16-be", "utf-32-le", "utf-32-be"])
     @pytest.mark.parametrize(
-        ("file_format", "content", "leading_records"),
-        [("jsonl", '{"id":1}\n{"id":2}\n', False), ("json", '[{"id":1},{"id":2}]', False), ("json", '[{"id":1},{"id":2}]', True)],
+        ("file_format", "content", "complete"),
+        [("jsonl", '{"id":1}\n{"id":2}\n', True), ("json", '[{"id":1},{"id":2}]', True), ("json", '[{"id":1},{"id":2}]', False)],
     )
-    def test_a_configured_source_reads_past_a_byte_order_mark(
-        self, file_format: str, content: str, encoding: str, leading_records: bool
-    ) -> None:
+    def test_a_configured_source_reads_past_a_byte_order_mark(self, file_format: str, content: str, encoding: str, complete: bool) -> None:
         options = {
             "path": "x.json",
             "format": file_format,
@@ -161,14 +159,13 @@ class TestSourceKindDetection:
         config = JSONSourceConfig.from_dict(options, plugin_name="json")
         marked = ("\ufeff" + content).encode(encoding)
         inspection = inspect_json_source_content(
-            content=marked,
+            content=marked if complete else ("\ufeff" + content[:-1]).encode(encoding),
             filename="x.json",
             mime_type="application/json",
             config=config,
             total_size_bytes=len(marked),
-            leading_records=leading_records,
         )
-        assert (inspection.row_fields, inspection.all_rows_inspected, inspection.facts.warnings) == ((("id",), ("id",)), True, ())
+        assert (inspection.row_fields, inspection.all_rows_inspected, inspection.facts.warnings) == ((("id",), ("id",)), complete, ())
 
     @pytest.mark.parametrize("destination", ["discard", "rejected"])
     def test_json_type_drift_does_not_publish_new_names(self, destination: str) -> None:
@@ -203,6 +200,17 @@ class TestSourceKindDetection:
         assert not any("configured_json_decode_failed" in warning for warning in inspection.facts.warnings)
         if filename.endswith(".jsonl"):
             assert inspection.row_fields == (("x",),)
+
+    def test_cut_before_the_first_character_cannot_establish_the_array(self) -> None:
+        config = JSONSourceConfig.from_dict(
+            {"path": "x.json", "encoding": "utf-16-le", "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+        )
+        body = '[{"id":1}]'.encode("utf-16-le")
+        inspection = inspect_json_source_content(
+            content=body[:1], filename="x.json", mime_type="application/json", config=config, total_size_bytes=len(body)
+        )
+        assert not inspection.all_rows_inspected and not inspection.row_fields
+        assert inspection.facts.warnings == ("configured_json_document_parse_failed: bounded sample cannot establish the selected array",)
 
     def test_an_admitted_json_record_keeps_its_mapped_name(self) -> None:
         config = JSONSourceConfig.from_dict(
@@ -654,6 +662,51 @@ class TestCsvSampleRecordBoundaries:
 
 
 class TestJsonInspection:
+    @pytest.mark.parametrize("prefix", [b"", b'{\n"rows":', b'{"rows":'])
+    def test_no_cut_of_a_sound_document_is_called_malformed(self, prefix: bytes) -> None:
+        records = (
+            r'[{"id":1},{"s":"text \" \\ \/ \b \f \n \r \t \u1234 \ud83d\ude00 😀",'
+            r'"v":[true,false,null,-12,0.12,-3.75e-19,1E+5,{"nested":[{},[]]}]}]'
+        ).encode()
+        document = prefix + records + (',"note":"café 😀"}'.encode() if prefix else b"")
+        parsed = json.loads(document)
+        assert len(parsed["rows"] if prefix else parsed) == 2
+        for cut in range(len(document)):
+            facts = inspect_blob_content(
+                content=document[:cut], total_size_bytes=len(document), filename="x.json", mime_type="application/json"
+            )
+            if not prefix or facts.source_kind != "unknown" or facts.sample_row_count:
+                assert "Only the beginning of the file was inspected." in facts.warnings
+            else:
+                assert any(w.startswith("json_or_jsonl_undecided") for w in facts.warnings)
+            assert not any("The JSON is malformed." in warning for warning in facts.warnings), (cut, document[:cut])
+            assert not any("malformed before" in warning for warning in facts.warnings)
+            assert facts.sample_row_count == int(cut >= len(prefix + b'[{"id":1}')) + int(cut >= len(prefix + records) - 1)
+
+    @pytest.mark.parametrize(
+        ("tail", "reason"),
+        [
+            (b"!abcd", "The sample may be cut off or malformed."),
+            ("!abc😀".encode(), "The sample may be cut off or malformed."),
+            (b"!abcde", "The JSON is malformed."),
+            (b"NaN", "The JSON is malformed."),
+            (b'{"x":NaN},{"y":"NaN', "The JSON is malformed."),
+        ],
+    )
+    def test_error_distance_from_cut_is_measured_in_characters(self, tail: bytes, reason: str) -> None:
+        sample = b'[{"id":1},' + tail
+        facts = inspect_blob_content(content=sample, total_size_bytes=len(sample) + 1, filename="x.json", mime_type="application/json")
+        assert facts.warnings[-1] == f"The text after record 1 could not be read. {reason}"
+
+    @pytest.mark.parametrize("start", [b"[!", b"[NaN", b'[{"a":NaN'])
+    def test_five_character_margin_before_the_first_record(self, start: bytes) -> None:
+        position = start.index(b"!" if b"!" in start else b"N")
+        for remaining in (5, 6):
+            sample = start.ljust(position + remaining)
+            facts = inspect_blob_content(content=sample, total_size_bytes=len(sample) + 1, filename="x.json", mime_type="application/json")
+            certain = remaining > 5 or b"N" in start  # sound JSON holds no NaN, wherever the sample ends
+            assert ("The JSON is malformed before the first record." in facts.warnings) is certain
+
     def test_json_array_of_objects(self) -> None:
         body = json.dumps([{"id": 1, "name": "Alice"}, {"id": 2, "name": "Bob"}]).encode()
         f = inspect_blob_content(content=body, filename="x.json", mime_type="application/json")
@@ -755,16 +808,18 @@ class TestJsonInspection:
         assert not any("truncated" in w for w in msgs), msgs
         assert any("malformed" in w for w in msgs), msgs
 
-    def test_truncated_sample_parse_failure_says_truncated(self) -> None:
-        """A blob exceeding the sample window with a parse failure inside
-        the truncated peek should surface the truncation context."""
-        # 9 KiB of unbalanced array — the 8 KiB peek will mid-document.
+    def test_truncated_sample_reports_its_limit_even_without_objects(self) -> None:
+        """The same unfinished array is only known to be malformed at EOF."""
         body = ("[" + ("1," * 5000) + '"end"').encode("utf-8")
         assert len(body) > 8 * 1024
         f = inspect_blob_content(content=body, filename="x.json", mime_type="application/json")
-        msgs = [w for w in f.warnings if "json parse error" in w]
-        assert msgs, f.warnings
-        assert any("truncated" in w for w in msgs), msgs
+        assert f.sample_row_count == 0
+        assert f.warnings == ("Only the beginning of the file was inspected.", "No sampled entries are objects.")
+        complete = inspect_blob_content(content=body[:8192], filename="x.json", mime_type="application/json")
+        assert complete.sample_row_count == 0
+        assert complete.warnings == (
+            "json parse error (full content sampled, document is malformed): Expecting ',' delimiter: line 1 column 8193 (char 8192)",
+        )
 
 
 # --------------------------------------------------------------------------

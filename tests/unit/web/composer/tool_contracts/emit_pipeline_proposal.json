@@ -81,12 +81,12 @@
       "Recorded, not proved"
     ],
     [
-      "Author vague_term and registered pipeline_decision rows inside the proposal's node options; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages.",
+      "Author vague_term and registered pipeline_decision rows inside the proposal's node options; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server owns and stages when applicable.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "Acceptance raises their cards.",
+      "Acceptance raises any resulting cards.",
       "open",
       "Recorded, not proved"
     ],
@@ -316,7 +316,12 @@
       "Recorded, not proved"
     ],
     [
-      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages.",
+      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Remove any such row; the server owns it and adds it when applicable.",
       "open",
       "Recorded, not proved"
     ],
@@ -571,7 +576,12 @@
       "Recorded, not proved"
     ],
     [
-      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages.",
+      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Remove any such row; the server owns it and adds it when applicable.",
       "open",
       "Recorded, not proved"
     ],
@@ -666,7 +676,12 @@
       "Recorded, not proved"
     ],
     [
-      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages.",
+      "Author only vague_term and registered pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or source_data_contract rows.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Remove any such row; the server owns it and adds it when applicable.",
       "open",
       "Recorded, not proved"
     ],
@@ -976,7 +991,7 @@
               }
             },
             "answer": {},
-            "notice": "The pipeline proposal needs your acceptance. Review and accept it to open its interpretation cards, then resolve those cards before running. Reject the proposal if it is not what you want."
+            "notice": "The pipeline proposal needs your acceptance. Accept it to open the review cards, then resolve those cards before running. Reject the proposal if it is not what you want."
           }
         ]
       }

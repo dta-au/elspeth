@@ -395,9 +395,10 @@ def test_copy_cannot_restore_independent_category_or_digest() -> None:
 
 
 def test_structured_reason_is_not_scrubbed_again_as_prose() -> None:
-    response = {"password": "synthetic", "\\Authorization": "Bearer " + "aB3x" * 10}
+    credential = "ghp_" + "a" * 36
+    response = {"password": credential, "\\Authorization": "Bearer " + "aB3x" * 10}
     carrier = audit.record_transform_reason({"reason": "invalid_input", "response": response})
-    assert "synthetic" not in carrier.text
+    assert credential not in carrier.text
     assert "Bearer " + "aB3x" * 10 in carrier.text
     assert scrub_text_for_audit(carrier.text) != carrier.text
     assert FailureInfo.from_recorded(carrier).message == carrier.text
@@ -469,16 +470,17 @@ def test_recorded_context_requires_a_single_transform_error_source() -> None:
 
 
 def test_execution_context_is_the_frozen_recorded_verdict() -> None:
-    carrier = audit.record_transform_reason({"reason": "batch_failed", "response": {"password": "synthetic", "nested": [1, 2]}})
-    error = contract_errors.ExecutionError.from_recorded(carrier, exception="Access token=synthetic", phase="collector_flush")
+    credential = "ghp_" + "a" * 36
+    carrier = audit.record_transform_reason({"reason": "batch_failed", "response": {"password": credential, "nested": [1, 2]}})
+    error = contract_errors.ExecutionError.from_recorded(carrier, exception="ordinary failure", phase="collector_flush")
     assert error.exception_type == "TransformError"
     assert error.phase == "collector_flush"
-    assert error.exception == scrub_text_for_audit("Access token=synthetic")
+    assert error.exception == "ordinary failure"
     assert canonical_json(error.context) == carrier.text
     assert error.context is not None
     with pytest.raises(TypeError):
         error.context["response"]["nested"][0] = 2
-    assert "synthetic" not in carrier.text
+    assert credential not in carrier.text
 
 
 class _Text(str):

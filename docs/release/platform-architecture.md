@@ -138,7 +138,7 @@ until the operator accepts them. Forks, stale responses, cancellation, and
 retries converge on one stored result instead of silently applying a proposal
 twice.
 
-**Not yet met in 0.8.21:** with Auto-apply on, a change is committed without
+**Not yet met in 0.8.22:** with Auto-apply on, a change is committed without
 waiting for the operator.
 
 ## Security-Relevant Design Choices

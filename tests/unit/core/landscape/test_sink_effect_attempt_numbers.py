@@ -15,6 +15,7 @@ from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.errors import LandscapeRecordError
 from elspeth.core.landscape.execution.sink_effect_lifecycle import _attempt_id
 from elspeth.core.landscape.schema import sink_effect_attempts_table
+from elspeth.core.landscape.sink_effect_diagnostics import attempt_reference
 from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db
 from tests.helpers.sqlite_steps import sqlite_steps
 from tests.unit.core.landscape.test_sink_effect_finalization import _prepared
@@ -76,6 +77,21 @@ def test_each_request_counts_its_own_attempts(db_factory) -> None:
     assert _begin(factory, effect, first).attempt_id == _attempt_id(first, ordinal=1)
     assert _begin(factory, effect, other_member) == begun[other_member]
     assert len(factory.execution.sink_effects.get_attempts(effect.effect_id)) == 4
+
+
+def test_the_last_lost_write_is_the_one_in_doubt(db_factory) -> None:
+    """A write is only tried again after a check found the earlier one absent."""
+    _db, factory = db_factory
+    effect, _members, lease = _prepared(factory, count=1)
+    effects = factory.execution.sink_effects
+    lost = []
+    for _ in range(2):
+        attempt = _begin(factory, effect, _request(effect, lease))
+        effects.mark_response_lost(attempt.attempt_id, coordination_token=leader_coordination_token(factory, effect.run_id))
+        lost.append(attempt.attempt_id)
+    history = effects.get_attempts(effect.effect_id)
+    assert [attempt.attempt_id for attempt in history] == lost
+    assert attempt_reference(history, "check") == f"affected write attempt {lost[1]}"
 
 
 def _begin_and_die(path: str, request: SinkEffectAttemptRequest, finished: int, leaves_open: bool) -> None:

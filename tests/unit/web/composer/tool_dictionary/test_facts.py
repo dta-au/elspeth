@@ -192,7 +192,8 @@ def test_session_facts_follow_the_live_arguments_and_typed_answers(live: Registr
         "load_session": "success data? data/session_id error? state?",
         "delete_session": "success data? data/session_id error?",
         "list_sessions": "success data data/sessions data/sessions/*/session_id data/sessions/*/name data/sessions/*/version",
-        "generate_yaml": "success data? error? validation? state",
+        # Successful exports include the decisions separately, failed calls can omit them.
+        "generate_yaml": "success data? open_decisions? error? validation? state",
     }
     assert {d["name"] for d in SESSION_TOOL_DEFS} == answers.keys()
     for definition in SESSION_TOOL_DEFS:

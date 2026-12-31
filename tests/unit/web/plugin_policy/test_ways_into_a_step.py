@@ -73,6 +73,12 @@ def _plain(node_id: str, reads: str, writes: str, **fields: Any) -> NodeSpec:
     return _step(node_id, "passthrough", reads, writes, **fields)
 
 
+def _rewrite(node_id: str, reads: str, writes: str) -> NodeSpec:
+    """A step that changes a field: a check before it does not count for the step after it."""
+    options = {**OBSERVED, "operations": [{"target": "text", "expression": "row['text'] + '!'"}]}
+    return _step(node_id, "value_transform", reads, writes, options)
+
+
 def _shield(node_id: str, reads: str, writes: str, **fields: Any) -> NodeSpec:
     return _step(node_id, "azure_prompt_shield", reads, writes, AZURE, **fields)
 
@@ -186,8 +192,9 @@ TRIMMED_BY_A_RUN = pytest.mark.parametrize(
     ("behind", "through_covered"),
     [
         pytest.param((_llm("q"),), True, id="llm_reads_the_queue"),
-        pytest.param((_plain("between", "q", "x"), _llm("x")), False, id="step_between"),
-        pytest.param((_plain("between", "q", "p"), _queue("p"), _llm("p")), False, id="second_queue"),
+        pytest.param((_plain("between", "q", "x"), _llm("x")), True, id="unchanged_step_between"),
+        pytest.param((_rewrite("between", "q", "x"), _llm("x")), False, id="step_between"),
+        pytest.param((_rewrite("between", "q", "p"), _queue("p"), _llm("p")), False, id="second_queue"),
         pytest.param((_gate("q", routes={"true": "x", "false": "discard"}), _llm("x")), True, id="gate_between"),
     ],
 )
@@ -210,7 +217,7 @@ def test_a_name_counts_as_a_run_reads_it(written: str, producer: str) -> None:
     if producer == "source":
         state = _draft({"checked": "rows", "direct": written}, SHIELDED, _queue("q"), _llm("q"))
     else:
-        state = _draft({"checked": "rows", "direct": "rows2"}, SHIELDED, _plain("plain", "rows2", written), _queue("q"), _llm("q"))
+        state = _draft({"checked": "rows", "direct": "rows2"}, SHIELDED, _rewrite("plain", "rows2", written), _queue("q"), _llm("q"))
 
     settings = _run_settings(state)
     written_in_a_run = {step.name: step.on_success for step in settings.transforms} | {"direct": settings.sources["direct"].on_success}
@@ -891,7 +898,7 @@ def test_a_step_that_reads_the_whole_row_gets_the_wiring_as_the_reason() -> None
 
 def test_a_step_past_the_control_gets_the_wiring_as_the_reason() -> None:
     whole_row = replace(_llm("q"), options={**_llm("q").options, "required_input_fields": []})
-    past = _draft({"checked": "rows", "other": "rows2"}, SHIELDED, _plain("plain", "rows2", "q"), _queue("q"), whole_row)
+    past = _draft({"checked": "rows", "other": "rows2"}, SHIELDED, _rewrite("plain", "rows2", "q"), _queue("q"), whole_row)
     through = replace(past, nodes=(SHIELDED, _shield("shield2", "rows2", "q"), _queue("q"), whole_row))
     [finding] = _shield_findings(past)
 

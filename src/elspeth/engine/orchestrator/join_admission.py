@@ -77,11 +77,21 @@ class JoinAdmissionService:
         run_id: str,
         config: PipelineConfig,
         graph: ExecutionGraph,
+        settings: ElspethSettings,
         *,
         defer_to_admission_on_dead_leader: bool = True,
     ) -> None:
         if run.run_mode is not RunMode.LIVE:
             raise JoinRefusedError(run_id, f"{run.run_mode.value} runs require a single worker")
+        names = [f'"{step.name}"' for step in settings.aggregations if step.trigger.groups_by_count]
+        if names:
+            subject = f"The step {names[0]} groups" if len(names) == 1 else f"The steps {', '.join(names[:-1])} and {names[-1]} group"
+            raise JoinRefusedError(
+                run_id,
+                f"{subject} rows by count. A second worker could change the groups and the results, "
+                "so this run takes one worker only. The worker that is running finishes it alone. "
+                f"If that worker has stopped, wait {DEFAULT_RUN_LIVENESS_WINDOW_SECONDS:.0f} seconds, then use `elspeth resume {run_id}`.",
+            )
         if run.canonical_version != hashing.CANONICAL_VERSION:
             raise JoinRefusedError(
                 run_id,
@@ -278,7 +288,7 @@ class JoinAdmissionService:
         read_factory = RecorderFactory.read_only(self._db)
         run = read_factory.run_lifecycle.get_run(run_id)
         if run is not None and run.status is RunStatus.RUNNING and run.config_hash == joiner_config_hash:
-            self._check_join_compatibility(read_factory, run, run_id, config, graph)
+            self._check_join_compatibility(read_factory, run, run_id, config, graph, settings)
 
         factory = RecorderFactory(self._db, payload_store=None)
         # A joiner waits for a held lock as a run does. Ctrl-C ends the command, and nobody is admitted.
@@ -304,7 +314,9 @@ class JoinAdmissionService:
             current_run = current_factory.run_lifecycle.get_run(run_id)
             if current_run is None:
                 raise AuditIntegrityError(f"Admitted follower's run {run_id!r} is missing from the Landscape")
-            self._check_join_compatibility(current_factory, current_run, run_id, config, graph, defer_to_admission_on_dead_leader=False)
+            self._check_join_compatibility(
+                current_factory, current_run, run_id, config, graph, settings, defer_to_admission_on_dead_leader=False
+            )
         except contract_errors.TIER_1_ERRORS as error:
             try:
                 factory.run_coordination.depart_worker(member_token=token)

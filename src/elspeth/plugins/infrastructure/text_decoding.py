@@ -20,7 +20,7 @@ import io
 import re
 from collections.abc import Generator, Iterator
 from dataclasses import dataclass
-from itertools import groupby
+from itertools import chain, groupby
 from typing import BinaryIO
 from unicodedata import category
 
@@ -108,13 +108,34 @@ def copy_for_append(baseline: Iterator[bytes], encoding: str) -> Generator[bytes
     first = next(baseline, b"")
     if not first:
         return codecs.getincrementalencoder(encoding)()
+    _, encoder = _append_codec(first, encoding)
+    yield first
+    yield from baseline
+    return encoder
+
+
+def _append_codec(first: bytes, encoding: str) -> tuple[LineByteCodec, codecs.IncrementalEncoder]:
     line_codec = line_byte_codec_from_head(first[:4], decoding_codec(encoding, first))
     encoder = codecs.getincrementalencoder(line_codec.codec)()
     # ISO-2022 may need to switch back to ASCII after the last cell.
     encoder.setstate(0)
-    yield first
-    yield from baseline
-    return encoder
+    return line_codec, encoder
+
+
+def checked_append_text(baseline: Iterator[bytes], encoding: str, output: str, *, start: str = "ab", ending: str = "") -> Iterator[str]:
+    """Scan existing text without finalising the decoder until it sees the next record."""
+    first = next(baseline, b"")
+    line, encoder = _append_codec(first, encoding)
+    decoder = codecs.getincrementaldecoder(line.codec)(errors="replace")
+    last = ""
+    for chunk in chain((first.removeprefix(line.first_line_prefix),), baseline):
+        if text := decoder.decode(chunk):
+            last = text[-1]
+            yield text
+    probe = start if last in ("\r", "\n") else ending + start
+    if decoder.decode(encoder.encode(probe), final=True) != probe:
+        message = f"Existing {output} is incompatible: the file ends in the middle of a character."
+        raise ValueError(message + " Restore the complete file and resume the same run with unchanged settings.")
 
 
 def line_byte_codec(stream: io.TextIOWrapper, read_encoding: str) -> LineByteCodec:

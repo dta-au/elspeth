@@ -28,7 +28,7 @@ from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
-from elspeth.web.composer.tools import _dispatch, blobs
+from elspeth.web.composer.tools import _common, _dispatch, blobs
 from elspeth.web.composer.tools._common import ToolContext, ToolResult
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.discovery import is_mutation_tool
@@ -155,25 +155,25 @@ PARAMETERS = {
 CHANGES = {
     "set_source": """Source "orders", plugin: "csv" becomes "null".
 Source "orders", description: not set becomes "Emit no rows.".
-Source "orders": options change (values not shown).""".splitlines(),
+Source "orders": other settings change. Their values are hidden.""".splitlines(),
     "clear_source": (
-        'Source "source" is removed. It had: plugin "csv", on_success "raw", on_validation_failure "other", options (values not shown).',
+        'Source "source" is removed. It had: plugin "csv", on_success "raw", on_validation_failure "other", other settings hidden.',
     ),
     "set_output": """Output "main", plugin: "csv" becomes "json".
 Output "main", description: not set becomes "Write orders.".
-Output "main": options change (values not shown).""".splitlines(),
+Output "main": other settings change. Their values are hidden.""".splitlines(),
     "remove_output": (
-        'Output "main" is removed. It had: plugin "csv", on_write_failure "other", options (values not shown).',
+        'Output "main" is removed. It had: plugin "csv", on_write_failure "other", other settings hidden.',
         'Edge "send" from "step" to "main" is removed.',
     ),
     "upsert_node": """Node "prep", input: "raw" becomes "fresh".
 Node "prep", on_success: "mid" becomes "other".
 Node "prep", on_error: "discard" becomes "archive".
 Node "prep", description: not set becomes "Forward each order.".
-Node "prep": options change (values not shown).""".splitlines(),
+Node "prep": other settings change. Their values are hidden.""".splitlines(),
     "remove_node": (
         'Node "prep" is removed. It had: node_type "transform", plugin "passthrough", input "raw", on_success "mid", '
-        'on_error "discard", options (values not shown).',
+        'on_error "discard", other settings hidden.',
         'Edge "feed" from "source" to "prep" is removed.',
         'Edge "link" from "prep" to "step" is removed.',
     ),
@@ -253,6 +253,40 @@ def test_source_route_takes_its_drawn_sink_edge(target: str, live: Any) -> None:
     assert not bare.post_call_hints
 
 
+@pytest.mark.parametrize(("tool", "field"), [("remove_node", "id"), ("remove_output", "sink_name")])
+def test_removal_does_not_echo_an_unrelated_source_of_the_same_name(live: Any, tool: str, field: str) -> None:
+    state = replace(draft(tool), edges=())
+    if tool == "remove_node":
+        state = replace(state, nodes=(*state.nodes, replace(state.nodes[0], id="orders", input="spare")))
+    else:
+        state = replace(state, outputs=(*state.outputs, replace(state.outputs[0], name="orders")))
+    result = execute_tool(tool, {field: "orders"}, state, live[1], plugin_snapshot=live[1].snapshot)
+    assert result.success and result.updated_state.sources == state.sources
+    assert "applied_component" not in result.to_dict()
+
+
+def test_an_edge_edit_shows_the_named_source_it_changed(live: Any) -> None:
+    state = draft("upsert_edge")
+    args = {"id": "side", "from_node": "orders", "to_node": "other", "edge_type": "on_success", "label": "Changed"}
+
+    def echo(tool: str, arguments: dict[str, Any], on: CompositionState) -> dict[str, Any]:
+        result = execute_tool(tool, arguments, on, live[1], plugin_snapshot=live[1].snapshot)
+        assert result.success, result.to_dict()
+        return result.to_dict()["applied_component"]
+
+    moved = echo("upsert_edge", args, state)
+    assert moved["sources"]["orders"]["on_success"] == "other"
+    assert set(moved["sources"]) == {"orders"} and "nodes" not in moved
+    removed = echo("remove_edge", {"id": "side"}, state)
+    assert set(removed["sources"]) == {"orders"}
+    # The edge between two steps names no source.
+    assert "sources" not in echo("remove_edge", {"id": "link"}, state)
+    # A step may carry the name of a source. The answer then shows both.
+    twin = replace(state, nodes=(*state.nodes, replace(state.nodes[0], id="orders", input="spare")))
+    both = echo("upsert_edge", args, twin)
+    assert set(both["sources"]) == {"orders"} and [node["id"] for node in both["nodes"]] == ["orders"]
+
+
 @pytest.mark.asyncio
 async def test_source_edge_to_step_reports_unchanged_route(live: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     state = draft("upsert_edge")
@@ -264,6 +298,10 @@ async def test_source_edge_to_step_reports_unchanged_route(live: Any, tmp_path: 
     notice = "Source 'orders' still sends rows to 'archive'. Only its on_success setting changes that."
     assert result.approval_notes == (notice,)
     assert result.to_dict()["post_call_hints"][0]["text"] == notice
+    with monkeypatch.context() as small:
+        small.setattr(_common, "_APPLIED_COMPONENT_ECHO_MAX_CANONICAL_BYTES", 8)
+        hints = execute_tool("upsert_edge", args, state, live[1], plugin_snapshot=live[1].snapshot).to_dict()["post_call_hints"]
+    assert len(hints) == 2 and hints[1]["text"] == notice
     monkeypatch.setattr(routes, "create_catalog_service", lambda: live[1]._full)
     async with approval.approval_session(tmp_path, ToolContractDialect.NONE, state) as s:
         seed(s)

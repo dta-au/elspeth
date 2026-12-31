@@ -86,7 +86,7 @@ sinks:
       schema: {{mode: observed}}
 """
     if schedule in ("batch_count", "batch_eof"):
-        count = 2 if schedule == "batch_count" else 3
+        trigger = "trigger: {count: 2}" if schedule == "batch_count" else ""
         return (
             common
             + f"""
@@ -96,7 +96,7 @@ aggregations:
     input: source_rows
     on_success: ranked
     on_error: discard
-    trigger: {{count: {count}}}
+    {trigger}
     output_mode: passthrough
     options:
       schema: {{mode: observed}}
@@ -204,6 +204,8 @@ def test_follower_finishes_both_children_before_next_leader_intake(
             if len(ready) == 2:
                 offered.update(ready)
                 module = "tests.e2e.recovery.test_follower_pending_continuations" if schedule == "late_producer" else "elspeth.cli"
+                if schedule == "batch_count":
+                    module = "tests.helpers.count_group_followers"
                 child = start_cli_joiner(tmp_path, run_id, module=module)
                 if schedule == "late_producer":
                     _await_marker(tmp_path / "published")

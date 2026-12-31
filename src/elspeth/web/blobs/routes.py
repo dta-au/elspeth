@@ -40,7 +40,13 @@ from elspeth.web.blobs.protocol import (
     StorageAccountingUnavailableError,
     StorageMimeType,
 )
-from elspeth.web.blobs.schemas import BLOB_DOWNLOAD_RESPONSE, BLOB_PREVIEW_RESPONSE, BlobMetadataResponse, CreateInlineBlobRequest
+from elspeth.web.blobs.schemas import (
+    BLOB_DOWNLOAD_RESPONSE,
+    BLOB_PREVIEW_RESPONSE,
+    BlobMetadataResponse,
+    CreateInlineBlobRequest,
+    session_storage_quota_detail,
+)
 from elspeth.web.blobs.service import BlobServiceImpl, content_hash, sanitize_filename
 from elspeth.web.blobs.sniff import detect_mime_type
 from elspeth.web.coordination.contracts import SessionOperationContext, SessionOperationKind
@@ -276,7 +282,7 @@ def create_blobs_router() -> APIRouter:
             except StorageAccountingUnavailableError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from None
             except BlobQuotaExceededError as exc:
-                raise HTTPException(status_code=413, detail=str(exc)) from None
+                raise HTTPException(status_code=413, detail=session_storage_quota_detail(exc)) from None
             return _blob_response(record)
         finally:
             close_error: BaseExceptionGroup[BaseException] | None = None
@@ -364,7 +370,7 @@ def create_blobs_router() -> APIRouter:
             except StorageAccountingUnavailableError as exc:
                 raise HTTPException(status_code=503, detail=str(exc)) from None
             except BlobQuotaExceededError as exc:
-                raise HTTPException(status_code=413, detail=str(exc)) from None
+                raise HTTPException(status_code=413, detail=session_storage_quota_detail(exc)) from None
             return _blob_response(record)
         finally:
             close_error: BaseExceptionGroup[BaseException] | None = None

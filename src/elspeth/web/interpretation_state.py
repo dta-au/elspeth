@@ -14,7 +14,7 @@ from __future__ import annotations
 import heapq
 import json
 from collections import Counter, defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
 from hashlib import sha256
@@ -51,6 +51,7 @@ from elspeth.web.composer.source_demand import (
     parse_source_data_contract_accepted_fields,
     source_data_contract_artifact_hash,
     source_data_contract_fields_for_demand_recompute,
+    stamp_source_options_with_guarantees,
 )
 
 # ``SOURCE_AUTHORING_KEY`` is re-exported in the explicit ``X as X`` form on
@@ -1669,6 +1670,25 @@ def pending_execution_interpretation_sites(
     )
 
 
+def open_decisions(state: CompositionState) -> list[str]:
+    advice: dict[str, str] = {
+        InterpretationKind.VAGUE_TERM: "replace the placeholder for {} with your own words before running or importing this file",
+        InterpretationKind.LLM_PROMPT_TEMPLATE: "review the prompt when asked after import",
+        InterpretationKind.LLM_MODEL_CHOICE: "review the model when asked after import",
+        InterpretationKind.SOURCE_DATA_CONTRACT: "check the source fields when asked after import",
+        InterpretationKind.INVENTED_SOURCE: "check the generated source before import because Composer will not ask again",
+        GATE_CONDITION_AUTHORED_USER_TERM: "check the gate condition before import because Composer will not ask again",
+        WEB_SCRAPE_HTTP_IDENTITY_USER_TERM: "check the web request identity before import because Composer will not ask again",
+        RAW_HTML_CLEANUP_USER_TERM: "review raw HTML removal in Composer because import can refuse this step",
+        PROMPT_SHIELD_USER_TERM: "review the prompt shield if asked after import",
+    }
+    lines = []
+    for site in pending_execution_interpretation_sites(state):
+        key = site.user_term if site.kind is InterpretationKind.PIPELINE_DECISION else site.kind
+        lines.append(f"Open decision for {json.dumps(site.component_id)} — {advice[key].format(json.dumps(site.user_term))}.")
+    return lines
+
+
 def source_demand_refusal(state: CompositionState, validation: ValidationSummary) -> str | None:
     """Use the same review enumeration as the turn writer, including accepted contracts."""
     if state.sources:
@@ -2203,9 +2223,7 @@ def _missing_model_choice_review_sites(node: NodeSpec) -> tuple[InterpretationRe
     Parallel to :func:`_missing_prompt_template_review_sites` for the
     ``llm_model_choice`` review kind. The mutation-time auto-stager
     (:func:`_options_with_default_model_choice_review`) catches new
-    options-mutations; this enumerator catches pre-existing state that
-    pre-dates the auto-stager (e.g. composition rows loaded from
-    ``sessions.db`` before the gate was added). Together they guarantee
+    option changes. Together the stager and this check guarantee
     that no LLM node with a non-empty ``options.model`` ever reaches a
     runnable state without a surfaced model-choice review.
     """
@@ -4130,7 +4148,7 @@ def _render_prompt_parts(
     parts: tuple[PromptPart, ...],
     requirements_by_id: Mapping[str, InterpretationRequirement],
     *,
-    unresolved_text: str | None,
+    unresolved_text: str | Callable[[InterpretationRequirement], str] | None,
     component_id: str | None = None,
 ) -> str:
     rendered: list[str] = []
@@ -4152,7 +4170,7 @@ def _render_prompt_parts(
         if requirement["status"] == "pending":
             if unresolved_text is None:
                 raise ValueError(f"interpretation requirement {requirement_id!r} is still pending")
-            rendered.append(unresolved_text)
+            rendered.append(unresolved_text(requirement) if callable(unresolved_text) else unresolved_text)
             continue
         accepted = requirement["accepted_value"]
         if accepted is None:
@@ -4959,6 +4977,16 @@ def _reconcile_source_options(
 ) -> Mapping[str, Any]:
     proposed_index = _validated_review_index(proposed.options)
     previous_index = _validated_review_index(previous.options) if previous is not None and previous.plugin == proposed.plugin else {}
+    omitted_server_rows: set[_ReviewIdentity] = set()
+    if stamp_source_options_with_guarantees(proposed.options, ()) is None:
+        proposed_index = {
+            identity: row for identity, row in proposed_index.items() if identity[1] is not InterpretationKind.SOURCE_DATA_CONTRACT
+        }
+    else:
+        for identity, stored_row in previous_index.items():
+            if identity[1] is InterpretationKind.SOURCE_DATA_CONTRACT and identity not in proposed_index:
+                proposed_index[identity] = stored_row
+                omitted_server_rows.add(identity)
     proposed_authoring = _source_authoring_metadata(proposed.options)
     previous_authoring = _source_authoring_metadata(previous.options) if previous is not None else None
     proposed_invented = _requirement_for_kind(tuple(proposed_index.values()), InterpretationKind.INVENTED_SOURCE)
@@ -5029,6 +5057,9 @@ def _reconcile_source_options(
         shell = _pending_authoring_shell(proposed_requirement)
         previous_requirement = previous_index[identity] if identity in previous_index else None
         if kind is InterpretationKind.SOURCE_DATA_CONTRACT:
+            if identity in omitted_server_rows and previous_requirement is not None and previous_requirement["status"] != "resolved":
+                reconciled.append(previous_requirement.copy())
+                continue
             # The acknowledged artifact binds the contract semantics and
             # demand FIELD SET, which are facts about the whole graph rather
             # than about this source's own options, so this per-source

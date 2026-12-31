@@ -666,7 +666,7 @@ class TestRateLimitSettings:
         settings = RateLimitSettings()
 
         assert settings.enabled is True
-        assert settings.default_requests_per_minute == 60
+        assert settings.default_requests_per_minute == 200
         assert settings.persistence_path is None
 
     def test_rate_limit_per_service(self) -> None:

@@ -1,11 +1,10 @@
-"""Whether the Landscape database gave no answer, judged with the engine that raised the error.
+"""Whether Landscape gave no answer or refused a write, judged with the engine that raised the error.
 
 A database that did not answer (a held lock, a lost connection, a server
 that opened no session, a pool with no free connection) says nothing about
 the run that asked. This module names those errors for the one caller that
 may then leave its run alone instead of recording it as failed. Everything
-else is an answer and is not named: a full disk, a corrupt file, a refused
-password, a constraint, a statement the server cancelled.
+else is an answer. Only a write refusal can also leave a run for a successor.
 
 A database error object does not say which engine raised it, and a plugin
 may hold an engine of its own (a database sink, for one). So an engine is
@@ -15,6 +14,7 @@ only a recorded error is judged, with the dialect of its own engine.
 
 from __future__ import annotations
 
+import sqlite3
 from collections.abc import Iterator
 from threading import Lock
 from typing import Literal
@@ -22,11 +22,11 @@ from weakref import WeakKeyDictionary
 
 from sqlalchemy import Engine, event
 from sqlalchemy.engine import ExceptionContext
-from sqlalchemy.exc import DBAPIError, SQLAlchemyError
+from sqlalchemy.exc import DBAPIError, OperationalError, SQLAlchemyError
 from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 
 import elspeth.contracts.errors as contract_errors
-from elspeth.core.landscape.database import SQLiteBeginBusy
+from elspeth.core.landscape.database import SQLiteBeginBusy, sqlite_result_code, sqlite_storage_is_away
 from elspeth.core.landscape.errors import LandscapePostCommitError, LandscapeRecordError
 from elspeth.core.payload_ledger.arbitration import PayloadContentionError, PayloadDeadlineError, transient_reason
 from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
@@ -34,19 +34,67 @@ from elspeth.core.payload_ledger.durability import PayloadCommitUnknown
 type UnansweredReason = Literal[
     "lock", "deadlock", "serialization", "idle_timeout", "disconnect", "connect", "pool_timeout", "commit_unknown", "deadline"
 ]
+type StoreDeferralReason = UnansweredReason | Literal["write_refused", "storage_away"]
+
+
+def driver_refused_write(error: DBAPIError, engine: Engine) -> bool:
+    """A full disk or a read-only transaction, by the driver's code alone."""
+    if engine.dialect.name == "sqlite":
+        # DBMOVED concerns the identity of the open file. Unknown extensions stay errors.
+        return isinstance(error.orig, sqlite3.Error) and sqlite_result_code(error.orig) in {
+            sqlite3.SQLITE_FULL,
+            sqlite3.SQLITE_READONLY,
+            sqlite3.SQLITE_READONLY_DIRECTORY,
+            sqlite3.SQLITE_READONLY_RECOVERY,
+            sqlite3.SQLITE_READONLY_ROLLBACK,
+            sqlite3.SQLITE_READONLY_CANTLOCK,
+            sqlite3.SQLITE_READONLY_CANTINIT,
+        }
+    if engine.dialect.name == "postgresql":
+        errors = engine.dialect.loaded_dbapi.errors
+        return isinstance(error.orig, (errors.DiskFull, errors.ReadOnlySqlTransaction))
+    return False
+
 
 _LOCK = Lock()
 # Identity only: an error object is recorded against the engine whose own
 # error hook saw it raised. The entry goes when the error object does.
-_RAISED_BY: WeakKeyDictionary[DBAPIError, Engine] = WeakKeyDictionary()
+_RAISED_BY: WeakKeyDictionary[DBAPIError, tuple[Engine, bool]] = WeakKeyDictionary()
 
 
-def _record_origin(context: ExceptionContext) -> None:
+def _record_origin(context: ExceptionContext, *, setup: bool = False) -> None:
     raised = context.sqlalchemy_exception
     engine = context.engine
     if isinstance(raised, DBAPIError) and engine is not None:
         with _LOCK:
-            _RAISED_BY[raised] = engine
+            _RAISED_BY[raised] = (engine, not setup)
+
+
+def record_write_refusal(ctx: ExceptionContext) -> None:
+    _record_origin(ctx, setup=True)
+    if ctx.sqlalchemy_exception is None and ctx.engine is not None and "landscape_descriptor" in ctx.engine.get_execution_options():
+        import sqlcipher3
+
+        original = ctx.original_exception
+        if isinstance(original, sqlcipher3.OperationalError):
+            cause = sqlite3.OperationalError(*original.args)
+            cause.sqlite_errorcode = sqlite_result_code(original)
+            # The class that plain SQLite raises here, so one handler meets both stores.
+            error = OperationalError(ctx.statement, None, cause)
+            # BEGIN keeps its driver error for the existing write-lock waiter.
+            busy = ctx.statement != "BEGIN IMMEDIATE" and transient_reason(error, ctx.engine) == "lock"
+            if busy or driver_refused_write(error, ctx.engine) or sqlite_storage_is_away(error, ctx.engine):
+                with _LOCK:
+                    _RAISED_BY[error] = (ctx.engine, event.contains(ctx.engine, "handle_error", _record_origin))
+                raise error from original
+
+
+def setup_store_origin(exc: BaseException) -> Engine | None:
+    error = exc.__cause__ if type(exc) is LandscapeRecordError else exc
+    if not isinstance(error, DBAPIError) or any(isinstance(e, contract_errors.TIER_1_ERRORS) for e in _linked_errors(exc)):
+        return None
+    with _LOCK:
+        return _RAISED_BY[error][0] if error in _RAISED_BY else None
 
 
 def watch_engine_errors(engine: Engine) -> None:
@@ -56,7 +104,7 @@ def watch_engine_errors(engine: Engine) -> None:
             event.listen(engine, "handle_error", _record_origin)
 
 
-def _database_reason(exc: SQLAlchemyError) -> UnansweredReason | None:
+def _database_reason(exc: SQLAlchemyError) -> StoreDeferralReason | None:
     if isinstance(exc, PoolTimeoutError):
         # Raised by a connection pool that had no free connection in time. It
         # carries no engine, so it is named for whichever pool raised it.
@@ -66,7 +114,13 @@ def _database_reason(exc: SQLAlchemyError) -> UnansweredReason | None:
     with _LOCK:
         if exc not in _RAISED_BY:
             return None
-        engine = _RAISED_BY[exc]
+        engine, watched = _RAISED_BY[exc]
+    if driver_refused_write(exc, engine):
+        return "write_refused"
+    if not watched:
+        return None
+    if sqlite_storage_is_away(exc, engine):
+        return "storage_away"
     reason = transient_reason(exc, engine)
     # ``transient_reason`` names a cancelled statement a statement timeout when
     # the limit that this thread's latest ledger attempt set has run out. That
@@ -90,7 +144,15 @@ def _linked_errors(exc: BaseException) -> Iterator[BaseException]:
 
 
 def store_unanswered_reason(exc: BaseException) -> UnansweredReason | None:
-    """Name why a watched Landscape database gave no answer, or None when ``exc`` is anything else.
+    """A write refusal is an answer. It never authorizes repeating a sink operation."""
+    reason = store_deferral_reason(exc)
+    if reason == "storage_away":
+        return None
+    return None if reason == "write_refused" else reason
+
+
+def store_deferral_reason(exc: BaseException) -> StoreDeferralReason | None:
+    """Name why a watched Landscape database leaves the run for another worker.
 
     ``exc`` itself is judged, never an error further down its chain. The rest
     of the chain can only refuse: an integrity finding that was being handled
@@ -100,13 +162,15 @@ def store_unanswered_reason(exc: BaseException) -> UnansweredReason | None:
     reason = _reason(exc)
     if reason is None:
         return None
-    for linked in _linked_errors(exc):
-        if isinstance(linked, contract_errors.TIER_1_ERRORS) and _reason(linked) is None:
-            return None
-    return reason
+    linked = {_reason(error) for error in _linked_errors(exc) if isinstance(error, contract_errors.TIER_1_ERRORS)}
+    if None in linked:
+        return None
+    if "write_refused" in linked:
+        return "write_refused"
+    return "storage_away" if "storage_away" in linked else reason
 
 
-def _reason(exc: BaseException) -> UnansweredReason | None:
+def _reason(exc: BaseException) -> StoreDeferralReason | None:
     """Judge an error, or a group of errors that ended the work together.
 
     A group is named, by its first member, when each member is: the database
@@ -116,7 +180,11 @@ def _reason(exc: BaseException) -> UnansweredReason | None:
     if not isinstance(exc, BaseExceptionGroup):
         return _single_reason(exc)
     reasons = [_single_reason(member, in_group=True) for member in _members(exc)]
-    return None if None in reasons else reasons[0]
+    if None in reasons:
+        return None
+    if "write_refused" in reasons:
+        return "write_refused"
+    return "storage_away" if "storage_away" in reasons else reasons[0]
 
 
 def _members(group: BaseExceptionGroup) -> Iterator[BaseException]:
@@ -127,7 +195,7 @@ def _members(group: BaseExceptionGroup) -> Iterator[BaseException]:
             yield member
 
 
-def _single_reason(exc: BaseException, *, in_group: bool = False) -> UnansweredReason | None:
+def _single_reason(exc: BaseException, *, in_group: bool = False) -> StoreDeferralReason | None:
     """Judge one error by its owned class. At most two wrappers are opened, each once and in this order:
 
     - an ``AuditIntegrityError``. While the database is still away the engine
@@ -159,7 +227,7 @@ def _single_reason(exc: BaseException, *, in_group: bool = False) -> UnansweredR
     return _unwrapped_reason(exc)
 
 
-def _unwrapped_reason(exc: BaseException) -> UnansweredReason | None:
+def _unwrapped_reason(exc: BaseException) -> StoreDeferralReason | None:
     """Judge an error that is no wrapper:
 
     - ``SQLiteBeginBusy``: the write lock was not obtained, nothing ran;

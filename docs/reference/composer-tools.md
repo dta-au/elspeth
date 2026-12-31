@@ -214,7 +214,7 @@ preview stage's own facts:
 - `preview_is_valid` — true only when the authoring check, the runtime check, and the source proof all pass (false when no runtime check ran)
 - `preview_errors` — entries the preview stage itself produces (`runtime_preflight_not_run` when no runtime check was wired); authoring errors stay on `validation.errors`
 - `edge_contracts` for declared producer/consumer field contracts
-- `proof_diagnostics` — the source proof against the bound blob, which can include URL candidates from the source text; a `blocking` entry forces `preview_is_valid` false; a `warning` entry does not stop the run
+- `proof_diagnostics` — the source proof against the bound blob; it never returns row data, and a `blocking` entry forces `preview_is_valid` false while a `warning` entry does not stop the run
 - `structural_preview` when a tolerant structural check ran
 - source, node, and output summary data (`sources`, `nodes`, `outputs`, `node_count`, `output_count`)
 
@@ -492,6 +492,8 @@ Add or replace a pipeline output (sink).
 
 Two outputs may name one file only if each uses `append_or_create` or `auto_increment`. Validation refuses any other pair with the code `outputs_share_write_target` and names both outputs, the path and the repairs.
 
+**Not yet met in 0.8.22.** When two outputs take turns appending to one file, the run can stop after some rows have been written. Use numbered files (`auto_increment`) for both outputs or give each a separate path.
+
 ---
 
 ### `remove_output`
@@ -557,7 +559,7 @@ Apply a shallow merge-patch to an output's options.
 
 Atomically replace the entire pipeline in one call. Failed mutations do not create reusable blobs.
 
-**Not yet met in 0.8.22:** a rejected replacement can leave reusable files in the session.
+**Not yet met in 0.8.22:** a late failure can leave new files ready for reuse.
 
 Applied `source.inline_blob` returns `data.inline_blob`. An approval receipt gives proposal details instead. Supply `on_error` for every transform, aggregation and gate, even when replacing a node with the same ID.
 
@@ -641,7 +643,7 @@ List uploaded/created files (blobs) in this session with metadata.
 
 **Returns:** Array of blob records with ID, filename, MIME type, size, creation time, status, creator and creation modality. Pages list up to 50 files, newest first. When the session holds more, the result carries a `post_call_hints` entry that starts `Incomplete list:` and gives the number of older files not listed. It also gives the next offset or marks the end. An unlisted ready file still works by its ID.
 
-**Not yet met in 0.8.21:** the records carry no creation time, and on later pages the hint gives the total and the offset, not the number of older files.
+**Not yet met in 0.8.22:** the records carry no creation time, and on later pages the hint gives the total and the offset, not the number of older files.
 
 ---
 
@@ -778,7 +780,11 @@ Get structural facts about a blob that is to become a source.
 
 **Returns:** `source_kind`, `observed_headers`, `runtime_headers`, `field_name_mapping`, `sample_row_count`, `inferred_types`, `url_candidates`, `warnings`, `byte_range_inspected` and `redacted_identity`. Inspection parses at most 100 rows within the first 8 KiB and streams the whole file for integrity verification. `observed_headers` gives the first CSV record, even without headers, or the union of sampled JSON keys.
 
-**Not yet met in 0.8.22:** the sample stops at 100 rows, but inspection can parse more.
+Inspection describes the structure of the file and returns no row values.
+
+**Not yet met in 0.8.22:** the sample stops at 100 rows, but inspection can parse more. `url_candidates` lists links from the sampled text. For a CSV without a header row, `observed_headers` shows the first record until the source settings say so.
+
+For a JSON document longer than 8 KiB, inspection reports fields and types from complete objects at the start of the array. In a wrapped document it uses the first top-level array that starts with an object. Check `warnings` before using these fields. A single visible line can leave `source_kind` unknown, and zero sampled rows can mean the first record extends beyond the sample.
 
 **When to use:** Before fixing a schema. Use `runtime_headers` for headered CSV before mapping. Null is normal outside CSV/TSV. Inferred types are lexical observations that tell you what numeric coercion is needed before any gate or value_transform numeric op. They convert nothing.
 

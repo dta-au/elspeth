@@ -262,7 +262,7 @@ describe("AcknowledgementCard — per-kind copy", () => {
 
     it.each([
       ["failed_rows", "failed_rows"],
-      ["discard", "no output (discard)"],
+      ["discard", "no output (discard). These rows are dropped and only recorded in the audit trail."],
     ])("says where rows go that the gate cannot route: %s", (value, shown) => {
       const facts = [...GATE_MATTER.facts.slice(0, -1), { name: "on_error" as const, value, label: null }];
       renderCard(gateEvent({ decision: { ...GATE_MATTER, facts } }), { showAmend: false });

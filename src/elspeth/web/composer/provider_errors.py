@@ -18,6 +18,7 @@ from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, Composer
 from elspeth.contracts.composer_progress import ProviderSizeReason
 from elspeth.contracts.configured_address import CONFIGURED_ADDRESS_ERROR, configured_address_response
 from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.generation import EXHAUSTED_CREDIT_CODES
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue
 from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.provider_rejection import RequestRejectionReason, SafeRequestRejection
@@ -175,7 +176,7 @@ def observe_rate_limit(exc: OpenAIRateLimitError, *, now: datetime | None = None
     budget_exhausted = (
         rate_limit_type is RateLimitType.BUDGET
         or (type(rate_limit_type) is str and rate_limit_type == RateLimitType.BUDGET.value)
-        or (type(code) is str and code == "insufficient_quota")
+        or (type(code) is str and code in EXHAUSTED_CREDIT_CODES)
     )
     response = exc.response
     milliseconds = response.headers.get("retry-after-ms")

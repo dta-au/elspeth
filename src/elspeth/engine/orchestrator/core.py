@@ -330,7 +330,7 @@ class Orchestrator:
                 recorded and written when the lock is released, and yes once
                 its own process stops. Without it every stop limits the wait.
             store_unanswered: What this leader does when the audit database
-                gives no answer. ``FAIL`` (the default) records the run as
+                gives no answer or refuses a write. ``FAIL`` (the default) records the run as
                 failed, as any other error does. ``LEAVE`` records nothing and
                 gives up the seat, so the run stays RUNNING for a successor
                 that the caller provides; it applies only once every source
@@ -481,7 +481,7 @@ class Orchestrator:
         ``stop_cause`` names the cause of the stop in hand,
         ``stop_ends_waits`` whether it limits a wait for a held lock, and
         ``store_unanswered`` says what this leader does when the audit
-        database gives no answer: see ``run``.
+        database gives no answer or refuses a write. See ``run``.
         """
         refuse_cause_without_stop_signal(shutdown_event, stop_cause)
         runtime_mode = resolve_runtime_run_mode(config, settings)

@@ -13,7 +13,7 @@
 
 This document defines the promises ELSPETH makes to its users and to anyone evaluating the audit trail. These are not aspirational features — they are assurance guarantees that the system must uphold. A violation of any clause here is a release-blocking bug.
 
-**Known exceptions in 0.8.21:** This document is the standard ELSPETH is held to. Release 0.8.21 does not yet meet every promise in full. The known exceptions are tracked as bugs, and the promises stay in force until the code meets them.
+**Known exceptions in 0.8.22:** This document is the standard ELSPETH is held to. Release 0.8.22 does not yet meet every promise in full. The known exceptions are tracked as bugs, and the promises stay in force until the code meets them.
 
 This document is **not** a roadmap, a feature list, or a marketing surface. For
 the inventory of what has shipped, see the root [`CHANGELOG.md`](../../CHANGELOG.md).
@@ -51,6 +51,8 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 | External calls | Full request/response for LLM/HTTP calls |
 | Routing decisions | Why data went where it went |
 | Terminal state | Final disposition (completed, routed, failed, etc.) |
+
+**Not yet met in 0.8.22:** for a token made by a fork, a merge or a split, `explain()` names the parent tokens but does not repeat their transforms and calls: ask for each parent. Calls are returned with the hashes and storage references of request and response, not with their text, and the calls of the source are not included.
 
 `query` and `data_flow` are the `QueryRepository` and `DataFlowRepository` exposed by `RecorderFactory` (the construction point for the Landscape repositories adopted in the RC-3.3 repository decomposition). In practice a caller writes `from elspeth.core.landscape import explain` and passes `factory.query` and `factory.data_flow`.
 
@@ -115,7 +117,7 @@ When a stored payload is no longer there:
 - Audit trail integrity preserved
 
 Row and call readers report `missing` when a referenced file is absent.
-**Not yet met in 0.8.21:** `explain()` says that the content is not available, but not why.
+**Not yet met in 0.8.22:** `explain()` says that the content is not available, but not why.
 Replay requires the original content. See [payload storage and capacity](../runbooks/database-maintenance.md#payload-retention).
 
 ---
@@ -250,6 +252,10 @@ LLM plugins include built-in rate limiting:
   `elspeth resume` takes such a run only after it has ended
 - Already-processed rows not reprocessed
 - Aggregation state restored
+
+**Not yet met in 0.8.22.** If the web server freezes or its host sleeps,
+the session lease expires 30 seconds after its last renewal by default.
+If a source is still loading, recovery can then end the run.
 
 ### 5.2 Idempotent Sinks
 
@@ -643,7 +649,7 @@ This is the audit-primacy rule from §7 applied to the session subsystem: a muta
 
 - With the same source emissions in the same order, declaration order fixes the global ingest order
 - A later source's rows are not admitted until the previous source is exhausted
-  **Not yet met in 0.8.21:** when a source is cut short, the next source still starts.
+  **Not yet met in 0.8.22:** when a source is cut short, the next source still starts.
 - This is a deliberate design property, not a limitation pending removal; concurrent source iteration would require a new architecture decision (ADR-025, ADR-026)
 
 ### 15.3 Per-Source Schema Contracts
@@ -675,6 +681,11 @@ This is the audit-primacy rule from §7 applied to the session subsystem: a muta
 
 - **No compute parallelism within a worker.** Token lifecycles overlap (a token can be durably parked while later tokens advance), but each worker computes one token at a time. §7.1's performance non-guarantee stands.
 - **No unbounded or distributed parallelism.** 0.6.0 supports one leader plus claim-only follower workers against the same run, joined via `elspeth join <run_id>` and coordinated by lease/CAS-guarded durable work state on a shared WAL-mode landscape database on a single host (ADR-030). ELSPETH does not promise multi-host distribution, shared-memory threading, or that adding workers yields proportional speedup.
+
+  > **Not yet met in 0.8.22:** If any aggregation uses `trigger.count` or reads
+  > `batch_count` in its condition, `elspeth join` refuses a second worker to keep
+  > the groups stable. Let the running worker finish alone, or if it has stopped,
+  > use `elspeth resume <run_id>` to check how to continue.
 - **No cross-source joining at ingest.** Queue fan-in nodes coordinate scheduling only; they do not merge row data or join source schemas.
 
 ---

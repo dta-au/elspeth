@@ -432,7 +432,7 @@ Preferred read paths:
   lineage investigations.
 - `QueryRepository` for in-process lineage queries.
 - `LandscapeExporter` for complete export/reimport evidence.
-  **Not yet met in 0.8.21:** ELSPETH verifies a delivered export but has no reimport.
+  **Not yet met in 0.8.22:** ELSPETH verifies a delivered export but has no reimport.
 - `elspeth-mcp` for read-only MCP analysis against a Landscape database.
 
 The MCP Landscape server exposes read-only tools from `src/elspeth/mcp/server.py`,

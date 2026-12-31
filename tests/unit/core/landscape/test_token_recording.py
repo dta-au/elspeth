@@ -25,6 +25,7 @@ from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.run_coordination_repository import fenced_leader_transaction
 from elspeth.core.landscape.schema import (
     batches_table,
+    coalesce_effects_table,
     group_records_table,
     node_states_table,
     token_lineage_frames_table,
@@ -33,6 +34,7 @@ from elspeth.core.landscape.schema import (
     token_work_items_table,
     tokens_table,
 )
+from elspeth.testing import make_row
 from tests.fixtures.audit_hashing import fake_error_hash, fake_sha256
 from tests.fixtures.landscape import (
     claim_test_work_item,
@@ -42,6 +44,7 @@ from tests.fixtures.landscape import (
     make_recorder_with_run,
     register_test_node,
 )
+from tests.fixtures.merged_row import fork_for_merge, record_merge
 
 _DYNAMIC_SCHEMA = SchemaConfig.from_dict({"mode": "observed"})
 
@@ -352,19 +355,13 @@ class TestCreateToken:
         assert path_fork_group_id(token.lineage_path) == "fg-1"
 
     def test_creates_token_with_join_group_id(self):
-        _db, factory = _setup()
-        row = factory.data_flow.create_row_with_token(
-            coordination_token=leader_coordination_token(factory, "run-1"),
-            source_node_id="source-0",
-            row_index=0,
-            data={"col": "val"},
-            source_row_index=0,
-            ingest_sequence=0,
-        )[0]
-        token = factory.data_flow.create_token(
-            row.row_id, join_group_id="jg-1", coordination_token=leader_coordination_token(factory, row.run_id)
-        )
-        assert token.join_group_id == "jg-1"
+        db, factory = _setup()
+        _, root = _make_row(factory)
+        token = record_merge(factory, fork_for_merge(factory, root), make_row({"col": "value-0"}))
+        effect = coalesce_effects_table.c
+        with db.connection() as conn:
+            recorded = conn.execute(select(effect.result_join_group_id).where(effect.result_token_id == token.token_id)).scalar_one()
+        assert token.join_group_id == recorded
 
     def test_created_at_is_set(self):
         _db, factory = _setup()
