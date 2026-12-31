@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, NotRequired, Protocol, TypedDict, final
 from uuid import UUID
+
+from jinja2 import TemplateSyntaxError
+from jinja2.lexer import TOKEN_DATA, newline_re
 
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import (
@@ -26,6 +30,7 @@ from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
+from elspeth.plugins.infrastructure.templates import create_sandboxed_environment
 from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
 from elspeth.web.composer.source_demand import (
     build_source_data_contract_draft,
@@ -645,6 +650,57 @@ def _source_data_contract_demand_from_state_record(
     return source_name, demand
 
 
+class InterpretationNotLiteralError(InterpretationResolveError):
+    """The answer does not occupy literal text in the finished prompt."""
+
+
+def _join_prompt_with_literal_answers(parts: Sequence[str], slots: set[int], *, structured: bool = False) -> str:
+    """Require the words at every answer site to lie inside a Jinja data token."""
+    # Mask only complete neighbouring placeholders. Structured parts already mark open reviews.
+    reading = [
+        part if structured or i in slots else INTERPRETATION_PLACEHOLDER_RE.sub(PENDING_INTERPRETATION_AUTHORING_TEXT, part)
+        for i, part in enumerate(parts)
+    ]
+
+    def answers_stay_text(reading: Sequence[str]) -> bool:
+        prompt = "".join(reading)
+        source = newline_re.sub("\n", prompt)
+        spans: deque[tuple[int, int]] = deque()
+        offset = folded = 0
+        for index, part in enumerate(reading):
+            end = offset + len(part)
+            if index in slots:
+                words = part.strip() or part
+                left = offset + part.index(words)
+                right = left + len(words)
+                spans.append((left - folded - prompt.count("\r\n", offset, left), right - folded - prompt.count("\r\n", offset, right)))
+            # Jinja folds CRLF even across parts.
+            folded += prompt.count("\r\n", offset, end + 1)
+            offset = end
+
+        cursor = 0
+        try:
+            for _, kind, text in create_sandboxed_environment(value_free=True).lex(source):
+                # Whitespace control can leave a gap between successive tokens.
+                start = source.index(text, cursor)
+                cursor = start + len(text)
+                while spans and spans[0][0] < cursor:
+                    left, right = spans.popleft()
+                    if kind != TOKEN_DATA or left < start or right > cursor or left >= right:
+                        return False
+                if not spans:
+                    return True
+        except TemplateSyntaxError:
+            return False
+        return False
+
+    if answers_stay_text(reading):
+        return "".join(parts)
+    if not answers_stay_text(["word" if i in slots else part for i, part in enumerate(reading)]):
+        raise InterpretationNotLiteralError("The prompt needs a place for plain words. Edit the prompt in Composer and try again.")
+    raise InterpretationNotLiteralError("The prompt would not keep these words as written. Edit the wording on the card and try again.")
+
+
 @trust_boundary(
     tier=3,
     source=(
@@ -735,7 +791,7 @@ def _patch_structured_interpretation_prompt(
             )
 
     rendered: list[str] = []
-    matched_ref_count = 0
+    answer_slots: set[int] = set()
     for part_value in parts_value:
         if not isinstance(part_value, Mapping):
             raise InterpretationPlaceholderConsumedError(
@@ -761,7 +817,7 @@ def _patch_structured_interpretation_prompt(
             )
         stored_requirement = requirements_by_id[requirement_id]
         if requirement_id == matching_requirement_id:
-            matched_ref_count += 1
+            answer_slots.add(len(rendered))
             rendered.append(accepted_value)
             continue
         stored_status = stored_requirement["status"]
@@ -782,14 +838,14 @@ def _patch_structured_interpretation_prompt(
     # auditability principle forbids (ARCHITECTURE.md §Design Principles).
     # Unreachable once the staging gate (vague_term_wiring_count) holds;
     # present so a bypass crashes loudly instead of corrupting the prompt.
-    if matched_ref_count == 0:
+    if not answer_slots:
         raise InterpretationPlaceholderConsumedError(
             f"_patch_llm_transform_prompt: node {affected_node_id!r} prompt_template_parts contains no "
             f"interpretation_ref part referencing the resolved requirement {matching_requirement_id!r}; "
             "the accepted interpretation value would be silently dropped from the prompt"
         )
 
-    new_template = "".join(rendered)
+    new_template = _join_prompt_with_literal_answers(rendered, answer_slots, structured=True)
     updated_requirement = matching_requirement.copy()
     updated_requirement["status"] = "resolved"
     if event_id is not None:
@@ -964,7 +1020,8 @@ def _patch_llm_transform_prompt(
         # ``options.approved_prompt_artifact_hash`` (the cross-DB anchor
         # the LLM transform plugin reads at execution time to populate the
         # Landscape ``calls.approved_prompt_artifact_hash`` column).
-        new_template = f"{template[: placeholder_match.start()]}{accepted_value}{template[placeholder_match.end() :]}"
+        start, end = placeholder_match.span()
+        new_template = _join_prompt_with_literal_answers((template[:start], accepted_value, template[end:]), {1})
         patched_node = node.copy()
         patched_options = dict(options)
         patched_options["prompt_template"] = new_template

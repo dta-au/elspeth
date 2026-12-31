@@ -1407,6 +1407,7 @@ class _RepositoryInterpretationMutations:
             raise TypeError("pending interpretation command must be exact")
         from elspeth.web.sessions.dead_site_supersession import review_anchor_fence
         from elspeth.web.sessions.pending_interpretation import (
+            InterpretationNotLiteralError,
             _SessionPendingInterpretationPlanner,
             _SessionPendingInterpretationValidator,
         )
@@ -1532,7 +1533,14 @@ class _RepositoryInterpretationMutations:
             )
             if any(term.strip() == command.user_term.strip() for term in candidate_terms):
                 raise AuditIntegrityError("pipeline candidate review site already has immutable evidence")
-        decision = _SessionPendingInterpretationPlanner.plan(command, snapshot, validator, policy=policy)
+        try:
+            decision = _SessionPendingInterpretationPlanner.plan(command, snapshot, validator, policy=policy)
+        except InterpretationNotLiteralError:
+            if not snapshot.review_disabled or command.kind is not InterpretationKind.VAGUE_TERM:
+                raise
+            # Reconcile a human card for this term only, under the same lock and before any writes.
+            snapshot = replace(snapshot, review_disabled=False, reviewed_live_state=None)
+            decision = _SessionPendingInterpretationPlanner.plan(command, snapshot, validator, policy=policy)
         if type(decision) is not SessionPendingInterpretationDecision:
             raise TypeError("pending interpretation planner must return an exact decision")
         matching_term_ids = {

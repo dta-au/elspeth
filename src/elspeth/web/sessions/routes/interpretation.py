@@ -9,6 +9,7 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.sessions.http_group_reduction import http_route_template, route_session_operation
 from elspeth.web.sessions.interpretation_rows import PublishedInterpretations
+from elspeth.web.sessions.pending_interpretation import InterpretationNotLiteralError
 from elspeth.web.sessions.prompt_file_approval import PromptFileApprovalStale
 from elspeth.web.sessions.prompt_file_review import PromptFileReviewStale
 from elspeth.web.sessions.protocol import InterpretationContentError
@@ -244,6 +245,8 @@ def register_interpretation_routes(router: APIRouter) -> None:
                 status_code=422,
                 detail={"code": "interpretation_decision_values_missing", "message": str(exc)},
             ) from exc
+        except InterpretationNotLiteralError as exc:
+            raise HTTPException(status_code=422, detail={"code": "interpretation_not_literal", "message": str(exc)}) from exc
         except InterpretationPlaceholderConsumedError as exc:
             raise HTTPException(
                 status_code=422,
