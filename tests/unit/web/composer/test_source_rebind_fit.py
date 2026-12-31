@@ -602,7 +602,7 @@ def test_a_source_with_a_file_and_new_content_is_repaired_by_keeping_one(blob_en
 
     def propose(**binding: Any) -> SetPipelineCandidate:
         args = _linear_args(Path(blob_env["data_dir"]))
-        args["source"] = {**args["source"], "options": _OBSERVED, **binding}
+        args["source"] = {**args["source"], "plugin": "csv", "options": _OBSERVED, **binding}
         context = _trained_context(
             data_dir=blob_env["data_dir"],
             session_engine=blob_env["engine"],

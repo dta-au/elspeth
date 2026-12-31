@@ -291,6 +291,11 @@ def _source(**fields: Any) -> Callable[[Args], None]:
     return lambda args: args["source"].update(fields)
 
 
+def _csv_with_input_copy(args: Args) -> None:
+    """A local file below the root of a standalone server, copied for a resume."""
+    args["source"].update(plugin="csv", options={"path": "input.csv", "schema": {"mode": "observed"}, "snapshot_for_resume": True})
+
+
 def _second_source(args: Args) -> None:
     """Two sources that publish to the same connection."""
     first = args.pop("source")
@@ -403,8 +408,8 @@ CASES: tuple[RepairCase, ...] = (
     ),
     _case(
         "input_copy_requires_one_source",
-        _edit(_edit(_LINEAR, lambda args: args["source"]["options"].update(snapshot_for_resume=True)), _second_source),
-        _edit(_LINEAR, lambda args: args["source"]["options"].update(snapshot_for_resume=True)),
+        _edit(_edit(_LINEAR, _csv_with_input_copy), _second_source),
+        _edit(_LINEAR, _csv_with_input_copy),
         "use one source",
     ),
     # --- node kinds and required fields ---

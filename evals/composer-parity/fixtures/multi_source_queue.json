@@ -1,18 +1,18 @@
 {
   "class": "multi_source_queue",
-  "intent": "Read two independent named CSV objects from the example-inputs S3 bucket — orders.csv and refunds.csv — and interleave both streams through one explicit shared queue fan-in point, then process the combined stream through a transform and write it to one JSON output.",
+  "intent": "Read two independent named CSV objects from the example-inputs S3 profile — orders.csv and refunds.csv — and interleave both streams through one explicit shared queue fan-in point, then process the combined stream through a transform and write it to one JSON output.",
   "canonical_arguments": {
     "sources": {
       "orders": {
         "plugin": "aws_s3",
         "on_success": "inbound",
-        "options": {"bucket": "example-inputs", "key": "orders.csv", "schema": {"mode": "observed"}},
+        "options": {"profile": "example-inputs", "key": "orders.csv", "schema": {"mode": "observed"}},
         "on_validation_failure": "discard"
       },
       "refunds": {
         "plugin": "aws_s3",
         "on_success": "inbound",
-        "options": {"bucket": "example-inputs", "key": "refunds.csv", "schema": {"mode": "observed"}},
+        "options": {"profile": "example-inputs", "key": "refunds.csv", "schema": {"mode": "observed"}},
         "on_validation_failure": "discard"
       }
     },

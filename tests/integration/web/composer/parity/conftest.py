@@ -325,6 +325,8 @@ def _build_settings(data_dir: Path) -> WebSettings:
         composer_rate_limit_per_minute=100,
         shareable_link_signing_key=b"\x00" * 32,
         plugin_allowlist=_PARITY_ALLOWLIST,
+        deployment_aws_region="ap-southeast-2",
+        aws_s3_source_profiles=({"alias": "example-inputs", "bucket": "example-inputs", "prefix": "incoming"},),
         llm_profiles={
             "task-role": {
                 "provider": "bedrock",
