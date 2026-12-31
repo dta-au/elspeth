@@ -37,6 +37,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.e2e.recovery.test_follower_eof_convergence import join_as_follower
 from tests.fixtures.landscape import expire_leader_seat, expire_worker
+from tests.helpers.count_group_followers import at_source_end
 from tests.integration.pipeline.test_nested_loss_stop_and_crash import _HEAD, _SHAPES, _build, _mark
 from tests.integration.pipeline.test_stop_probe_sweep import _resume, _run, _status
 
@@ -46,7 +47,7 @@ _SLOW_SECONDS = 10.0
 _NODE_SECONDS = 1.05
 _REAL_LONG_CALL_SECONDS = 3600.0
 
-_BUFFERED = _HEAD.partition("gates:")[0].replace("on_success: fork_input", "on_success: s0") + "transforms:"
+_BUFFERED = at_source_end(_HEAD).partition("gates:")[0].replace("on_success: fork_input", "on_success: s0") + "transforms:"
 
 
 def _chain(nodes: int) -> str:

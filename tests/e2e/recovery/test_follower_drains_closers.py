@@ -37,6 +37,7 @@ from elspeth.core.payload_ledger.provisioning import require_ready_payload_root
 from elspeth.engine.admission import AdmissionPermit
 from elspeth.engine.orchestrator.follower import build_follower_processor
 from elspeth.engine.scheduler_drain import SchedulerDrainCoordinator
+from tests.helpers.count_group_followers import at_source_end
 from tests.integration.pipeline.test_nested_loss_stop_and_crash import (
     _FINALIZE,
     _HEAD,
@@ -244,7 +245,8 @@ def _written(sink_file: Path) -> list[int]:
 
 def _pipeline(root: Path, shape: str) -> dict[str, Any]:
     with pytest.MonkeyPatch.context() as patch:
-        patch.setattr("tests.integration.pipeline.test_nested_loss_stop_and_crash._SHAPES", {shape: (_SHAPES[shape], lambda *_: False)})
+        settings = at_source_end(_SHAPES[shape])
+        patch.setattr("tests.integration.pipeline.test_nested_loss_stop_and_crash._SHAPES", {shape: (settings, lambda *_: False)})
         return _build(root, shape, docs=_DOCS)
 
 
