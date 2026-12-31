@@ -479,10 +479,10 @@ image without `DATABASE_URL` reports the database check as skipped:
 ```json
 {
   "status": "healthy",
-  "version": "0.8.21",
+  "version": "0.8.22",
   "commit": "unavailable",
   "checks": {
-    "version": {"status": "ok", "value": "0.8.21"},
+    "version": {"status": "ok", "value": "0.8.22"},
     "commit": {"status": "warn", "value": "unavailable"},
     "python": {"status": "ok", "value": "3.14.10"},
     "database": {"status": "skip", "value": "DATABASE_URL not set"},
@@ -689,7 +689,7 @@ docker run --rm \
 - [AWS ECS Full Acceptance Runbook](../runbooks/aws-ecs-deployment.md) - Disposable Scenario A provisioning and acceptance
 - [Azure Container Apps Cold Install](../runbooks/azure-container-apps-cold-install.md) - Bicep environment with external PostgreSQL and NFS Azure Files
 - [Azure Container Apps Existing-Service Redeploy](../runbooks/azure-container-apps-existing-service-redeploy.md) - Digest-pinned revision rollout
-- [Azure Container Apps Full Acceptance Runbook](../runbooks/azure-container-apps-deployment.md) - Disposable 0.8.21 test and fix-on-fail procedure
+- [Azure Container Apps Full Acceptance Runbook](../runbooks/azure-container-apps-deployment.md) - Disposable 0.8.22 test and fix-on-fail procedure
 - [Your First Pipeline](your-first-pipeline.md) - Getting started guide
 - [Configuration Reference](../reference/configuration.md) - Complete config options
 - [Runbooks](../runbooks/) - Operational procedures

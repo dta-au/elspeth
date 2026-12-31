@@ -576,7 +576,7 @@ failure.
 
 ### Bedrock call through the deployed task role
 
-Use the application runs below to verify invocation. In 0.8.21 the standalone
+Use the application runs below to verify invocation. In 0.8.22 the standalone
 `verify-bedrock` command exits 1 before calling the model because it has no
 Composer session in which to record the prompt guard check.
 

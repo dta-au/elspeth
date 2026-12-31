@@ -610,9 +610,9 @@ operations require a live deployment-wide `user` grant on an active human
 identity from the configured browser provider. The check is repeated at each
 route and again at durable execution and WebSocket-consumption boundaries.
 `auditor` and `oversight` remain reserved role values and authorize no Web API
-route in 0.8.21.
+route in 0.8.22.
 
-Machine-to-Web-API authentication is reserved and unavailable in 0.8.21.
+Machine-to-Web-API authentication is reserved and unavailable in 0.8.22.
 `service` remains a storage discriminator for the future organisation-console
 contract; there is no service credential issuer or service-authenticated Web
 router in this release. A human browser bearer token must never be stored,

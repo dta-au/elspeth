@@ -111,7 +111,7 @@ configuration stores HMAC fingerprints in place of signed URLs/client
 secrets, even when the global development raw-secret switch is enabled.
 Keep secret values and fingerprint keys out of committed YAML, logs and
 support reports. Retained bounded response evidence can contain business
-data. Restrict access to the payload store. ELSPETH 0.8.21 does not delete
+data. Restrict access to the payload store. ELSPETH 0.8.22 does not delete
 stored payload files.
 
 Changing the configured URL, secret, identity or other durable options

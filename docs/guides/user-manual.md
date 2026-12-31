@@ -689,10 +689,10 @@ elspeth health --json
 ```json
 {
   "status": "healthy",
-  "version": "0.8.21",
+  "version": "0.8.22",
   "commit": "abc123f",
   "checks": {
-    "version": {"status": "ok", "value": "0.8.21"},
+    "version": {"status": "ok", "value": "0.8.22"},
     "commit": {"status": "ok", "value": "abc123f"},
     "python": {"status": "ok", "value": "3.14.10"},
     "database": {"status": "ok", "value": "connected"},

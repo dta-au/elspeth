@@ -491,7 +491,7 @@ def test_runbook_pins_core_runtime_and_identity_contracts() -> None:
         "AllowedOAuthFlows",
         "AllowedOAuthScopes",
         "CallbackURLs",
-        "elspeth:ecs-0.8.21-closeout",
+        "elspeth:ecs-0.8.22-closeout",
         "TARGET_PLATFORM",
         "runtimePlatform",
         "linux/amd64",

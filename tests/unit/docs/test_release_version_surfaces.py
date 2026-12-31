@@ -92,6 +92,29 @@ def test_current_public_release_surfaces_match_package_version() -> None:
     # rather than case-insensitively — tolerating both spellings would let the
     # heading drift back.
     assert _match_version("README.md", rf"^## What changed in (?P<version>{SEMVER})$") == current_version
+    assert f"status-{current_version}-green.svg" in _text("README.md")
+    assert f"{current_version} release line" in _text("GOVERNANCE.md")
+    assert f"`{current_version}` release line" in _text("SECURITY.md")
+    assert f"**Status:** ELSPETH {current_version}" in _text("docs/contracts/plugin-protocol.md")
+    assert f"**Release:** {current_version} (" in _text("docs/release/README.md")
+    assert f'service_version: "{current_version}"' in _text("docs/guides/telemetry.md")
+
+
+def test_health_examples_report_the_project_version_in_both_fields() -> None:
+    for guide in ("docker", "user-manual"):
+        text = _text(f"docs/guides/{guide}.md").split("### Example JSON Output", 1)[1]
+        example = json.loads(text.split("```json", 1)[1].split("```", 1)[0])
+        assert example["version"] == example["checks"]["version"]["value"] == _project_version(), guide
+
+
+def test_desktop_api_release_links_keep_launch_recovery_and_current_decoders() -> None:
+    index = _text("docs/README.md")
+    for version, topic in (("0.8.21", "execution_key"), (_project_version(), "model_wait")):
+        path = f"reference/remote-desktop-api/{version}.md"
+        assert f"]({path})" in index
+        page = _text(f"docs/{path}")
+        assert page.startswith(f"# Remote desktop API changes for {version}\n")
+        assert f"`{topic}`" in page
 
 
 def test_release_markdown_links_resolve() -> None:
@@ -161,7 +184,7 @@ def test_scenario_a_runbook_record_matches_live_new_store_derivation() -> None:
 
     assert record["schema"] == "elspeth.aws-ecs-compatibility-record.v3"
     assert record["scenario_id"] == "A"
-    assert record["candidate_package_version"] == "0.8.21"
+    assert record["candidate_package_version"] == _project_version()
     assert _project_version() == receipt_contracts._CANDIDATE_PACKAGE_VERSION
     live = receipt_contracts._expected_schema_facts("A")
     assert live["candidate"] == {
@@ -171,10 +194,7 @@ def test_scenario_a_runbook_record_matches_live_new_store_derivation() -> None:
     }
     runbook = " ".join(_text("docs/runbooks/aws-ecs-deployment.md").split())
     assert f"session epoch {SESSION_SCHEMA_EPOCH} and Landscape epoch {SQLITE_SCHEMA_EPOCH} in the candidate record" in runbook
-    assert record["schema_facts"] == {
-        **live,
-        "candidate": {"session_epoch": 85, "landscape_epoch": 57, "run_web_plugin_policy_present": True},
-    }
+    assert record["schema_facts"] == live
     assert record["new_store_compatible"] is True
     assert record["backward_compatible"] is False
     assert record["rollback_permitted"] is False

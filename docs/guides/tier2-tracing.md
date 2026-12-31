@@ -161,7 +161,7 @@ uv sync --frozen --extra llm --extra tracing-langfuse
 > management and is thread-safe for concurrent pipeline execution.
 
 The Web Composer's operator telemetry custody depends on reviewed
-OpenTelemetry SDK internals. ELSPETH 0.8.21 locks the SDK and OTLP exporters
+OpenTelemetry SDK internals. ELSPETH 0.8.22 locks the SDK and OTLP exporters
 to 1.45.2 and the Prometheus exporter to 0.66b1. Keep those exact versions
 together when installing the web interface; its startup check refuses an
 unreviewed SDK or exporter version. Existing Langfuse `host`, credential and

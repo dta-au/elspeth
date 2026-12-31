@@ -1,6 +1,6 @@
 # ELSPETH Plugin Protocol Contract
 
-> **Status:** ELSPETH 0.8.21
+> **Status:** ELSPETH 0.8.22
 > **Last Updated:** 2026-12-28
 > **Authority:** This document is the master reference for all plugin interactions.
 

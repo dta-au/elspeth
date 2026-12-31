@@ -14,15 +14,10 @@ apply to the current candidate. They do not authorize a deployment or a reset.
 Sessions epoch 89 preserves declaration order in Composer results and prompt
 inputs and distinguishes automatic source decisions from user answers.
 It retains the published pipeline version and uses credential detector version 4.
+The prompt shield review card for an unshielded model step is tied to its
+inputs. If the input path changes, review the decision again.
 Earlier Sessions stores are refused at startup.
 
-Sessions epoch 85 records the version of the credential check as 3 and stores
-advisor checkpoint records without `email_redactions`. Epoch 84 records the
-operation that every completed web Composer tool call was admitted as. Epoch 83 records the tools required
-by each post-call hint and omits hints from source and sink inventories.
-Epoch 82 records shared pipeline
-imports, their files and publication attempts. It retains the Composer tool
-effect receipts from epoch 80 and the private replay indexes from epoch 81.
 Finish pending exports and imports with the earlier application. Preserve
 it with its databases and files. Provision a new epoch-89 Sessions store,
 epoch-59 Landscape database and empty payload directory together.
@@ -120,6 +115,16 @@ run for this upgrade — their reset, deletion, and recreation instructions are 
 ## Prior Cutover: 0.8.21 candidate (session epoch 85, Landscape epoch 57)
 
 The 0.8.21 candidate required fresh stores and an empty payload directory.
+This included earlier builds of Sessions epoch 85, where `shared_imports`
+had a different layout.
+
+Sessions epoch 85 records the version of the credential check as 3 and stores
+advisor checkpoint records without `email_redactions`. Epoch 84 records the
+operation that every completed web Composer tool call was admitted as. Epoch 83 records the tools required
+by each post-call hint and omits hints from source and sink inventories.
+Epoch 82 records shared pipeline
+imports, their files and publication attempts. It retains the Composer tool
+effect receipts from epoch 80 and the private replay indexes from epoch 81.
 
 ## Prior Cutover: 0.8.15 candidate (session epoch 79, Landscape epoch 51)
 

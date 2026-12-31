@@ -11,6 +11,163 @@ stays in the commit history.
 
 ---
 
+## 0.8.22 - 2027-01-01
+
+This release is about editing a pipeline by chat. Refusals name what fits, a
+failed turn leaves the pipeline as it was, and long chats keep the user's own
+messages for as long as they fit. Upgrading needs new databases and an empty
+payload directory.
+
+The last published version was 0.8.19. Also read the upgrade notes of
+[0.8.20](#0820---2026-12-01) and [0.8.21](#0821---2026-12-28) for settings,
+pipelines and clients. Where they differ, this entry applies. You set up new
+stores only once, for this release.
+
+### Upgrade notes
+
+**Before you stop the old version**
+
+1. Finish or abandon open runs and export what you need. Runs cannot be
+   continued across the upgrade.
+2. Save pipeline definitions and uploaded files outside the application.
+   Keep the old installation with its databases and payload directory for
+   reading old records.
+
+**New stores**
+
+3. Provision a new Landscape database (epoch 59), an empty payload directory
+   and, for the Web, a new Sessions database (epoch 89). Earlier stores are
+   refused, and there is no migration.
+4. Recreate the sessions you need, attach the files and answer the reviews
+   again. Record new reference runs for replay and verification.
+5. Docker Compose keeps the CLI's `/app/data` in the volume
+   `elspeth_cli_data`. Add it to your backups. Deploy the application and its
+   Web client together.
+
+**Settings**
+
+6. The default service rate is 200 requests per minute, up from 60. To keep
+   60, set `rate_limit: {default_requests_per_minute: 60}` in CLI settings and
+   `ELSPETH_WEB__EXECUTION_RATE_LIMIT='{"default_requests_per_minute":60}'` on
+   the Web server. Rates set for a single service still win.
+7. Give model, Azure Blob and Key Vault endpoints with their final address.
+   Redirects are not followed.
+8. Set `ELSPETH_FINGERPRINT_KEY` if a telemetry exporter option holds text
+   inside a mapping or a list, such as OTLP `headers`. Ordinary text counts
+   too. The run is refused without the key.
+9. For model steps, set `max_capacity_retry_seconds` to 3,600 at most and
+   `max_tokens` to a positive whole number, at most 131,072 for each query
+   through the gateway. Replace `{{interpretation:...}}` in prompts with the
+   agreed text.
+10. Where a Web deployment requires safety checks, place the prompt shield
+    before every model step and the content check after it, and set
+    `on_error: discard` on the model step. See
+    [Required controls and error routing](docs/reference/configuration.md#required-controls-and-error-routing).
+
+**Pipelines and files**
+
+11. Send rows that a safety check rejects to an output of their own, or
+    discard them. An output that also takes accepted rows is refused.
+12. With several sources, turn off `snapshot_for_resume` on each of them.
+13. In the Web, connect source files through the session's files, not by path.
+    Upload the file first if it is not there.
+14. With your own CSV `headers`, map every field the output can receive, or use
+    `headers: normalized`. Do not rename a field to a name ending in
+    `__fallback` or to `__diversion_reason`, `__diverted_from` or
+    `__diversion_timestamp`.
+15. Start a new file for CSV outputs that append. Lists and objects are
+    written as one line of JSON.
+16. A CSV output that collects rejected rows can gain columns on the right.
+    For a fixed set of columns, set `mode: fixed` and `fields` under the
+    output's `options.schema`, and do not name that output as another output's
+    `on_write_failure`.
+17. Remove repeated keys from settings, lookup files and JSON input. A
+    repeated key stops a whole JSON document. In JSON Lines only that line is
+    rejected.
+18. Before you import a pipeline in the Web, shorten prompt files to 64 KiB
+    and system prompt files to 256 KiB.
+
+**Running and resuming**
+
+19. Start one worker for runs whose result can depend on arrival order:
+    aggregations that count rows, collectors, merges that can finish early,
+    and groups behind a split, a fork or another group. The same holds for a
+    local CSV output fed by a split, a fork or a step after a split, fork or
+    group, unless a fixed schema declares all its fields. `elspeth join`
+    refuses a second worker.
+20. Before you resume, allow for repeated requests. A request whose outcome is
+    unknown is sent again, also a `web_scrape` with `method: POST`, which
+    0.8.21 refused to resume.
+21. If a resume says that a CSV or JSON Lines file ends inside a quoted cell
+    or a character, repair the end of that file and resume again.
+22. Exit code 4 with `error_type` `SinkEffectUnknownError` means that it is
+    not known whether an output was written. Check the listed rows at their
+    destination before you resume.
+23. `elspeth run` in verify mode also compares the results of each step and
+    can exit with code 2 although the final output agrees.
+
+**Scripts and clients**
+
+24. In `elspeth explain --json`, `source_row.payload_available` is `null` if
+    the payload was not checked. Add `--settings` to check it.
+25. In run diagnostics, read `row_index` together with `source_node_id`.
+26. Strict Web clients must accept `declared_order` on states, `is_unfinished`
+    on versions, `omitted_ids` on reviews and `model_wait` in the run stream.
+    A start refused with `execution_not_ready` has `error_type` and `detail`
+    inside the response's `detail`.
+27. If you read the audit database directly, expect calls with the status
+    `sent` that have no result yet, and several rows for one secret in
+    `secret_resolutions`. Name columns when you read `token_work_items`.
+
+### What is new
+
+- **Composer edits.** A successful edit lists what it changed, settings
+  dropped by a replacement included. Long lists end with the number of
+  further changes. A refusal changes nothing and says what would be accepted.
+- **Composer reviews.** Approval of rows the assistant wrote applies to exactly
+  those rows and is checked when a run starts. Open decisions stay visible,
+  and automatic decisions are told apart from answers. Read the lookup tables
+  in your pipeline before a run, also those the assistant wrote.
+- **Long texts and chats.** Azure and Bedrock checks read long text in
+  overlapping parts and stop the whole row if one part is rejected. New
+  prompts typed into a model step are limited to 100 words and 1,000
+  characters; use a file for longer ones.
+- **Runs.** The run page says when a model step waits and why, and until when
+  if a time is set. Resume says which queries it repeats and which rows need
+  checking at their destination.
+- **Records.** Web runs record every lookup of a declared secret.
+  Explanations name the source and the row's position in it.
+
+### Known limits
+
+- A CSV column whose name starts with a digit, such as `2024`, is read as
+  `_2024`. If the source schema declares a type for that name, for example
+  `_2024: int`, a `fixed` or `flexible` schema rejects every row, although
+  `elspeth validate` passes. Rename the column in the source and declare the
+  new name: `field_mapping: {_2024: year_2024}` with `year_2024: int`.
+- Start a new file for an output that collects rejected rows. If an existing
+  CSV file has a damaged line (an extra cell, or a byte outside the file's
+  encoding), the run can stop after rows have been written, and it cannot be
+  resumed to the end.
+- Use `headers: normalized` on a CSV output that collects rejected rows if its
+  input can hold rows that were rejected before. With `headers: original` the
+  headings can collide, and the run stops.
+- In the Web, a new pipeline can be built with one uploaded file at a time.
+  Asking for two at once ends with an error and no draft, and trying again
+  does not help. Ask for the pipeline with the first file, then ask to add
+  the next one. Before you run it, check that every file is listed as a
+  source.
+- In the Web, type the options of a source directly. An option that takes its
+  text from a file can fail in validation or when the run starts. The data
+  file of a source is not affected.
+- When a run is replayed, a number such as `1.0` in a column that the source
+  schema does not declare comes back as `1`. If that changes an output, replay
+  stops with exit code 4. Declare the column as `float`.
+- Promises that this release does not meet yet are marked
+  "Not yet met in 0.8.22" where they stand in the documents.
+
+---
+
 ## 0.8.21 - 2026-12-28
 
 Upgrading from 0.8.20 requires new databases and a new payload directory.

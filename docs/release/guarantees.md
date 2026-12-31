@@ -443,7 +443,7 @@ If this test fails for any output that ELSPETH produced, the contract is broken.
 > does not read IdP group or role claims
 > (`src/elspeth/web/auth/claims.py:65-107`).
 >
-> **§11.4 — role checks in 0.8.21.** Token issuance requires an active
+> **§11.4 — role checks in 0.8.22.** Token issuance requires an active
 > identity (`src/elspeth/web/auth/sso.py:1298`): `pending` and `disabled` are
 > refused, and an unrecognised state is a refusal rather than a pass. Identity
 > administration requires a live deployment-wide `admin` grant, checked against

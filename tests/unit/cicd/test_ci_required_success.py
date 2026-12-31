@@ -31,7 +31,7 @@ REQUIRED_PRODUCERS = {
 PR_ACTIONS = {"opened", "reopened", "synchronize", "edited", "labeled", "ready_for_review"}
 FORK_GUARD = "github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository"
 CHECKOUT_REF = "${{ github.event.pull_request.head.sha || github.sha }}"
-RELEASE_REF = "release/0.8.21"
+RELEASE_REF = "release/0.8.22"
 RELEASE_LABEL = "ci:run-release"
 PR_REF = "refs/pull/123/merge"
 DEPENDABOT = "dependabot[bot]"
@@ -278,6 +278,7 @@ def test_release_workflows_keep_pr_updates_without_filtering_paths_or_running_re
 
 RELEASE_EVENT_ADMISSION = [
     pytest.param(_pr("opened"), False, False, id="release-opened"),
+    pytest.param(_pr("opened", head="release/0.8.21"), False, False, id="previous-release-opened"),
     pytest.param(_pr("synchronize"), False, False, id="release-update"),
     pytest.param(_pr("edited"), False, False, id="release-edited"),
     pytest.param(_pr("reopened"), False, False, id="release-reopened"),

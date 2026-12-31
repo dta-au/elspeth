@@ -835,7 +835,7 @@ docker run --rm --entrypoint python \
 ```
 
 Full acceptance requires proof of the task role's S3, Bedrock, and Textract
-capabilities. In 0.8.21 the standalone `verify-bedrock` command exits 1
+capabilities. In 0.8.22 the standalone `verify-bedrock` command exits 1
 before invoking the model. It cannot record the prompt guard check outside
 a Composer session, so the required receipt is unavailable. ECS Exec
 must already be enabled and its managed agent must be

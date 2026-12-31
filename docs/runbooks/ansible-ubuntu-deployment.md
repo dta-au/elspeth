@@ -257,7 +257,7 @@ replacement until the old process is gone.
    on a fresh host instead of step 4.
 4. **Install the reviewed release.** Record the current commit for rollback
    and set the approved immutable ref. Move the old environment aside so
-   `uv sync` creates a fresh Python 3.14 environment for 0.8.21.
+   `uv sync` creates a fresh Python 3.14 environment for 0.8.22.
    Stop if `/opt/elspeth/.venv.previous` already exists.
 
    ```bash

@@ -9,7 +9,7 @@ selected statements checked again for `0.8.22` @
 
 EV-301 records the Landscape measurement for 0.8.22. Sessions epoch 89
 records the current pipeline version and records credential findings with
-detector version 4. EV-306 describes the assessed 0.8.21 build.
+detector version 4. EV-306 records the Sessions measurement for 0.8.22.
 
 One row per piece of evidence. Other documents in this pack refer to
 evidence as `[EV-nnn]` instead of repeating links, so each item is described

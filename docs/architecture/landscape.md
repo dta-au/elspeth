@@ -72,7 +72,7 @@ Important consequences:
   operation.
 - Landscape retains the recorded hash and reference when a file is missing.
   The payload store records `payload_missing` or `payload_damaged` in
-  `run_coordination_events` once per run, file and kind. ELSPETH 0.8.21
+  `run_coordination_events` once per run, file and kind. ELSPETH 0.8.22
   removes no stored payload files.
 - Per-source schema contracts and per-source lifecycle state (ADR-025) live
   in `run_sources`. The singular run-level `contract_json` writer has been

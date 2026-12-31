@@ -227,12 +227,9 @@ def test_compatibility_record_is_byte_bound_to_the_live_derivation() -> None:
     assert record["schema"] == "elspeth.azure-container-apps-compatibility-receipt.v2"
     assert record["scenario_id"] == "A"
     live = receipt_contracts._expected_schema_facts("A")
-    assert record["candidate_package_version"] == "0.8.21"
+    assert record["candidate_package_version"] == CURRENT_VERSION
     assert receipt_contracts._CANDIDATE_PACKAGE_VERSION == CURRENT_VERSION
-    assert record["schema_facts"] == {
-        **live,
-        "candidate": {"session_epoch": 85, "landscape_epoch": 57, "run_web_plugin_policy_present": True},
-    }
+    assert record["schema_facts"] == live
     assert f'`"candidate": {json.dumps(live["candidate"])}`' in _text(ACCEPTANCE_RUNBOOK)
     for empty_field in (
         "previous_source_sha",
@@ -253,10 +250,6 @@ def test_compatibility_record_is_byte_bound_to_the_live_derivation() -> None:
 
 
 def _assert_epoch_literals(text: str, *, historical_statement: str | None = None) -> tuple[int, int]:
-    if "## Bound release/schema compatibility record" in text:
-        for statement in HISTORICAL_0821_SCHEMA_STATEMENTS:
-            assert text.count(statement) == 1, "0.8.21 schema statement must retain its exact contract"
-            text = text.replace(statement, "")
     if historical_statement is not None:
         assert text.count(historical_statement) == 1, "historical schema statement must retain its exact contract"
         text = text.replace(historical_statement, "")
@@ -276,11 +269,13 @@ def _assert_epoch_literals(text: str, *, historical_statement: str | None = None
 
 
 @pytest.mark.parametrize("statement", HISTORICAL_0821_SCHEMA_STATEMENTS)
-def test_0821_acceptance_does_not_use_the_live_session_epoch(statement: str) -> None:
+def test_live_acceptance_rejects_0821_schema_statements(statement: str) -> None:
     text = _text(ACCEPTANCE_RUNBOOK)
-    changed = text.replace(statement, statement.replace("85", str(SESSION_SCHEMA_EPOCH)))
+    current = statement.replace("0.8.21", CURRENT_VERSION).replace("85", str(SESSION_SCHEMA_EPOCH)).replace("57", str(SQLITE_SCHEMA_EPOCH))
+    assert text.count(current) == 1
+    changed = text.replace(current, statement)
     assert changed != text
-    with pytest.raises(AssertionError, match=re.escape("0.8.21 schema statement")):
+    with pytest.raises(AssertionError, match="85"):
         _assert_epoch_literals(changed)
 
 

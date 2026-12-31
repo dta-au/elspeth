@@ -39,7 +39,7 @@ still exists. Otherwise keep traffic drained and repair forward.
   for an explicitly approved fresh database reported as `MISSING`; `STALE` is
   a stop.
 
-For an upgrade to 0.8.21, stop and leave both databases unchanged. Use a
+For an upgrade to 0.8.22, stop and leave both databases unchanged. Use a
 [fresh deployment with new databases](aws-ecs-cold-install.md). The
 [identity workflow cutover handoff](identity-workflow-cutover.md) describes how
 to export the people from the old store and admit them again in the new one.

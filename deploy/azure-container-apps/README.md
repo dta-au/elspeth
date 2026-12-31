@@ -14,7 +14,7 @@ the operator procedures are the three runbooks
 > **Status.** Implemented; desktop acceptance closed `elspeth-5ec3befc1a` on
 > 2026-09-10 under the operator's desktop-analysis ruling. No live cloud
 > acceptance is claimed. A future operator run may produce the sanitized receipt
-> at `docs/operator/evidence/azure-container-apps/0.8.21.json`; that receipt is
+> at `docs/operator/evidence/azure-container-apps/0.8.22.json`; that receipt is
 > no longer a tracker closure or documentation-promotion condition.
 
 The supported operating configuration is `Single` revision mode, `sticky`
@@ -76,7 +76,7 @@ keys from the runtime vault; web replicas cannot access owner credentials.
 The root `provision-storage` Job has no managed identity. The required
 `identityClientId` sets web `AZURE_CLIENT_ID` for Azure plugin authentication;
 `schemaOwnerIdentityResourceId` selects the schema-init Job identity.
-Only fresh stores are supported in 0.8.21. Leave existing installations
+Only fresh stores are supported in 0.8.22. Leave existing installations
 unchanged while the deployment hold in the redeploy runbook applies.
 
 Acceptance parameters carry both roles in `acceptanceRuntimeSecretUrls`:

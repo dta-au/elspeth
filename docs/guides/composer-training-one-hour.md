@@ -516,7 +516,7 @@ shortcut sheet says `Run pipeline` / `Show YAML`.
 
 ## 5. Things to verify on the training deployment before delivering
 
-These settings apply to 0.8.21. Confirm them on the deployment you will teach on.
+These settings apply to 0.8.22. Confirm them on the deployment you will teach on.
 
 1. **Required controls.** `deploy/aws-ecs/terraform/modules/scenario/locals.tf` defaults both
    `prompt_shield` and `content_safety` to `required` with Bedrock

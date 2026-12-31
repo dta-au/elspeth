@@ -26,7 +26,7 @@ zero-overlap, single-task deployment.
 > Preserve existing stores: do not delete, recreate, restamp, migrate, or
 > silently modify them to make the candidate pass.
 
-> **Acceptance stop for 0.8.21.** The required `verify-bedrock` command
+> **Acceptance stop for 0.8.22.** The required `verify-bedrock` command
 > exits 1 before invoking the model because it cannot record a prompt guard
 > check outside a Composer session. It produces no passing receipt. Stop
 > before provisioning for full acceptance. Keep the check in the sequence.
@@ -165,7 +165,7 @@ then sets `landscape_evidence` true only after the atomic
   targets and the runtime principal.
 - A release operator has approved an immutable ELSPETH image and an immutable
   CloudWatch Agent image digest. Tag the inspected local candidate
-  `elspeth:ecs-0.8.21-closeout` before publication.
+  `elspeth:ecs-0.8.22-closeout` before publication.
 - A telemetry owner has approved the namespace, log group, X-Ray destination,
   retention, alarm actions, and the cost budget below.
 - AWS authentication comes only from the ECS task role/default credential
@@ -917,7 +917,7 @@ remove_local_acceptance_images() {
   local ref
   for ref in \
     elspeth:ecs-rollback-baseline \
-    elspeth:ecs-0.8.21-closeout \
+    elspeth:ecs-0.8.22-closeout \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$ROLLBACK_BASELINE_TAG" \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$CANDIDATE_TAG" \
     "$ROLLBACK_BASELINE_IMAGE" \
@@ -998,7 +998,7 @@ BACKEND_STATE_BUCKET="elspeth-acc-${ACCEPTANCE_RUN_ID//-/}"
 export ECR_REGISTRY="${ECR_REGISTRY:?set approved account registry host}"
 export ECR_REPOSITORY="${ECR_REPOSITORY:?set run-scoped ECR repository name}"
 export ROLLBACK_BASELINE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-baseline-${ROLLBACK_BASELINE_SHA}"
-export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.21-${CANDIDATE_SHA}"
+export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.22-${CANDIDATE_SHA}"
 
 test ! -L "$BOOTSTRAP_TF_DIR" && test -d "$BOOTSTRAP_TF_DIR"
 test "$BOOTSTRAP_STATE" = "$BOOTSTRAP_TF_DIR/terraform.tfstate"
@@ -1115,10 +1115,9 @@ any required input, including `deploy/third-party-licences/`,
 `deploy/compiled-licences/` or `gateway/compiled_notices/`. The 0.8.20
 archive lacks all three.
 
-This build serves the acceptance run only. To return a deployment to 0.8.20,
-use the image that was built and stored for 0.8.20, with that version's own
-databases and payload files, either left unchanged or restored from their
-common [backup](backup-and-recovery.md). Never open 0.8.21 databases with 0.8.20.
+This build serves the acceptance run only. Keep the previous installation
+with its own databases, payload files and consistent [backup](backup-and-recovery.md).
+Never open 0.8.22 databases with an earlier build.
 
 ```bash
 set -Eeuo pipefail
@@ -1158,7 +1157,7 @@ test "$(docker image inspect elspeth:ecs-rollback-baseline --format '{{.Os}}/{{.
 export ECR_REGISTRY="${ECR_REGISTRY:?set approved account registry host}"
 export ECR_REPOSITORY="${ECR_REPOSITORY:?set approved repository name}"
 export ROLLBACK_BASELINE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-baseline-${ROLLBACK_BASELINE_SHA}"
-export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.21-${CANDIDATE_SHA}"
+export CANDIDATE_TAG="acceptance-${ACCEPTANCE_RUN_ID}-0.8.22-${CANDIDATE_SHA}"
 
 test "$(aws_capture aws sts get-caller-identity --query Account --output text)" = "$AWS_ACCOUNT_ID"
 REPOSITORY_IDENTITY="$(aws_capture aws ecr describe-repositories \
@@ -1182,7 +1181,7 @@ arm_external_cleanup
   aws_ecr_login "$ECR_REGISTRY" "$AWS_REGION"
   docker tag elspeth:ecs-rollback-baseline \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$ROLLBACK_BASELINE_TAG"
-  docker tag elspeth:ecs-0.8.21-closeout \
+  docker tag elspeth:ecs-0.8.22-closeout \
     "$ECR_REGISTRY/$ECR_REPOSITORY:$CANDIDATE_TAG"
   docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$ROLLBACK_BASELINE_TAG"
   docker push "$ECR_REGISTRY/$ECR_REPOSITORY:$CANDIDATE_TAG"
@@ -1630,8 +1629,7 @@ cookie, header, page HTML, or artifact path.
 ### Bound release/schema compatibility record
 
 For 0.8.22, provision fresh stores and an empty payload directory. Use
-session epoch 89 and Landscape epoch 59 in the candidate record. The
-worked example below is for 0.8.21.
+session epoch 89 and Landscape epoch 59 in the candidate record.
 
 Before either storage provisioner or schema initializer runs for a fresh
 Scenario A, the database operator supplies a protected mode-0600 JSON record
@@ -1650,14 +1648,14 @@ approvals, not invented evidence:
   "candidate_image_digest": "sha256:64-lowercase-hex",
   "candidate_task_definition": "exact-candidate-task-definition-arn",
   "candidate_doctor_task_definition": "exact-candidate-doctor-task-definition-arn",
-  "candidate_package_version": "0.8.21",
+  "candidate_package_version": "0.8.22",
   "previous_source_sha": "",
   "previous_image_digest": "",
   "previous_task_definition": "",
   "rollback_doctor_task_definition": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 85, "landscape_epoch": 57, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 89, "landscape_epoch": 59, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",
@@ -2098,7 +2096,7 @@ loop rather than readiness.
 
 ## Packaging and platform identity
 
-The inspected `elspeth:ecs-0.8.21-closeout` image is the only candidate.
+The inspected `elspeth:ecs-0.8.22-closeout` image is the only candidate.
 The earlier fresh-account publication step binds that exact local image to its
 registry digest before either scenario apply; do not rebuild or retag a second
 candidate here. Validate the approved platform mapping only:

@@ -3735,9 +3735,8 @@ like an omitted value. Omitting the global cap or setting it to `null`
 allows an unlimited wait unless the service sets a cap. Use a positive,
 finite number of seconds for a cap. Zero and quoted numbers are invalid.
 
-Before 0.8.21 a service entry without a rate used 60 requests per minute.
-Set `requests_per_minute: 60` on that service to preserve the old rate if
-your default differs.
+To keep a service at 60 requests per minute when the default differs,
+set `requests_per_minute: 60` on that service.
 
 ### Built-in Service Names
 

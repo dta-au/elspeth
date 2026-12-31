@@ -26,7 +26,7 @@ link. A recipient of such a link sees **Import a copy into my workspace**,
 which creates a new session of their own holding a copy of the graph and of
 every uploaded file it uses (see [Import-time](#import-time)). The shared
 session is never modified. Links created without that option stay view-only.
-ELSPETH 0.8.21 refuses links from earlier releases.
+ELSPETH 0.8.22 refuses links from earlier releases.
 
 ## Deployment requirements
 
@@ -87,13 +87,6 @@ Sessions epoch 89 records the current pipeline separately from unfinished
 versions and records credential findings with detector version 4. It preserves
 declaration order and distinguishes automatic source decisions from user answers.
 
-Sessions epoch 85 records the version of the credential check as 3 and stores
-advisor checkpoint records without `email_redactions`. Epoch 84 records the
-operation that every completed web Composer tool call was admitted as. Epoch 83 records the tools required
-by each post-call hint and omits hints from source and sink inventories.
-Epoch 82 records shared pipeline
-imports, their files and publication attempts. It retains the Composer tool
-effect receipts from epoch 80 and the private replay indexes from epoch 81.
 Finish imports and export pipelines with the original application.
 Preserve its stores together. Provision a fresh epoch-89 Sessions store,
 epoch-59 Landscape database and empty payload directory.
@@ -111,6 +104,14 @@ not permission to reset it. An approved historical compatibility receipt cannot
 override this policy.
 
 ### Historical schema changes
+
+Sessions epoch 85 records the version of the credential check as 3 and stores
+advisor checkpoint records without `email_redactions`. Epoch 84 records the
+operation that every completed web Composer tool call was admitted as. Epoch 83 records the tools required
+by each post-call hint and omits hints from source and sink inventories.
+Epoch 82 records shared pipeline
+imports, their files and publication attempts. It retains the Composer tool
+effect receipts from epoch 80 and the private replay indexes from epoch 81.
 
 The following records explain earlier schema boundaries; they do not authorize
 an existing-store transition under the current policy. Landscape epoch 30 adds durable
@@ -236,7 +237,7 @@ and readiness gates, records a new audit event and stores a snapshot.
 
 Published library YAML lives under `<web payload store base>/library`. Include
 it in the web payload backup set. Republish the entries you need after the
-0.8.21 cutover. The new deployment has no record of entries in the old store.
+0.8.22 cutover. The new deployment has no record of entries in the old store.
 If an entry exists in the current deployment but its payload is unavailable,
 a fork returns 409 `library_payload_unavailable` with a republish instruction.
 

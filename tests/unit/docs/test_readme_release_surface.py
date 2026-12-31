@@ -48,67 +48,83 @@ def test_readme_upgrading_section_states_the_standing_policy() -> None:
     preamble = " ".join(readme.split(UPGRADING_HEADING, maxsplit=1)[1].split("\n### ", maxsplit=1)[0].split())
 
     assert "Apply each release's upgrade actions in order, oldest first" in preamble
-    assert "There is no backwards compatibility before 1.0; 1.0 will carry full backwards compatibility" in preamble
+    assert "There is no backwards compatibility before 1.0. Version 1.0 will carry full backwards compatibility" in preamble
     assert "None of these releases authorizes an in-place migration, reset or downgrade" in preamble
+    assert "Provision stores only once, for 0.8.22" in preamble
     assert "](CHANGELOG.md)" in preamble
 
 
 def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     text = _upgrade_notes(_readme_text(), "0.8.22")
-    assert (
-        f"Sessions epoch {SESSION_SCHEMA_EPOCH} records the published pipeline version separately from turn checkpoints "
-        f"and uses credential detector version {CREDENTIAL_DETECTOR_VERSION}." in text
-    )
-    assert (
-        "It preserves declaration order in Composer results and prompt inputs and distinguishes automatic source decisions from user answers."
-        in text
-    )
-    assert "Landscape epoch 58 records the order in which a step emits siblings." in text
-    assert f"Landscape epoch {SQLITE_SCHEMA_EPOCH} records declared secret value resolutions" in text
-    assert "Finish interrupted runs and export pipelines with the old application before upgrading." in text
+    assert "](CHANGELOG.md#0822---2027-01-01)" in text
+    assert "Finish or abandon interrupted runs" in text
+    assert "Export pipelines and save uploaded files with the old application before upgrading" in text
     assert "Preserve that installation with its databases and files." in text
-    assert (
-        f"Provision a fresh Sessions store (epoch {SESSION_SCHEMA_EPOCH}), a fresh Landscape database (epoch {SQLITE_SCHEMA_EPOCH}) "
-        "and an empty payload folder together." in text
+    assert f"Provision a fresh Landscape database (epoch {SQLITE_SCHEMA_EPOCH}) and an empty payload folder" in text
+    assert f"For the Web, also provision a fresh Sessions store (epoch {SESSION_SCHEMA_EPOCH})" in text
+    assert "Earlier stores are refused. There is no migration." in text
+
+
+def test_current_schema_details_stay_in_the_operator_references() -> None:
+    # The README lists actions. Keep the schema history pinned where it is explained.
+    staging = (REPO_ROOT / "docs/runbooks/staging-session-db-recreation.md").read_text(encoding="utf-8")
+    current = _section(
+        staging, f"\n## Current Cutover: 0.8.22 candidate (session epoch {SESSION_SCHEMA_EPOCH}, Landscape epoch {SQLITE_SCHEMA_EPOCH})\n"
     )
-    assert "The new application refuses earlier Sessions stores. There is no migration." in text
+    assert f"Sessions epoch {SESSION_SCHEMA_EPOCH} preserves declaration order in Composer results and prompt inputs" in current
+    assert "distinguishes automatic source decisions from user answers" in current
+    assert f"retains the published pipeline version and uses credential detector version {CREDENTIAL_DETECTOR_VERSION}" in current
+    assert "If the input path changes, review the decision again." in current
+    architecture = " ".join((REPO_ROOT / "docs/architecture/landscape.md").read_text(encoding="utf-8").split())
+    assert "Sessions records the current version separately from unfinished Composer edits" in architecture
+    assert "Epoch 58 records the order in which a step emits siblings." in architecture
+    assert f"Epoch {SQLITE_SCHEMA_EPOCH} records each declared secret access." in architecture
+
+
+def test_readme_current_release_covers_the_last_published_upgrade() -> None:
+    text = _section(_readme_text(), "\n## What changed in 0.8.22\n")
+    assert "Composer lists what each edit changed" in text
+    assert "A refused edit leaves the pipeline unchanged" in text
+    assert "0.8.19, the last published version" in text
+    assert "removal of `known_costs` from `/validate` in 0.8.20" in text
+    assert "Since 0.8.21 every gate needs an error route" in text
+    assert "Add any prompt shield and content check your deployment requires. Composer refuses edits that omit them" in text
+    assert "ELSPETH keeps stored payload files" in text
+    assert "docs/runbooks/database-maintenance.md#payload-retention" in text
+    assert "`audit-export-v4`" in text
+    assert "docs/reference/remote-desktop-api/0.8.22.md" in text
+    assert "Package metadata is 0.8.22" in text
+    assert "The package version alone does not establish qualification or image publication" in text
+    assert "Automatic image publication from main is held" in text
+    assert "Verify the release tag and image digest" in text
 
 
 def test_readme_0821_cutover_keeps_its_own_epochs() -> None:
-    version = "0.8.21"
-    readme = _readme_text()
-    text = _section(readme, f"\n## What changed in {version}\n")
+    text = _upgrade_notes(_readme_text(), "0.8.21")
+    assert "Finish pending imports and audit exports with the old application" in text
+    assert "Keep it to verify existing bundles" in text
+    assert "](CHANGELOG.md#0821---2026-12-28)" in text
+    assert "fresh stores (Sessions epoch 85 and Landscape epoch 57) and an empty payload folder" in text
+    assert "Reissue review links and republish library entries" in text
+    assert "Package metadata is" not in text
 
-    assert f"In {version} the Web Composer no longer adds a required prompt-shield or content-safety control for you" in text
-    assert "ELSPETH removes no stored payload files in this release" in text
-    assert "docs/runbooks/database-maintenance.md#payload-retention" in text
-    assert "Before upgrading, use the earlier application to finish interrupted runs and export what you need" in text
-    assert "Sessions epoch 85 records the version of the credential check as 3" in text
-    assert "Epoch 84 records the operation that every completed web Composer tool call was admitted as" in text
-    assert "Epoch 83 records the tools required by each post-call hint" in text
-    assert "Epoch 82 records shared pipeline imports, their files and publication attempts" in text
-    assert "two indexed keys for replaying private Composer evidence introduced in epoch 81" in text
-    assert "retains the Composer tool effect receipt table introduced in epoch 80" in text
-    assert "refuses Sessions stores from earlier releases on open" in text
-    assert "refuses epoch-80, epoch-81, epoch-82, epoch-83 and epoch-84 stores from earlier 0.8.21 builds" in text
-    assert "ELSPETH refuses epoch-51 Landscape stores, including those from 0.8.20" in text
-    assert "refuses Landscape epochs 52 through 56 from earlier 0.8.21 builds" in text
-    assert "Preserve the old installation with its databases and payload folder" in text
-    assert (
-        "Provision a fresh Landscape database (epoch 57), an empty payload folder and a fresh Sessions store (epoch 85) together"
-    ) in text
-    assert "earlier builds of Sessions epoch 85, where `shared_imports` had a different layout" in text
-    assert "There is no migration" in text
-    assert "Earlier releases refuse stores created by 0.8.21" in text
-    assert "`audit-export-v4`" in text
-    assert "Resuming a run across a release is not supported; finish or abandon interrupted runs before upgrading" in text
-    assert "Upgrading from 0.8.19 or earlier means applying the 0.8.20 and 0.8.19 upgrade notes first" in text
-    assert "There is no backwards compatibility before 1.0; 1.0 will carry full backwards compatibility" in text
-    assert "This release authorizes no in-place migration, reset or downgrade" in text
-    assert f"Package metadata is {version};" in text
-    assert "the package version alone does not establish qualification or image publication" in text
-    assert "Automatic image publication from main is held" in text
-    assert "verify the release tag and image digest" in text
+    staging = (REPO_ROOT / "docs/runbooks/staging-session-db-recreation.md").read_text(encoding="utf-8")
+    history = _section(staging, "\n## Prior Cutover: 0.8.21 candidate (session epoch 85, Landscape epoch 57)\n")
+    assert "earlier builds of Sessions epoch 85, where `shared_imports` had a different layout" in history
+    assert "Sessions epoch 85 records the version of the credential check as 3" in history
+    assert "Epoch 84 records the operation that every completed web Composer tool call was admitted as" in history
+    assert "Epoch 83 records the tools required by each post-call hint" in history
+    assert "Epoch 82 records shared pipeline imports, their files and publication attempts" in history
+    assert "Composer tool effect receipts from epoch 80 and the private replay indexes from epoch 81" in history
+
+    release = _section((REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8"), "\n## 0.8.21 - 2026-12-28\n")
+    assert "If coming from 0.8.19 or earlier, follow the intervening upgrade notes first" in release
+    assert "From 0.8.20 replace **Sessions epoch 79 with 85** and **Landscape epoch 51 with 57**" in release
+    assert "Replace Landscape epochs 52\u201356, the payload folder and Sessions epochs 80\u201385 together" in release
+    assert "Do not restamp a store or open the new stores with an earlier release" in release
+    assert "There is no automatic migration" in release
+    assert "Ask the planner for every required prompt shield and content safety step" in release
+    assert "`audit-export-v4`" in release
 
 
 def test_readme_keeps_the_0_8_20_upgrade_actions_as_a_historical_pin() -> None:

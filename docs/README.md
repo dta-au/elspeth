@@ -2,7 +2,7 @@
 
 Index of the documentation shipped in this repository.
 
-**Framework status:** `0.8.21`
+**Framework status:** `0.8.22`
 **Archive note:** current release, architecture, contract, guide, reference, and
 runbook docs remain visible here. Implemented plans, superseded specs, generated
 review sidecars, and other internal work product are removed from active public
@@ -96,6 +96,7 @@ Lookup material for configuration, tools, and plugin-specific behavior.
 
 - Remote desktop API for 0.8.20, including authenticated workflows, telemetry and diagnostics. [Markdown](reference/remote-desktop-api/0.8.20/remote-desktop-api.md) · [PDF](reference/remote-desktop-api/0.8.20/remote-desktop-api.pdf) · [Plain text](reference/remote-desktop-api/0.8.20/remote-desktop-api.txt)
 - Recover a run after an interrupted execute request. [Remote desktop API changes for 0.8.21](reference/remote-desktop-api/0.8.21.md)
+- Update state, review and run decoders. [Remote desktop API changes for 0.8.22](reference/remote-desktop-api/0.8.22.md)
 - [Configuration Reference](reference/configuration.md)
 - [Environment Variables](reference/environment-variables.md)
 - [Composer Tools](reference/composer-tools.md)

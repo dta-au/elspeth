@@ -12,7 +12,7 @@ fact, the receipt records a sanitized projection of it.
 > **Status.** The implemented ACA slice received desktop acceptance:
 > `elspeth-5ec3befc1a` closed on 2026-09-10 by operator ruling. No live cloud
 > acceptance is claimed. This executable procedure can produce a future receipt
-> at `docs/operator/evidence/azure-container-apps/0.8.21.json` for the 0.8.21 release. Steps marked
+> at `docs/operator/evidence/azure-container-apps/0.8.22.json` for the 0.8.22 release. Steps marked
 > **LIVE** require measurements from that operator run. Neither a live run nor
 > a receipt is an outstanding closure condition. See
 > [Deployment Platforms](../reference/deployment-platforms.md) for support scope.
@@ -333,7 +333,7 @@ Keep the configured SSO provider throughout these stages. Neither local
 registration credentials nor an anonymous readiness response establishes an
 admitted acceptance user.
 
-### 0.8.21 fix-on-fail cycle
+### 0.8.22 fix-on-fail cycle
 
 Run each acceptance attempt against an exact candidate commit and published
 image digest. Give each attempt a fresh `ACCEPTANCE_RUN_ID` and private
@@ -496,13 +496,9 @@ RUNTIME_B_EXECUTION=$(run_job_to_completion doctor-runtime-b)
   cases inside the environment, the one auth mode whose truth depends on
   where the process runs.
 
-For 0.8.22 acceptance, run the Jobs with the candidate digest, require both
-schema checks to pass at session epoch 89 and Landscape epoch 59, and record
-the execution names.
-
-> **LIVE:** for 0.8.21 acceptance, run the Jobs with the candidate digest and
-> require both schema checks to pass after initial creation at session epoch 85
-> and Landscape epoch 57. Record the execution names. Any no-schema dry run
+> **LIVE:** for 0.8.22 acceptance, run the Jobs with the candidate digest and
+> require both schema checks to pass after initial creation at session epoch 89
+> and Landscape epoch 59. Record the execution names. Any no-schema dry run
 > against a `release/0.8.0` image is predecessor-only wiring evidence; it
 > cannot establish the candidate's schema compatibility or acceptance.
 
@@ -560,7 +556,6 @@ parity test feeds one corpus through both).
 
 For 0.8.22 set `candidate_package_version` to `0.8.22` and use
 `"candidate": {"session_epoch": 89, "landscape_epoch": 59, "run_web_plugin_policy_present": true}`.
-The complete example below records the 0.8.21 release.
 
 ```json
 {
@@ -572,14 +567,14 @@ The complete example below records the 0.8.21 release.
   "candidate_image_digest": "sha256:64-lowercase-hex",
   "candidate_revision_sha256": "64-lowercase-hex",
   "candidate_doctor_job_sha256": "64-lowercase-hex",
-  "candidate_package_version": "0.8.21",
+  "candidate_package_version": "0.8.22",
   "previous_source_sha": "",
   "previous_image_digest": "",
   "previous_revision_sha256": "",
   "rollback_doctor_job_sha256": "",
   "previous_package_version": "",
   "schema_facts": {
-    "candidate": {"session_epoch": 85, "landscape_epoch": 57, "run_web_plugin_policy_present": true},
+    "candidate": {"session_epoch": 89, "landscape_epoch": 59, "run_web_plugin_policy_present": true},
     "previous": null,
     "structural_changes": "initial_create",
     "semantics_only_changes": "none",
@@ -642,7 +637,7 @@ GRANT INSERT, UPDATE ON web_instances TO elspeth_runtime_a;
 GRANT UPDATE ON quota_policies TO elspeth_runtime_a;
 ```
 
-For 0.8.21, also apply the following grants in the **Landscape database**
+For 0.8.22, also apply the following grants in the **Landscape database**
 after schema initialization. On first startup the Web service registers
 the payload store and its separate `parent` and `shares` namespaces, then
 marks each namespace ready. Both replicas must use the same payload mount.
@@ -988,7 +983,7 @@ run). The driver captures the `bundle-validate` verdict in private
 `$EVIDENCE_DIR/bundle.json` and exits nonzero when validation fails. It does
 not create a public receipt. Review the protected receipts and publish a
 sanitized account of measured facts at
-`docs/operator/evidence/azure-container-apps/0.8.21.json` only after the live
+`docs/operator/evidence/azure-container-apps/0.8.22.json` only after the live
 procedure completes and the bundle passes. Never create a receipt from desktop
 analysis or treat skipped or failed probes as passes. If a run fails, retain
 its diagnostics, fix the defect and rerun before claiming live acceptance.
