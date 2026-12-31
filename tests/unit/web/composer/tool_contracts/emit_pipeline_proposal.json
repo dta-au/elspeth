@@ -710,7 +710,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": {
                   "$block": "5d58394b59395df5"
@@ -760,7 +760,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": "[]",
                 "edges": [
@@ -808,7 +808,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": {
                   "$block": "5d58394b59395df5"
@@ -872,7 +872,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": {
                   "$block": "5d58394b59395df5"
@@ -933,7 +933,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": {
                   "$block": "5d58394b59395df5"
@@ -978,7 +978,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": {
                   "$block": "5d58394b59395df5"
@@ -1007,12 +1007,13 @@
       }
     ],
     "blocks": {
-      "e830e0fbcbb28b99": {
+      "9a74d6ae8dac2e34": {
         "zulu": {
-          "plugin": "csv",
+          "plugin": "aws_s3",
           "on_success": "incoming",
           "options": {
-            "path": "<root>/blobs/<session>/zulu.csv",
+            "bucket": "example-inputs",
+            "key": "zulu.csv",
             "schema": {
               "mode": "fixed",
               "fields": [
@@ -1023,10 +1024,11 @@
           "on_validation_failure": "discard"
         },
         "alpha": {
-          "plugin": "csv",
+          "plugin": "aws_s3",
           "on_success": "archive",
           "options": {
-            "path": "<root>/blobs/<session>/alpha.csv",
+            "bucket": "example-inputs",
+            "key": "alpha.csv",
             "schema": {
               "mode": "fixed",
               "fields": [

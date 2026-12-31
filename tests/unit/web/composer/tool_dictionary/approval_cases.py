@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, replace
@@ -16,6 +16,7 @@ from uuid import UUID, uuid5
 
 import pytest
 from httpx import ASGITransport, AsyncClient
+from sqlalchemy.engine import Engine
 
 from elspeth.contracts.composer_audit import ComposerToolStatus, SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
@@ -439,7 +440,11 @@ class ApprovalSession:
 
 @asynccontextmanager
 async def approval_session(
-    root: Path, dialect: ToolContractDialect, draft: CompositionState, *, metadata_only: bool = False
+    root: Path,
+    dialect: ToolContractDialect,
+    draft: CompositionState | Callable[[Engine, UUID], Awaitable[CompositionState]],
+    *,
+    metadata_only: bool = False,
 ) -> AsyncIterator[ApprovalSession]:
     async with AsyncExitStack() as stack:
         app, sessions = _make_app(root)
@@ -465,6 +470,8 @@ async def approval_session(
             f"/api/sessions/{sid}/composer/preferences", json={"trust_mode": "explicit_approve", "density_default": "high"}
         )
         assert preferences.status_code == 200 and preferences.json()["trust_mode"] == "explicit_approve"
+        if callable(draft):
+            draft = await draft(sessions._engine, sid)
         if metadata_only:
             draft = with_prompt_shield_reviews(draft, composer._policy_context.build("alice")[0])
         seed = checkpoint_data(draft)

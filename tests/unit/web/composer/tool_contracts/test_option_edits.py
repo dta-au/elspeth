@@ -10,6 +10,7 @@ from uuid import UUID, uuid5
 
 import pytest
 from sqlalchemy import select
+from sqlalchemy.engine import Engine
 
 from elspeth.composer_mcp import server
 from elspeth.composer_mcp.session import SessionManager
@@ -32,6 +33,7 @@ from tests.fixtures.composer_fakes import StaticPluginSnapshotFactory
 from tests.helpers.app_session_engines import APP_SESSION_ENGINES
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.tool_calls import execute_tool, open_call
+from tests.helpers.web_sources import upload_source
 from tests.unit.web.composer import test_prompt_patch_reviews as prompts
 from tests.unit.web.composer import test_splice_transform_tool as splice
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _make_llm_response
@@ -60,6 +62,7 @@ STARTS = {SOURCE: ["named"], NODE: ["step", "prompt"], OUTPUT: ["sink"], SPLICE:
 PATCH = (("extra", "unknown", "edit"), (4, 20, 4, 2, 5))
 PLAN: dict[str, tuple[tuple[str, ...], tuple[int, ...]]] = {
     **dict.fromkeys(("named", "step", "sink"), PATCH),
+    "unbound": (("bare_path",), (2, 8, 2, 1, 2)),
     "prompt": (("parts", "edit"), (3, 14, 3, 1, 4)),
     "inline": (("revision", "hash", "same", "edit"), (5, 26, 5, 2, 8)),
     **dict.fromkeys(("drawn", "bare"), (("distinct", "edit", "repeat"), (4, 20, 4, 1, 6))),
@@ -98,9 +101,10 @@ BRIDGE = "before-after__splice__inserted"
 REVIEWS = ("inline", "prompt", "incomplete")
 OK = ("same", "edit", "repeat")
 NO_CHANGE = "The pipeline is unchanged; no proposal was submitted for approval."
+NO_ECHO = "The applied_component echo is omitted for this graph; get_pipeline_state for the component shows what was stored."
 
 
-def draft(start: str, *, web: bool = False, edited: bool = False, profiled: bool = False) -> CompositionState:
+def draft(start: str, *, web: bool = False, edited: bool = False, profiled: bool = False, binding: Row | None = None) -> CompositionState:
     version = 2 if edited else 1
     if start in REVIEWS:
         state = prompts._approved_state() if start == "inline" else drafts.complete()
@@ -144,12 +148,13 @@ def draft(start: str, *, web: bool = False, edited: bool = False, profiled: bool
     state = splice._state()
     first, last = state.nodes
     feed, link, send = state.edges
-    sources = {"source": replace(state.sources["source"], options=dict(OBSERVED, path=INPUT))}
+    file = binding if binding is not None else {"path": INPUT}
+    sources = {"source": replace(state.sources["source"], options=dict(OBSERVED, **file))}
     sink = replace(state.outputs[0], options=dict(OBSERVED, **POLICY, path=f"{DEST}/out.jsonl", format="jsonl"))
     outputs: tuple[OutputSpec, ...] = (sink,)
-    if start == "named":
-        orders = replace(sources["source"], on_success="other", options=dict(OBSERVED, path=INPUT, delimiter="|", encoding="utf-8"))
-        sources["orders"] = replace(orders, options=dict(OBSERVED, path=INPUT, encoding="latin-1")) if edited else orders
+    if start in ("named", "unbound"):
+        orders = replace(sources["source"], on_success="other", options=dict(OBSERVED, **file, delimiter="|", encoding="utf-8"))
+        sources["orders"] = replace(orders, options=dict(OBSERVED, **file, encoding="latin-1")) if edited else orders
         sources["adjustments"] = replace(orders, on_success="returns")
         outputs += tuple(replace(sink, name=name, options=dict(sink.options, path=f"{DEST}/{name}.jsonl")) for name in ("other", "returns"))
     if start == "sink":
@@ -186,6 +191,8 @@ def inspect(state: CompositionState, revision: str, view: Any) -> Row:
 
 
 def calls(start: str, inspection: Row | None = None, *, stage: bool = False) -> Row:
+    if start == "unbound":
+        return {"bare_path": EDITS["named"]}
     if start == "inline":
         assert inspection and inspection["targets"] == [measure(ORIGINAL), SYSTEM_TARGET]
         base = {"target": TARGET, "expected_state_id": inspection["state_id"], "expected_sha256": measure(ORIGINAL)["sha256"]}
@@ -207,6 +214,12 @@ def calls(start: str, inspection: Row | None = None, *, stage: bool = False) -> 
 
 def errors(start: str, key: str) -> list[Row]:
     findings = []
+    if key == "bare_path":
+        msg = (
+            "Source file path options (path or file) cannot be used in Composer. Use set_source_from_blob; "
+            "upload the file first if it is not already in this session's files."
+        )
+        findings.append(dict(edit.finding("rejected_mutation", msg, "source_path_policy_invalid"), rejected_component="source:orders"))
     if key == "unknown":
         kind = {"named": "source", "step": "node", "sink": "output"}[start]
         msg = "No source named 'absent' configured to patch." if start == "named" else f"{kind.title()} 'absent' not found."
@@ -289,10 +302,14 @@ def answer(n: str, start: str, key: str, wire: Row, *, web: bool = False, stage:
         assert wire["data"] == data
     else:
         assert "data" not in wire
-    assert wire["applied_component"] == echo
+    if n == SOURCE and web:
+        # Named uploads cannot be represented by the set_pipeline echo.
+        assert "applied_component" not in wire and wire["post_call_hints"] == [NO_ECHO]
+    else:
+        assert wire["applied_component"] == echo
 
 
-async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id: str, before: Any) -> Any:
+async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id: str, before: Any, expected: CompositionState) -> Any:
     with s.sessions._engine.connect() as c:
         row = c.execute(select(models.composition_proposals_table)).one()
         events = models.proposal_events_table
@@ -358,7 +375,7 @@ async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id:
         "updated_at": final.updated_at,
     }
     assert final._asdict() == row._asdict() | changes
-    edit.same_draft(after[0], draft(start, edited=True, web=True, profiled=True))
+    edit.same_draft(after[0], expected)
     assert row.summary.splitlines() == ([summary, *detail] if n == SPLICE else [summary])
     assert wire["data"] == {"status": "APPROVAL_REQUIRED", "proposal_id": row.id, "tool_name": n, "summary": summary, "message": message}
     return after
@@ -366,6 +383,15 @@ async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id:
 
 async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.MonkeyPatch) -> list[Row]:
     stage = path.startswith("stage")
+    binding = None
+    if start == "named":
+        with s.sessions._engine.connect() as c:
+            files = models.blobs_table
+            blob = c.execute(select(files).where(files.c.session_id == str(s.sid), files.c.filename == "input.csv")).one()
+        binding = {"path": blob.storage_path, "blob_ref": blob.id}
+    original = draft(start, profiled=stage, binding=binding)
+    changed = draft(start, edited=True, web=True, profiled=stage, binding=binding)
+    edit.same_draft(s.draft, original)
     keys, totals = PLAN["staged_splice" if stage and n == SPLICE else start]
     sends = calls(start, inspect(s.draft, s.base.head, view) if n == TEXT else None, stage=stage)
     assert tuple(sends) == keys
@@ -388,7 +414,8 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
     reviews = models.interpretation_events_table
     with s.sessions._engine.begin() as c:
         c.execute(reviews.delete().where(reviews.c.id == FIXTURE_REVIEW, reviews.c.choice == "pending"))
-    (s.root / INPUT).write_text("order,text\n3,hello\n", encoding="utf-8")
+    if binding is None:
+        (s.root / INPUT).write_text("order,text\n3,hello\n", encoding="utf-8")
     (s.root / DEST).mkdir(parents=True, exist_ok=True)
     requests: list[Any] = []
     snapshots: list[Any] = []
@@ -409,7 +436,7 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
         with obs.made(_DispatchOutcome) as batches:
             result = await s.composer.compose(msg.content, [], s.draft, session_operation_context=ctx, **origin)
         final = await edit.picture(s)
-    edit.same_draft(result.state, draft(start, edited=not stage, web=True, profiled=stage))
+    edit.same_draft(result.state, changed if not stage and "edit" in keys else original)
     edit.same_draft(final[0], result.state)
     counts = edit.changes(snapshots[0], final)
     assert (
@@ -432,8 +459,8 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
         assert isinstance(batch, _DispatchOutcome)
         (inv,) = batch.private_invocations
         waiting = stage and key == "edit"
-        prior = draft(start, edited=key == "repeat", web=True, profiled=stage)
-        wanted = draft(start, edited=key in ("edit", "repeat") and not stage, web=True, profiled=stage)
+        prior = changed if key == "repeat" else original
+        wanted = changed if key in ("edit", "repeat") and not stage else original
         edit.same_draft(before[0], prior)
         edit.same_draft(after[0], wanted)
         edit.same_draft(batch.state, wanted)
@@ -458,6 +485,9 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
         if stage and key == "same":
             assert recorded["post_call_hints"] == [{"text": NO_CHANGE, "requires_tools": []}]
             recorded = recorded | {"post_call_hints": [NO_CHANGE]}
+        if n == SOURCE and key == "edit" and not stage:
+            assert recorded["post_call_hints"] == [{"text": NO_ECHO, "requires_tools": ["get_pipeline_state"]}]
+            recorded = recorded | {"post_call_hints": [NO_ECHO]}
         answers = [wire, recorded]
         writes = {
             "chat_messages.added": 6,
@@ -503,13 +533,13 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
         tail.update(interpretation_events=2, prompt_review_snapshots=1)
     assert edit.changes(snapshots[len(keys)], final) == tail
     if stage:
-        final = await approve(s, n, start, sends["edit"], wire, str(inv.staged_proposal_id), final)
+        final = await approve(s, n, start, sends["edit"], wire, str(inv.staged_proposal_id), final, changed)
     for table_name in ("composition_states", "proposal_events", "composition_rejection_events", "interpretation_events"):
         for snap in snapshots:
             assert snap[1].contents[table_name] <= final[1].contents[table_name]
     head = await s.sessions.get_current_state(s.sid)
     with s.sessions._engine.connect() as c:
-        assert c.execute(select(models.approvals_table.c.decision)).scalar_one() == "superseded"
+        assert c.execute(select(models.approvals_table.c.decision)).scalar_one() == ("superseded" if "edit" in keys else None)
         if start in REVIEWS:
             review, shield = c.execute(select(reviews).where(reviews.c.choice == "pending").order_by(reviews.c.kind)).all()
             assert (shield.kind, shield.affected_node_id, shield.composition_state_id) == ("pipeline_decision", STEP, str(head.id))
@@ -519,6 +549,11 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
             assert review.composition_state_id == str(head.id) and review.llm_draft == DISPLAY + (FINAL if n == TEXT else REPLACEMENT)
     if n == TEXT:
         assert str(head.id) != s.base.head and inspect(final[0], str(head.id), view)["targets"] == [measure(FINAL), SYSTEM_TARGET]
+    if binding is not None:
+        for step in steps:
+            for side in ("before", "after"):
+                for source in step[side]["sources"].values():
+                    source["options"].update(path="<input>", blob_ref="<upload>")
     return steps
 
 
@@ -709,6 +744,11 @@ def record(n: str, variants: list[Row], registry: Any, root: Path) -> None:
         pytest.fail(f"Review changed recording at {path}")
 
 
+async def named_upload(root: Path, engine: Engine, sid: UUID) -> CompositionState:
+    blob = await upload_source(engine, root, sid, b"order,text\n3,hello\n")
+    return draft("named", binding={"path": blob.storage_path, "blob_ref": str(blob.id)})
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("n", STARTS)
 @pytest.mark.parametrize("path", [*edit.PROVIDERS, *edit.DIRECT, "mcp"])
@@ -728,8 +768,8 @@ async def test_option(n: str, path: str, tmp_path: Path, monkeypatch: pytest.Mon
         else:
             dialect = ToolContractDialect.OPENAI_STRICT if path.endswith("strict") else ToolContractDialect.NONE
             stage = path.startswith("stage")
-            async with approval.approval_session(root, dialect, draft(start, profiled=stage)) as s:
-                edit.same_draft(s.draft, draft(start, profiled=stage))
+            seed = partial(named_upload, root) if start == "named" else draft(start, profiled=stage)
+            async with approval.approval_session(root, dialect, seed) as s:
                 with monkeypatch.context() as patch:
                     steps = await web(s, n, start, path, view, patch)
             assert tuple(step["case"] for step in steps) == (PLAN["staged_splice"][0] if stage and n == SPLICE else keys)
@@ -739,11 +779,15 @@ async def test_option(n: str, path: str, tmp_path: Path, monkeypatch: pytest.Mon
             selected = tuple(k for k in keys if not stage or k not in OK)
             replies = {step["case"]: step["answer"] for step in steps if step["case"] in selected}
         base = blocks.unfold(edit.document(n)["web"])
-        assert [v["start"] for v in base] == STARTS[n]
+        assert [v["start"] for v in base] == (["named", "unbound"] if n == SOURCE else STARTS[n])
         recorded = base[index]["steps"]
         assert tuple(step["case"] for step in recorded) == keys and tuple(replies) == selected
         for key, wire in replies.items():
             answer(n, start, key, wire, web=path in edit.PROVIDERS)
+        if path not in edit.PROVIDERS and n == SOURCE:
+            expected = next(step["answer"] for step in recorded if step["case"] == "edit")
+            assert expected.pop("post_call_hints") == [NO_ECHO]
+            expected["applied_component"] = edit.echo(draft("named", edited=True), ["source:orders"])
         if path not in edit.PROVIDERS and start in REVIEWS:
             # Standalone calls have no card surface. Only the warning, delta and echoed decision differ.
             expected = next(step["answer"] for step in recorded if step["case"] == "edit")
@@ -756,6 +800,10 @@ async def test_option(n: str, path: str, tmp_path: Path, monkeypatch: pytest.Mon
                 assert rows.pop() == {k: decision[k] for k in ("kind", "user_term", "draft")}
         assert obs._json(list(replies.values())) == obs._json([step["answer"] for step in recorded if step["case"] in selected])
     if path == "web":
+        if n == SOURCE:
+            async with approval.approval_session(tmp_path / "unbound", ToolContractDialect.NONE, draft("unbound")) as s:
+                steps = await web(s, n, "unbound", path, view, monkeypatch)
+                variants.append({"start": "unbound", "steps": steps})
         if n == NODE:
             async with approval.approval_session(tmp_path / "incomplete", ToolContractDialect.NONE, draft("incomplete")) as s:
                 await web(s, n, "incomplete", path, view, monkeypatch)
@@ -925,7 +973,6 @@ async def test_restore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request:
         }
         for key, state in (("before", changed), ("after", state_from_record(head))):
             graph = deep_thaw(state.to_dict())
-            graph["sources"]["source"]["options"]["path"] = "<input>"
             graph["outputs"][0]["options"]["path"] = "<output>"
             step[key] = graph
         steps.append(step)

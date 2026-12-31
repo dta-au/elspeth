@@ -855,7 +855,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": [
                   {
@@ -939,9 +939,9 @@
                 ]
               },
               "draft_changes": [
-                "Source \"source\" is removed. It had: plugin \"csv\", on_success \"main\", on_validation_failure \"discard\", other settings hidden.",
-                "Source \"zulu\" is added: plugin \"csv\", on_success \"incoming\", on_validation_failure \"discard\", other settings hidden.",
-                "Source \"alpha\" is added: plugin \"csv\", on_success \"archive\", on_validation_failure \"discard\", other settings hidden.",
+                "Source \"source\" is removed. It had: plugin \"aws_s3\", on_success \"main\", on_validation_failure \"discard\", other settings hidden.",
+                "Source \"zulu\" is added: plugin \"aws_s3\", on_success \"incoming\", on_validation_failure \"discard\", other settings hidden.",
+                "Source \"alpha\" is added: plugin \"aws_s3\", on_success \"archive\", on_validation_failure \"discard\", other settings hidden.",
                 "Node \"keep\" is added: node_type \"transform\", plugin \"passthrough\", input \"incoming\", on_success \"report\", on_error \"discard\", other settings hidden.",
                 "Node \"orphan\" is added: node_type \"transform\", plugin \"passthrough\", input \"lost\", on_success \"archive\", on_error \"discard\", other settings hidden.",
                 "Output \"report\" is added: plugin \"json\", on_write_failure \"discard\", other settings hidden.",
@@ -964,7 +964,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": {
                   "$block": "5d58394b59395df5"
@@ -1006,7 +1006,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": "[]",
                 "edges": [
@@ -1047,7 +1047,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": {
                   "$block": "5d58394b59395df5"
@@ -1113,7 +1113,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": {
                   "$block": "5d58394b59395df5"
@@ -1190,7 +1190,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": {
                   "$block": "5d58394b59395df5"
@@ -1251,7 +1251,7 @@
             "arguments": {
               "pipeline": {
                 "sources": {
-                  "$block": "e830e0fbcbb28b99"
+                  "$block": "9a74d6ae8dac2e34"
                 },
                 "nodes": {
                   "$block": "5d58394b59395df5"
@@ -1308,12 +1308,13 @@
       }
     ],
     "blocks": {
-      "e830e0fbcbb28b99": {
+      "9a74d6ae8dac2e34": {
         "zulu": {
-          "plugin": "csv",
+          "plugin": "aws_s3",
           "on_success": "incoming",
           "options": {
-            "path": "<root>/blobs/<session>/zulu.csv",
+            "bucket": "example-inputs",
+            "key": "zulu.csv",
             "schema": {
               "mode": "fixed",
               "fields": [
@@ -1324,10 +1325,11 @@
           "on_validation_failure": "discard"
         },
         "alpha": {
-          "plugin": "csv",
+          "plugin": "aws_s3",
           "on_success": "archive",
           "options": {
-            "path": "<root>/blobs/<session>/alpha.csv",
+            "bucket": "example-inputs",
+            "key": "alpha.csv",
             "schema": {
               "mode": "fixed",
               "fields": [
