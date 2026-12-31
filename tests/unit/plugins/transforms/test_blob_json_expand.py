@@ -1048,6 +1048,16 @@ def test_integer_digit_limit_is_a_value_level_error(fmt: str) -> None:
 
 
 @pytest.mark.parametrize("fmt", ["json", "jsonl"])
+def test_a_repeated_key_is_refused_with_its_name(fmt: str) -> None:
+    record = b'{"value":100,"value":5}'
+    result = _run_blob(b"[" + record + b"]" if fmt == "json" else b'{"value":1}\n' + record, format=fmt, fields=["value"])
+    assert result.status == "error" and result.retryable is False
+    assert result.reason["reason"] == "invalid_json" and result.reason["error_type"] == "duplicate_key"
+    assert "'value' appears twice in one object" in result.reason["error"]
+    assert result.reason.get("line_number") == (2 if fmt == "jsonl" else None)
+
+
+@pytest.mark.parametrize("fmt", ["json", "jsonl"])
 @pytest.mark.parametrize("number", ["1e999", "-1e999", "9007199254740992", "-9007199254740992"])
 def test_noncanonical_number_is_refused_only_when_projected(fmt: str, number: str) -> None:
     record = ('{"keep":1,"extra":[{"nested":' + number + "}]}").encode()
