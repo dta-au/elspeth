@@ -788,7 +788,7 @@ suite, and `run.sh` takes only `tests/`.
 - Rulings a plan reserves for him, and removing or narrowing a capability
   users have.
 - Any decision on security risk.
-- Raising CI runner count or CI parallelism.
+- Raising CI parallelism.
 - Any response to a model provider's safety filter other than the standing
   rule in section 9.
 
@@ -1347,8 +1347,8 @@ Six items. The lead's landing gates cover the whole tree on the merge
 
 - [M 2026-11-15] There is standing authority to push: every piece of ready
   code should leave the box for GitHub promptly. [M 2026-12-13] The integrator need not ask him
-  before a push, but CI runs on this box: check memory and the run queue
-  first. History: [M 2026-11-21] he meant only publishing the release branch
+  before a push. GitHub hosts CI. History: [M 2026-11-21] he meant only
+  publishing the release branch
   itself; the work already done should not be lost.
 - How: after each verified merge, push the candidate and release branches to
   origin. Plain push only: no force, no PR, not `main`, not another session's
@@ -1622,8 +1622,8 @@ missed)
 ## 7. The box
 
 "The box" is the one shared machine. Every agent session, every local test
-run, the Codex sandboxes and the self-hosted CI runners share its CPU, memory
-and disk. The custody-holding integrator sets its limits; the rules below are
+run and the Codex sandboxes share its CPU, memory and disk. The
+custody-holding integrator sets its limits; the rules below are
 the integrator's order rules [I] unless marked [M].
 
 **Limits**
@@ -1729,7 +1729,7 @@ the integrator's order rules [I] unless marked [M].
   the SSD to the SATA bulk disk. The custody holder names the target
   directory. Use `git worktree move` for a kept worktree so git's
   registration follows it, and check `git worktree list` afterwards.
-- Why: the SSD also holds the CI runners' working space. On 2026-11-30 it ran
+- Why: the SSD once held the CI runners' working space. On 2026-11-30 it ran
   out of space during a release CI and failed the running jobs; lane folders
   and worktrees under `.claude/` held about 47 GB of it.
 
@@ -1799,15 +1799,10 @@ the integrator's order rules [I] unless marked [M].
 
 **The CI runners**
 
-- The self-hosted CI runners run on the box and are limited by disk writes.
-  [M] Do not re-enable extra runners or raise CI parallelism without asking
-  the maintainer. Prefer more workers per job over more concurrent jobs.
-- [I 2026-12-16] The full gate runs alone on the box: no other runner run and
-  no CI job. Its worker and free-memory limits, and when they end, are in the
-  current-rulings file. While a release's CI runs, peers run one run at a
-  time, through the runner, at the reduced worker cap the custody holder sets
-  in its config, with no broad runs, no Playwright suites and no new Codex
-  launches.
+- GitHub hosts CI. Manual live-provider acceptance uses temporary AWS
+  runners. [M] Ask the maintainer before raising CI parallelism.
+- The full gate still runs alone on the box. Its worker and free-memory
+  limits are in the current-rulings file.
 - [M, recorded for one release] When it is pushed, all local testing must
   stop until CI clears. Ask the custody holder whether this applies to
   the push you are making.
@@ -1822,7 +1817,7 @@ the integrator's order rules [I] unless marked [M].
 Routine destructive work on something you do not own, or cannot cheaply undo,
 needs a written case and an independent concurrence before it runs. [M
 2026-12-14] [I 2026-12-15] One exception: when the memory watch alerts, stop
-this repository's runner and CI test runs at once, then record the case and a
+this repository's local test runs at once, then record the case and a
 second agent's independent check afterwards, in full. Other repositories'
 processes stay the maintainer's decision. The case shows the command is
 required, correct and proportionate; the concurrence shows a second agent
@@ -1831,7 +1826,7 @@ harness's action classifier the confidence to let the command run. The intent
 is to catch mistakes, not to police: no agent is presumed hostile.
 
 - **Scope.** Actions the agent does not own or cannot cheaply undo: process
-  kills, CI cancels on the self-hosted runners, cleanup and deletion
+  kills, CI cancellations, cleanup and deletion
   (worktrees, branches, lane folders, temp that is not yours), stopping or
   changing another session's work, and changes to shared state. Tailor the
   facts you state to the task.
@@ -1892,9 +1887,7 @@ OBJECTION <label>  from <checker>  to <requester>
 F<n> <fact> did not hold: <command run> -> <output>. Do not run <command>.
 ```
 
-- **CI is a process.** [M 2026-11-23] He does not see how locally hosted CI
-  could be anything other than part of that. A CI cancel on the self-hosted
-  runners falls under this rule; do not ask the maintainer.
+- **CI cancellations** follow the same concurrence rule. See “CI cancels” below.
 - **End-of-work cleanup.** Removing the worktrees and branches left over once
   a piece of work is finished, because it merged or because it only ever
   read, is justify-and-concur work with the lead integrator as the checker.
@@ -2001,8 +1994,8 @@ this. For any other process:
 - Keep CI on the current PR head and main's post-merge push CI.
   Cancelling the first blocks the merge. Cancelling the second blocks the
   image publish. Both are undoable (`gh run rerun <id> --failed`), but a
-  re-run can take several hours. Cancel them only when the box must shed
-  load, with the checker's concurrence, and re-run before merging or tagging.
+  re-run can take several hours. Local load no longer calls for cancelling
+  hosted CI. Re-run any cancelled checks before merging or tagging.
   [I; on 2026-11-23 the maintainer replied to this alignment with the
   order-rules ruling in section 2]
   - This replaced "never cancel push CI on a PR head or main". The cost

@@ -120,7 +120,7 @@ def _stored(app: FastAPI) -> str:
     metadata = MetaData()
     metadata.reflect(bind=app.state.session_engine)
     with app.state.session_engine.connect() as conn:
-        return "".join(str(tuple(row)) for table in metadata.sorted_tables for row in conn.execute(select(table)))
+        return "".join(str(tuple(row)) for table in metadata.tables.values() for row in conn.execute(select(table)))
 
 
 @pytest.mark.asyncio

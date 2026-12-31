@@ -12,7 +12,6 @@ from fastapi import HTTPException
 from sqlalchemy import Dialect, select
 from sqlalchemy.dialects import postgresql, sqlite
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 from tests.unit.web.sessions.test_routes import _make_app
 
 from elspeth.web.composer.state import CompositionRestoreError, CompositionState, EdgeSpec

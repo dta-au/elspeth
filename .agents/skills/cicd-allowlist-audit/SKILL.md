@@ -172,7 +172,7 @@ silently deleting the entry.
 and its `judge-gates-success` summary. The workflow is advisory, outside branch
 protection, and receives no provider credential. C1 remains intentionally
 unwired until all covered allowlist shapes can acquire judge metadata. Fork
-pull requests cannot execute on the trusted runners or receive a green summary.
+pull requests skip the checkout job and do not receive a green summary.
 A C3 failure is an audit trigger (see "When to run"). Live VAL validation is
 operator opt-in through the CLI; consult `config/cicd/judge-quality-corpus/README.md`
 and obtain authorization from the provider credential owner before making calls.

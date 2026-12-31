@@ -100,7 +100,6 @@ Registered markers include:
 - `chaosllm`
 - `testcontainer`
 - `timing_sensitive`
-- `fingerprint_baseline`
 
 `tests/conftest.py` also auto-applies `e2e`, `performance`, and `stress`
 markers from directory location. Integration-specific behavior lives in

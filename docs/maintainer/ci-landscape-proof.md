@@ -1,12 +1,17 @@
-# Nyx CI and Landscape proofs
+# GitHub Actions CI and Landscape proofs
 
-[CI](../../.github/workflows/ci.yaml) runs eight ordinary shards and calls the
+[CI](../../.github/workflows/ci.yaml) runs sixteen ordinary shards and calls the
 [Landscape proof workflow](../../.github/workflows/landscape-long-run.yml).
-Both use the existing trusted Nyx pool and same-repository PR admission.
-Runner labels and contributor-edited YAML are not an external trust boundary;
-the repository's contributor permissions and fork-approval policy remain
-separate from these source checks. See the
-[runner hardening guide](../runbooks/self-hosted-runner-hardening.md).
+Both use GitHub-hosted `ubuntu-24.04` runners. Each ordinary shard
+runs two pytest workers. The shards run the default selection under
+`tests/integration/` along with the rest of the suite. The required
+`Integration Tests` check passes only when both the test matrix and
+`Combined coverage` succeed. A failure, cancellation or skip in either
+makes the check fail. `CI Success` requires all three results.
+
+Repository permissions and approval for all external contributors still
+apply. Maintainers review fork code and workflow changes before moving them
+onto a repository branch.
 
 This CI package is independent of release activation. It does not change the
 package version, schemas, production behavior, runner access or required-check
@@ -18,9 +23,19 @@ Start full CI on a release PR using the
 
 ## Selection and evidence
 
-Each ordinary job uses four pytest workers (`PYTEST_WORKERS`); the matrix runs
-at most four ordinary jobs concurrently (`max-parallel: 4`), bounded in
-practice by the runner pool. Each proof job runs one of these existing cases serially:
+One CI run can use at most 12 runners at once for jobs with limits of an
+hour or more. Up to four ordinary shards run alongside three Landscape
+proofs, three of the four PostgreSQL shards, Playwright and either static
+analysis or the gateway. The gateway waits for static analysis. The timing job
+waits for all ordinary shards.
+Shorter jobs and other workflow runs count separately.
+
+Container tests that open managed payload stores use the host mount under
+`$RUNNER_TEMP` to keep payloads off the container overlay. PostgreSQL tests
+use that host path for Docker bind mounts. The preparation script verifies
+directory permissions before pytest starts.
+
+Each proof job runs one of these existing cases serially:
 
 | Case | Test in `test_web_landscape_mutation_fencing.py` |
 | --- | --- |
@@ -32,8 +47,7 @@ Ordinary and proof producers first collect `tests/` using normal marker selectio
 [partition helper](../../scripts/ci_test_shards.py) requires exactly these
 three marked cases. Ordinary shards exclude them and each proof producer
 selects exactly one. The ordinary shards and the local default selection
-include the engine sweeps. The Integration job deselects those sweeps by
-function anchor. CI collects and measures coverage on Python 3.14.
+include the engine sweeps. CI collects and measures coverage on Python 3.14.
 
 Ordinary assignment uses deterministic longest-estimated-first scheduling from
 the [duration profile](../../config/cicd/pytest-duration-profile.json). Ties
@@ -55,7 +69,7 @@ collection. Each proof must record a successful singleton call; pytest exit
 zero alone is insufficient. Coverage databases must match finalized hashes
 and contain executed source lines.
 
-The consumer requires eight ordinary and three proof producers for the 3.14
+The consumer requires sixteen ordinary and three proof producers for the 3.14
 lane, verifies their disjoint complete union and re-derives the weighted
 assignment. It also requires a separate, disjoint timing-sensitive selection
 with a recorded outcome for every test and at least one pass. It combines
@@ -85,11 +99,8 @@ requires successful completion with the process group gone. Timeout returns
 returns `128 + signal`. Cancellation during publication invalidates terminal
 evidence.
 
-Proof concurrency is capped at two within its matrix, not across the host.
-The provisional process cap is 14,400 seconds on the covered 3.14 lane; the job
-cap is 270 minutes. These are limits, not timing claims.
-Coordinate broad qualification with other host workloads and avoid launching a
-duplicate local suite alongside candidate CI.
+Up to three proofs run concurrently. Each has a provisional process cap of
+14,400 seconds and a job cap of 350 minutes including setup and upload.
 
 Focused tests cover partition identity, retry recovery, coverage binding,
 failure propagation and process cleanup, with negative controls. Native

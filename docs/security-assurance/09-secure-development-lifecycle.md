@@ -103,18 +103,14 @@ corresponding governance and repository-setting risks are handled through the
 
 ### 1.4 CI execution boundary
 
-- **Local runner admission.** Automated CI, release, website and mutation
-  jobs use the project's self-hosted `nyx-ci, trusted` pool. Manual
-  live-provider acceptance retains specialized self-hosted cloud runners
-  to prove cloud execution topology. Pull requests from repository branches
-  run locally; fork pull requests skip checkout jobs and fail the required aggregate
-  checks. GitHub must require approval for all outside contributors because
-  a fork can remove its workflow's YAML admission condition. Maintainers
-  review fork code and workflow changes before admitting them onto a
-  repository branch. GitHub does not pass repository secrets to workflows
-  triggered from forks. Project policy requires approval for all outside
-  contributors; the authenticated repository setting measured on 2026-10-01
-  is `all_external_contributors` [EV-604] [EV-714].
+- **Runner admission.** GitHub hosts CI, release, website and mutation
+  jobs on `ubuntu-24.04`. Manual live-provider acceptance uses temporary AWS
+  runners to prove cloud execution topology. Fork pull requests skip checkout
+  jobs and fail the aggregate checks. Maintainers review fork code and workflow
+  changes before admitting them onto a repository branch. GitHub does not pass
+  repository secrets to workflows triggered from forks. Project policy requires
+  approval for all outside contributors. The authenticated repository setting
+  measured on 2026-10-01 is `all_external_contributors` [EV-604] [EV-714].
 - **Least privilege.** Workflows declare `permissions:`; most jobs hold
   `contents: read` only. Write scopes are limited to the jobs that need them
   (`security-events: write` for CodeQL, `packages: write` and `id-token: write`
@@ -138,14 +134,8 @@ corresponding governance and repository-setting risks are handled through the
   job containers use tag-plus-digest references; the audit executables are
   exact locked dependency-group members; and mutation jobs use the frozen root
   lock rather than an unlocked editable install [EV-604] [EV-707] [EV-724].
-- **Persistent-runner boundary.** Unique per-run/job checkout paths prevent
-  ordinary workspace collision. The project has recorded runner ownership,
-  service identity, file custody, systemd hardening, patch state and privileged
-  account membership [EV-723]. It has not yet established process cleanup,
-  Docker daemon/cache/volume/network isolation, host-mount and socket controls,
-  credential scrubbing, concurrent-job segregation or forensic retention.
-  Those remain project operating-evidence gaps in
-  [10 § 6.5](10-vulnerability-and-supply-chain.md#65-runners); a fork or local
+- **Runner environments.** Each hosted job gets a fresh workspace. See
+  [10 § 6.5](10-vulnerability-and-supply-chain.md#65-runners). A fork or local
   build records its own runner controls in § 6.7.
 - **Secrets.** Which workflow references which secret is set out in
   [07 § 5.2](07-secrets-and-key-management.md#52-ci-secrets). No workflow
@@ -209,9 +199,9 @@ the following jobs [EV-604].
 |---|---|
 | `Release CI gate` | Selects the events that run full CI without checking out code |
 | `Static analysis` | actionlint, ruff, mypy, contract checks, elspeth-lints rules (§ 2.3) |
-| `Test (Python 3.14, shard 0–7)` | Eight deterministic shards over the default pytest selection on the single supported interpreter; every shard emits coverage data |
+| `Test (Python 3.14, shard 0–15)` | Sixteen deterministic shards run the default pytest selection apart from the three Landscape proofs. Every shard emits coverage data |
 | `Combined coverage` | Requires ordinary, proof and timing-sensitive jobs; validates disjoint manifests, combines 3.14 coverage and enforces every coverage floor |
-| `PostgreSQL (shard 0–3)` | Four whole-file shards of `pytest tests/ -m testcontainer -n 0` against real PostgreSQL, run one at a time |
+| `PostgreSQL (shard 0–3)` | Four whole-file shards of `pytest tests/ -m testcontainer -n 0` against real PostgreSQL, up to three shards at once |
 | `Testcontainer (PostgreSQL contention proofs)` | Requires all four shards to pass and verifies that their newest manifests cover the same collection exactly once |
 | `Timing-sensitive tests (Python 3.14)` | Required serial timing-sensitive selection; default tests exclude it |
 | `Landscape long-run proofs` | Three mandatory Landscape mutation-fencing proofs on Python 3.14, each with coverage, through the reusable `landscape-long-run.yml` workflow |
@@ -222,20 +212,18 @@ the following jobs [EV-604].
 | `Gateway (locked tests and image)` | Frozen gateway tests and conformance; real-image build; zero High/Critical Trivy admission; exact revision and UID/GID; read-only external conformance |
 | `Frontend E2E (Playwright)` | Browser journeys against a real backend and Chromium |
 | `Frontend unit (vitest + typecheck)` | TypeScript type check and vitest |
-| `Integration Tests` | Default integration selection without provider credentials, with engine sweeps covered by the ordinary shards |
+| `Integration Tests` | Requires successful results from both the test matrix and `Combined coverage` |
 | `Isolated lean profile install` | Installs the lean dependency profile in a separate environment when the release gate selects it |
 
 The ruleset requires the aggregate alongside the checks listed in § 1.3.
 The workflow tests verify that the aggregate reads every producer result and
-enforces the Integration result table [EV-601] [EV-604].
+rejects any unsuccessful Integration result [EV-601] [EV-604].
 
-The aggregate requires the release gate to select full CI and every dependency
-to succeed. It also accepts a skipped `Integration Tests` result for
-same-repository PRs targeting a branch outside `main` and `master`. For PRs
-targeting `main` or `master`, the exception requires a Dependabot-authored PR
-with a `dependabot/` head and a workflow triggered when the PR was
-opened or synchronized by Dependabot. Integration runs after the ordinary test shards
-when required [EV-601] [EV-604] [EV-617]. See the [branch protection runbook](../runbooks/ci-branch-protection.md#qualify-a-release-pull-request).
+The aggregate requires full CI admission and a successful result from every
+required job. Only the lean install may be skipped when the release gate
+explicitly excludes it. The same Integration rule applies to Dependabot and
+other same-repository PRs across all target branches [EV-601] [EV-604] [EV-617].
+See the [branch protection runbook](../runbooks/ci-branch-protection.md#qualify-a-release-pull-request).
 Automatic image publication after main CI is
 currently held; the admitted tag/manual publication paths and their required
 checks are described in § 6.2 [EV-625].
@@ -257,9 +245,9 @@ checks are described in § 6.2 [EV-625].
 | Lint migration parity | Shadow-mode comparison of migrated lint rules | CI `Static analysis` | Yes (`Static analysis`, `CI Success`) | `scripts/cicd/parity_harness.py` [EV-604] |
 | State-engine catalog and selector validation | Proof catalogues, evidence selectors, plugin lifecycle matrix and state-engine documentation links | CI `State-engine catalog and selector validation`, after `Static analysis` | Yes (`State-engine catalog and selector validation`, `CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-601] [EV-604] |
 | Python tests (default selection) | Unit, integration, property, invariant and end-to-end tests (§ 3), on Python 3.14 | CI `Test` | Yes (`CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-604] [EV-618] |
-| Coverage floors | Branch-enabled coverage ≥ 85 % overall; `core/landscape` ≥ 92 %, `core/canonical.py` ≥ 99 %, `engine/orchestrator` ≥ 90 %, `contracts` ≥ 62 % | CI `Combined coverage`, after the eight Python 3.14 test shards, the proof job and the timing-sensitive job | Yes (`Combined coverage`, `CI Success`) | as above [EV-621] |
+| Coverage floors | Branch-enabled coverage ≥ 85 % overall; `core/landscape` ≥ 92 %, `core/canonical.py` ≥ 99 %, `engine/orchestrator` ≥ 90 %, `contracts` ≥ 62 % | CI `Combined coverage`, after the sixteen Python 3.14 test shards, the proof job and the timing-sensitive job | Yes (`Combined coverage`, `CI Success`) | as above [EV-621] |
 | PostgreSQL testcontainer suite | Schema, SQL, locking and deployment acceptance against real PostgreSQL (2,625 tests, § 3.2) | CI `Testcontainer` | Yes (`Testcontainer (PostgreSQL contention proofs)`, `CI Success`) | as above [EV-604] [EV-619] |
-| Integration tests | Default integration selection without provider credentials, with engine sweeps covered by the ordinary shards | CI `Integration Tests` on eligible pushes and PRs (§ 2.1) | Yes (`Integration Tests`, `CI Success`). It also gates image publication (§ 6.2) | as above [EV-601] [EV-604] [EV-617] [EV-625] |
+| Integration tests | Ordinary shards run the default integration selection, including engine sweeps, without provider credentials | CI `Integration Tests` verifies the test and coverage results (§ 2.1) | Yes (`Integration Tests`, `CI Success`). It also gates image publication (§ 6.2) | as above [EV-601] [EV-604] [EV-617] [EV-625] |
 | Frontend unit and types | `tsc` over two projects; 298 vitest files | CI `Frontend unit` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
 | Frontend end-to-end | Playwright browser journeys | CI `Frontend E2E` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
 | Dependency audit (`pip-audit`) | Known vulnerabilities in the separately locked root and standalone gateway Python graphs, `--strict`, with each root exception justified in the workflow | CI `Dependency and License Audit` | Yes (`CI Success`) | as above; detail in [10](10-vulnerability-and-supply-chain.md) [EV-604] [EV-707] |
@@ -344,7 +332,8 @@ editing YAML without a test failing [EV-617]:
 
 | Test | What it pins |
 |---|---|
-| `tests/unit/test_ci_workflow_xdist.py` | Concurrency policy shared by the three push workflows; additional judge-workflow check name; CodeQL suites not filtered by severity; integration job fails closed; no workflow references the operator HMAC key |
+| `tests/unit/test_ci_workflow_xdist.py` | Concurrency policy shared by the three push workflows; additional judge-workflow check name; CodeQL suites not filtered by severity and no workflow references the operator HMAC key |
+| `tests/unit/cicd/test_ci_required_success.py` | Required check names, event admission, Integration results and aggregate failure handling |
 | `tests/unit/test_build_push_release_checks.py` | Required-check verification before build; OCI revision label bound to the image commit; tags promoted only after smoke tests; Dockerfile inputs and runtime contract |
 | `tests/unit/cicd/test_gateway_supply_chain.py` | Gateway lock freshness and a stale-metadata negative control; exact dependency-audit exceptions; CI aggregation; image qualification; exact-digest gateway publication, evidence and promotion contracts |
 | `tests/unit/cicd/test_workflow_supply_chain_closure.py` | Main-image scans precede signing; scan evidence retention; job-container digest pins; one exact `uv` version; locked audit tools; frozen mutation installs, each with a mutation control that must fail |

@@ -23,7 +23,6 @@ from elspeth.web.sessions.graph_recovery import checkpoint_data
 from elspeth.web.sessions.routes import _handle_convergence_error, _handle_plugin_crash, _handle_runtime_preflight_failure
 from elspeth.web.sessions.routes._helpers import _state_response
 from tests.unit.web.sessions.test_routes import _EMPTY_STATE, _compose_session_operation_context, _make_app, _save_test_composition_state
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
 _CATALOG = create_catalog_service()
 _PLUGIN_SNAPSHOT = PluginAvailabilitySnapshot.for_trained_operator(_CATALOG)

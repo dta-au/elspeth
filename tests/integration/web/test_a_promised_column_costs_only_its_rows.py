@@ -105,7 +105,7 @@ def _session_texts(engine: Any) -> list[str]:
     with engine.connect() as connection:
         return [
             str(value)
-            for table in metadata.sorted_tables
+            for table in metadata.tables.values()
             for row in connection.execute(select(table))
             for column, value in zip(table.columns, row, strict=True)
             if isinstance(column.type, String) and value is not None

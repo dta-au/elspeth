@@ -18,6 +18,7 @@ from elspeth.core.canonical import canonical_json
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.tools._common import ToolResult
 from elspeth.web.sessions.routes.composer import proposals
+from tests.helpers.app_session_engines import APP_SESSION_ENGINES
 from tests.unit.web._sync_asgi_client import SyncASGITestClient
 from tests.unit.web.composer.tool_dictionary.approval_cases import ApprovalRun, assert_approval_meaning, run_approval_case
 from tests.unit.web.composer.tool_dictionary.observations import Missing
@@ -25,7 +26,7 @@ from tests.unit.web.composer.tool_dictionary.snapshot import snapshot_live_regis
 from tests.unit.web.composer.tool_dictionary.surfaces import RegistrarSnapshot
 from tests.unit.web.composer.tool_dictionary.web_cases import WebStep
 from tests.unit.web.sessions.routes.composer.test_proposal_accept_terminal_refusal import _proposal
-from tests.unit.web.sessions.test_routes import _APP_SESSION_ENGINES, _make_app
+from tests.unit.web.sessions.test_routes import _make_app
 
 
 def _proposals(step: WebStep) -> list[tuple[str, int, int]]:
@@ -58,7 +59,7 @@ def test_seeded_invalid_metadata_terminalizes_once(tmp_path: Path, monkeypatch: 
     arguments = {"patch": {"name": "   "}} if blank else {"patch": {"description": 42}}
     app, sessions = _make_app(tmp_path)
     with ExitStack() as stack:
-        stack.callback(_APP_SESSION_ENGINES.remove, sessions._engine)
+        stack.callback(APP_SESSION_ENGINES.remove, sessions._engine)
         stack.callback(sessions._engine.dispose)
         client = SyncASGITestClient(app)
         sid = UUID(client.post("/api/sessions", json={"title": "Seeded metadata"}).json()["id"])

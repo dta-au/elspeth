@@ -61,21 +61,17 @@ The root suite is scoped to `testpaths = ["tests"]`, so it does **not** cover
 `pyproject.toml` and test suite; if you change it, run its tests from
 `gateway/` as well.
 
-GitHub Actions uses self-hosted runners for every workflow. Automated CI,
-release, website and mutation-testing jobs use the local labels
-`self-hosted, Linux, X64, nyx-ci, trusted`; there is no GitHub-hosted fallback.
-Manual live-provider acceptance retains its specialized self-hosted cloud
-runners because it proves ECS execution and managed-identity behavior.
-Pull requests from repository branches run locally. Fork pull requests skip
-jobs that check out code and fail the required `CI Success` check and the
-additional advisory `Judge gates success` status. A maintainer must
-review a fork's code and workflow changes before admitting them onto a
-repository branch. Repository Actions settings must require approval for
-all outside contributors (`all_external_contributors`): a fork can change
-its workflow and remove the YAML admission condition. Approval alone does
-not make fork code safe to execute on the persistent runner host.
+GitHub Actions runs CI, release builds, Pages and mutation testing on
+`ubuntu-24.04`. Manual live-provider acceptance uses temporary AWS runners
+to prove ECS execution and managed-identity behavior.
 
-Runner slots share one host, so jobs can queue behind other workflows.
+Fork pull requests skip jobs that check out code and fail the required
+`CI Success` check and the additional advisory `Judge gates success` status.
+A maintainer must review a fork's code and workflow changes before admitting
+them onto a repository branch. Repository Actions settings must require
+approval for all outside contributors (`all_external_contributors`).
+Review the workflow files of the pull request before approving a run.
+
 Report a runner or prerequisite failure to the maintainer with the failing
 Actions job URL. Manual live-provider acceptance still needs its GitHub
 environment credentials and remote service access.
@@ -151,7 +147,7 @@ gate that catches it lives in a test file you did not run.
   schema, SQL, session or Landscape persistence, or a lock, also run
   `pytest tests/ -m testcontainer -n 0` (Docker required; serial because the
   web acceptance fixture shares one PostgreSQL container). CI runs four
-  whole-file shards one at a time. All four must pass the required
+  whole-file shards on separate runners, up to three at once. All four must pass the required
   `Testcontainer (PostgreSQL contention proofs)` check.
 - The default selection also deselects `timing_sensitive`; a green
   `pytest tests/` does NOT cover those tests. Run

@@ -23,18 +23,11 @@ from types import MappingProxyType
 import coverage
 import pytest
 from pluggy import Result
-from xdist import is_xdist_worker
 
 PROOF_MARKER = "landscape_long_run"
 TIMING_MARKER = "timing_sensitive"
 ASSIGNMENT_ALGORITHM = "duration-lpt-v1"
 DURATION_PROFILE_PATH = Path("config/cicd/pytest-duration-profile.json")
-_ENGINE_SWEEP_ANCHORS = (
-    "tests/integration/pipeline/test_nested_loss_stop_and_crash.py::test_a_stop_that_leaves_nothing_to_do_is_not_interrupted",
-    "tests/integration/pipeline/test_nested_loss_stop_and_crash.py::test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_result",
-    "tests/integration/pipeline/test_stop_probe_sweep.py::test_a_stop_at_any_read_is_equal_resumable_or_declared",
-    "tests/integration/pipeline/test_stop_probe_sweep.py::test_the_sweep_sees_a_stop_that_is_not_recorded",
-)
 # The interpreter lanes CI produces evidence for, and the one whose shards carry
 # the authoritative coverage. Must match the python-version matrices in
 # .github/workflows/ci.yaml and landscape-long-run.yml.
@@ -326,11 +319,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
     group.addoption("--ci-shard-report", type=Path)
     group.addoption("--ci-partition", choices=("all", "ordinary", "proof", "timing", "testcontainer"), default="all")
     group.addoption("--ci-proof-case", choices=tuple(LONG_RUN_CASES))
-    group.addoption(
-        "--ci-exclude-engine-long-run",
-        action="store_true",
-        help="Exclude the engine sweeps covered by the ordinary CI shards from the Integration run.",
-    )
 
 
 def pytest_configure(config: pytest.Config) -> None:
@@ -339,10 +327,6 @@ def pytest_configure(config: pytest.Config) -> None:
     report = config.getoption("ci_shard_report")
     partition = config.getoption("ci_partition")
     case = config.getoption("ci_proof_case")
-    if config.getoption("ci_exclude_engine_long_run") and (
-        count is not None or index is not None or report is not None or partition != "all" or case is not None
-    ):
-        raise pytest.UsageError("--ci-exclude-engine-long-run is separate from CI sharding and proof options")
     if (partition == "proof" and case not in LONG_RUN_CASES) or (partition != "proof" and case is not None):
         raise pytest.UsageError("Supply --ci-proof-case only and always for the proof partition")
     if count is None and index is None and report is None and partition == "all":
@@ -363,40 +347,11 @@ def pytest_sessionstart(session: pytest.Session) -> None:
         report.unlink(missing_ok=True)
 
 
-def _engine_sweep_nodeids(nodeids: list[str]) -> set[str]:
-    by_anchor: dict[str, set[str]] = {anchor: set() for anchor in _ENGINE_SWEEP_ANCHORS}
-    for nodeid in nodeids:
-        anchor, bracket, parameter = nodeid.partition("[")
-        if anchor in by_anchor and (not bracket or parameter.endswith("]")):
-            by_anchor[anchor].add(nodeid)
-    missing = [anchor for anchor, matches in by_anchor.items() if not matches]
-    if missing:
-        raise pytest.UsageError("Missing engine sweep anchors after marker selection: " + ", ".join(missing))
-    return set().union(*by_anchor.values())
-
-
 @pytest.hookimpl(wrapper=True, tryfirst=True)
-def pytest_collection_modifyitems(session: pytest.Session, config: pytest.Config, items: list[pytest.Item]) -> Iterator[None]:
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> Iterator[None]:
     # Wrap all collection hooks, including the project's trylast safety guards.
     # The outgoing leg observes their final marker-selected collection.
     yield
-    if config.getoption("ci_exclude_engine_long_run"):
-        try:
-            excluded = _engine_sweep_nodeids([item.nodeid for item in items])
-        except pytest.UsageError as error:
-            if not is_xdist_worker(session):
-                raise
-            # xdist forwards failed collection reports and their diagnostics to the controller.
-            config.hook.pytest_collectreport(
-                report=pytest.CollectReport(nodeid="tests/integration", outcome="failed", longrepr=str(error), result=None)
-            )
-            deselected = items.copy()
-            items.clear()
-        else:
-            deselected = [item for item in items if item.nodeid in excluded]
-            items[:] = [item for item in items if item.nodeid not in excluded]
-        config.hook.pytest_deselected(items=deselected)
-        return
     count = config.getoption("ci_shard_count")
     if count is None:
         return

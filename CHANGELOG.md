@@ -1199,6 +1199,12 @@ requested output to stdout. Read stderr by line. JSON log records have
 - If an interrupted row changed route between adjacent batches, collectors
   or joins, replay and verification can stop with exit 4. Check for
   unmatched source calls.
+- Parts split from one row can reach the next step in a different order
+  each time, even with one worker. Batches closed by `count` or a
+  `batch_count` condition can then group different parts, and a `first`
+  join can pick another branch. The run still ends as completed, and
+  replay or verification can report the difference. Let such batches
+  close at the end of the source if their groups matter.
 - A replay can stop when an exact response header cannot be reproduced,
   including a next-page link with an opaque cursor. Keep the original
   evidence and capture a new run if needed.
@@ -1214,6 +1220,9 @@ requested output to stdout. Read stderr by line. JSON log records have
 - The model cannot restore a parked draft when its step or source
   settings or open questions differ. Open **Composition history** and
   choose **Revert** yourself.
+- The Web server keeps some memory for each plugin setting that a
+  Composer check refuses, until it restarts. Pipeline rows are not
+  affected. Restart the server if its memory keeps growing.
 - A CSV upload can fail readiness if the default separator hides required
   columns and the source discards invalid rows. Set `delimiter` on the
   source and validate again.
@@ -1248,8 +1257,8 @@ requested output to stdout. Read stderr by line. JSON log records have
 - Release branch pushes no longer start CI directly. Mark the release pull
   request into main ready for review or apply `ci:run-release`. A successful
   full run records `release-qualified` on the tested commit.
-- PostgreSQL CI runs four shards one at a time. Rerunning failed jobs keeps
-  the successful shards from the same run and commit.
+- PostgreSQL CI runs four shards, up to three at a time. Rerunning
+  failed jobs keeps the successful shards from the same run and commit.
 
 ### Publication and acceptance
 

@@ -126,7 +126,6 @@
     "tests/unit/core/landscape/test_scheduler_fencing.py::test_production_sources_do_not_call_legacy_recovery_adapter": 6433,
     "tests/unit/core/landscape/test_state_engine_forbidden_paths.py::test_f10_fenced_verb_inventory_has_retained_stale_refusal_coverage": 5043,
     "tests/unit/deployment/test_aws_ecs_terraform_package.py::test_scenario_a_native_mock_plans_use_only_documented_minimal_inputs": 23334,
-    "tests/unit/elspeth_lints/test_allowlist_loader_unification.py::test_baseline_capture_is_self_consistent": 98093,
     "tests/unit/elspeth_lints/test_audit_evidence_rules.py::test_audit_evidence_json_mode_succeeds_on_current_codebase": 18157,
     "tests/unit/elspeth_lints/test_masquerade_gate.py::test_live_scan_visits_files_and_sites_in_every_covered_root": 85559,
     "tests/unit/elspeth_lints/test_masquerade_gate.py::test_live_scan_visits_more_than_zero_files_and_sites_in_aggregate": 9038,

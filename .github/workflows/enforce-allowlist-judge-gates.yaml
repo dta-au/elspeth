@@ -104,20 +104,20 @@ jobs:
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/') || github.base_ref != 'main' ||
        github.event.action == 'ready_for_review' || (github.event.action == 'labeled' && github.event.label.name == 'ci:run-release'))
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ubuntu-24.04
     # Judge gates should fail fast if checkout/dependency/git plumbing hangs.
-    timeout-minutes: 15
+    timeout-minutes: 30
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
-    env:
-      CI_CHECKOUT_PATH: ci-${{ github.run_id }}-${{ github.run_attempt }}-override-rate
     steps:
       - name: Checkout code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          path: ${{ env.CI_CHECKOUT_PATH }}
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           # Shallow clone is fine; the gate reads HEAD content only.
+
+      - name: Let Git use the checkout in the container
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Install uv
         uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7
@@ -125,17 +125,11 @@ jobs:
           version: "0.13.8"
           checksum: "5acfd9177cfecf0bf87578f059728215ccc884388988f55f7a65041b57387d91"
           enable-cache: false
-          prune-cache: true
-
-      - name: Use checkout-local uv cache
-        run: echo "UV_CACHE_DIR=$GITHUB_WORKSPACE/$CI_CHECKOUT_PATH/.uv-cache" >> "$GITHUB_ENV"
 
       - name: Install dependencies
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         run: uv sync --frozen --no-install-project
 
       - name: Run check-override-rate
-        working-directory: ${{ env.CI_CHECKOUT_PATH }}
         # Defaults: --window-days 30, --min-samples 10. The threshold is
         # passed explicitly because it is CI policy, not a CLI implementation
         # detail.
@@ -168,7 +162,8 @@ jobs:
   # additional diagnostic and is intentionally outside branch protection.
   judge-gates-success:
     name: Judge gates success
-    runs-on: [self-hosted, Linux, X64, nyx-ci, trusted]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     needs:
       - check-override-rate
     if: >-
@@ -180,7 +175,7 @@ jobs:
           IS_FORK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
         run: |
           if [[ "$IS_FORK_PR" == "true" ]]; then
-            echo "Fork pull requests cannot run on the trusted local runners."
+            echo "Fork pull requests are excluded from these checks."
             exit 1
           fi
 

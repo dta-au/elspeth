@@ -16,7 +16,6 @@ from tests.unit.web.sessions.test_routes import (
     _ready_blob_record,
     _save_test_composition_state,
 )
-from tests.unit.web.sessions.test_routes import _close_app_session_engines as _close_app_session_engines
 
 from elspeth.contracts.blobs import BlobNotFoundError, InlineBlobNotAdmittedError
 from elspeth.contracts.session_operation import SessionOperationKind

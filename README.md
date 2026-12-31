@@ -373,6 +373,9 @@ for certain provider integrations. It deploys independently from the engine.
 
 ## Contributing and support
 
+GitHub hosts CI on `ubuntu-24.04`. Manual live-provider acceptance runs on
+temporary AWS runners.
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks and pull request
 guidance, [GOVERNANCE.md](GOVERNANCE.md) and
 [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) for project participation,
