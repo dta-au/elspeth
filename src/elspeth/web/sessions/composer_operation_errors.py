@@ -247,6 +247,8 @@ def project_composer_operation_error(
     if isinstance(leaf, SessionOperationRecordDamagedError):
         return _http_error(409, {"detail": DAMAGED_SESSION_DETAIL})
     if isinstance(leaf, SessionOperationConflictError):
+        if leaf.run_detail is not None:
+            return _http_error(409, {"detail": leaf.run_detail, "error_type": "session_run_active"}, "session_run_active")
         return _http_error(409, {"detail": "Session operation is already active"})
     if isinstance(leaf, StaleComposeStateError):
         return _http_error(

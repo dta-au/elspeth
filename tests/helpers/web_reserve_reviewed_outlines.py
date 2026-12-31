@@ -866,7 +866,10 @@ try:
     )
     started_handoff = True
     await self._run_started(services, running, lease)
-except SessionOperationRecordDamagedError as damage:
+except SessionOperationConflictError as conflict:
+    if conflict.run_detail is None and not isinstance(conflict, SessionOperationRecordDamagedError):
+        await _owned(run_sync_in_worker(self._authority.release_claim, claim))
+        return None
     if running is not None:
         raise
     await _owned(
@@ -874,11 +877,10 @@ except SessionOperationRecordDamagedError as damage:
             self._authority.settle_unstarted,
             claim,
             ...,
-            failure=project_composer_operation_error(damage, request_id=record.request_id),
+            failure=project_composer_operation_error(conflict, request_id=record.request_id),
+            authoritative_failure=conflict.run_detail is not None,
         )
     )
-except SessionOperationConflictError:
-    await _owned(run_sync_in_worker(self._authority.release_claim, claim))
 except ComposerOperationPreconditionRefused as exc:
     await _owned(run_sync_in_worker(self._authority.settle_unstarted, claim, ..., failure=exc.error))
 except ComposerOperationCancelledBeforeStart:

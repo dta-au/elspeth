@@ -35,6 +35,7 @@ from elspeth.web.coordination.contracts import (
     SessionOperationKind,
 )
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.coordination.repository import SessionOperationConflictError
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.interpretation_state import INTERPRETATION_REQUIREMENTS_KEY, parse_interpretation_requirements, reopen_prompt_terms
 from elspeth.web.paths import locate_in_session_folder, session_folder_path
@@ -1013,7 +1014,7 @@ def register_session_routes(router: APIRouter) -> None:
                     detail=(
                         f"Cannot delete this session yet. {DAMAGED_RUN_DETAIL}"
                         if str(active_run.id) in execution_service.get_damaged_run_ids()
-                        else "Cannot delete session while a pipeline run is active. Cancel the run first."
+                        else SessionOperationConflictError.active_run_detail
                     ),
                 )
 

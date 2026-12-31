@@ -6807,7 +6807,7 @@ _reserve_CANCEL_CONSUMERS = {
     # before it takes a lease. No cancellation or history step changed.
     # A poll whose store refuses the write waits like one that got no answer, under its own log name.
     # No cancellation, custody or history step changed.
-    "src/elspeth/web/sessions/composer_async_worker.py": "712e7389119a2b12fc3b02b1edfde1d91c743e38fbf35df818a3a34f6b795394",
+    "src/elspeth/web/sessions/composer_async_worker.py": "e783c608d538fa7b9eb07c6fc9e9efc683481f9e7e22f0de5bd0e1ff7fc5a35d",
 }
 
 
@@ -10846,7 +10846,7 @@ def _reserve_exception_registration_effect(units, app_uses):
             for statement in registrar.body[1:]
         )
         or hashlib.sha256(stable_ast_dump(registrar).encode("utf-8")).hexdigest()
-        != "4fdd913edb12f7f556ddb7d968627f29b0e64000b02c2b21f52817d4fef5b61b"
+        != "6097d4e9184c443ea917d4b30428bd35321cc74440154b2476043d90a38ee989"
     ):
         return ["application exception registration has unreviewed source-visible effects"], None
     imports = [
@@ -12066,7 +12066,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/web/coordination/repository.py",
             "_SessionOperationAuthorityRepository",
-            "979b0590f0f649cf1a74c74176a1e9f1a5a9377dc5259448c02e4ed96a5caad8",
+            "920c22b166075ef6ad2bfcef2a13dc1f4f2ac297eeb7d007ed9c8fe8bccdfa22",
         ),
         (
             "src/elspeth/web/coordination/repository.py",

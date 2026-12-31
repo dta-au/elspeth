@@ -370,7 +370,7 @@ def create_library_router() -> APIRouter:
         except SessionOperationConflictError as exc:
             raise HTTPException(
                 status_code=409,
-                detail={"error_type": "session_operation_conflict", "detail": "The session is being changed"},
+                detail={"error_type": "session_operation_conflict", "detail": exc.run_detail or "The session is being changed"},
             ) from exc
         async with route_session_operation(
             lease,
