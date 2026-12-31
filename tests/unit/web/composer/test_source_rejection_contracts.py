@@ -197,7 +197,9 @@ def test_source_path_is_safe_in_response_history_redaction_and_planner(tmp_path:
     feedback = _allowlisted_candidate_feedback(result)
     projected = feedback["validation"]["errors"][0]
     assert projected["component"] == "source:orders" and "detail" not in projected
-    assert projected["suggested_fix"]
+    assert "file paths" in projected["explanation"]
+    assert "set_source_from_blob" in projected["suggested_fix"]
+    assert "source.blob_id" in projected["suggested_fix"]
     redacted = redact_tool_call_response(tool, result.to_dict(), telemetry=NoopRedactionTelemetry())
     assert redacted["validation"]["errors"][0]["error_code"] == "source_path_policy_invalid"
     for payload in (repr(result.to_dict()), serialize_tool_result(result), repr(feedback), repr(redacted)):

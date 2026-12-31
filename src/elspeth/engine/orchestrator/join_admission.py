@@ -78,10 +78,10 @@ def _arrival_risk(settings: ElspethSettings, config: PipelineConfig, graph: Exec
         groups = {str(node): name for name, node in graph.get_aggregation_id_map().items()}
         # A fork can feed a transform by MOVE as well as a barrier by COPY.
         branches = set(graph.get_branch_first_nodes().values())
-        releases = set(groups)
-        releases.update(node for i, node in graph.get_transform_id_map().items() if config.transforms[i].creates_tokens)
-        # A direct handoff to an output leaves no intervening work for a follower.
-        claimable: set[str] = set()
+        splits = {node for i, node in graph.get_transform_id_map().items() if config.transforms[i].creates_tokens}
+        releases = set(groups) | splits
+        # A group flush straight to an output leaves only pending sink writes for the leader.
+        claimable: set[str] = set(splits)
         for node in graph.topological_order():
             if node in branches or any(edge.from_node in releases for edge in graph.get_incoming_edges(node)):
                 if node in groups:
@@ -93,7 +93,10 @@ def _arrival_risk(settings: ElspethSettings, config: PipelineConfig, graph: Exec
             # Local CSV requests terminal paths precisely when ordinary rows set the columns.
             if not isinstance(sink, SinkEffectAuditContextCapability) or not sink.requires_terminal_path:
                 continue
-            if any(edge.from_node in claimable and edge.mode is not RoutingMode.DIVERT for edge in graph.get_incoming_edges(sink_id)):
+            if any(
+                edge.mode is RoutingMode.COPY or (edge.from_node in claimable and edge.mode is not RoutingMode.DIVERT)
+                for edge in graph.get_incoming_edges(sink_id)
+            ):
                 return (
                     f'The output "{name}" takes its columns from the first ordinary row it writes to a new file. '
                     "A fixed schema declaring all its fields allows several workers. "

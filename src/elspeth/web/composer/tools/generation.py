@@ -1895,9 +1895,9 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     ),
     DirectValidationGuidance(
         "source_path_policy_invalid",
-        "The source path is outside this session's permitted input locations. The candidate was not applied.",
-        "Keep the intended input artifact and use its canonical authenticated blob binding, or preserve an approved "
-        "existing source binding. Do not invent an absolute host directory or replace the input with empty data.",
+        "The Web Composer does not accept source file paths. The candidate was not applied.",
+        "Upload the file if it is missing from this session. Use set_source_from_blob (where offered) or set "
+        "source.blob_id to the file's ID in the proposal. In standalone MCP, use a path inside the configured data root.",
     ),
     DirectValidationGuidance(
         "sink_path_policy_invalid",

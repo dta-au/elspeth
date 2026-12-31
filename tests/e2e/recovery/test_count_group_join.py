@@ -228,20 +228,36 @@ def _column_settings(root: Path, case: str) -> Path:
             options.update(mode="append", collision_policy="append_or_create")
     elif case == "errors":
         service["on_error"] = source["options"]["on_validation_failure"] = sinks["output"]["on_write_failure"] = "results"
+    elif case == "fork_direct":
+        source["options"]["schema"] = {"mode": "observed"}
+        (root / "in.jsonl").write_text('{"value":1,"note":"first"}\n{"value":2}\n')
+        config["transforms"] = [service]
+        config["gates"] = [
+            {
+                "name": "forker",
+                "input": "raw",
+                "condition": "True",
+                "on_error": "discard",
+                "routes": {"true": "fork", "false": "output"},
+                "fork_to": ["texts", "results"],
+            }
+        ]
     else:
         del sinks["output"]
         service["on_success"] = "results"
-        if case == "direct":
+        if case in ("direct", "direct_fixed"):
             service.update(input="raw", on_success="before_split")
             explode.update(input="before_split", on_success="results")
             config["transforms"] = [service, explode]
+            if case == "direct_fixed":
+                options["schema"] = {"mode": "fixed", "fields": ["item_index: int", "text: str"]}
         else:
             config["transforms"] = [service]
             source["options"]["schema"] = {"mode": "observed"}
             (root / "in.jsonl").write_text('{"value":1}\n{"value":2}\n')
             if case == "plain":
                 source["on_success"] = "texts"
-            elif case == "group":
+            elif case in ("group", "group_direct"):
                 config["aggregations"] = [
                     {
                         "name": "rank",
@@ -253,6 +269,10 @@ def _column_settings(root: Path, case: str) -> Path:
                         "options": {"value_field": "value", "schema": {"mode": "observed"}},
                     }
                 ]
+                if case == "group_direct":
+                    (root / "in.jsonl").write_text('{"value":1,"note":"first"}\n{"value":2}\n')
+                    service.update(input="raw", on_success="before_group")
+                    config["aggregations"][0].update(input="before_group", on_success="results")
             else:
                 assert case == "fork"
                 config["gates"] = [
@@ -271,7 +291,23 @@ def _column_settings(root: Path, case: str) -> Path:
 
 
 @pytest.mark.timing_sensitive
-@pytest.mark.parametrize("case", ["observed", "flexible", "append", "group", "fork", "fixed", "direct", "plain", "errors"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "observed",
+        "flexible",
+        "append",
+        "group",
+        "fork",
+        "fixed",
+        "direct",
+        "direct_fixed",
+        "fork_direct",
+        "group_direct",
+        "plain",
+        "errors",
+    ],
+)
 def test_join_when_output_columns_depend_on_arrival(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
     settings = _column_settings(tmp_path, case)
     spawn = multiprocessing.get_context("spawn")
@@ -292,7 +328,7 @@ def test_join_when_output_columns_depend_on_arrival(tmp_path: Path, monkeypatch:
             ((run_id,),) = db.execute("select run_id from runs").fetchall()
             before = _snapshot(db)
             result = CliRunner().invoke(app, ["join", run_id, "-s", str(settings)])
-            if case in ("fixed", "direct", "plain", "errors"):
+            if case in ("fixed", "direct_fixed", "group_direct", "plain", "errors"):
                 assert result.exit_code == 0, result.output
                 assert db.execute("select status from run_workers where role='follower'").fetchall() == [("departed",)]
             else:
@@ -308,6 +344,13 @@ def test_join_when_output_columns_depend_on_arrival(tmp_path: Path, monkeypatch:
             with (tmp_path / "results.csv").open() as stream:
                 rows = list(csv.DictReader(stream))
             assert sorted((row["item_index"], row["extra"]) for row in rows) == [(str(i), "1" if i == 1 else "") for i in range(1, 10)]
+        elif case in ("fork_direct", "group_direct", "direct", "direct_fixed"):
+            with (tmp_path / "results.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            if case in ("fork_direct", "group_direct"):
+                assert [(row["value"], row["note"]) for row in rows] == [("1", "first"), ("2", "")]
+            else:
+                assert sorted(row["text"] for row in rows) == list("abcd")
     finally:
         release.set()
         if leader.is_alive():
