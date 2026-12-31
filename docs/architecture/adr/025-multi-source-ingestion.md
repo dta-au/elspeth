@@ -626,7 +626,7 @@ true; each ticket is then a focused fix)
   Model — the Tier-1 audit-integrity rule that the arbitrary
   `schema_contract` pick violated.
 - `docs/reference/configuration.md` — pre-1.0 Landscape schema policy.
-- `CHANGELOG.md` — the 0.6.0 multi-source and scheduler release record.
+- [`CHANGELOG.md` at v0.8.19](https://github.com/dta-au/elspeth/blob/v0.8.19/CHANGELOG.md) — the 0.6.0 multi-source and scheduler release record.
 
 ## Notes
 

@@ -22,7 +22,7 @@ If you only have time for one document, pick the row that matches your role.
 | If you are… | Read first | Then |
 |---|---|---|
 | **An executive or assurance reader** evaluating the platform | [Project overview](../../README.md) | [`guarantees.md`](guarantees.md) for contractual claims |
-| **Engineering leadership** scoping or sequencing work against the platform | [`platform-architecture.md`](platform-architecture.md) | Then `/CHANGELOG.md` for the current release in full and a summary of each earlier one |
+| **Engineering leadership** scoping or sequencing work against the platform | [`platform-architecture.md`](platform-architecture.md) | Then `/CHANGELOG.md` for the current release in full and a summary of each earlier one back to 0.8.18 |
 | **An engineer joining the project** | [`platform-architecture.md`](platform-architecture.md) | Then [`guarantees.md`](guarantees.md) for the contracts the code must uphold |
 | **An auditor or integrator** verifying assurance claims | [`guarantees.md`](guarantees.md) (the assurance surface) | Then `/CHANGELOG.md` for the current release record and earlier upgrade notes; the repository's releases and commit history hold the line-by-line record |
 | **Anyone investigating a specific historical decision or release** | The relevant commit in git history or a maintainer-local archive | The current release documents for subsequent context |
@@ -33,7 +33,7 @@ If you only have time for one document, pick the row that matches your role.
 
 Before diving into the documents below, know which sources they aggregate. **If a document in this directory contradicts a canonical source, the canonical source wins.**
 
-- **Release changelog:** [`/CHANGELOG.md`](../../CHANGELOG.md) — the current release in full; earlier releases are summarised to their upgrade notes and breaking changes, and the repository's releases and commit history hold the full record.
+- **Release changelog:** [`/CHANGELOG.md`](../../CHANGELOG.md) — the current release in full; earlier releases back to 0.8.18 are summarised to their upgrade notes and breaking changes, older entries are linked at its end, and the repository's releases and commit history hold the full record.
 - **Architectural decisions:** [`/docs/architecture/adr/`](../architecture/adr/) — the binding ADRs.
 - **In-code architecture analyses:** [`/docs/architecture/`](../architecture/) and the layer-import graph emitted by `elspeth-lints dump-edges --root src/elspeth --output edges.json`.
 

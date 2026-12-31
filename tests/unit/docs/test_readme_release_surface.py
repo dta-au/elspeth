@@ -216,7 +216,7 @@ def test_readme_keeps_the_0_8_13_context_budget_as_a_historical_pin() -> None:
     The entry no longer repeats 0.8.13's known limits (advisor and review calls
     outside the budget): they were a statement about that release, not an
     upgrade action, and the current release bounds advisor requests. The
-    changelog's 0.8.13 section still records them.
+    changelog's 0.8.13 section at the 0.8.19 tag still records them.
     """
     text = _upgrade_notes(_readme_text(), "0.8.13")
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import tomllib
 from datetime import date
 from pathlib import Path
@@ -38,17 +39,6 @@ def test_pages_upload_action_is_recursively_sha_pinned() -> None:
     assert "actions/upload-pages-artifact@56afc609e74202658d3ffba0e8f6dda462b719fa" not in workflow
 
 
-def test_changelog_describes_release_boundaries_precisely() -> None:
-    changelog = _text(ROOT / "CHANGELOG.md")
-    release = changelog.split("## 0.7.0", maxsplit=1)[0]
-
-    assert "before external publication" in release
-    assert "before I/O" not in release
-    assert "shared proposal and validation contract" in release
-    assert "elspeth export-resume <run-id> --execute" in release
-    assert "sink-effect-v1" not in release
-
-
 def test_changelog_preserves_historical_epochs_and_documents_current_compatibility() -> None:
     changelog = _text(ROOT / "CHANGELOG.md")
     candidate = changelog.split("\n## 0.8.21 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
@@ -74,20 +64,6 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     release_0820 = changelog.split("\n## 0.8.20 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     release_0819 = changelog.split("\n## 0.8.19 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
     release_0818 = changelog.split("\n## 0.8.18 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_0817 = changelog.split("\n## 0.8.17 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_0816 = changelog.split("\n## 0.8.16 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_0815 = changelog.split("\n## 0.8.15 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_0814 = changelog.split("\n## 0.8.14 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_0813 = changelog.split("\n## 0.8.13 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_0812 = changelog.split("\n## 0.8.12 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_0810 = changelog.split("\n## 0.8.10 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_086 = changelog.split("\n## 0.8.6 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_085 = changelog.split("\n## 0.8.5 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_084 = changelog.split("\n## 0.8.4 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_082 = changelog.split("\n## 0.8.2 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_081 = changelog.split("\n## 0.8.1 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_080 = changelog.split("\n## 0.8.0 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
-    release_071 = changelog.split("\n## 0.7.1 - ", maxsplit=1)[1].split("\n## ", maxsplit=1)[0]
 
     current_text = " ".join(current_release.split())
     release_date = current_release.splitlines()[0].strip()
@@ -128,112 +104,10 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     assert "canonical_version_changed" in text_0818
     assert "This authorizes no migration, reset, restamping or downgrade" in text_0818
     assert "The 0.8.18 tag and container publication follow successful required checks and the protected merge" in text_0818
-    # The 0.8.17 hotfix is history, pinned against its own section.
-    text_0817 = " ".join(release_0817.split())
-    assert release_0817.splitlines()[0].strip() == "2026-11-23"
-    assert "The session epoch stays at 79 and the Landscape epoch at 51, so 0.8.16 session and Landscape stores open unchanged" in text_0817
-    assert "No schema epoch changed and no stored data is migrated, reset or rewritten" in text_0817
-    assert "Existing 0.8.16 session and Landscape stores need no action" in text_0817
-    assert "**Upgrading from 0.8.15 or earlier: apply the 0.8.16 upgrade notes first.**" in text_0817
-    assert "This authorizes no migration, reset, restamping or downgrade" in text_0817
-    assert "A hotfix for 0.8.16: three Web Composer fixes" in text_0817
-    assert "The 0.8.17 tag and container publication follow successful required checks and the protected merge" in text_0817
-    # 0.8.16 is history, pinned against its own section.
-    text_0816 = " ".join(release_0816.split())
-    assert release_0816.splitlines()[0].strip() == "2026-11-22"
-    assert (
-        "Session epoch 79 and Landscape epoch 51 are unchanged from the previous release; "
-        "this release adds no schema-epoch cutover" in text_0816
-    )
-    assert "Existing 0.8.15 session and Landscape stores need no action" in text_0816
-    assert "**Upgrading from 0.8.14 or earlier: apply the 0.8.15 upgrade notes first.**" in text_0816
-    assert "This authorizes no migration, reset, restamping or downgrade" in text_0816
-    assert "**Web runs admitted under 0.8.15 do not resume.**" in text_0816
-    assert "**Long inline prompts belong in files.**" in text_0816
-    assert "The 0.8.16 tag and container publication follow successful required checks and the protected merge" in text_0816
-    # The 0.8.15 cutover is history, pinned against its own section.
-    text_0815 = " ".join(release_0815.split())
-    assert release_0815.splitlines()[0].strip() == "2026-11-17"
-    assert "0.8.15 supersedes 0.8.14, which was tagged but never published" in text_0815
-    assert "**Upgrading from 0.8.13 or earlier: apply the 0.8.14 upgrade notes first.**" in text_0815
-    assert "ELSPETH now requires and runs on Python 3.14 only" in text_0815
-    assert "Session epoch advances from 78 to 79; Landscape advances from epoch 50 to 51" in text_0815
-    assert "`prompt_review_snapshots`" in text_0815 and "`prompt_file_approvals`" in text_0815
-    assert "the Landscape store adds `run_prompt_inputs`" in text_0815
-    assert "Configure an explicitly new epoch-79 session target and an explicitly new epoch-51 Landscape target" in text_0815
-    assert "Preserve epoch-78 session stores and epoch-50 Landscape stores" in text_0815
-    assert "This authorizes no migration, reset, restamping or downgrade" in text_0815
-    assert "this release adds no schema-epoch cutover" not in text_0815
-    assert "The 0.8.15 tag and container publication follow successful required checks and the protected merge" in text_0815
-    # 0.8.14 is history (tagged, never published), pinned against its own section.
-    text_0814 = " ".join(release_0814.split())
-    assert release_0814.splitlines()[0].strip() == "2026-11-15"
-    assert "ELSPETH now requires and runs on Python 3.14 only" in text_0814
-    assert "**Python 3.14 is required**" in text_0814
-    assert "**Startup refuses `JSON_LOGS=true`.**" in text_0814
-    assert "a run checkpointed under 3.13 refuses to resume under 3.14" in text_0814
-    assert "`gcr.io/distroless/cc-debian13:debug-nonroot`" in text_0814
-    assert "the repository ruleset must be updated to match" in text_0814
-    assert "Existing 0.8.13 session and Landscape stores need no action" in text_0814
-    assert "The 0.8.14 tag and container publication follow successful required checks and the protected merge" in text_0814
-    # 0.8.13 is history, pinned against its own section.
-    text_0813 = " ".join(release_0813.split())
-    assert release_0813.splitlines()[0].strip() == "2026-11-11"
-    assert "Composer context budget" in text_0813
-    assert "`ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS` is required" in text_0813
-    assert "is now 960 KiB" in text_0813
-    assert "Advisor and review calls are not yet bounded by the context budget (dta-au/elspeth#364)" in text_0813
-    assert "Existing 0.8.12 session and Landscape stores need no action" in text_0813
-    assert "This authorizes no migration, reset, restamping or downgrade" in text_0813
-    assert "The 0.8.13 tag and container publication follow successful required checks and the protected merge" in text_0813
-    # 0.8.12 is history, pinned against its own section.
-    text_0812 = " ".join(release_0812.split())
-    assert release_0812.splitlines()[0].strip() == "2026-11-10"
-    assert "Composer tool remediation" in text_0812
-    assert "Existing 0.8.10 session and Landscape stores need no action" in text_0812
-    assert "This authorizes no migration, reset, restamping or downgrade" in text_0812
-    assert "The 0.8.12 tag and container publication follow successful required checks and the protected merge" in text_0812
-    # The 0.8.10 cutover is history, pinned against its own section.
-    assert "Session epoch advances from 77 to 78" in release_0810
-    assert "Landscape advances from epoch 49 to 50" in release_0810
-    assert "immutable graph snapshots" in release_0810
-    assert "both distinct epoch-76" in release_0810
-    assert "cannot share session stores or replicas" in release_0810
-    assert "Preserve epoch-75 stores" in release_0810
-    assert "epoch-77 session stores and epoch-49 Landscape stores" in " ".join(release_0810.split())
-    assert "new epoch-78 target" in release_0810
-    assert "Drain and isolate old/new deployments" in release_0810
-    assert "no migration,\nreset, restamping or downgrade" in release_0810
-    assert "Automatic image publication from main remains held" in " ".join(release_0810.split())
-    assert "The 0.8.10 tag and container publication follow successful required checks and the protected merge" in " ".join(
-        release_0810.split()
-    )
-    assert "Composer correctness and recovery" in release_086
-    assert "Reply admission does not clear graph" in release_086
-    assert "Session epoch advances from 75 to 76" in release_086
-    assert "explicitly new epoch-76 target" in release_086
-    assert "LLM compatibility and Composer recovery" in release_085
-    assert "Omitted LLM temperature uses the provider default" in release_085
-    assert "Session epoch 72 adds durable Composer jobs" in release_084
-    assert "Landscape epoch 49 remains unchanged" in release_084
-    assert "A Landscape database already at epoch 49 remains usable" in " ".join(release_084.split())
-
-    assert "Session epoch 71 and Landscape epoch 49" in release_082
-    assert "unchanged from 0.8.1; this release adds no schema-epoch cutover" in " ".join(release_082.split())
-
-    assert "SESSION_SCHEMA_EPOCH` advances from 53\nto 71" in release_081
-    assert "SQLITE_SCHEMA_EPOCH` advances from 38 to 49" in release_081
-    assert "Session epoch 71 removes mode-specific operation state" in release_081
-    assert "install 0.8.1" in " ".join(release_081.split())
-
-    assert "SESSION_SCHEMA_EPOCH` advances from 35\nto 53" in release_080
-    assert "SQLITE_SCHEMA_EPOCH` advances from 29 to 38" in release_080
-    assert "retryable" in release_080 and "blob deletion" in release_080.lower()
-    assert "install 0.8.0" in " ".join(release_080.split())
-
-    assert "SESSION_SCHEMA_EPOCH` advances from 26\nto 35" in release_071
-    assert "install\n0.7.1" in release_071
-    assert "Blob deletion cleanup remains retryable" not in release_071
+    # Older entries are read at the last published tag that holds them.
+    headings = re.findall(r"^## (.+)$", changelog, re.MULTILINE)
+    assert headings[-2:] == ["0.8.18 - 2026-11-26", "Earlier releases"]
+    assert "https://github.com/dta-au/elspeth/blob/v0.8.19/CHANGELOG.md" in changelog.split("\n## Earlier releases\n", maxsplit=1)[1]
 
 
 def test_every_page_has_description_favicon_and_current_navigation() -> None:
