@@ -548,7 +548,7 @@ jobs:
           retention-days: 30
 
   # ===========================================================================
-  # Stage 3: Test (eight duration-balanced shards per interpreter)
+  # Stage 3: Test (sixteen duration-balanced shards per interpreter)
   # ===========================================================================
   test:
     name: Test (Python ${{ matrix.python-version }}, shard ${{ matrix.shard }})
