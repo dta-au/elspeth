@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 from sqlalchemy import create_engine
 
 from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
+from elspeth.contracts.errors import FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import (
     _SAFE_TOOL_ARGUMENT_NAMES,
@@ -139,6 +140,22 @@ def test_custom_translation_receives_raw_validation_evidence() -> None:
 
 def _refuse(state: CompositionState) -> ToolResult:
     return _failure_result(state, "Invalid specimen.", error_code="invalid_arguments")
+
+
+@pytest.mark.parametrize("name", ["list_sources", "set_metadata"])
+def test_execute_tool_rejects_draft_change_on_read_or_refusal(monkeypatch, name) -> None:
+    state, context = _empty_state(), _context()
+
+    def handle(model: _PositiveVersion, prior: CompositionState, ctx: ToolContext) -> ToolResult:
+        changed = replace(prior, metadata=replace(prior.metadata, name="Unexpected edit"))
+        return _read(model, changed, ctx) if name == "list_sources" else _refuse(changed)
+
+    declaration = _declared(binding_api.bind_arguments(_PositiveVersion, handle, label=f"{name} arguments"), name=name)
+    monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
+    with pytest.raises(FrameworkBugError, match=f"{name} changed the graph"):
+        tool_calls.execute_tool(
+            name, {} if name == "list_sources" else {"patch": {}}, state, context.catalog, plugin_snapshot=context.plugin_snapshot
+        )
 
 
 def test_model_failure_propagates_before_binding_and_effect_resolution() -> None:
@@ -827,11 +844,18 @@ def test_schema_refusal_precedes_bound_admission(monkeypatch: pytest.MonkeyPatch
     assert context.catalog.mutation_epoch.value == 1
 
 
-def test_bound_effects_reach_interpretation_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("writes_graph", [False, True])
+def test_bound_effects_reach_interpretation_gate(monkeypatch: pytest.MonkeyPatch, writes_graph: bool) -> None:
     state, context = _empty_state(), _context()
     expected = ToolEffects((EffectDomain.BLOB_STORE,))
+
+    def handle(model: _PositiveVersion, prior: CompositionState, ctx: ToolContext) -> ToolResult:
+        if writes_graph:
+            return _write(model, prior, ctx)
+        return _mutation_result(prior, (), data={"changed_fields": [], "message": METADATA_UNCHANGED_MESSAGE})
+
     declaration = _declared(
-        binding_api.bind_arguments(_PositiveVersion, _write, label="set_metadata arguments", effects=lambda _: expected),
+        binding_api.bind_arguments(_PositiveVersion, handle, label="set_metadata arguments", effects=lambda _: expected),
         name="set_metadata",
     )
     monkeypatch.setattr(_dispatch, "_lookup_tool_declaration", lambda name, **kwargs: declaration)
@@ -846,6 +870,12 @@ def test_bound_effects_reach_interpretation_gate(monkeypatch: pytest.MonkeyPatch
         return gate(result, tool_name=tool_name, effects=effects, prior_state=prior_state, catalog=catalog)
 
     monkeypatch.setattr(_dispatch, "_enforce_composition_interpretation_gate", observe)
+    if writes_graph:
+        with pytest.raises(FrameworkBugError, match="set_metadata changed the graph"):
+            tool_calls.execute_tool("set_metadata", {"patch": {}}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+        assert not observed
+        return
     result = tool_calls.execute_tool("set_metadata", {"patch": {}}, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
     assert result.success
+    assert result.updated_state is state
     assert observed == [expected]

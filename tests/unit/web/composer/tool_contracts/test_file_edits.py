@@ -1047,7 +1047,7 @@ def record(s: Any, n: str, out: Row) -> None:
             step["answer"]["data"]["blob_id"] = step["receipt"]["result"]["data"]["blob_id"] = NEW
         steps.append(step)
     variants, shared = blocks.fold([{"steps": steps}])
-    fresh = {"teaching": labels, "web": {"variants": variants, "blocks": shared}}
+    fresh = {"teaching": read.reviewed(n, labels), "web": {"variants": variants, "blocks": shared}}
     path = read.HERE / f"{n}.json"
     if not path.exists() or canonical_json(edits.document(n)) != canonical_json(fresh):
         candidate = s.root / path.name

@@ -79,8 +79,8 @@ _INTERPOLATED = {
         "The id of an edge and the names of the outputs it led to and now leads to: data identifiers.",
     ),
     ("src/elspeth/web/composer/tools/sources.py", "_rebind_cautions"): (
-        ("source_name", "source_name"),
-        "source_name, as in _rebind_hints.",
+        ("source_name", "enc", "enc", "source_name"),
+        "The source name and the encoding returned by shown_encoding, then the source name in the separate column promise.",
     ),
     ("src/elspeth/web/composer/tools/sources.py", "_rebind_hints"): (
         ("source_name", "', '.join(names)", "source_name"),
@@ -380,9 +380,38 @@ def _class_body_assignments(node: ast.AST) -> Iterator[ast.Assign | ast.AnnAssig
         yield from _class_body_assignments(child)
 
 
+def _rebind_text(module: ast.Module) -> ast.JoinedStr:
+    """Follow the caution back to both pieces of text. Fail on any other producer."""
+    functions = {f.name: f for f in module.body if isinstance(f, ast.FunctionDef)}
+    check = functions["_check_kept_options"]
+    caller = functions["_execute_set_source_from_blob"]
+    (call,) = [n for n in ast.walk(module) if isinstance(n, ast.Call) and ast.unparse(n.func) == "_rebind_cautions"]
+    assert [ast.unparse(k.value) for k in call.keywords if k.arg == "caution"] == ["note"]
+    stores = [n for n in ast.walk(caller) if isinstance(n, ast.Name) and n.id == "note" and isinstance(n.ctx, ast.Store)]
+    assert len(stores) == 2 and call in list(ast.walk(caller))
+    assert any(isinstance(n, ast.Assign) and ast.unparse(n) == "note = None" for n in caller.body)
+    assert any(isinstance(n, ast.Assign) and ast.unparse(n).startswith("refusal, note = _check_kept_options(") for n in ast.walk(caller))
+    (base,) = [n.value for n in ast.walk(check) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "note"]
+    (encoding,) = [n.value for n in ast.walk(check) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "enc"]
+    assert isinstance(encoding, ast.IfExp) and (ast.unparse(encoding.body), ast.unparse(encoding.orelse)) == (
+        "None",
+        "shown_encoding(sample)",
+    )
+    assert not any(
+        isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id == "caution" for n in ast.walk(functions["_rebind_cautions"])
+    )
+    returns = [n.value for n in ast.walk(check) if isinstance(n, ast.Return) and isinstance(n.value, ast.Tuple)]
+    (suffix,) = [n for n in ast.walk(check.body[-1]) if isinstance(n, ast.JoinedStr)]
+    assert isinstance(base, ast.JoinedStr)
+    full_note = f"None if fit.checked else note + ({ast.unparse(suffix)} if enc else '')"
+    assert sorted(ast.unparse(r.elts[1]) for r in returns) == ["None", full_note, "note"]
+    return ast.JoinedStr(values=[*base.values, *suffix.values])
+
+
 class _HintScan(ast.NodeVisitor):
     def __init__(self, file: str, module: ast.Module, tool_names: re.Pattern[str]) -> None:
         self.file = file
+        self.module = module
         self.tool_names = tool_names
         bindings = _Bindings(module)
         self.ambiguous = bindings.ambiguous()
@@ -513,7 +542,10 @@ class _HintScan(ast.NodeVisitor):
             args[keyword.arg] = keyword.value
         else:
             if len(node.args) <= 2 and "text" in args:
-                read = _read_text(args["text"], self.constants, self.ambiguous)
+                text = args["text"]
+                if self._site() == ("src/elspeth/web/composer/tools/sources.py", "_rebind_cautions") and ast.unparse(text) == "caution":
+                    text = _rebind_text(self.module)
+                read = _read_text(text, self.constants, self.ambiguous)
                 requirements = _read_requirements(args.get("requires_tools"))
                 if read is not None and requirements is not None:
                     segments, unresolved = read

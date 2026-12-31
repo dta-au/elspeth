@@ -4235,6 +4235,7 @@ def test_prevalidation_rejected_result_states_the_unapplied_envelope_on_every_fi
         "prior_validation",
         "affected_nodes",
         "applied_component",
+        "draft_changes",
         "post_call_hints",
     }, "unapplied admission must restate every change field and preserve standing observations"
     updated = restated["updated_state"]
@@ -4247,9 +4248,12 @@ def test_prevalidation_rejected_result_states_the_unapplied_envelope_on_every_fi
     assert isinstance(affected, ast.Tuple) and not affected.elts, "nothing was applied, so no component was touched"
     echo = restated["applied_component"]
     assert isinstance(echo, ast.Constant) and echo.value is None, "nothing was applied, so no applied component may be echoed"
+    assert ast.unparse(restated["draft_changes"]) == "() if disposition == 'no_change' else None", (
+        "a successful no-op reports an empty change list and a refusal carries no change list"
+    )
 
 
-@pytest.mark.parametrize("field", ("updated_state", "prior_validation", "affected_nodes", "applied_component"))
+@pytest.mark.parametrize("field", ("updated_state", "prior_validation", "affected_nodes", "applied_component", "draft_changes"))
 def test_unapplied_admission_gate_rejects_a_missing_change_field(monkeypatch: pytest.MonkeyPatch, field: str) -> None:
     test_prevalidation_rejected_result_states_the_unapplied_envelope_on_every_field()
     original = _parse

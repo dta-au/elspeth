@@ -665,10 +665,11 @@ echo is omitted for this graph, the result has no `applied_component` (rule 5).
 <!-- taught:end -->
 
 <!-- taught:begin envelope * draft_changes -->
-On success, `draft_changes` lists changes to the draft, including settings lost
-on replacement. An empty list means no draft change. Large lists omit values
-and count any changes left out. Read the affected parts with `get_pipeline_state`
-when details are missing.
+After an applied change, `draft_changes` lists all changes to the draft,
+including settings lost on replacement. An empty list means no draft change.
+A result that waits for approval or review has no list. Large lists omit values
+and count any changes left out. Read the affected parts with
+`get_pipeline_state` when details are missing.
 <!-- taught:end -->
 
 <!-- taught:begin tool-data patch_node_options data.server_owned_metadata_note; tool-data patch_source_options data.server_owned_metadata_note; tool-data set_pipeline data.server_owned_metadata_note; tool-data set_source data.server_owned_metadata_note; tool-data set_source_from_blob data.server_owned_metadata_note; tool-data set_source_from_blobs data.server_owned_metadata_note; tool-data upsert_node data.server_owned_metadata_note -->

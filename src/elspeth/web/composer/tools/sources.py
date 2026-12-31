@@ -1412,18 +1412,14 @@ def _check_kept_options(
     source_name: str,
     state: CompositionState,
     context: ToolContext,
-) -> tuple[ToolResult | None, bool]:
-    """Read the new file's header as the kept options would.
-
-    Returns the refusal, if any, and whether the file shows that the options fit.
-    """
-
-    def refuse(message: str, error_code: str) -> tuple[ToolResult, bool]:
+) -> tuple[ToolResult | None, str | None]:
+    def refuse(message: str, error_code: str) -> tuple[ToolResult, None]:
         rejected = _source_component_id(source_name)
-        return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=rejected), False
+        return _saved_graph_rejection_result(state, message, error_code=error_code, rejected_component=rejected), None
 
+    note = f"The kept options of source '{source_name}' were not checked against the new file: its start does not show whether they fit."
     if resolved.plugin not in ("csv", "json", "text"):
-        return None, False
+        return None, note
     if context.session_engine is None or context.session_id is None:
         raise AuditIntegrityError("A resolved source blob requires the session context it was resolved in")
     blob_id = resolved.payload["blob_id"]
@@ -1486,7 +1482,8 @@ def _check_kept_options(
             f"Nothing was changed. Look at the new file, then call again and send options for it.{advice}",
             "source_options_file_mismatch",
         )
-    return None, fit.checked
+    enc = None if fit.checked or "encoding" not in config or encoding_fit(config["encoding"], sample).checked else shown_encoding(sample)
+    return None, None if fit.checked else note + (f" Reads as {enc}. Resend options except blob_ref with encoding={enc}." if enc else "")
 
 
 def _dropped_guarantee(stored: SourceSpec | None, source: SourceSpec) -> bool:
@@ -1498,19 +1495,12 @@ def _dropped_guarantee(stored: SourceSpec | None, source: SourceSpec) -> bool:
 
 
 def _rebind_cautions(
-    source_name: str, source: SourceSpec, *, kept: SourceSpec | None, stored: SourceSpec | None, checked: bool
+    source_name: str, source: SourceSpec, *, kept: SourceSpec | None, stored: SourceSpec | None, caution: str | None
 ) -> tuple[ComposerHint, ...]:
     """What the caller, and whoever approves the call, must know before relying on the kept options."""
     if kept is None:
         return ()
-    cautions: list[ComposerHint] = []
-    if not checked:
-        cautions.append(
-            ComposerHint(
-                f"The kept options of source '{source_name}' were not checked against the new file: its start does not show whether they fit.",
-                requires_tools=frozenset(),
-            )
-        )
+    cautions = [] if caution is None else [ComposerHint(caution, requires_tools=frozenset())]
     if _dropped_guarantee(stored, source):
         cautions.append(
             ComposerHint(
@@ -1648,9 +1638,9 @@ def _execute_set_source_from_blob(
             state, endpoint_policy_error, error_code="aws_s3_endpoint_url_not_allowed", rejected_component=_source_component_id(source_name)
         )
 
-    checked = True
+    note = None
     if kept is not None and _rebind_reads_another_file(state.sources[source_name], resolved, context=context):
-        refusal, checked = _check_kept_options(resolved, on_validation_failure=on_vf, source_name=source_name, state=state, context=context)
+        refusal, note = _check_kept_options(resolved, on_validation_failure=on_vf, source_name=source_name, state=state, context=context)
         if refusal is not None:
             return refusal
 
@@ -1674,7 +1664,7 @@ def _execute_set_source_from_blob(
         )
     echo_note = _echoed_metadata_note(requirement_echo=requirement_echo, authoring_echo=authoring_echo)
     data = {"server_owned_metadata_note": echo_note} if echo_note is not None else {}
-    cautions = _rebind_cautions(source_name, source, kept=kept, stored=stored_source, checked=checked)
+    cautions = _rebind_cautions(source_name, source, kept=kept, stored=stored_source, caution=note)
     bound = _mutation_result(
         new_state,
         (_source_component_id(source_name),),

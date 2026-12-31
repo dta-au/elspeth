@@ -1302,6 +1302,24 @@ def renew(n: str, doc: Row, answers: dict[str, Calls], destination: Path) -> Non
     (destination / f"{n}.json").write_text(text + "\n")
 
 
+def reviewed(n: str, rows: list[list[str]]) -> list[list[str]]:
+    """Only an identical sentence can inherit a review. Keep generated proofs exact."""
+    path = HERE / f"{n}.json"
+    old = json.loads(path.read_text(), object_pairs_hook=_unique_json_object)["teaching"] if path.exists() else []
+    labels = {text: (label, reason) for text, label, reason in old}
+    for row in rows:
+        text, proof, _ = row
+        if text not in labels:
+            row[1:] = ["", ""]
+            continue
+        label, reason = labels[text]
+        assert label.strip(), (n, text)
+        if proof in ("open", "known"):
+            assert label == "advice" or (label == "open" and reason.strip()), (n, text)
+            row[1:] = [label, reason]
+    return rows
+
+
 def inventory(live: Any) -> dict[str, Row]:
     files = {file.stem: file for file in HERE.glob("*.json")}
     assert "generate_yaml" in live.mcp_management and "generate_yaml" not in live.web_none
@@ -1309,7 +1327,12 @@ def inventory(live: Any) -> dict[str, Row]:
         assert n in live.web_none and n in live.web_strict and n in live.mcp and n in live.discovery
         assert (n in live.planner_none) == (n in live.planner_strict) == (n != TARGETS)
     assert sorted(files) == sorted(live.universe)
-    return {n: json.loads(file.read_text(), object_pairs_hook=_unique_json_object) for n, file in files.items()}
+    docs = {n: json.loads(file.read_text(), object_pairs_hook=_unique_json_object) for n, file in files.items()}
+    for n, doc in docs.items():
+        assert doc.get("teaching") and all(label.strip() and (label != "open" or reason.strip()) for _, label, reason in doc["teaching"]), n
+        variants = doc["mcp" if n in live.mcp_management else "web"]["variants"]
+        assert variants and all(v["steps"] for v in variants), n
+    return docs
 
 
 @pytest.fixture(scope="module")

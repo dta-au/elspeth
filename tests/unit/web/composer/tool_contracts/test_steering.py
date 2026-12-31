@@ -176,7 +176,7 @@ def teaching(name: str, registry: Any, request: Row) -> list[list[str]]:
 
 def record(name: str, registry: Any, request: Row, steps: list[Row], folder: Path) -> None:
     variants, shared = blocks.fold([{"steps": steps}])
-    candidate = {"teaching": teaching(name, registry, request), "web": {"variants": variants, "blocks": shared}}
+    candidate = {"teaching": read.reviewed(name, teaching(name, registry, request)), "web": {"variants": variants, "blocks": shared}}
     if not (read.HERE / f"{name}.json").exists() or obs._json(edit.document(name)) != obs._json(candidate):
         path = folder / f"{name}.json"
         text = json.dumps(candidate, ensure_ascii=False, separators=(",", ":"))

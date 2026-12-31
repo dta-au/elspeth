@@ -1132,10 +1132,10 @@ def execute_tool(
         if EffectDomain.BLOB_STORE in bound.effects.domains and callable(effect_origin):
             context = replace(context, effect_origin=effect_origin())
         result = bound.run(state, context)
+        if result.updated_state is not state and (not result.success or EffectDomain.GRAPH not in bound.effects.domains):
+            raise FrameworkBugError(f"{tool_name} changed the graph against its declared effects")
         if (
-            result.success
-            and result.updated_state is not state
-            and EffectDomain.GRAPH in bound.effects.domains
+            result.updated_state is not state
             and tool_name != "set_pipeline"
             and (session_id is not None or not context.plugin_snapshot.is_trained_operator)
         ):
