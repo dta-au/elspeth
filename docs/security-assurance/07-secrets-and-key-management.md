@@ -2,7 +2,9 @@
 
 **Status:** product control baseline complete; deployment storage, custody and
 rotation records open · **Product source compared with:** ELSPETH `0.8.21` @
-`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected statements checked again for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) ·
 **Owner:** DTA Cloud Engineering
 
 Describes which secrets and keys ELSPETH uses, how they reach the
@@ -378,9 +380,9 @@ string input, the required field and the 32-byte minimum remain unconditional.
 The app factory repeats the placeholder check for `secret_key` before
 serving [EV-203].
 
-Measured at `49c1845085d36811b120ef1c540048463e32aabc`: with a non-loopback host, the placeholder, a
-short key and a 40-byte uniform key were each refused, and no refusal message
-contained the key. Tests: `tests/unit/web/test_config.py`,
+Measured in the 0.8.22 source: with a non-loopback host, the placeholder, a short key
+and a 40-byte uniform key were each refused, and no refusal message contained
+the key. Tests: `tests/unit/web/test_config.py`,
 `tests/unit/web/test_config_shareable_link.py` [EV-204].
 
 Keys not listed above are checked for presence only. The deployment records
@@ -498,14 +500,13 @@ them; verification is an operator step in a trusted context [EV-221].
 
 ### 5.2 CI secrets
 
-Secret names for the workflows listed below were measured at
-`487ac85a377f135e012bb206e3769cd65f6fadb8` (names only) [EV-223]. The `ci.yaml`
-row reflects the current workflow.
+Secret names for the workflows listed below were measured in the 0.8.22 source
+(names only) [EV-223].
 
 | Workflow | Trigger | Secrets referenced | Use |
 |---|---|---|---|
 | `ci.yaml` | Eligible pushes and pull requests | None | Integration tests run without provider credentials |
-| `enforce-allowlist-judge-gates.yaml` | Push and pull request | `OPENROUTER_API_KEY` | Judge-quality policy check (no signing) |
+| `enforce-allowlist-judge-gates.yaml` | Push and pull request | None | Deterministic override-rate check (no model calls or signing) |
 | `build-push.yaml` | After CI on `main` (automatic publication now held), version tags, manual | `GITHUB_TOKEN`, `ACR_REGISTRY`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | Push images to GHCR and Azure Container Registry; images are signed keyless with cosign through the workflow's OIDC token [EV-626] |
 | `state-engine-live-provider.yml` | Manual only | `OPENROUTER_API_KEY`, `AZURE_API_KEY`, `AZURE_CLIENT_SECRET`, `AZURE_CONTENT_SAFETY_KEY`, `AZURE_DOCUMENT_INTELLIGENCE_KEY`, `AZURE_CONTENT_UNDERSTANDING_KEY`, `AZURE_SEARCH_API_KEY`, `ELSPETH_STATE_ENGINE_AWS_POSTGRES_URL`, `GATEWAY_BEARER` | Live-provider tests; each job runs in a named GitHub environment |
 | `codeql.yaml`, `mutation-testing.yaml`, `pages.yaml` | — | None | — |

@@ -309,7 +309,7 @@ ELSPETH prioritizes correctness and auditability over throughput. It is not desi
 - Sub-millisecond latency (audit recording has overhead)
 - Concurrent processing (single-threaded in RC-3)
 
-> **§7.1 amendment (RC-6, 10 June 2026):** "Single-threaded in RC-3" remains accurate as a description of the RC-3 engine. As of RC-6 the engine processes rows through a durable, lease-based token work queue: token lifecycles overlap — a later row's token can advance while an earlier row's token is durably parked at an aggregation barrier or awaiting a sink write — but each worker computes one token at a time. As of 0.6.0 a run may be processed by a single leader plus claim-only follower workers joined via `elspeth join <run_id>` (ADR-030), coordinated through lease/CAS-guarded durable work state on a shared WAL-mode landscape database on one host; there is no shared-memory threading within a worker, and cross-source ingest is sequential in configuration declaration order by design. The non-guarantee stands: ELSPETH still does not promise concurrent processing as a performance property. What the scheduler does guarantee — deterministic ordering, durable work state, and crash recovery — is documented in §15.
+> **§7.1 amendment (RC-6, 10 June 2026):** "Single-threaded in RC-3" remains accurate as a description of the RC-3 engine. As of RC-6 the engine processes rows through a durable, lease-based token work queue: token lifecycles overlap — a later row's token can advance while an earlier row's token is durably parked at an aggregation barrier or awaiting a sink write — but each worker computes one token at a time. As of 0.6.0 a run may be processed by a single leader plus claim-only follower workers joined via `elspeth join <run_id>` (ADR-030), coordinated through lease/CAS-guarded durable work state on a shared WAL-mode landscape database on one host. Within a worker, a model step can run several queries for one row in parallel. Cross-source ingest is sequential in configuration declaration order by design. The non-guarantee stands: ELSPETH still does not promise concurrent processing as a performance property. What the scheduler does guarantee — deterministic ordering, durable work state, and crash recovery — is documented in §15.
 
 ### 7.2 Access Control — AMENDED in RC-5
 
@@ -430,14 +430,14 @@ If this test fails for any output that ELSPETH produced, the contract is broken.
 > changed in 0.8.0 and govern instead.
 >
 > **§11.1 — five providers, not three.** `local`, `oidc`, `entra`, `vanguard`
-> and `google` (`src/elspeth/contracts/auth.py:14`). The two added profiles
-> validate on the same surface as `oidc` with their own issuer derivation.
+> and `google` (`src/elspeth/contracts/auth.py:14`). Vanguard uses the
+> configured issuer. Google uses a fixed issuer.
 >
 > **§11.1 — the bearer access-token path is deleted.** The legacy browser path
 > that consumed an IdP access token as a credential was removed in the identity
 > sprint. ELSPETH now verifies the **ID token** against the discovered issuer
-> and JWKS; the access token is used once to call userinfo and is then dropped,
-> never validated as a credential and never stored. The `token_use=access`
+> and JWKS. Only Vanguard uses the access token, once, to call userinfo.
+> ELSPETH never validates it as a credential or stores it. The `token_use=access`
 > binding and the Entra optional group-claim assertion described below no
 > longer exist — `IdTokenClaims` carries a closed field set and deliberately
 > does not read IdP group or role claims
@@ -464,8 +464,8 @@ If this test fails for any output that ELSPETH produced, the contract is broken.
 | Local username/password | Development; air-gapped deployments | Per-deployment user database; bcrypt-hashed credentials |
 | OpenID Connect | Federated identity against a generic OIDC IdP or Cognito user pool | Exact issuer and JWKS verification; ID-token signature and required `exp`/`iat`/`iss`/`sub`/`aud` envelope; authorization-code S256 PKCE and single-use state callback |
 | Microsoft Entra ID | Enterprise federation against Azure AD / Entra | All OIDC checks plus tenant ID validation |
-| Vanguard | Federated identity against a Vanguard IdP profile | The `oidc` surface with its own issuer derivation |
-| Google | Federated identity against Google as IdP | The `oidc` surface with its own issuer derivation |
+| Vanguard | Federated identity against a Vanguard IdP profile | OIDC checks plus a userinfo subject that matches the ID token |
+| Google | Federated identity against Google Workspace | OIDC checks plus a verified email and a matching hosted domain |
 
 The closed discriminator is `AuthProviderType` (`src/elspeth/contracts/auth.py:14`).
 Per the §11 amendment above, the bearer access-token path and the Entra

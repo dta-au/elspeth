@@ -342,6 +342,8 @@ To resume an interrupted run, replace the ID in
 `elspeth resume <run_id> --execute` with the run you intend to resume, for
 example `elspeth resume abc123 --execute`. For both execution and preview,
 add `--settings <path>` unless the pipeline settings are in `./settings.yaml`.
+For a managed deployment, use `elspeth --managed resume` and always pass
+`--settings <path>`.
 Without `--execute`,
 `elspeth resume <run_id>` checks whether the run can be resumed without
 changing it. See the [recovery runbook](docs/runbooks/resume-failed-run.md)

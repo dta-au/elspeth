@@ -2607,8 +2607,11 @@ checks may intervene
 only when every arm is covered and no step adds fields or changes values. After
 a model, only gates, queues, row unions and pass-through checks may intervene.
 Every fork branch, gate route and queue input must satisfy the same rule.
-Every intervening step uses `on_error: discard`, except that a content-safety
-check may route its own rejected rows separately.
+Before a model, an intervening step's error route need not discard, because
+that route does not reach the model. After a model, every intervening step
+uses `on_error: discard`, except that a content-safety check may route its own
+rejected rows separately. On a branch, a gate may also end failed rows at
+the row union that closes the branch.
 
 The prompt shield scans every declared model input. If the model has no
 provably complete declaration, only `fields: all` covers it. The shield reads

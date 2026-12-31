@@ -3,7 +3,9 @@
 **Status:** deployment template complete — control selection and assessment
 unpopulated · **ISM release:** see § 1 Deployment record · **Product source
 compared with:** ELSPETH `0.8.21` @
-`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:** DTA Cloud
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected statements checked again for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) · **Owner:** DTA Cloud
 Engineering
 
 This template records the complete control population selected for an

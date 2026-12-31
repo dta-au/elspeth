@@ -3,7 +3,9 @@
 **Status:** generic product records, controls and response guidance complete;
 deployment records remain open ·
 **Product source compared with:** ELSPETH `0.8.21` @
-`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:** DTA Cloud
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected statements checked again for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) · **Owner:** DTA Cloud
 Engineering
 
 Describes what ELSPETH records, how the record is protected from tampering,
@@ -13,8 +15,8 @@ ELSPETH treats its audit trail as a product characteristic
 ([ADR-046](../architecture/adr/046-audit-grade-is-a-product-characteristic.md)),
 which is a strong position for the ISM's event-logging controls.
 
-The Landscape inventory in § 1.2 was measured again for 0.8.22.
-Other baseline measurements refer to the commit above. Sections
+The Landscape and Sessions inventories in §§ 1.2 and 1.4 were measured in
+the 0.8.22 source. Sections
 that depend on a particular deployment are marked **Deployment record**;
 fill those in the controlled copy, not in this public file.
 
@@ -25,7 +27,7 @@ Existing material:
 - [Landscape System](../architecture/landscape.md) and
   [Landscape Entry Points](../architecture/landscape-entry-points.md).
   The inventory figures in `landscape.md` are dated; § 1.2 below is the
-  measured inventory at the baseline commit.
+  measured inventory in the 0.8.22 source.
 - [ADR-047 Landscape database clock authority](../architecture/adr/047-landscape-database-clock-authority.md)
   and [ADR-048 Required coordination token for Landscape mutations](../architecture/adr/048-required-coordination-token-for-landscape-mutations.md)
 - [Audit Tier-1 violation runbook](../runbooks/audit-tier1-violation.md) and
@@ -184,7 +186,7 @@ five sign-in providers), the principal (`user_id`, `username` and the durable
 is stamped with the deployment's `compartment_id` (when one is configured),
 and callers cannot override it (`src/elspeth/web/auth/audit.py`).
 
-How the product records them at the baseline commit [EV-303] [EV-304]
+How the product records them in the 0.8.22 source [EV-303] [EV-304]
 [EV-305]:
 
 - **Sign-in.** A successful local sign-in writes `login` and `token_issued`
@@ -237,10 +239,10 @@ Detail on roles and account lifecycle is in
 
 ### 1.4 Session, composer and workflow audit
 
-In 0.8.22, Sessions epoch 89 records the current pipeline version on the
-session and records credential findings with detector version 4.
-The 0.8.21 sessions database (57 tables at schema epoch 85)
-holds the authoring record ([guarantees § 13.3](../release/guarantees.md#133-session-mutation-is-audited),
+The 0.8.22 Sessions database has 57 tables at schema epoch 89. It records the
+current pipeline version on the session, records credential findings with
+detector version 4, and holds the authoring record
+([guarantees § 13.3](../release/guarantees.md#133-session-mutation-is-audited),
 [§ 14.2](../release/guarantees.md#142-composer-transcript-is-preserved))
 [EV-306].
 
@@ -533,7 +535,7 @@ Record deployment-specific residual-risk acceptance in
 
 ### 2.7 Database access control and encryption
 
-Product controls at the baseline commit:
+Product controls in the 0.8.22 source:
 
 - The Landscape and sessions databases are separate stores; for PostgreSQL,
   startup checks that the two URLs are distinct
@@ -681,7 +683,7 @@ The pipeline and Web settings reject a payload retention period [EV-325].
 
 #### Deployment record — retention periods and schedules
 
-| Store | Product behaviour at the baseline commit | Deployment retention |
+| Store | Product behaviour in the 0.8.22 source | Deployment retention |
 |---|---|---|
 | Landscape rows (metadata, hashes, lineage, security events) | Kept indefinitely. No product command deletes audit rows; the runbook forbids hand deletion and sets out a controlled retention procedure ([Database maintenance § Audit Database Retention](../runbooks/database-maintenance.md#audit-database-retention)) | DEPLOYMENT-TODO: |
 | Payload store (row and call payloads) | Stored payload files cannot currently be removed (§ 4.2) | DEPLOYMENT-TODO: payload storage capacity |
@@ -701,7 +703,7 @@ See [payload storage and capacity](../runbooks/database-maintenance.md#payload-r
 
 A pipeline can export its run's audit record to a sink at the end of the run
 (`landscape.export`; [configuration reference § Export Settings](../reference/configuration.md#export-settings)).
-At the baseline commit the export carries 30 record types — run, node, edge, row,
+In this tree the export carries 30 record types — run, node, edge, row,
 token, token parent, token outcome, node state, routing event, operation,
 call, call verification, artifact, batch and batch member, sink effect and
 its streams, members and attempts, validation and transform errors, scheduler

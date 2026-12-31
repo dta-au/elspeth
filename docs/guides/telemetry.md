@@ -74,7 +74,7 @@ When exporters can't keep up with event volume:
 | `block` | Wait up to 30 seconds for queue space | May slow the pipeline and drop an event on timeout |
 | `drop` | Drop oldest events when buffer full | Fast pipeline, may lose events |
 
-The 30-second limit of `block` is the state of 0.8.21. It falls short of the complete telemetry that [`block` promises](../reference/configuration.md#backpressure-modes).
+The 30-second limit of `block` is the state of 0.8.22. It falls short of the complete telemetry that [`block` promises](../reference/configuration.md#backpressure-modes).
 
 ```yaml
 telemetry:
@@ -470,7 +470,7 @@ its meaning.
 
 **Symptoms:**
 - Log message: "ALL telemetry exporters failing - events dropped"
-- With `fail_on_total_exporter_failure: true` (default), the next flush raises an error after `max_consecutive_failures` consecutive total failures. This is the state of 0.8.21 and falls short of the promise that the run then fails
+- With `fail_on_total_exporter_failure: true` (default), the next flush raises an error after `max_consecutive_failures` consecutive total failures. This is the state of 0.8.22 and falls short of the promise that the run then fails
 - With `fail_on_total_exporter_failure: false`, telemetry disables itself after repeated total failures
 
 **Solutions:**

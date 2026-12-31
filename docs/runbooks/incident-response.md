@@ -73,8 +73,8 @@ Investigate and resolve production pipeline issues.
    inspect whether the run can resume without continuing processing.
 
    If a web server started the run and it is still `running`, restart the web
-   server: it continues the run. `elspeth resume` refuses such a run until you
-   end it with `elspeth abandon <RUN_ID> --execute`.
+   server: it continues the run. `elspeth resume` refuses such a run. To take
+   it over, stop Web recovery and [check the abandonment preview](resume-failed-run.md#this-run-was-started-by-the-web-service-and-is-still-running-there).
 
    A web run that cannot start or continue at this moment is not lost. The
    server logs `run_recovery_deferred` once for each run and cause, looks at

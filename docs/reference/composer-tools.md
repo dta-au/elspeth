@@ -80,7 +80,7 @@ and is answered with
 
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
-| `component` | string | No | `"source"` for all sources, a node ID or an output name. For the whole graph omit `component` (strict calls use `null`). Exact IDs and output names take priority over `full`, `all`, `pipeline` and the empty string. `"set_pipeline_arguments"` requests the authoring document |
+| `component` | string | No | `"source"` for all sources, a node ID, an output name or a source name. For the whole graph omit `component` (strict calls use `null`). Exact IDs, output names and source names take priority over `full`, `all`, `pipeline` and the empty string. `"set_pipeline_arguments"` requests the authoring document |
 | `field_path` | string | No | JSON pointer to one exact value, at most 512 characters |
 | `offset_chars` | integer | No | Start of the page; default 0 |
 | `expected_sha256` | string | With an offset above 0 | `sha256` of the previous page |
@@ -93,9 +93,12 @@ merge's `branches_order` appear only on reordering. `since_start` cannot be comb
 with `component` and requires a turn-start baseline.
 
 An oversized whole-graph read returns a structural `view` without option values
-or descriptions; large `since_start` reads retain exact values in `view="changes"`.
-Supply
-`field_path` as a JSON pointer to select an exact value. A page contains
+or descriptions. If validation leaves no room for that view, the call fails with
+`inspection_response_too_large`. Name a component or use `field_path`.
+Large `since_start` reads retain exact values in `view="changes"`.
+If full validation leaves no room on a component, field or changes page,
+`validation` summarises up to three errors and `post_call_hints` gives the totals.
+Supply `field_path` as a JSON pointer to select an exact value. A page contains
 `content`, `encoding`, `offset_chars`, `total_chars`, `next_offset_chars`, and
 `sha256`; pass `next_offset_chars` as the next offset and `sha256` as
 `expected_sha256`. A continuation with a missing or mismatched hash is refused.
@@ -490,7 +493,7 @@ Add or replace a pipeline output (sink).
 
 **File sink collision control:** For generated `csv` and `json` file sinks, set `options.mode` (`write` or `append`) and `options.collision_policy` explicitly. Use `fail_if_exists` when the requested filename must be free, `auto_increment` when repeated runs may create `name-1.ext`, or `append_or_create` with `mode: "append"` (for `json`, use `format: "jsonl"`).
 
-Two outputs may name one file only if each uses `append_or_create` or `auto_increment`. Validation refuses any other pair with the code `outputs_share_write_target` and names both outputs, the path and the repairs.
+Two outputs may name one file only if each uses `append_or_create` or `auto_increment`. If either appends, both must use the same file format. Validation refuses any other pair with the code `outputs_share_write_target` and names both outputs, the path and the repairs.
 
 **Not yet met in 0.8.22.** When two outputs take turns appending to one file, the run can stop after some rows have been written. Use numbered files (`auto_increment`) for both outputs or give each a separate path.
 
@@ -540,7 +543,7 @@ Apply a shallow merge-patch to a node's options.
 
 **Replacing an LLM prompt with new text.** A patch that carries changed `prompt_template` text together with `prompt_template_parts: null` replaces the node's whole prompt. A structured prompt's `prompt_template_parts` and every vague-term review of the old text (pending or accepted) are removed, the applied result lists them in `superseded_review_ids`, and the new text gets its own pending `llm_prompt_template` review card. Old approvals do not apply. Other reviews on the node (model choice, pipeline decisions) are kept. Leave `interpretation_requirements` out of the patch; sent as `null` it is refused. Text exactly equal to the node's existing prompt (the stored text, or the text `get_pipeline_state` returns for it; the same characters, whitespace and line endings included) preserves the prompt's structure when `prompt_template_parts` is absent or null and in all three tools; the applied result lists these nodes in `prompt_unchanged_node_ids`, and never also in `superseded_review_ids`. `upsert_node` and `set_pipeline` accept the explicit pair in a node's `options`, and refuse a changed `prompt_template` on a structured prompt without `prompt_template_parts: null` (`prompt_template_parts_required`), because a whole node re-sent with stale text must not flatten a reviewed prompt. A file marker is never accepted this way: bind a file with `wire_blob_inline_ref`.
 
-**Not yet met in 0.8.22:** in a session that opted out of reviews, an inline prompt is approved without a card.
+**Not yet met in 0.8.22:** if the session opted out of reviews and the step uses no prompt file, Composer resolves the prompt review automatically without a card.
 
 ---
 
@@ -560,6 +563,8 @@ Apply a shallow merge-patch to an output's options.
 Atomically replace the entire pipeline in one call. Failed mutations do not create reusable blobs.
 
 **Not yet met in 0.8.22:** a late failure can leave new files ready for reuse.
+
+In Web Composer, new inline prompt text is limited to 100 words and 1,000 prose characters per field (`inline_prompt_too_long`). Composer removes Jinja tags and collapses whitespace before counting. For longer prompts, use a UTF-8 text file.
 
 Applied `source.inline_blob` returns `data.inline_blob`. An approval receipt gives proposal details instead. Supply `on_error` for every transform, aggregation and gate, even when replacing a node with the same ID.
 
@@ -621,9 +626,11 @@ Change exact text in one inline prompt of an LLM node.
 | `expected_state_id` | string or null | **Yes** | State ID from `inspect_prompt_targets` |
 | `edits` | array | **Yes** | 1–32 ordered edits `{old, replacement, replace_all}`. Match once, counting overlapping starts, or set `replace_all` for all non-overlapping matches from the left. |
 
+Across all edits, `old` and `replacement` together must fit in 65,536 UTF-8 bytes (`edit_too_large`). After each edit the target must fit in 262,144 UTF-8 bytes (`edited_text_too_large`). The prompt limits still apply.
+
 **Once applied:** `target`, `changed`, `replacement_count`, `length_chars`, `size_bytes` and `sha256`. The prompt review reopens after a change.
 
-**Not yet met in 0.8.22:** in a session that opted out of reviews, an inline prompt is approved without a card.
+**Not yet met in 0.8.22:** if the session opted out of reviews and the step uses no prompt file, Composer resolves the prompt review automatically without a card.
 
 **When to use:** For partial edits. Inspect first, edit in another batch and inspect after application for the revision ID.
 
@@ -694,7 +701,8 @@ Continue with `offset_chars` set to the returned `next_offset_chars` and
 identity is refused. `truncated`
 means `end_char < total_chars`; `next_offset_chars` is null at the end. A prefix
 does not establish whole-file inspection, and `size_bytes` describes the full
-blob rather than this page. Whole-file inspection needs enough configured
+blob rather than this page. A file over 262,144 bytes is refused even on the
+first page (`blob_content_size_limit`). Whole-file inspection needs enough configured
 discovery turns to read every page.
 
 ---
@@ -729,6 +737,8 @@ options with the character you want to use.
 Each prompt file may contain up to 262,144 UTF-8 bytes. Prompt templates and
 individual query templates have a lower limit of 65,536 UTF-8 bytes. The same
 limits apply to imports, pipeline proposals and node edits.
+The pipeline limit is 4,194,304 bytes across all inline file references.
+Each use of the same file counts towards the total.
 
 Wire a ready blob into a plugin option as audited inline content.
 
@@ -784,7 +794,7 @@ Inspection describes the structure of the file and returns no row values.
 
 **Not yet met in 0.8.22:** the sample stops at 100 rows, but inspection can parse more. `url_candidates` lists links from the sampled text. For a CSV without a header row, `observed_headers` shows the first record until the source settings say so.
 
-For a JSON document longer than 8 KiB, inspection reports fields and types from complete objects at the start of the array. In a wrapped document it uses the first top-level array that starts with an object. Check `warnings` before using these fields. A single visible line can leave `source_kind` unknown, and zero sampled rows can mean the first record extends beyond the sample.
+For a JSON document longer than 8 KiB, inspection reads at most 100 entries from the selected array and reports fields and types from complete objects. In a wrapped document it uses the first top-level array that starts with an object. Check `warnings` before using these fields. A single visible line can leave `source_kind` unknown, and zero sampled rows can mean the first record extends beyond the sample.
 
 **When to use:** Before fixing a schema. Use `runtime_headers` for headered CSV before mapping. Null is normal outside CSV/TSV. Inferred types are lexical observations that tell you what numeric coercion is needed before any gate or value_transform numeric op. They convert nothing.
 
@@ -963,9 +973,18 @@ Ask the advisor model for help. Offered in the chat loop only.
 
 Leave secrets and personal data out of every field.
 
+Each error or action may contain up to 2,000 characters. Composer refuses the
+formatted arguments, including labels and line breaks, if the character count
+exceeds four times `composer_advisor_max_prompt_tokens`.
+
 **When to use:** Before `set_pipeline` for security, safety or red-listed plugins. Use `cannot_complete` at the first blocker. The advisor either confirms a stop or gives a concrete supported action.
 
 **Not yet met in 0.8.22:** a time limit, an exhausted budget, or a failed or unreadable answer can leave the advisor without a decision.
+
+Send `cannot_complete` alone. A mixed batch is refused. With `status: "SUCCESS"`,
+`cannot_complete` returns `STOP_CONFIRMED`, `CONTINUE` or `CONTINUE_WITH_LIMITATION`
+in `abandonment_decision`. Successful proactive calls return advice in `guidance`
+with a null `abandonment_decision`.
 
 ---
 
@@ -1142,7 +1161,7 @@ Present only when set:
 | `validation_guidance` | failed mutations | `codes`: each `error_code` → `explanation` and `suggested_fix`; `explain_tool` when a code had no catalogue entry |
 | `applied_component` | successful incremental mutations | The stored `source` / `sources` / `nodes` / `outputs` / `edges` the call touched and any structured `prompt_reviews` identities — the authoritative post-change state, so no confirming read is needed. The mutation echo shows which rows exist. |
 
-**Not yet met in 0.8.22:** ordinary failures report in `validation.errors`, not in `data.error`. The echo gives no review status and is left out when it is too large or has no exact form. Then read the component with `get_pipeline_state`.
+**Not yet met in 0.8.22:** ordinary failures report in `validation.errors`, not in `data.error`. The echo gives no review status and is left out when its canonical JSON exceeds 16,384 UTF-8 bytes or it has no exact form. When `get_pipeline_state` is offered, a hint directs you there to read the component.
 
 `set_pipeline` results additionally carry `pipeline_content_hash_schema` and
 `pipeline_content_hash`, attached after dispatch for recovery.

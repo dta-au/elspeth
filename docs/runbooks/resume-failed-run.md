@@ -87,7 +87,7 @@ target of any uncertain output write before deciding how to proceed.
 Use the Landscape run ID (`landscape_run_id` for a Web run). The commands
 below assume `settings.yaml`. Otherwise pass `--settings` to `resume` and
 `abandon`. For enrolled deployments use `elspeth --managed` in the managed
-launch environment.
+launch environment and always pass `--settings` explicitly.
 
 Find the run ID of the failed run:
 
@@ -103,7 +103,9 @@ sqlite3 runs/audit.db "
 ```
 
 Look for `failed` or `interrupted` runs, or `running` runs with no live leader.
-Only live-mode runs can resume.
+Only live-mode runs can resume. The CLI refuses runs with JSON array,
+document, S3 or Azure Blob outputs. Check those outputs before starting
+a new run.
 
 ### Step 2: Check Checkpoint State
 
@@ -237,6 +239,8 @@ already read. It still reports any source that stopped early.
 
 If the file ends inside a quoted cell, the CSV output leaves it unchanged.
 Close the quoted cell in the file and resume the same run with unchanged settings.
+If the file ends in the middle of a character, restore the complete file
+and resume the same run with unchanged settings.
 Use `elspeth resume <run_id> --settings <settings.yaml> --execute`.
 If you resume at once, the command can wait up to about five minutes. Let it wait.
 The output inspects the repaired file again. Completed writes stay complete. If a write
@@ -302,8 +306,9 @@ Notes:
 
 ### "source lifecycle is incomplete" on a run that is still `running`
 
-The run's leader died (crash, SIGKILL, evicted replica) before its source was
-recorded `exhausted`, and the run is stuck `running` with an expired seat.
+The run's leader died (crash, SIGKILL, evicted replica) before every source
+was recorded as `exhausted` or `cut_short`. The run is still `running` with
+an expired seat.
 Resume refuses because it cannot prove that all source emissions were
 retained. This covers ordinary streaming runs interrupted before source
 completion and snapshot runs interrupted before sealing/lifecycle completion.
@@ -328,11 +333,21 @@ the next section).
 
 The refusal has the reason `run_owned_by_admitting_service`. A web server
 continues such a run by itself, also after a restart, so there is normally
-nothing to do. To take the run over from the command line, wait until its
-leader seat has expired, end the run, then resume it:
+nothing to do. To take the run over from the command line, stop Web recovery
+and wait for the leader to leave or its seat to expire. Preview the change:
+
+```bash
+elspeth abandon <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --format json
+```
+
+Continue only if `admissible` is true, `forecast_abandoned_tokens` is null
+and `resume_reason` names Web ownership. End the run and check that its
+status is `interrupted`. Preview the resume to check the pipeline and
+output types. The CLI checks existing append targets during execution.
 
 ```bash
 elspeth abandon <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --execute
+elspeth resume <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db
 elspeth resume <RUN_ID> --settings pipeline.yaml --database ./runs/audit.db --execute
 ```
 
@@ -416,7 +431,7 @@ step:
   ends with `PayloadCommitUnknown`. A resume reads the ledger and decides.
 
 Before retrying, check [sink effects](sink-effect-recovery.md). A transform's
-external call may be repeated. This is the state of 0.8.21 and falls short of
+external call may be repeated. This is the state of 0.8.22 and falls short of
 the promise that a resume writes nothing twice.
 
 1. Check the database for a long-held lock, a long transaction or heavy load

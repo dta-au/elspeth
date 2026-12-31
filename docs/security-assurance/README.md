@@ -1,8 +1,9 @@
 # Security assurance pack
 
-**Product baseline:** not yet reviewed by a person · **Product source compared with:**
-ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
-(2026-12-28) · **Deployment template:** ready · **Deployment
+**Product baseline:** not yet reviewed by a person · **Product source compared with:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected statements checked again for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) · **Deployment template:** ready · **Deployment
 record:** unpopulated by design · **Owner:** DTA Cloud Engineering
 
 This folder is ELSPETH's public, reusable security-assurance baseline. It
@@ -12,7 +13,8 @@ practices, testing, incident and risk methods, and the evidence that supports
 those claims.
 
 The 0.8.21 update compared the documents with the source code using AI tools.
-No person has reviewed or accepted it yet, and GitHub settings and hosted
+The 0.8.22 update checked selected statements again in the same way.
+No person has reviewed or accepted them yet, and GitHub settings and hosted
 evidence keep their earlier dates.
 
 The pack is structured for mapping to the Australian Government Information
