@@ -21,6 +21,7 @@ import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import BatchTransformProtocol, PipelineRow, TokenInfo
 from elspeth.contracts.audit import NodeAttempt, TokenRef
 from elspeth.contracts.coordination import CoordinationToken
+from elspeth.contracts.declaration_contracts import AggregateDeclarationContractViolation, DeclarationContractViolation
 from elspeth.contracts.engine import CollectorArrival
 from elspeth.contracts.enums import (
     CollectorGroupFailureReason,
@@ -31,6 +32,7 @@ from elspeth.contracts.enums import (
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     BatchDeclaredInputFieldsViolation,
+    BatchQuarantineContradictionError,
     ExecutionError,
     OrchestrationInvariantError,
     PluginContractViolation,
@@ -48,12 +50,12 @@ from elspeth.core.landscape.data_flow_repository import DataFlowRepository
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.engine._error_hash import compute_error_hash
 from elspeth.engine.admission import AdmissionPermit, admit_work, shutdown_requested
-from elspeth.engine.aggregation_result import validated_quarantined_indices
 from elspeth.engine.clock import DEFAULT_CLOCK
 from elspeth.engine.executors.batch_contract_validation import (
     batch_declared_input_proof,
     validate_batch_inputs,
     validate_success_outputs,
+    validate_transform_batch_declarations,
 )
 from elspeth.engine.executors.batch_violation_outcomes import record_batch_violation_failures
 from elspeth.engine.executors.evidence_limit import require_bounded_evidence
@@ -1270,9 +1272,16 @@ class CollectorExecutor:
                             f"neither row nor rows contains data. Batch-aware transforms must return "
                             f"output via TransformResult.success(row) or TransformResult.success_multi(rows)."
                         )
-                    # Postflight, before the rows are released downstream — the
-                    # other half of the aggregation parity restored here.
+                    # Check successful output before any row is released.
                     validate_success_outputs(transform, result, node_kind="Collector", input_rows=pipeline_rows, one_row_per_input=False)
+                    quarantined = validate_transform_batch_declarations(
+                        transform,
+                        result,
+                        node_id=node_id,
+                        run_id=self._run_id,
+                        buffered_tokens=members,
+                        identity_token=members[0],
+                    )
                     if self.is_nested_closer(node_id):
                         count = 1 if result.row is not None else len(result.rows or ())
                         if count != 1:
@@ -1307,24 +1316,20 @@ class CollectorExecutor:
                 flush_metadata = require_bounded_evidence(
                     result, producer=f"Collector transform '{transform.name}'", input_rows=pipeline_rows
                 )
-            except BatchDeclaredInputFieldsViolation as input_violation:
-                # Tier 1 (a required field the build proved present is missing,
-                # or a contract lost a field its payload carries): the run ends,
-                # but every member is recorded FAILED first, as at the
-                # aggregation seam, so no member is left without a terminal
-                # outcome (ADR-013 Amendment 2026-09-27). The WS3 settle seam
-                # never runs on this path — the run dies before this group's
-                # CollectorOutcome exists — so these writes are the only ones.
-                # Each member's accept()-time hold closes FAILED with the
-                # violation's value-free error first, as every other closure
-                # of a group closes it (success, quarantine, group verdict): a
-                # member recorded FAILED must not keep an open hold here.
+            except (
+                BatchDeclaredInputFieldsViolation,
+                BatchQuarantineContradictionError,
+                DeclarationContractViolation,
+                AggregateDeclarationContractViolation,
+            ) as violation:
+                # A Tier-1 batch violation closes every member hold and records
+                # each member's terminal outcome before it propagates.
                 hold_duration_ms = (self._clock.monotonic() - now) * 1000
                 hold_error = ExecutionError(
-                    exception=render_exception_message(input_violation),
-                    exception_type=type(input_violation).__name__,
+                    exception=render_exception_message(violation),
+                    exception_type=type(violation).__name__,
                     phase="collector_flush",
-                    context=input_violation.to_audit_dict(),
+                    context=violation.to_audit_dict(),
                 )
                 for entry in entries:
                     self._execution.complete_node_state(
@@ -1339,7 +1344,7 @@ class CollectorExecutor:
                     coordination_token=ctx.require_coordination_token(),
                     run_id=self._run_id,
                     tokens=members,
-                    violation=input_violation,
+                    violation=violation,
                     transform_name=transform.name,
                     node_id=node_id,
                     triggering_token_id=None,
@@ -1389,7 +1394,6 @@ class CollectorExecutor:
                 )
 
             output_rows: tuple[PipelineRow, ...] = (result.row,) if result.row is not None else tuple(result.rows or ())
-            quarantined = validated_quarantined_indices(result, buffered_token_count=len(members), aggregation_name=collector_name)
             surviving = tuple(entry for index, entry in enumerate(entries) if index not in quarantined)
             if not surviving:
                 # I-1 (fix round 2): checked unconditionally, not just when

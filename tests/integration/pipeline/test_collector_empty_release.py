@@ -8,13 +8,15 @@ import pytest
 from sqlalchemy import create_engine, select
 
 from elspeth.contracts import PipelineRow
-from elspeth.contracts.enums import FrameKind, RunStatus, TerminalOutcome, TerminalPath
+from elspeth.contracts.enums import FrameKind, NodeStateStatus, RunStatus, TerminalOutcome, TerminalPath
 from elspeth.contracts.plugin_context import PluginContext
 from elspeth.contracts.scheduler import TokenWorkStatus
+from elspeth.contracts.schema_contract import SchemaContract
 from elspeth.contracts.sink_effects import SinkEffectExecutionPurpose
 from elspeth.core.landscape.schema import (
     group_losses_table,
     group_records_table,
+    node_states_table,
     runs_table,
     token_outcomes_table,
     token_parents_table,
@@ -33,6 +35,25 @@ from tests.integration.pipeline.test_collector_release_restart import _interrupt
 from tests.integration.pipeline.test_stop_probe_sweep import _undecided_tokens
 
 
+def _summary_with_input_fields(result: TransformResult, rows: list[PipelineRow]) -> TransformResult:
+    assert result.row is not None
+    input_contract = rows[0].contract
+    output_contract = result.row.contract
+    input_names = {field.normalized_name for field in input_contract.fields}
+    combined_contract = SchemaContract(
+        mode=output_contract.mode,
+        fields=(*input_contract.fields, *(field for field in output_contract.fields if field.normalized_name not in input_names)),
+        locked=output_contract.locked,
+    )
+    data = rows[0].to_dict()
+    data.update(result.row.to_dict())
+    return TransformResult.success(
+        PipelineRow(data, combined_contract),
+        success_reason=result.success_reason,
+        context_after=result.context_after,
+    )
+
+
 @pytest.mark.parametrize(
     ("empty_sizes", "expected_sums"),
     [
@@ -46,12 +67,14 @@ def test_top_level_collector_consumes_members_even_without_children(
 ) -> None:
     original = BatchStats.process
     calls: list[list[int]] = []
+    monkeypatch.setattr(BatchStats, "passes_through_input", True)
+    monkeypatch.setattr(BatchStats, "can_drop_rows", True)
 
     def flush(self: BatchStats, rows: list[PipelineRow], ctx: PluginContext) -> TransformResult:
         calls.append([row["item"] for row in rows])
         if len(rows) in empty_sizes:
             return TransformResult.success_empty(success_reason={"action": "processed"})
-        return original(self, rows, ctx)
+        return _summary_with_input_fields(original(self, rows, ctx), rows)
 
     monkeypatch.setattr(BatchStats, "process", flush)
     db_path, result, output = _build_and_run(tmp_path)
@@ -112,6 +135,7 @@ gates:
     docs = [dict(nested._DOCS[0], items=[-1, 1, 0] if lose_first else [1, 0])]
     original = BatchReplicate.process
     calls: list[list[int]] = []
+    monkeypatch.setattr(BatchReplicate, "can_drop_rows", True)
 
     def empty(self: BatchReplicate, rows: list[PipelineRow], ctx: PluginContext) -> TransformResult:
         calls.append([row["item"] for row in rows])
@@ -191,3 +215,46 @@ gates:
         assert not output.exists() or not output.read_text()
     finally:
         env["db"].close()
+
+
+def test_empty_success_without_filter_declaration_fails_each_group_without_a_release(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[list[int]] = []
+
+    def empty(_self: BatchStats, rows: list[PipelineRow], _ctx: PluginContext) -> TransformResult:
+        calls.append([row["item"] for row in rows])
+        return TransformResult.success_empty(success_reason={"action": "processed"})
+
+    monkeypatch.setattr(BatchStats, "process", empty)
+    db_path, result, output = _build_and_run(tmp_path)
+
+    assert calls == [[3, 1, 2], [5, 7]]
+    assert output == []
+    assert result["collector_groups_failed"] == 2
+
+    groups = group_records_table.c
+    work = token_work_items_table.c
+    outcomes = token_outcomes_table.c
+    states = node_states_table.c
+    engine = create_engine(f"sqlite:///{db_path}")
+    try:
+        with engine.connect() as conn:
+            members = conn.execute(select(work.token_id, work.node_id, work.status).where(work.collector_name == "page_stitcher")).all()
+            member_ids = [member.token_id for member in members]
+            collector_node_ids = {member.node_id for member in members}
+            terminals = conn.execute(
+                select(outcomes.token_id, outcomes.outcome, outcomes.path).where(outcomes.token_id.in_(member_ids))
+            ).all()
+            holds = conn.execute(
+                select(states.token_id, states.status).where(states.token_id.in_(member_ids), states.node_id.in_(collector_node_ids))
+            ).all()
+            releases = conn.execute(select(groups.group_id).where(groups.closes_group_id.is_not(None))).all()
+    finally:
+        engine.dispose()
+
+    assert len(member_ids) == len(set(member_ids)) == 5
+    assert all(member.status == TokenWorkStatus.TERMINAL.value for member in members)
+    assert sorted(terminals) == sorted((token_id, TerminalOutcome.FAILURE.value, TerminalPath.UNROUTED.value) for token_id in member_ids)
+    assert sorted(holds) == sorted((token_id, NodeStateStatus.FAILED.value) for token_id in member_ids)
+    assert releases == []

@@ -20,9 +20,11 @@ from elspeth.cli import app
 from elspeth.contracts import Determinism, TransformResult
 from elspeth.contracts.contexts import TransformContext
 from elspeth.contracts.contract_propagation import propagate_contract
+from elspeth.contracts.declaration_contracts import AggregateDeclarationContractViolation, DeclarationContractViolation
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.core.landscape.schema import node_states_table, token_outcomes_table, transform_errors_table
+from elspeth.engine.executors.collector import CollectorExecutor
 from elspeth.plugins.infrastructure.discovery import create_dynamic_hookimpl
 from elspeth.plugins.infrastructure.manager import PluginManager, scoped_plugin_manager
 from elspeth.plugins.transforms.batch_rank import BatchRank
@@ -90,6 +92,15 @@ def _audit(root: Path, column: Any) -> list[Any]:
     try:
         with engine.connect() as connection:
             return list(connection.scalars(select(column)))
+    finally:
+        engine.dispose()
+
+
+def _audit_rows(root: Path, *columns: Any) -> list[tuple[Any, ...]]:
+    engine = create_engine(f"sqlite:///{root / 'audit.db'}")
+    try:
+        with engine.connect() as connection:
+            return [tuple(row) for row in connection.execute(select(*columns))]
     finally:
         engine.dispose()
 
@@ -401,6 +412,117 @@ def test_a_batch_that_loses_a_field_ends_the_run(
     rows = [{"amount": 1, **row, "score": float(row["id"])} if complete else {**row, "score": float(row["id"])} for row in _rows()]
     result = _run(tmp_path, rows, aggregations=_batch("batch_rank", {"schema": _AMOUNT, "value_field": "score"}, output_mode))
     _assert_the_run_ended(tmp_path, result, rows=3)
+
+
+@pytest.mark.parametrize(
+    ("lost", "reader"),
+    [
+        ("intact", False),
+        ("missing_input", False),
+        ("amount", False),
+        ("copy_index", False),
+        ("both", False),
+        ("amount", True),
+    ],
+)
+def test_a_collector_checks_promised_fields_before_release(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    lost: str,
+    reader: bool,
+) -> None:
+    rows = _rows(items=[1, 2]) if lost == "missing_input" else [{"id": 1, "amount": 7, "items": [1, 2]}]
+    transforms = [_step("json_explode", {"schema": _OBSERVED, "array_field": "items"}, name="open", to="members")]
+    if reader:
+        transforms.append(
+            _step(
+                "passthrough",
+                {"schema": _OBSERVED, "required_input_fields": ["amount"]},
+                name="reader",
+                reads="collected",
+            )
+        )
+    collector = {
+        "name": "collect",
+        "plugin": "batch_replicate",
+        "input": "members",
+        "on_success": "collected" if reader else "out",
+        "options": {"schema": _AMOUNT, "default_copies": 2},
+    }
+    removed: list[str] = []
+    observed: list[tuple[BaseException, dict[str, str], list[tuple[Any, ...]], list[tuple[Any, ...]]]] = []
+
+    def lose(position: int, row: PipelineRow) -> PipelineRow:
+        if position == 1:
+            for key in ("amount", "copy_index") if lost == "both" else (lost,):
+                row = _without(row, key)
+                removed.append(key)
+        return row
+
+    original = CollectorExecutor._execute_flush
+
+    def observe(self: Any, permit: Any, collector_name: str, key: tuple[str, str], pending: Any, ctx: Any) -> Any:
+        try:
+            return original(self, permit, collector_name, key, pending, ctx)
+        except (DeclarationContractViolation, AggregateDeclarationContractViolation) as exc:
+            members = {entry.state_id: entry.token.token_id for entry in pending.arrived.values()}
+            holds = [
+                row
+                for row in _audit_rows(
+                    tmp_path,
+                    node_states_table.c.state_id,
+                    node_states_table.c.token_id,
+                    node_states_table.c.status,
+                    node_states_table.c.error_json,
+                )
+                if row[0] in members
+            ]
+            terminals = [
+                row
+                for row in _audit_rows(
+                    tmp_path,
+                    token_outcomes_table.c.token_id,
+                    token_outcomes_table.c.outcome,
+                    token_outcomes_table.c.path,
+                    token_outcomes_table.c.context_json,
+                    token_outcomes_table.c.completed,
+                )
+                if row[0] in members.values() and row[4]
+            ]
+            observed.append((exc, members, holds, terminals))
+            raise
+
+    if lost not in ("intact", "missing_input"):
+        _plant(monkeypatch, BatchReplicate, lose)
+        monkeypatch.setattr(CollectorExecutor, "_execute_flush", observe)
+    result = _run(
+        tmp_path,
+        rows,
+        transforms=transforms,
+        collectors=[collector],
+        scopes=[{"name": "parts", "opener": "open", "closer": "collect", "policy": "require_all"}],
+    )
+
+    if lost == "missing_input":
+        assert result.exit_code == 1, result.output
+        assert _ids(tmp_path, "out") == [1] * 4 + [3] * 4
+    elif lost == "intact":
+        assert result.exit_code == 0, result.output
+        assert _ids(tmp_path, "out") == [1] * 4
+    else:
+        assert removed == (["amount", "copy_index"] if lost == "both" else [lost])
+        _assert_the_run_ended(tmp_path, result, rows=2)
+        ((exc, members, holds, terminals),) = observed
+        if lost == "both":
+            assert isinstance(exc, AggregateDeclarationContractViolation)
+        assert len(members) == len(holds) == len(terminals) == 2
+        assert {hold[0]: hold[1] for hold in holds} == members
+        assert all(hold[2] == "failed" and type(exc).__name__ in hold[3] for hold in holds)
+        assert {terminal[0] for terminal in terminals} == set(members.values())
+        for token_id, outcome, path, context_json, _completed in terminals:
+            assert (outcome, path) == ("failure", "unrouted")
+            assert json.loads(context_json)["token_id"] == token_id
+        assert "open" not in _audit(tmp_path, node_states_table.c.status)
 
 
 def test_a_batch_that_loses_a_field_ends_the_run_although_a_quarantined_row_lacked_it(

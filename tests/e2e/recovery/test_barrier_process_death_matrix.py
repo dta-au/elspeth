@@ -623,6 +623,7 @@ class _RecordingSumBatch(_SumBatchTransform):
 
     def __init__(self) -> None:
         super().__init__()
+        self.node_id = _COLLECTOR_NODE
         self.seen: list[list[int]] = []
 
     def process(self, row: Any, ctx: Any) -> Any:

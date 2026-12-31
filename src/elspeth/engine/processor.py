@@ -200,6 +200,7 @@ from elspeth.engine.executors import (
     GateExecutor,
     TransformExecutor,
 )
+from elspeth.engine.executors.batch_contract_validation import validate_transform_batch_declarations
 from elspeth.engine.executors.batch_violation_outcomes import BatchSeamViolation, record_batch_violation_failures
 from elspeth.engine.executors.declaration_dispatch import run_batch_flush_checks, run_boundary_checks
 from elspeth.engine.executors.non_canonical_output import non_canonical_source_row_violation
@@ -1384,10 +1385,8 @@ class RowProcessor:
     ) -> frozenset[int]:
         """Batch-flush declaration dispatch before any terminal emissions.
 
-        ADR-009 §Clause 2 — this closes the gap ADR-008 left open. The batch
-        aggregation flush path previously trusted the static annotation; a
-        mis-annotated batch-aware transform (e.g., ``BatchReplicate``) could
-        silently drop fields from emitted rows without any audit record.
+        ADR-009 §Clause 2 checks the fields a batch transform promises
+        against the fields present on its successful result.
 
         Semantic decisions (ADR-009 §§2.3, 2.4):
 
@@ -1459,7 +1458,22 @@ class RowProcessor:
                 ``_record_flush_violation`` writes per-token FAILED audit
                 entries before re-raising.
         """
-        # Gather emitted rows uniformly across both output modes.
+        if fctx.settings.output_mode is OutputMode.TRANSFORM:
+            try:
+                return validate_transform_batch_declarations(
+                    cast(BatchTransformProtocol, fctx.transform),
+                    result,
+                    node_id=fctx.node_id,
+                    run_id=self._run_id,
+                    buffered_tokens=fctx.buffered_tokens,
+                    identity_token=fctx.triggering_token or fctx.buffered_tokens[0],
+                )
+            except (BatchQuarantineContradictionError, DeclarationContractViolation, AggregateDeclarationContractViolation) as violation:
+                if record_violation:
+                    self._record_flush_violation(fctx, violation)
+                raise
+
+        # Gather emitted rows for passthrough mode.
         if result.is_multi_row:
             emitted: list[PipelineRow] = list(result.rows) if result.rows is not None else []
         elif result.row is not None:
@@ -1571,42 +1585,6 @@ class RowProcessor:
                             used_success_empty=used_success_empty,
                         ),
                     )
-            else:
-                # TRANSFORM mode: batch-homogeneous intersection (ADR-009 §Clause 2)
-                # over the inputs that produced output — an input quarantined
-                # in-batch emits nothing and must not shrink the intersection.
-                # The batch-flush dispatcher surfaces the intersection via
-                # ``BatchFlushInputs.effective_input_fields`` (panel F1
-                # resolution: caller-computed; contracts don't re-derive).
-                if emitted:
-                    emitting_field_sets = [fields for index, fields in enumerate(per_input_field_sets) if index not in quarantined_indices]
-                    if not emitting_field_sets:
-                        raise self._quarantine_contradiction(
-                            fctx,
-                            f"Aggregation {fctx.settings.name!r} emitted {len(emitted)} output row(s) "
-                            f"but all {len(fctx.buffered_tokens)} buffered token(s) were quarantined",
-                            failure_kind="every_input_quarantined_with_emission",
-                            emitted_row_count=len(emitted),
-                        )
-                    input_fields = frozenset.intersection(*emitting_field_sets)
-                else:
-                    input_fields = frozenset.intersection(*per_input_field_sets)
-                run_batch_flush_checks(
-                    inputs=BatchFlushInputs(
-                        plugin=fctx.transform,
-                        node_id=transform_node_id_str,
-                        run_id=self._run_id,
-                        row_id=identity_token.row_id,
-                        token_id=identity_token.token_id,
-                        buffered_tokens=tuple(fctx.buffered_tokens),
-                        static_contract=static_contract,
-                        effective_input_fields=input_fields,
-                    ),
-                    outputs=BatchFlushOutputs(
-                        emitted_rows=tuple(emitted),
-                        used_success_empty=used_success_empty,
-                    ),
-                )
         except PluginContractViolation as violation:
             if record_violation:
                 self._record_flush_violation(fctx, violation)

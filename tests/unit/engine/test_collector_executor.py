@@ -26,6 +26,7 @@ from elspeth.contracts.audit import FIRST_NODE_ATTEMPT, TokenRef
 from elspeth.contracts.enums import FrameKind, GroupSettlementReason, NodeStateStatus, TerminalPath
 from elspeth.contracts.errors import (
     AuditIntegrityError,
+    BatchQuarantineContradictionError,
     OrchestrationInvariantError,
     PluginContractViolation,
     SinkTransactionalInvariantError,
@@ -110,6 +111,10 @@ class _SpanFactorySentinel:
 class _FakeCollectorTransform:
     """A duck-typed BatchTransformProtocol stand-in with test-controllable behaviour."""
 
+    passes_through_input = False
+    can_drop_rows = False
+    declared_output_fields = frozenset({"assembled", "count"})
+
     @property
     def declared_read_fields(self) -> frozenset[str]:
         # BatchTransformProtocol spelling surface: this fake declares its required input columns only.
@@ -134,8 +139,12 @@ class _FakeCollectorTransform:
     def schema_required_input_fields(self) -> frozenset[str]:
         return self.declared_required_columns
 
-    def __init__(self, name: str = "recording_stitch") -> None:
+    def effective_static_contract(self) -> frozenset[str]:
+        return self.declared_output_fields
+
+    def __init__(self, node_id: NodeID, name: str = "recording_stitch") -> None:
         self.name = name
+        self.node_id = node_id
         self.quarantine_indices: list[int] = []
         self.return_empty_success = False
         self.return_zero_rows = False
@@ -151,6 +160,11 @@ class _FakeCollectorTransform:
         self.raise_on_process: BaseException | None = None
         self.seen_rows: list[dict[str, Any]] = []
         self.call_count = 0
+
+    def declare_passthrough_filter(self) -> None:
+        self.passes_through_input = True
+        self.can_drop_rows = True
+        self.declared_output_fields = frozenset()
 
     def process(self, rows: list[PipelineRow], ctx: PluginContext) -> Any:
         self.call_count += 1
@@ -191,7 +205,7 @@ class _FakeCollectorTransform:
         if self.echo_rows:
             out_rows = tuple(rows)
         else:
-            contract = rows[0].contract
+            contract = _make_observed_contract("assembled", "count")
             out_rows = (PipelineRow({"assembled": self.emit_assembled, "count": len(rows)}, contract),)
         return TransformResult.success_multi(out_rows, success_reason=success_reason, context_after=self.context_after)
 
@@ -258,7 +272,7 @@ class _CollectorEnv:
         self.node_id = NodeID(register_test_node(self.factory.data_flow, self.run_id, "stitch", plugin_name="recording_stitch"))
         self.opener_id = NodeID(register_test_node(self.factory.data_flow, self.run_id, "expand_node"))
         self.contract = _make_observed_contract("item")
-        self.transform = _FakeCollectorTransform()
+        self.transform = _FakeCollectorTransform(self.node_id)
         self.ctx = PluginContext(
             run_id=self.run_id,
             config={},
@@ -389,7 +403,7 @@ class _CollectorEnv:
         still hold in-memory history (task-6-7-review-prep.md AMENDMENT
         (b), takeover flavor).
         """
-        transform = _FakeCollectorTransform()
+        transform = _FakeCollectorTransform(self.node_id)
         raw = CollectorExecutor(
             self.factory.execution,
             _SpanFactorySentinel(),
@@ -409,7 +423,7 @@ class _CollectorEnv:
                 CollectorSettings(name="other_stitch", plugin="recording_stitch", input="pages_in", on_success="assembled_out"),
                 ScopeSettings(name="scope2", opener="other_expand_node", closer="other_stitch", policy=self.policy),
                 second_collector_node_id,
-                _FakeCollectorTransform(),  # type: ignore[arg-type]  # same fake the primary registration uses
+                _FakeCollectorTransform(second_collector_node_id),  # type: ignore[arg-type]  # same fake the primary registration uses
                 opener_node_id=NodeID("other_expand_node"),
             )
         wrapped = _EnvExecutor(raw, self.ctx)
@@ -1036,13 +1050,17 @@ class TestFlush:
         assert env.quarantined_token_ids() == [members[1].token_id]
 
     def test_all_quarantined_with_output_is_an_invariant_violation(self, collector_env: _CollectorEnv) -> None:
-        # aggregation.py:546-550 guard, replicated with the same semantics.
         env = collector_env
         env.transform.quarantine_indices = [0, 1]
         members, _group_id = env.seed_group(count=2)
         env.executor.accept(members[0], "stitch")
-        with pytest.raises(OrchestrationInvariantError, match="all group members were quarantined"):
+        with pytest.raises(BatchQuarantineContradictionError) as raised:
             env.executor.accept(members[1], "stitch")
+        assert raised.value.failure_kind == "every_input_quarantined_with_emission"
+        assert raised.value.plugin == env.transform.name
+        assert raised.value.node_id == str(env.node_id)
+        assert raised.value.run_id == env.run_id
+        assert (raised.value.buffered_token_count, raised.value.emitted_row_count) == (2, 1)
 
     def test_all_quarantined_without_output_is_an_invariant_violation(self, collector_env: _CollectorEnv) -> None:
         # I-1 (fix round 2): the pre-fix guard only checked `output_rows and
@@ -1053,12 +1071,15 @@ class TestFlush:
         # guard — a confusing crash site for what is the SAME collector-level
         # invariant violation as the "with output" case above.
         env = collector_env
+        env.transform.declare_passthrough_filter()
         env.transform.quarantine_indices = [0, 1]
         env.transform.return_zero_rows = True
         members, _group_id = env.seed_group(count=2)
         env.executor.accept(members[0], "stitch")
-        with pytest.raises(OrchestrationInvariantError, match="all group members were quarantined"):
+        with pytest.raises(OrchestrationInvariantError) as raised:
             env.executor.accept(members[1], "stitch")
+        # The collector's own check, not the shared one about rows given out.
+        assert type(raised.value) is OrchestrationInvariantError
 
     def test_success_with_neither_row_nor_rows_is_a_contract_violation(self, collector_env: _CollectorEnv) -> None:
         # aggregation.py's guard, replicated with the same semantics: a Tier-2
@@ -1078,6 +1099,7 @@ class TestFlush:
         # shape (rows out == rows in) still goes through ordinary transform-mode
         # quarantine handling — pinned via a plugin with len(rows)==len(members).
         env = collector_env
+        env.transform.declare_passthrough_filter()
         env.transform.quarantine_indices = [0]
         env.transform.echo_rows = True  # rows out == rows in
         members, _group_id = env.seed_group(count=2)
@@ -1156,6 +1178,7 @@ class TestFlush:
         zero-emission shape and is what a real plugin would return here.)
         """
         env = collector_env
+        env.transform.declare_passthrough_filter()
         env.transform.return_zero_rows = True
         members, group_id = env.seed_group(count=2)
         env.executor.accept(members[0], "stitch")

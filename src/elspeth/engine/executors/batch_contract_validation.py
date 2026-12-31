@@ -6,49 +6,6 @@ key. ``contracts/schema.py``'s ``NESTED_CONTRACT_OPTIONS_NODE_TYPES``
 (``{AGGREGATION, COLLECTOR}``) is the repo's existing statement of exactly that
 set, and it is what the closing tests derive from.
 
-These two checks lived as private statics on ``AggregationExecutor`` and had no
-counterpart on ``CollectorExecutor``, so a row that violated a collector's own
-``mode: fixed`` contract reached the plugin and the run banked a clean
-COMPLETED over it (elspeth-c2fa61cf57). Under ADR-010's audit-complete posture
-silence reads as "checked and passed", so the absence was not a missing
-diagnostic — it wrote a wrong audit fact, and the row neither returned in good
-order nor quarantined.
-
-They live here, once, rather than being copied onto the second executor. A
-second copy of a rule is the same defect as a restatement of it: the two drift,
-and nothing makes them drift together. ``node_kind`` is the ONLY thing the two
-callers vary, and it varies solely to name the node in the operator-facing
-message.
-
-Both raise a Tier-2 ``PluginContractViolation``, and both executors ROUTE it:
-the whole batch fails, following the aggregation's ``on_error`` or failing the
-collector's group, as a returned error would (``AggregationExecutor.
-_run_flush_transform``, ``CollectorExecutor._execute_flush``). This reverses the
-decision recorded here before 2026-09-23, which held that the checks were a
-function of the CONFIG alone and so had to abort. Measurement refuted that: a
-typed aggregation schema over an observed upstream is ordinary, and one
-wrongly-typed row of three failed the check while the other two passed, so it
-is a fact about that row and the run must not end on it. Operator ruling
-2026-09-23 (elspeth-5887fb7928 B2) chose to route; the per-row seam already
-routes the same violation (``RowProcessor._convert_contract_violation_to_error_result``).
-When every row fails because the configuration is wrong, every batch is routed
-and the run reports its failures instead of a traceback.
-
-The input check also enforces PRESENCE of the fields the transform declares
-required (``schema_required_input_fields``: ``schema.required_fields`` plus the
-columns each batch transform folds in from its own options). An observed input
-model has no fields, so pydantic never saw that declaration, and a buffered row
-omitting ``value_field`` reached the plugin as a raw ``KeyError`` that ended the
-run (elspeth-5887fb7928 R1). A miss is classified by the SAME rule the per-row
-transform preflight applies (ADR-013 Amendment 2026-09-27,
-``engine.executors.declared_input_miss``), against the node's entry in the
-build's declared-input proof: a field the build never proved present and the
-row does not carry is a fact about that row, like a wrong type, and is routed
-the same way (``DeclaredInputFieldAbsentViolation``, B2); a field the build
-PROVED present, or one the row's payload carries while its contract lost it, is
-our bug and aborts (``BatchDeclaredInputFieldsViolation``, Tier 1). One fact,
-one disposition, whichever seam sees it.
-
 The message names the row index, field and error type, never the row VALUE
 (``contracts.safe_validation_errors``): it becomes the routed reason. An absent
 field is named from the transform's CONFIG, never from the row's own keys; the
@@ -70,17 +27,22 @@ from collections.abc import Mapping, Sequence
 
 from pydantic import ValidationError
 
-from elspeth.contracts import BatchTransformProtocol, PipelineRow, TransformResult
-from elspeth.contracts.declaration_contracts import derive_effective_input_fields
+from elspeth.contracts import BatchTransformProtocol, PipelineRow, TokenInfo, TransformResult
+from elspeth.contracts.declaration_contracts import BatchFlushInputs, BatchFlushOutputs, derive_effective_input_fields
 from elspeth.contracts.errors import (
     BatchDeclaredInputFieldsViolation,
+    BatchQuarantineContradictionError,
+    BatchQuarantineContradictionKind,
     DeclaredInputFieldAbsentViolation,
     HeaderSpelledDeclarationViolation,
+    OrchestrationInvariantError,
     PluginContractViolation,
 )
 from elspeth.contracts.field_spelling import DeclaredSpellings
 from elspeth.contracts.safe_validation_errors import safe_validation_error_text
 from elspeth.contracts.types import NodeID
+from elspeth.engine.aggregation_result import validated_quarantined_indices
+from elspeth.engine.executors.declaration_dispatch import run_batch_flush_checks
 from elspeth.engine.executors.declared_input_miss import classify_declared_input_miss, declared_input_proof_entry
 from elspeth.engine.executors.declared_output_types import verify_created_output_types
 from elspeth.engine.executors.non_canonical_output import output_validation_violation
@@ -184,6 +146,65 @@ def validate_batch_inputs(
                 f"{node_kind} transform '{transform.name}' input validation failed for buffered row {idx}: "
                 f"{safe_validation_error_text(exc, transform.input_schema)}."
             ) from exc
+
+
+def validate_transform_batch_declarations(
+    transform: BatchTransformProtocol,
+    result: TransformResult,
+    *,
+    node_id: NodeID,
+    run_id: str,
+    buffered_tokens: Sequence[TokenInfo],
+    identity_token: TokenInfo,
+) -> frozenset[int]:
+    """Check a transform-mode batch's declared fields before completion or release."""
+    emitted_rows = (result.row,) if result.row is not None else tuple(result.rows or ())
+
+    def contradiction(message: str, failure_kind: BatchQuarantineContradictionKind) -> BatchQuarantineContradictionError:
+        return BatchQuarantineContradictionError(
+            message,
+            failure_kind=failure_kind,
+            plugin=transform.name,
+            node_id=str(node_id),
+            run_id=run_id,
+            buffered_token_count=len(buffered_tokens),
+            emitted_row_count=len(emitted_rows),
+        )
+
+    try:
+        quarantined_indices = frozenset(
+            validated_quarantined_indices(
+                result,
+                buffered_token_count=len(buffered_tokens),
+                aggregation_name=transform.name,
+            )
+        )
+    except OrchestrationInvariantError as invariant:
+        raise contradiction(str(invariant), "quarantine_metadata_invalid") from invariant
+    per_input_field_sets = [derive_effective_input_fields(token.row_data) for token in buffered_tokens]
+    if emitted_rows:
+        emitting_field_sets = [fields for index, fields in enumerate(per_input_field_sets) if index not in quarantined_indices]
+        if not emitting_field_sets:
+            raise contradiction(
+                f"Batch transform {transform.name!r} emitted {len(emitted_rows)} output row(s) but all {len(buffered_tokens)} buffered token(s) were quarantined",
+                "every_input_quarantined_with_emission",
+            )
+        input_fields = frozenset.intersection(*emitting_field_sets)
+    else:
+        input_fields = frozenset.intersection(*per_input_field_sets)
+    inputs = BatchFlushInputs(
+        plugin=transform,
+        node_id=str(node_id),
+        run_id=run_id,
+        row_id=identity_token.row_id,
+        token_id=identity_token.token_id,
+        buffered_tokens=tuple(buffered_tokens),
+        static_contract=transform.effective_static_contract(),
+        effective_input_fields=input_fields,
+    )
+    outputs = BatchFlushOutputs(emitted_rows=emitted_rows, used_success_empty=result.rows == ())
+    run_batch_flush_checks(inputs, outputs)
+    return quarantined_indices
 
 
 def validate_success_outputs(
