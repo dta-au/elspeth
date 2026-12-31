@@ -195,6 +195,8 @@ class SendMessageRequest(_SessionOperationRequest):
     @field_validator("content")
     @classmethod
     def _validate_content(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("Remove NUL (U+0000) from your message and send it again.")
         return _require_visible_content(value, field_label="Message content")
 
 
