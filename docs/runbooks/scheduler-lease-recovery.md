@@ -4,7 +4,7 @@ Diagnose and recover from durable-scheduler lease and run-coordination
 incidents in the ELSPETH token scheduler (ADR-026 durable scheduler; ADR-030
 multi-worker deployment shape).
 
-Current for 0.8.21. This runbook assumes familiarity with the
+Current for 0.8.22. This runbook assumes familiarity with the
 [Landscape schema](../architecture/landscape.md) — in particular the
 `token_work_items` table and, for N>1 deployments, the `run_coordination`,
 `run_workers`, and `run_coordination_events` coordination tables — and with
@@ -34,7 +34,7 @@ For N>1 deployments, additionally:
 
 - A run is `running` but its leader seat has expired — the leader process died, was SIGSTOPped, OS-wedged, or locked out of the DB (the previously-wedged "RUNNING with a dead leader" state, now recoverable).
 - `elspeth resume` reports a wait for the SQLite write lock. A writer may be holding an open transaction.
-- `elspeth join` raises `JoinRefusedError` — admission was refused (run terminal, config-hash mismatch, no live leader, or a filesystem-writability preflight failure).
+- `elspeth join` raises `JoinRefusedError` — admission was refused (run terminal, single worker required, config-hash mismatch, no live leader, or a filesystem-writability preflight failure).
 - A follower exits with `RunWorkerEvictedError` or `FollowerSeatDeadError`.
 - The coordination ledger shows `fence_refusal` / `leadership_lost` events, or `heartbeat_degraded` events.
 
@@ -600,7 +600,9 @@ continues it by itself; start the web server again if none runs. `elspeth
 resume --execute` refuses such a run with the reason
 `run_owned_by_admitting_service` and writes nothing. The dry runs of `resume`
 and `abandon` and the hint that a follower prints say the same. To take the run
-over from the command line, end it first:
+over from the command line, stop Web recovery and
+[check the abandonment preview](resume-failed-run.md#this-run-was-started-by-the-web-service-and-is-still-running-there)
+before ending it:
 
 ```bash
 elspeth abandon <RUN_ID> --execute   # Takes the expired seat; the run becomes interrupted
@@ -634,7 +636,7 @@ shared resume gates and prints the suggested command: `elspeth resume
 <run_id> --execute` when the run is resumable, `elspeth abandon` and then
 `elspeth resume` for a run that a web server started, otherwise the refuse
 reason and `elspeth abandon <run_id> --execute` (elspeth-5dd23f4df9 — a leader that dies
-before its source is recorded `exhausted` leaves a run resume must refuse;
+before every source is recorded as `exhausted` or `cut_short` leaves a run resume must refuse;
 `abandon` takes the dead seat and finalizes it INTERRUPTED, recording the
 undecided tokens ABANDONED per ADR-038). Takeover requires the full resume
 reconstruction, which only `elspeth resume` performs.

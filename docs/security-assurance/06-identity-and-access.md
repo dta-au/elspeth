@@ -2,7 +2,9 @@
 
 **Status:** product control baseline complete; deployment records open ·
 **Product source compared with:** ELSPETH `0.8.21` @
-`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) · **Owner:** DTA Cloud
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected statements checked again for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) · **Owner:** DTA Cloud
 Engineering
 
 Describes how users are identified, authenticated and authorised, and how
@@ -159,7 +161,7 @@ in § 7.1.
 Every sign-in, whichever provider, ends with ELSPETH issuing its own session
 token (`src/elspeth/web/auth/session_token.py`) [EV-102].
 
-| Property | Value at `352430f4f659704d50efffc5dfca967ae9b73ebb` |
+| Property | Current value |
 |---|---|
 | Format and algorithm | JWT, HS256 |
 | Signing key | Derived from `secret_key` with HKDF-SHA256 under a purpose-specific label (`src/elspeth/web/key_derivation.py`). Placeholder, undersized (under 32 bytes) and single-repeated-byte keys are refused outside local test hosts ([01 § 7](01-system-overview-and-boundary.md#7-security-relevant-settings--deployment-record)) |
@@ -268,15 +270,15 @@ revoked by administrators, never deleted, and optionally time-limited
 (`expires_at`). The vocabulary is closed — seven roles in `IdentityRole`,
 backed by a CHECK constraint [EV-107].
 
-| Role | Intended purpose | Enforced at `352430f4f659704d50efffc5dfca967ae9b73ebb` |
+| Role | Intended purpose | Enforced in the 0.8.22 source |
 |---|---|---|
 | `admin` | Deployment operations: identities, roles, approver relationships, quotas | Yes — every identity-administration and quota route (§ 3.1) |
 | `approver` | Decides approval requests; may appoint a curator for someone they directly oversee | Yes, when workflow governance is on (§ 2.5) |
 | `reviewer` | Attests review requests | Yes, when workflow governance is on |
 | `curator` | Accepts, rejects, deprecates and recalls library entries | Yes, when workflow governance is on |
 | `user` | Author and run pipelines; publish to and fork from the library | Owner workspace, authoring, execution, replay, cancellation, ticket issue and WebSocket consumption require a live unrevoked, unexpired, unscoped grant held by an active human identity for the authenticated configured provider. Chargeable admission and ticket boundaries re-check it transactionally [EV-104] |
-| `auditor` | Reserved for future read-only audit authority | Non-authorising at this commit: recording the role grants no additional route access [EV-104] |
-| `oversight` | Reserved for future oversight authority | Non-authorising at this commit: recording the role grants no additional route access; quota changes require `admin` [EV-104] |
+| `auditor` | Reserved for future read-only audit authority | Non-authorising in the 0.8.22 source: recording the role grants no additional route access [EV-104] |
+| `oversight` | Reserved for future oversight authority | Non-authorising in the 0.8.22 source: recording the role grants no additional route access; quota changes require `admin` [EV-104] |
 
 Rules the identity authority applies to every grant
 (`src/elspeth/web/coordination/identity_authority.py`):
@@ -584,7 +586,7 @@ targets, review cadence and evidence location.
 
 ### 5.1 Inside the application
 
-Unattended machine-to-Web-API access is outside the 0.8.21 assessed use case.
+Unattended machine-to-Web-API access is outside the 0.8.22 assessed use case.
 The identity model reserves a `service` kind for a future organisation
 console acting on a person's behalf, restricted to `admin` or `oversight`,
 but service identity authentication is unimplemented. Pre-provisioning a
@@ -599,8 +601,7 @@ issuance, rotation, revocation, audit and route-authorisation assessment
 ### 5.2 Identities the application runs as
 
 The deployment bundles give the running service its own cloud identities,
-separate from any user. As shipped at
-`49c1845085d36811b120ef1c540048463e32aabc` [EV-115] [EV-116]:
+separate from any user. As shipped in the 0.8.22 source [EV-115] [EV-116]:
 
 | Bundle | Identity | Scope in the bundle |
 |---|---|---|

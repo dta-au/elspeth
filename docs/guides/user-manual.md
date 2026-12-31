@@ -46,7 +46,11 @@ elspeth --help
 
 See [Environment Variables Reference](../reference/environment-variables.md) for the complete list of supported variables, including LLM provider keys, Azure service credentials, and security settings.
 
-**Quick start:** Create a `.env` file if you want local environment-based configuration, then fill in the required keys. ELSPETH loads the `.env` of the folder you start it in and prints its path to stderr. To use a file elsewhere, name it with `--env-file`.
+**Quick start:** Create a `.env` file if you want local environment-based configuration, then fill in the required keys. By default ELSPETH loads the `.env` of the folder you start it in and prints its path to stderr. To use a file elsewhere, name it with `--env-file`.
+
+`--managed` skips `.env` and refuses `--env-file`. In this mode, pass
+`--settings` explicitly to `run`, `resume`, `join`, `abandon`, `explain`
+and `export-resume`.
 
 ---
 
@@ -60,6 +64,7 @@ elspeth [OPTIONS] COMMAND [ARGS]
 Options:
   --version, -V    Show version and exit
   --no-dotenv      Load no .env file
+  --managed        Use the enrolled deployment and operator environment
   --env-file PATH  Load this file instead of the .env in the folder you start from
   --verbose, -v    Enable verbose/debug logging
   --json-logs      Output structured JSON logs (for machine processing)
@@ -80,7 +85,7 @@ Options:
 | `export-resume` | Resume a finalized run's unfinished audit export |
 | `audit-export verify` | Verify a bounded private snapshot of a delivered JSON file or portable CSV bundle without its Landscape database, and report its artifact digest |
 | `join` | Attach to a running pipeline as a follower worker |
-| `abandon` | Finalize a run whose leader died, recording its undecided work as abandoned |
+| `abandon` | Finalize a leaderless run as interrupted. The preview says whether it will abandon undecided work. |
 | `health` | Check system health for deployment verification |
 | `web` | Start the web application server |
 | `composer users` | Add, remove, and bootstrap local Composer web users |
@@ -92,7 +97,8 @@ Options:
 
 ### Validate First
 
-Always validate your configuration before running:
+Validate your configuration before running. For a managed deployment,
+validate before setting the activation variables:
 
 ```bash
 elspeth validate --settings settings.yaml
@@ -166,8 +172,9 @@ fallback output` name every row that ended once, and `quarantined` is a part of
   through `on_validation_failure: discard`. It counts records, not rows: all the
   blank lines that a `text` source skips in a file are one record. They were
   never processed, so they are in none of the other numbers, not in the rows
-  processed either. If a run took no row at all, the line says `Run EMPTY`, as the
-  audit record does, and gives the cause: the source discarded all it read, or
+  processed either. If all sources finished normally and the run took no
+  rows, the line says `Run EMPTY`, as the audit record does, and gives
+  the cause: the source discarded all it read, or
   it gave none:
 
 ```
@@ -223,7 +230,7 @@ lists failures recorded so far and counts unfinished work separately in
 Console mode does not print the run ID. To capture it for querying the audit
 trail later, use `--format json` — the `run_completed` and `execution_result`
 events both carry `run_id` — or query the most recent run with
-`elspeth explain --run latest`.
+`elspeth explain --run latest --database <path/to/audit.db>`.
 
 ### Errors in JSON Mode
 
@@ -272,15 +279,15 @@ result:
 
 | Exit code | Meaning |
 |-----------|---------|
-| 0 | Completed successfully — every row reached a clean outcome. Also returned for a run whose source yielded zero rows. |
-| 1 | Completed with failures — at least one row failed or was quarantined (including a run where every row was quarantined). |
-| 2 | Failed — no row reached success or quarantine. |
+| 0 | Completed successfully or empty. All sources finished normally. |
+| 1 | Completed with failures. This includes a run with only quarantined rows if all sources finished normally, or a run with a source cut short and at least one success. |
+| 2 | Failed. No row reached success or quarantine, or a source was cut short and no row succeeded. |
 | 3 | Interrupted or evicted before completion. |
 | 4 | Framework or audit-integrity error, or an output write that still needs proof. For an uncertain write, [check the listed rows at the target](../runbooks/sink-effect-recovery.md#finish-the-work-after-unknown). |
 
 Rows a source drops via a configured `on_validation_failure: discard` never
 enter the pipeline: the validation error is still recorded in the audit
-trail, but the run exits `0` when every ingested row succeeds. The web shows
+trail. These discards alone do not change the exit code. The web shows
 such rows as rejected by the source. A rejected row that the source sends to an
 output did enter the run: it counts as failed and quarantined wherever it ends,
 also when that output refuses it and it is discarded there. A transform's
@@ -393,6 +400,9 @@ and composer knob schema for one plugin.
 ### Query by Run ID
 
 Use Landscape row and token IDs for `ROW_ID` and `TOKEN_ID` below.
+For `--no-tui` or `--json`, add `--settings settings.yaml` to check stored
+row content. Without it, the output says the content was not checked.
+An explicit settings path that does not exist gives exit 1.
 
 ```bash
 # Explain the latest run
@@ -454,9 +464,9 @@ for local and shared deployments.
 ## Resuming Failed Runs
 
 If a run fails, check whether its retained checkpoint, source lifecycle and
-effect records permit resume. Ordinary streaming runs cannot resume while
-unread source rows may remain. Opt-in source snapshots can retain those rows
-before downstream processing begins.
+effect records permit resume. Each source must be recorded as `exhausted`
+or `cut_short`. Resume can finish the rows already read from a source
+that stopped early. It cannot read the rest.
 
 ### Retain a Finite Source for Resume
 
@@ -478,9 +488,10 @@ sources:
 ```
 
 The default is `false`; JSONL is also supported through the `json` plugin.
-Multi-source pipelines refuse the flag. Snapshot mode reads and validates the
-whole finite source, then seals its emissions in the payload store before
-downstream rows run. Its **64 MiB serialized spool limit is not a RAM limit**:
+Multi-source pipelines refuse the flag. Snapshot mode reads to the end of
+the file or the first fault that stops the source. It seals the emitted rows
+and the reason for any early stop in the payload store before downstream
+rows run. Its **64 MiB serialized spool limit is not a RAM limit**:
 memory use can be higher, and the full capture delays downstream processing.
 
 After sealing and source-lifecycle completion, resume can process remaining
@@ -549,8 +560,8 @@ Resume mode:
 A run that a web server started and that is still `running` belongs to the web
 service: a web server continues it, also after a restart. `elspeth resume
 --execute` refuses it with the reason `run_owned_by_admitting_service` and
-writes nothing; the dry run says so too. To take such a run over, end
-it first with [`elspeth abandon`](#leaderless-runs-abandon), then resume it. A
+writes nothing; the dry run says so too. Before taking over, stop Web recovery
+and [check the abandonment preview](../runbooks/resume-failed-run.md#this-run-was-started-by-the-web-service-and-is-still-running-there). A
 web run that is already `failed` or `interrupted` can be resumed directly.
 
 **Not yet met in 0.8.22.** If the web server freezes or its host sleeps,
@@ -585,18 +596,19 @@ a leader that is killed mid-run leaves the run `running` with an expired
 seat. Followers notice the dead seat and exit 2. `elspeth resume` can take
 the seat over, but it refuses while any source is still `loading`: it cannot
 prove that all source emissions were retained. In ordinary streaming mode,
-the source is recorded `exhausted` only after its last row has finished
-processing, so that refusal covers almost the whole life of a run. With an
+the engine records how each source ended before flushing the remaining
+batches at the end of input. With an
 opt-in source snapshot, sealing and source completion happen before downstream
 rows run; an interruption afterward may be resumable. An interruption during
 capture still refuses. Use the dry run to check the actual retained state.
 
 `elspeth abandon` is the way out. It takes the dead leader's seat through the
-same takeover CAS resume uses and finalizes the run as `interrupted` under
-that seat: every token nothing will ever decide is recorded as `abandoned`
-(ADR-038), open sink effects are failed, followers are departed, and the
-seat is vacated. The abandoned work stays in the audit trail; reprocess the
-source with a fresh run.
+same takeover CAS resume uses and finalizes the run as `interrupted`.
+Followers depart and the seat is vacated. For a non-live run, a missing
+checkpoint or missing or incomplete source records, it marks undecided
+tokens as `abandoned` (ADR-038) and fails open sink operations linked to
+effects. Otherwise it leaves those tokens pending and those operations
+open. Check the preview before deciding whether to start a fresh run.
 
 ```bash
 # Dry run - show the leaderless state and whether resume would work instead
@@ -612,14 +624,15 @@ Output:
     Resumable: no — this run cannot be resumed: source lifecycle is incomplete (primary=loading) …
 
   Dry run - use --execute to take the dead leader's seat and finalize the run as interrupted.
-    120 undecided token(s) would be recorded as abandoned (ADR-038).
+    New abandonment records expected: 120 (ADR-038)
+    Open sink effects would be marked as failed.
 
 # Take the seat and finalize
 elspeth abandon run-abc123 --settings settings.yaml --database ./runs/audit.db --execute
 ```
 
 `abandon` refuses (exit 1) when the run does not exist, is already terminal,
-or is led by a live seat — a live-led run should be joined, not abandoned.
+or has a live leader. Check [whether another worker can join](#adding-a-worker).
 When the dry run reports `Resumable: yes`, prefer `elspeth resume`; abandoning
 a resumable run finalizes it as `interrupted` without abandoning any token,
 and it stays resumable. For a `running` run that a web server started, the dry

@@ -44,12 +44,11 @@ constraint, not by single-worker serialisation. Replay reproducibility
 is now established via deterministic claim order over the durable
 scheduler row, not via thread-count.
 
-**Not yet met in 0.8.22** for replay of arrival-dependent batches and
-merges across worker schedules. Workers claim eligible siblings at the
-same step in emission order but may finish in a different order. That
-can change which rows fill a count window and which branch wins a
-`first` coalesce. In a nested split, each parent's children keep their
-order, but the order between families depends on which parent finishes first.
+**Not yet met in 0.8.22** for replay of split rows across worker schedules.
+Workers claim eligible siblings at the same step in emission order but
+may finish in a different order. In a nested split, the order between
+families depends on which parent finishes first. `elspeth join` refuses
+runs with count windows or a `first` coalesce.
 
 
 

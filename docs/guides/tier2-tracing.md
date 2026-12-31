@@ -1,6 +1,6 @@
 # Tier 2 Plugin Tracing Guide
 
-Tier 2 tracing provides deep LLM observability beyond the framework's Tier 1 telemetry. At `full` granularity Tier 1 reports external call events. This is the state of 0.8.21 and falls short of the promise that Tier 1 captures latency, status and content hashes for all external calls. Tier 2 can capture prompts, responses and token usage for LLM calls.
+Tier 2 tracing provides deep LLM observability beyond the framework's Tier 1 telemetry. At `full` granularity Tier 1 reports external call events. This is the state of 0.8.22 and falls short of the promise that Tier 1 captures latency, status and content hashes for all external calls. Tier 2 can capture prompts, responses and token usage for LLM calls.
 
 > **Langfuse SDK v5.2+ Required**
 >
@@ -92,7 +92,7 @@ fails at startup.
 
 ### What Gets Captured
 
-`enable_content_recording: true` asks the instrumentor to record content. Check Application Insights for the spans your client emits. ELSPETH calls `AzureOpenAI` from the OpenAI SDK. This is the state of 0.8.21 and falls short of the promise that full prompts, responses, token usage and errors are captured.
+`enable_content_recording: true` asks the instrumentor to record content. Check Application Insights for the spans your client emits. ELSPETH calls `AzureOpenAI` from the OpenAI SDK. This is the state of 0.8.22 and falls short of the promise that full prompts, responses, token usage and errors are captured.
 
 ### Process-Level Warning
 
@@ -190,7 +190,7 @@ For real-time plugins (llm with provider: azure, llm with provider: openrouter, 
 - Token ID for correlation with Landscape
 
 For multi-query plugins (llm with provider: azure and queries, llm with provider: openrouter and queries):
-- A span and generation per recorded call, with the query name and row identity on the span. This is the state of 0.8.21 and falls short of the promised trace per row with query count, success count and total latency
+- A span and generation per recorded call, with the query name and row identity on the span. This is the state of 0.8.22 and falls short of the promised trace per row with query count, success count and total latency
 
 ### Langfuse Advantages
 
@@ -502,7 +502,7 @@ Langfuse row spans include `token_id` in metadata for correlation. To link a Lan
 2. Look in the span metadata for `token_id`
 3. Query Landscape:
    ```bash
-   elspeth explain --run <run_id> --token <token_id>
+   elspeth explain --run <run_id> --token <token_id> --database <path/to/audit.db>
    ```
 
 **Note on Langfuse v5:** Use `metadata.token_id` for correlation with the ELSPETH Landscape audit trail.

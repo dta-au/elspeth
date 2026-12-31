@@ -1,7 +1,7 @@
 # ELSPETH Platform Architecture
 
-**Document date:** 29 November 2026
-**Release covered:** 0.8.21
+**Document date:** 31 December 2026
+**Release covered:** 0.8.22
 **Audience:** Evaluators, technical leaders, architects, and assurance reviewers
 **Register:** Public-facing / technical
 **Status:** Current architecture overview
@@ -138,8 +138,9 @@ until the operator accepts them. Forks, stale responses, cancellation, and
 retries converge on one stored result instead of silently applying a proposal
 twice.
 
-**Not yet met in 0.8.22:** with Auto-apply on, a change is committed without
-waiting for the operator.
+**Not yet met in 0.8.22:** with Auto-apply on, eligible changes can be committed
+without waiting for the operator. A full-pipeline proposal needs a green runtime
+preflight to commit automatically.
 
 ## Security-Relevant Design Choices
 

@@ -2,7 +2,9 @@
 
 **Status:** generic response and continuity method complete; deployment records
 open · **Product source compared with:** ELSPETH `0.8.21` @
-`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected statements checked again for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) ·
 **Owner:** DTA Cloud Engineering
 
 This document defines the reusable security-incident and continuity method for
@@ -445,6 +447,15 @@ from `/api/ready` [EV-007]. It does not prove that a real backup ran or restored
 successfully, provide an atomic cross-store snapshot, choose provider PITR or
 object-store recovery, recover secret/key material, or recover every external
 output. Set backup retention independently.
+
+The separate [staging hardware recovery procedure](../runbooks/staging-hardware-upgrade-recovery.md)
+captures one recovery set for a single-host Docker deployment. Before it
+publishes the set pointer, it restores every logical PostgreSQL dump into an
+offline cluster and checks schema, epoch, table counts and foreign keys. It also
+makes every physical base backup pass `pg_verifybackup` and a corruption
+control [EV-007]. This is a source-enforced capture check, not evidence that a
+deployment restore succeeded. It does not schedule captures or replace the
+deployment backup design and restore exercise [EV-804].
 
 ### 8.1 Backup inventory and ownership
 

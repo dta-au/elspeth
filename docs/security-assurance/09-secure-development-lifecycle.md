@@ -1,9 +1,10 @@
 # 09 — Secure development lifecycle
 
 **Status:** product process baseline complete; independent assessment and
-deployment change control open · **Product source compared with:**
-ELSPETH `0.8.21` @ `bf594c407f7bdb56cd67239b82f4af16639062e8`
-(2026-12-28) · **Owner:** DTA Cloud Engineering
+deployment change control open · **Product source compared with:** ELSPETH `0.8.21` @
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected statements checked again for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) · **Owner:** DTA Cloud Engineering
 
 Shows how code is written, reviewed, tested and gated before it reaches a
 release. For each gate it records what the gate checks, where it runs, and
@@ -119,8 +120,8 @@ corresponding governance and repository-setting risks are handled through the
 - **Repository Actions settings** (measured): SHA pinning of actions is
   required; the default workflow token is read-only; workflows cannot approve
   pull requests [EV-602].
-- **Pinned actions.** On 2026-12-28, recursive YAML parsing found 118 `uses:`
-  references in eight workflow files. All 117 third-party references are
+- **Pinned actions.** On 2026-12-31, recursive YAML parsing found 120 `uses:`
+  references in eight workflow files. All 119 third-party references are
   pinned to a full 40-character commit SHA, covering 19 distinct actions.
   The remaining reference calls a local reusable workflow. There are no
   local composite or `docker://` action references. The classifier accepted
@@ -208,7 +209,7 @@ the following jobs [EV-604].
 | `Host-runner unit (docker CLI, non-root filesystem)` | Tests that need a Docker CLI or a non-root user; required skips become failures |
 | `State-engine catalog and selector validation` | Proof catalogues, plugin lifecycle matrix and documentation links |
 | `Azure Container Apps Bicep bundle` | Compiles every Bicep template and parameter file; compiled-template contract test |
-| `Dependency and License Audit` | Strict `pip-audit` and GPL/AGPL refusal for the separately locked root and gateway Python graphs; `npm audit` on both npm lockfiles |
+| `Dependency and License Audit` | Strict `pip-audit` and installed-distribution SPDX policy for the separately locked root and gateway Python graphs; `npm audit` on both npm lockfiles |
 | `Gateway (locked tests and image)` | Frozen gateway tests and conformance; real-image build; zero High/Critical Trivy admission; exact revision and UID/GID; read-only external conformance |
 | `Frontend E2E (Playwright)` | Browser journeys against a real backend and Chromium |
 | `Frontend unit (vitest + typecheck)` | TypeScript type check and vitest |
@@ -246,13 +247,13 @@ checks are described in § 6.2 [EV-625].
 | State-engine catalog and selector validation | Proof catalogues, evidence selectors, plugin lifecycle matrix and state-engine documentation links | CI `State-engine catalog and selector validation`, after `Static analysis` | Yes (`State-engine catalog and selector validation`, `CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-601] [EV-604] |
 | Python tests (default selection) | Unit, integration, property, invariant and end-to-end tests (§ 3), on Python 3.14 | CI `Test` | Yes (`CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml) [EV-604] [EV-618] |
 | Coverage floors | Branch-enabled coverage ≥ 85 % overall; `core/landscape` ≥ 92 %, `core/canonical.py` ≥ 99 %, `engine/orchestrator` ≥ 90 %, `contracts` ≥ 62 % | CI `Combined coverage`, after the sixteen Python 3.14 test shards, the proof job and the timing-sensitive job | Yes (`Combined coverage`, `CI Success`) | as above [EV-621] |
-| PostgreSQL testcontainer suite | Schema, SQL, locking and deployment acceptance against real PostgreSQL (2,625 tests, § 3.2) | CI `Testcontainer` | Yes (`Testcontainer (PostgreSQL contention proofs)`, `CI Success`) | as above [EV-604] [EV-619] |
+| PostgreSQL testcontainer suite | Schema, SQL, locking and deployment acceptance against real PostgreSQL (§ 3.2) | CI `Testcontainer` | Yes (`Testcontainer (PostgreSQL contention proofs)`, `CI Success`) | as above [EV-604] [EV-619] |
 | Integration tests | Ordinary shards run the default integration selection, including engine sweeps, without provider credentials | CI `Integration Tests` verifies the test and coverage results (§ 2.1) | Yes (`Integration Tests`, `CI Success`). It also gates image publication (§ 6.2) | as above [EV-601] [EV-604] [EV-617] [EV-625] |
-| Frontend unit and types | `tsc` over two projects; 298 vitest files | CI `Frontend unit` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
+| Frontend unit and types | `tsc` over two projects; vitest | CI `Frontend unit` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
 | Frontend end-to-end | Playwright browser journeys | CI `Frontend E2E` | Yes (`CI Success`) | as above [EV-604] [EV-620] |
-| Dependency audit (`pip-audit`) | Known vulnerabilities in the separately locked root and standalone gateway Python graphs, `--strict`, with each root exception justified in the workflow | CI `Dependency and License Audit` | Yes (`CI Success`) | as above; detail in [10](10-vulnerability-and-supply-chain.md) [EV-604] [EV-707] |
+| Dependency audit (`pip-audit`) | Known vulnerabilities in the separately locked root and standalone gateway Python graphs, `--strict`, with no vulnerability exceptions | CI `Dependency and License Audit` | Yes (`CI Success`) | as above; detail in [10](10-vulnerability-and-supply-chain.md) [EV-604] [EV-707] |
 | Dependency audit (`npm audit`) | Known vulnerabilities in the frontend and root npm lockfiles, any severity | CI `Dependency and License Audit` | Yes (`CI Success`) | as above; detail in [10](10-vulnerability-and-supply-chain.md) [EV-604] [EV-707] [EV-720] |
-| Licence check | Fails on GPL or AGPL dependencies in both locked Python graphs and retains both reports | CI `Dependency and License Audit` | Yes (`CI Success`) | as above [EV-604] [EV-707] |
+| Licence check | Checks installed metadata in both Python environments against the configured SPDX policy and recorded evidence; retains both reports | CI `Dependency and License Audit` | Yes (`CI Success`) | as above [EV-604] [EV-707] |
 | Assembled gateway image qualification | Frozen tests and conformance; built-image High/Critical Trivy refusal, exact-revision and fixed UID/GID checks, and read-only external conformance | CI `Gateway (locked tests and image)` | Yes (`CI Success`) | [ci.yaml](../../.github/workflows/ci.yaml), `tests/unit/cicd/test_gateway_supply_chain.py` [EV-604] [EV-617] [EV-722] |
 | CodeQL | Python, `security-extended` query suite; tests and lint fixtures excluded; also weekly on schedule | CI `Analyze Python`, protected-branch push, same-repository pull request and Monday schedule; fork pull requests skip the job | No; not a required status check (ruleset updated 2026-11-24) | [codeql.yaml](../../.github/workflows/codeql.yaml), [codeql-config.yml](../../.github/codeql/codeql-config.yml) [EV-612] |
 | Telemetry backfill trailer (retired) | Retired in 0.8.21: the cohort backfill it attributed is complete | — | No | [EV-614] |
@@ -270,15 +271,15 @@ checks are described in § 6.2 [EV-625].
 ([ADR-023](../architecture/adr/023-custom-python-ci-analyzer.md)); every
 ELSPETH-specific CI invariant must be a rule in it, which the rule
 `meta.no-new-bespoke-cicd-enforcer` enforces
-([ADR-043](../architecture/adr/043-project-tooling.md)). The live registry at
-`bf594c407` holds **26 rules in 11 families** (instrument: load
+([ADR-043](../architecture/adr/043-project-tooling.md)). The live registry in
+the 0.8.22 source holds **26 rules in 11 families** (instrument: load
 `DEFAULT_REGISTRY` from `elspeth_lints.core.registry`, call
 `DEFAULT_REGISTRY.load_builtin_rules()`, list `ids()`; the imported module
 resolved to this checkout) [EV-608].
 
 | Family | Rules | What it guards | Where it runs |
 |---|---|---|---|
-| `audit_evidence` | 4 | Audit-record classes use the nominal base; exception classes declare their trust tier; post-init validation has matching read-side guards; graph errors name the component | CI; pre-commit on trigger paths |
+| `audit_evidence` | 5 | Audit-record classes use the nominal base; exception classes declare their trust tier; post-init validation has matching read-side guards; graph errors name the component; transform evidence is bounded | CI; pre-commit on trigger paths |
 | `composer` | 2 | Composer error handlers are ordered correctly; tool handlers raise the argument-error type the LLM loop expects | CI; pre-commit (changed web files and policy paths) |
 | `contract_invariants` | 4 | Adapter method budget; portable SQL inserts; session engines built through the one factory; validation functions do not return success from skipped branches | CI; pre-commit |
 | `immutability` | 2 | Frozen dataclasses freeze container fields recursively and annotate them as immutable | CI; pre-commit on trigger paths |
@@ -286,6 +287,7 @@ resolved to this checkout) [EV-608].
 | `masquerade` | 1 | Dynamic attribute probes (`getattr`, `hasattr`) outside recognised external boundaries | Whole-tree test `tests/unit/elspeth_lints/test_masquerade_gate.py` in CI `Test` |
 | `meta` | 1 | No new bespoke CI enforcers outside `elspeth-lints` | CI; pre-commit |
 | `plugin_contract` | 3 | Plugin component types, option metadata, declared version and source-file hash | CI; pre-commit on trigger paths |
+| `supply_chain` | 1 | Installed Python distribution licence metadata matches the configured policy in both audit environments | CI `Dependency and License Audit` |
 | `trust_boundary` | 3 | Each `@trust_boundary` names a real parameter, is Tier 3, and cites a real test that asserts its raising behaviour | CI only |
 | `trust_tier` | 1 | `tier_model`: defensive patterns and upward imports (§ 2.4) | Pre-commit ratchet; operator verification |
 
@@ -336,7 +338,7 @@ editing YAML without a test failing [EV-617]:
 | `tests/unit/cicd/test_ci_required_success.py` | Required check names, event admission, Integration results and aggregate failure handling |
 | `tests/unit/test_build_push_release_checks.py` | Required-check verification before build; OCI revision label bound to the image commit; tags promoted only after smoke tests; Dockerfile inputs and runtime contract |
 | `tests/unit/cicd/test_gateway_supply_chain.py` | Gateway lock freshness and a stale-metadata negative control; exact dependency-audit exceptions; CI aggregation; image qualification; exact-digest gateway publication, evidence and promotion contracts |
-| `tests/unit/cicd/test_workflow_supply_chain_closure.py` | Main-image scans precede signing; scan evidence retention; job-container digest pins; one exact `uv` version; locked audit tools; frozen mutation installs, each with a mutation control that must fail |
+| `tests/unit/cicd/test_workflow_supply_chain_closure.py` | Main-image scans precede signing; scan evidence retention; job-container digest pins; one exact `uv` version; locked audit tools; dual-environment licence enforcement; frozen mutation installs, each with a mutation control that must fail |
 | `tests/unit/elspeth_lints/test_meta_ci_never_signs.py` | CI never signs judge metadata |
 | `tests/unit/cicd/` | Trust-tier ratchet, state-engine CI selection, live-provider workflow |
 
@@ -481,7 +483,7 @@ independent human review and testing ([14](14-security-testing.md)).
 
 | Failure mode | Controls |
 |---|---|
-| Code that looks right but is wrong | Strict mypy; 111,296 default tests plus 2,625 PostgreSQL tests; property-based tests; coverage floors; CodeQL (§ 2.2, § 3) [EV-612] [EV-618] [EV-619] [EV-621] |
+| Code that looks right but is wrong | Strict mypy; required default, timing-sensitive and PostgreSQL test selections; property-based tests; coverage floors; CodeQL (§ 2.2, § 3) [EV-612] [EV-618] [EV-619] [EV-621] |
 | Defensive code that hides errors instead of surfacing them | Trust-tier model with judge-reviewed, operator-signed exceptions (§ 2.4); masquerade gate on attribute probes; `validation_theatre` rule; [ADR-032 validate by trust domain](../architecture/adr/032-validate-by-trust-domain.md) [EV-609] [EV-610] |
 | A change that is green locally but breaks a whole-tree property | Whole-tree gates pin exact site sets, output bytes and plugin source hashes ([CONTRIBUTING.md](../../CONTRIBUTING.md#whole-tree-gates-and-conventions-you-will-hit)) |
 | Tests that pass for the wrong reason | Red-team agent charter (§ 4.3); anti-inert gate design (§ 2.3); positive and negative controls required for every measurement (§ 3.4) [EV-609] [EV-622] [EV-624] |

@@ -2,7 +2,9 @@
 
 **Status:** product baseline complete; Deployment record required ·
 **Product source compared with:** ELSPETH `0.8.21` @
-`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected statements checked again for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) ·
 **Owner:** DTA Cloud Engineering
 
 This document fixes the public product boundary inherited by the rest of the
@@ -33,7 +35,7 @@ system [EV-003], [EV-626], [EV-627].
 
 | Item | Value |
 |---|---|
-| Product baseline release | `0.8.21` |
+| Product baseline release | `0.8.22` |
 | Assessed or deployed product release | DEPLOYMENT-TODO: record the assessed release and reconcile it with the product baseline above |
 | Deployed source commit | DEPLOYMENT-TODO: pin the deployed commit |
 | Container or release artefact | DEPLOYMENT-TODO: record the immutable digest or release identifier and verification result |

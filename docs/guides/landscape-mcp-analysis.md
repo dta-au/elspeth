@@ -136,8 +136,9 @@ PY
 
 ### Contract Or Schema Behavior Is In Question
 
-1. Use `get_run_contract` to inspect the run-level schema contract.
-2. Use `explain_field` for a specific field.
+1. Use `get_run_contract` to inspect a source's schema contract. With several
+   sources it selects the first `source_node_id` in sorted order.
+2. Use `explain_field` for a field of that same source.
 3. Use `list_contract_violations` for producer/consumer contract failures.
 
 ### Ad Hoc SQL

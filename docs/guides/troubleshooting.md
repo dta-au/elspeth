@@ -210,7 +210,8 @@ uv sync --frozen --extra llm --extra tracing-langfuse
 1. Check the run's rate limit policy and compare `limiter_wait_ms` with
    `latency_ms` in Landscape. A long wait for capacity can exceed a
    provider timeout. To bound each wait in a CLI pipeline, set a cap in
-   the top-level `rate_limit` section.
+   the top-level `rate_limit` section. The default is 200 requests per minute
+   per service with no wait cap. This example sets 60 and a 30-second cap.
    ```yaml
    rate_limit:
      default_requests_per_minute: 60

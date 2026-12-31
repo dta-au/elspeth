@@ -2,7 +2,9 @@
 
 **Status:** reusable product assessment complete; deployment record open ·
 **Product source compared with:** ELSPETH `0.8.21` @
-`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28) ·
+`bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
+selected statements checked again for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) ·
 **Owner:** DTA Cloud Engineering
 
 ELSPETH uses language models in the Web Composer and in pipeline plugins. It
@@ -50,8 +52,8 @@ Composer tool registry [EV-501] [EV-504] [EV-511].
 
 | Use | Execution surface and authority | Data sent | Output and effect | Product-level human gate |
 |---|---|---|---|---|
-| Composer planner | Web only. The operator sets the model and endpoint; the signed-in author supplies requests and invokes discovery | User messages, redacted pipeline state, plugin catalogue and authoring aids, discovery results, and up to 50,000 characters per uploaded-file read | Tool calls and prose used to author the working composition | `auto_commit` applies eligible mutations immediately. `explicit_approve` holds composition mutations and destructive blob update/delete operations; `create_blob` remains immediate so later proposals can reference its allocated blob ID [EV-510] |
-| Composer advisor | Web only. The operator sets a separate model and endpoint; the same model is refused unless explicitly allowed | Bounded, redacted and fenced request and pipeline summary | Advice and a sign-off verdict; it does not mutate the pipeline | A withheld sign-off prevents the composition being marked ready; the person still decides whether to proceed [EV-504] [EV-506] |
+| Composer planner | Web only. The operator sets the model and endpoint; the signed-in author supplies requests and invokes discovery | User messages, redacted pipeline state, plugin catalogue, authoring aids, discovery results and uploaded-file tool results. A `get_blob_content` continuation page has a complete serialized response of at most 4,096 UTF-8 bytes. A successful `read_attachment` has one complete serialized response of at most 262,144 UTF-8 bytes [EV-015] | Tool calls and prose used to author the working composition | `auto_commit` applies eligible mutations immediately. `explicit_approve` holds composition mutations and destructive blob update/delete operations; `create_blob` remains immediate so later proposals can reference its allocated blob ID [EV-510] |
+| Composer advisor | Web only. The operator sets a separate model and endpoint; the same model is refused unless explicitly allowed | Bounded, redacted and fenced request and pipeline summary, plus current-turn tool records. Its `get_blob_content` records have complete serialized responses of at most 4,096 UTF-8 bytes. A successful `read_attachment` record has one complete serialized response of at most 262,144 UTF-8 bytes. Earlier-turn tool calls and results are omitted [EV-015] | Advice and a sign-off verdict; it does not mutate the pipeline | A withheld sign-off prevents the composition being marked ready; the person still decides whether to proceed [EV-504] [EV-506] |
 | Session title | Web only. Uses the planner destination | Redacted, fenced excerpt of at most 800 characters from the first user message | Display metadata admitted through a character allowlist | No approval; the title is not pipeline state or audit evidence [EV-512] |
 | LLM transform and source | Web-authored run: operator profile fixes provider, model, endpoint, region and credential. CLI/YAML run: the operator supplies configuration | Declared prompt fields, authored prompt and optional images | New row data; structured output can be parsed into named fields | Web: authenticated user start, validation and any configured governance. CLI/YAML: explicit `--execute` gate under the invoking operator or automation identity; no Web identity or Web secret-acknowledgement token is required [EV-518] |
 | Prompt shield and content safety | Web or CLI/YAML, according to plugin configuration and policy | Configured row fields | Automatic classification can block a row | Policy can make coverage required for Web-authored pipelines; any override or exception is a deployment governance decision [EV-502] [EV-507] |
@@ -141,7 +143,7 @@ register in [12 § 8](12-privacy-impact-assessment.md#8-disclosure-and-cross-bor
 | Excessive agency or model-authored change without review | Composer tool loop | Fixed tool registry; no run tool; operator policy bounds plugins, paths, connectors and secret wiring; trust mode; separate run gate | EV-510, EV-511 | Choose trust mode, governance and reviewer competence; record residual exposure under [R-006](15-risk-register.md) |
 | Misinformation and automation bias | Advice, explanations and generated row content | Advisor is labelled as advice; interpretation reviews expose model-made choices; output is untrusted; calls and state transitions are recorded | EV-505, EV-513, EV-517 | Define accuracy thresholds, review sampling, override and escalation |
 | Unbounded provider cost or execution consumption | Planner, advisor and pipeline calls | Per-composition bounds; advisor bounds; required Composer rate setting; optional token quotas; run rate limits and bounded retry budgets | EV-503, EV-504 | Set limits, budgets and alerts; record residual exposure under [R-007](15-risk-register.md) |
-| Provider outage or model change | All AI calls | Planner boot probe; requested and returned models recorded; catalogue snapshot for OpenRouter; classified errors; failed Composer operations leave committed state unchanged | EV-505, EV-509 | Define continuity, withdrawal and re-evaluation triggers |
+| Provider outage or model change | All AI calls | Planner boot probe (**Not yet met in 0.8.22:** startup sends no request to the provider); requested and returned models recorded; catalogue snapshot for OpenRouter; classified errors; failed Composer operations leave committed state unchanged | EV-505, EV-509 | Define continuity, withdrawal and re-evaluation triggers |
 | Data or retrieval poisoning | Retrieval indexes and external content | External content remains Tier 3; declared-field projection; provider and index selected within policy; call evidence recorded | EV-503, EV-508, EV-509 | Govern index writers, provenance, test corpus and poisoning response |
 
 ### 4.1 Composer controls
@@ -195,7 +197,7 @@ Defaults measured from the Web settings model at the review baseline
 | Advisor input proxy / completion tokens and timeout | advisor settings | 4,000 configured input units / 16,384 completion tokens (reasoning included); 180 seconds, capped by the turn time left |
 | Identical rejected planner calls | fixed | 6 |
 | Daily tokens | user/container quota settings | Off unless configured |
-| External calls from Web runs | `execution_rate_limit` | 60 per minute per service |
+| External calls from Web runs | `execution_rate_limit` | 200 per minute per service |
 | LLM profile timeout and output tokens | profile settings | 60 seconds; provider default unless set |
 
 **0.8.9 Advisor input-scope change.** Four rendered characters per configured

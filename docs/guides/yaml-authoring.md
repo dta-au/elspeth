@@ -5,7 +5,7 @@ text. YAML and the Web Composer feed the same plugin contracts, graph validator,
 runtime, and Landscape audit trail. You do not need Composer or an LLM provider
 to run a pipeline made entirely from local data plugins.
 
-This guide describes the 0.8.21 YAML interface. It assumes ELSPETH is already
+This guide describes the 0.8.22 YAML interface. It assumes ELSPETH is already
 installed in an activated environment; check with `elspeth --version`. For
 source installation, see [Your First Pipeline](your-first-pipeline.md#step-1-install-elspeth).
 Use an approved checkout or installed version that supports the features you
@@ -253,7 +253,7 @@ the example links contain complete settings files and prerequisite notes.
 
 | Job | Plugin choices | Configuration starting point |
 | --- | --- | --- |
-| Local row input | Sources `csv`, `json`, `text`; `null` emits no rows | `path`, `schema`, `on_validation_failure`; JSONL uses `json` with `format: jsonl`. [Threshold example](../../examples/threshold_gate/README.md). |
+| Local row input | Sources `csv`, `json`, `text`; `null` emits no rows | `path`, `schema`, `on_validation_failure`; JSONL uses `json` with `format: jsonl`. A repeated key in one object rejects that line in JSONL and stops the read in a JSON document. [Threshold example](../../examples/threshold_gate/README.md). |
 | Managed file input | Source `blob_rows`; transforms `blob_fetch`, `blob_csv_expand`, `blob_json_expand`, `blob_text_expand` | Managed blob references, payload store, and parser options. [Blob examples](../../examples/blob_transforms/README.md). |
 | Cloud/business input | Sources `aws_s3`, `azure_blob`, `dataverse`, `power_automate` | Object/table/flow identity, credentials, schema, and bounded transfer controls. [S3 contract](../reference/configuration.md#available-source-plugins), [Power Automate](../../examples/power_automate/README.md). |
 | Rename, calculate, normalize | Transforms `field_mapper`, `value_transform`, `type_coerce`, `truncate`, `passthrough` | `mapping`/`select_only`, `operations`, `conversions`, or `fields`. [Reference enrichment and calculations](../../examples/reference_join/README.md). |
@@ -649,7 +649,7 @@ sinks:
 | --- | --- | --- |
 | Source `options.on_validation_failure` | Input cannot satisfy the source schema | Named quarantine sink, or `discard`. |
 | Transform `on_error` | A row cannot be processed | Named sink, or `discard`; inside a bound region the appropriate closer can also be a valid structural destination. |
-| Gate `on_error` | The condition fails on a row or returns no matching route | Required sink name or `discard`. Invalid syntax is refused before the run. |
+| Gate `on_error` | The condition fails on a row or returns no matching route | Required. Name a sink, use `discard`, or name the eligible closer of the enclosing region. Invalid syntax is refused before the run. |
 | Aggregation `on_error` | A batch flush fails | Named sink or `discard`, applied to every original batch input row. |
 | Sink `on_write_failure` | A row does not fit the sink's schema, lacks a field it requires, or cannot be written; the other rows are written and the run goes on | `discard`, or a failsink backed by `csv` or `json`. Other sink plugins are not eligible failsinks. |
 
@@ -833,7 +833,8 @@ elspeth resume <RUN_ID> --settings settings.yaml --database runs/audit.db --exec
 ```
 
 There is no `resume --dry-run` flag: omitting `--execute` performs the check.
-Ordinary streaming recovery refuses while unread source rows may remain.
+Each source must be recorded as `exhausted` or `cut_short`. Resume can
+finish the rows already read but cannot read past an early stop.
 Before starting a finite, single-source `csv` or `json` live pipeline, you can
 set source `options.snapshot_for_resume: true` to retain its validated emissions
 before downstream work. This has capture-time and memory costs and a 64 MiB
