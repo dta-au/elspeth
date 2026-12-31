@@ -37,7 +37,7 @@ from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.completion_verdict import CompletionCheck, accepts_finish_reason, completion_error
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
 from elspeth.contracts.enums import CallEffect
-from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded, LimiterWaitInterrupted, TransformErrorCategory
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.generation import LLMClientError, MalformedGenerationError
 from elspeth.contracts.malformed_response import (
@@ -436,7 +436,7 @@ ParsedFinishReason = FinishReason | UnrecognizedFinishReason | None
 class FinishReasonFailure:
     """Provider-neutral failure verdict for a non-success finish reason."""
 
-    reason: str
+    reason: TransformErrorCategory
     finish_reason: str
     error_message: str
 

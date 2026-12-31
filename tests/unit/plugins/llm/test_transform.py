@@ -994,8 +994,8 @@ class TestTruncationDetection:
         result = transform._process_row(_make_row(), _make_ctx())
         assert result.status == "error"
         assert result.reason is not None
-        assert result.reason["reason"] == "unexpected_finish_reason"  # type: ignore[comparison-overlap]
-        assert result.reason["finish_reason"] == "moderation"  # type: ignore[unreachable]
+        assert result.reason["reason"] == "unexpected_finish_reason"
+        assert result.reason["finish_reason"] == "moderation"
         assert result.reason["query_name"] == "q2"
         assert result.reason["query_index"] == 1
 
