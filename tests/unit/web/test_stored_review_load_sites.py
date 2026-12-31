@@ -1450,8 +1450,8 @@ class _ChangeRouteRefusal(ast.NodeTransformer):
         return node
 
     def visit_Assign(self, node: ast.Assign) -> ast.stmt | None:
-        # The turn consumes its admission result; route prechecks stand alone.
-        return self._change_call(node) if self.target == _TURN_ADMISSION else node
+        # Both the fork and the turn consume the result of their admission check.
+        return self._change_call(node)
 
     def visit_Expr(self, node: ast.Expr) -> ast.stmt | None:
         return self._change_call(node)

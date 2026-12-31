@@ -2605,10 +2605,11 @@ class TestForkEndpoint:
             },
         )
 
-        assert response.status_code == 500
-
-        sessions = await service.list_sessions("alice", "local")
-        assert len(sessions) == 1
+        assert response.status_code == 409, response.text
+        assert "classify" in response.json()["detail"] and str(missing_blob_id) in response.text
+        with service._engine.connect() as conn:
+            assert conn.scalar(select(func.count()).select_from(sessions_table)) == 1
+            assert conn.scalar(select(func.count()).select_from(session_operation_receipts_table)) == 0
 
     @pytest.mark.asyncio
     async def test_fork_preserves_original_messages_status_check(self, tmp_path) -> None:
@@ -3126,10 +3127,8 @@ class TestForkEndpoint:
         unreachable in exactly the case it protects: a source whose options
         carry a stale blob_ref with no corresponding copied blob.
 
-        The fork must fail-closed with AuditIntegrityError rather than
-        silently carrying the stale cross-session blob_ref into the forked
-        session. The failed archived child and plan remain hidden evidence,
-        and the visible session list stays unchanged.
+        Refuse the missing file before staging. A stale parent reference
+        must never reach a child, even a hidden one.
         """
         app, service, _blob_service = _make_fork_app(tmp_path)
 
@@ -3175,12 +3174,11 @@ class TestForkEndpoint:
                 "new_message_content": "Process that instead",
             },
         )
-        assert response.status_code == 500
-
-        # The partial fork session must have been archived so the list
-        # length is unchanged.
-        sessions = await service.list_sessions("alice", "local")
-        assert len(sessions) == 1
+        assert response.status_code == 409, response.text
+        assert "my_csv" in response.json()["detail"] and str(missing_blob_id) in response.text
+        with service._engine.connect() as conn:
+            assert conn.scalar(select(func.count()).select_from(sessions_table)) == 1
+            assert conn.scalar(select(func.count()).select_from(session_operation_receipts_table)) == 0
 
 
 async def _lapse_and_delete_parent(service: SessionServiceImpl, parent_id: uuid.UUID) -> None:

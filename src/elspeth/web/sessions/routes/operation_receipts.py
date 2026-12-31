@@ -186,6 +186,7 @@ async def reserve_or_replay_operation_receipt[ResponseT: BaseModel](
     request: BaseModel,
     replay: Callable[[OperationReceiptResult], Awaitable[ResponseT]],
     after_verified: Callable[[OperationReceiptResult], Awaitable[None]] | None = None,
+    before_reserve: Callable[[SessionOperationContext], Awaitable[None]] | None = None,
     reserve_if_absent: bool = True,
     takeover_expired: Literal[True] = True,
 ) -> OperationReceiptLease | ResponseT | None: ...
@@ -199,6 +200,7 @@ async def reserve_or_replay_operation_receipt[ResponseT: BaseModel](
     request: BaseModel,
     replay: Callable[[OperationReceiptResult], Awaitable[ResponseT]],
     after_verified: Callable[[OperationReceiptResult], Awaitable[None]] | None = None,
+    before_reserve: Callable[[SessionOperationContext], Awaitable[None]] | None = None,
     reserve_if_absent: bool = True,
     takeover_expired: bool = True,
 ) -> OperationReceiptLease | OperationReceiptExpired | ResponseT | None:
@@ -213,6 +215,8 @@ async def reserve_or_replay_operation_receipt[ResponseT: BaseModel](
 
     async def reserve(lease: SessionOperationLease) -> OperationReceiptOutcome:
         try:
+            if before_reserve is not None and outcome is None:
+                await before_reserve(lease.context)
             return await service.reserve_operation_receipt(
                 session_id=session_id,
                 operation_id=operation_id,

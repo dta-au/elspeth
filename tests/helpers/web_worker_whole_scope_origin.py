@@ -33,7 +33,7 @@ GRAMMARS = {
     # The recorder of secret accesses takes the shared store handle of the server. Worker construction and its calls are unchanged.
     # One more response header is readable for the page. Worker construction and its calls are unchanged.
     # The secret resolver gets the recorder of the open Landscape, and two response headers are exposed. Worker construction and its calls are unchanged.
-    "_create_app": "107cf49fdba5dd6a640ced224b886016f9772cb74478e5c84b36a3436016c90f",
+    "_create_app": "5ad2c5368c6bf9788c00b3be8a76a93ecd9eb37b908a02255d373ae8d573e10c",
     "ComposerAsyncWorker._run_started_under_lease": "daf38d630a65beb59e65af3a81a44ee074492814371c532a285113ad897c2b68",
     "run_composer_turn": "3076e583c646de8005d6b1e20cd0df431c22384cd0ada0e9a96bf79b0aaae07a",
 }

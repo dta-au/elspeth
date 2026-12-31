@@ -12,17 +12,20 @@ from elspeth.contracts import errors as contract_errors
 from elspeth.contracts.blobs import BLOB_REF_PATH_PREFIX, StorageAccountingUnavailableError
 from elspeth.contracts.blobs_inline import WidenedBlobRefShape, is_headless_blob_ref_fragment, is_widened_blob_ref
 from elspeth.contracts.composer_interpretation import InterpretationKind
+from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import (
     BlobContentMissingError,
     BlobError,
     BlobForkFenceLostError,
     BlobForkWriteFence,
     BlobIntegrityError,
+    BlobNotFoundError,
     BlobQuotaExceededError,
     BlobRecord,
     BlobServiceProtocol,
 )
 from elspeth.web.composer.implicit_decisions import merge_implicit_decisions_meta
+from elspeth.web.composer.reviewed_source_authority import _canonical_blob_id
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.stored_tool_invocation import require_readable_stored_tool_invocations
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
@@ -49,6 +52,7 @@ from elspeth.web.sessions.http_group_reduction import (
     reduce_for_http,
     route_session_operation,
 )
+from elspeth.web.sessions.inline_blob_preflight import InlinePreflightState, inline_blob_refs
 from elspeth.web.sessions.operation_receipts import operation_receipt_request_hash, operation_receipt_response_hash
 from elspeth.web.sessions.prompt_file_review import prompt_file_binding_paths
 from elspeth.web.sessions.protocol import (
@@ -1073,7 +1077,7 @@ def register_session_routes(router: APIRouter) -> None:
         # Give structurally invalid fork targets their stable public status
         # before reserving durable retry state. The service rechecks under the
         # parent write lock so this read is never relied on for integrity.
-        parent_messages = await service.get_messages(session_id, limit=None, include_private_evidence=False)
+        parent_messages = await service.get_messages(session_id, limit=None, include_private_evidence=False, through=body.from_message_id)
         fork_target = next((message for message in parent_messages if message.id == body.from_message_id), None)
         if fork_target is None:
             raise HTTPException(status_code=404, detail=f"Message {body.from_message_id} not found")
@@ -1084,17 +1088,33 @@ def register_session_routes(router: APIRouter) -> None:
         # the same operation id re-reads it and answers the same 409. An
         # unreadable or foreign checkpoint fails closed here the same way.
         # The copy check under the parent write lock stays.
+        files: dict[UUID, str] = {}
         if fork_target.composition_state_id is not None:
             try:
                 fork_point = await service.get_state_in_session(fork_target.composition_state_id, session_id)
             except UnreadableCheckpoint as exc:
                 raise await _unavailable_graph(service, session_id, exc.head, type(exc).__name__) from exc
-            require_readable_stored_state(fork_point)
+            state = require_readable_stored_state(fork_point)
+            for name, source in state.sources.items():
+                if "blob_ref" in source.options:
+                    files[UUID(_canonical_blob_id(source.options["blob_ref"], field_name="Source blob_ref"))] = f"Source '{name}'"
+            for ref in inline_blob_refs(InlinePreflightState.from_stored_state(fork_point)):
+                kind, _, label = ref.field_path.partition(".options.")[0].partition(":")
+                files[ref.blob_id] = f"{'Step' if kind == 'node' else kind.title()} '{label}'"
             for name, value in (("sources", fork_point.sources), ("nodes", fork_point.nodes), ("outputs", fork_point.outputs)):
                 _rewrite_inline_content_blob_refs(
                     deep_thaw(value), {}, composition_state_id=fork_point.id, new_session_id=None, field_path=name
                 )
         require_readable_stored_tool_invocations(parent_messages, before=fork_target.id)
+
+        async def check_files(context: SessionOperationContext) -> None:
+            if files:
+                try:
+                    await run_sync_in_worker(blob_service.get_blobs_sync, tuple(files), context)
+                except BlobNotFoundError as exc:
+                    owner = files[UUID(exc.blob_id)]
+                    detail = f"{owner} is missing file {exc.blob_id}. Fork from an earlier message or start a new session."
+                    raise HTTPException(status_code=409, detail=detail) from None
 
         async def _replay(result: OperationReceiptResult) -> ForkSessionResponse:
             if type(result) is not SessionForkReceiptResult:
@@ -1129,6 +1149,7 @@ def register_session_routes(router: APIRouter) -> None:
                         kind="session_fork",
                         request=body,
                         replay=_replay,
+                        before_reserve=check_files,
                     )
                 except SessionOperationFenceLost as exc:
                     # An archived parent (OWNER_INACTIVE) is absent to the user

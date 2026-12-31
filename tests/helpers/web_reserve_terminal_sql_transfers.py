@@ -41,7 +41,8 @@ GRAMMARS = {
 # Reviewed: stored proposals, messages and versions are read through their checked decoders, and the restore and fork writers may add the shield review to a version's steps. The terminal step lists readable proposals only.
 # The proposal reader takes a status condition in place of one status; no statement, lease or lock changed.
 # The approval reader takes the event ids a state carries; it only reads, and no statement, lease or lock changed.
-NAMESPACE_GRAMMAR = "f65abe31545ef343b53296875744cdabf13c5726937ff93a81a5e10a967bee7f"
+# get_messages can end at a message in the same session. It still reads on its own connection.
+NAMESPACE_GRAMMAR = "ed8401314aaeea0a3cb03f8d94431067e2383b274c9192d8fe44c6bac2674d49"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

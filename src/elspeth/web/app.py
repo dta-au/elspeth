@@ -221,6 +221,7 @@ from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.skill_markdown_history import RepositorySkillMarkdownHistoryAuthority
 from elspeth.web.sessions.telemetry import _SessionsTelemetry, build_sessions_telemetry
+from elspeth.web.sessions.transcript_reads import UnreadableAssistantCalls
 from elspeth.web.shareable_reviews.routes import create_shareable_reviews_router
 from elspeth.web.shareable_reviews.service import ShareableReviewService
 from elspeth.web.shareable_reviews.signer import ShareTokenSigner
@@ -2014,6 +2015,8 @@ def _create_app(
         detail = (
             DAMAGED_RUN_DETAIL
             if isinstance(exc, DamagedRunRecordError)
+            else "A saved reply is damaged. Fork from an earlier user message before that reply, or start a new session."
+            if type(exc) is UnreadableAssistantCalls
             else "ELSPETH stopped before replying because it could not verify this session's audit trail."
         )
         _handler_slog.error(

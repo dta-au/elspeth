@@ -1173,71 +1173,67 @@ class TestSetPipeline:
         assert "header-only inline CSV" in result.validation.errors[0].message
         assert uploaded_id in result.validation.errors[0].message
 
-    def test_set_pipeline_header_only_inline_csv_decode_failure_escalates(self, tmp_path: Path) -> None:
-        """Non-UTF-8 ready CSV candidates should raise audit integrity, not UnicodeDecodeError."""
-        from datetime import UTC, datetime
+    @pytest.mark.parametrize(
+        "candidate",
+        [b"name,email\nAlice,\xff\n", b'"a"x,b\n' + b"z" * (64 * 1024), b"x," * 4096 + b"y\n", b"x" * 64 + b"\nrow\n"],
+        ids=["undecodable", "malformed-before-window-end", "wide", "parser-field-limit"],
+    )
+    @pytest.mark.parametrize("damaged", [False, True], ids=["uploaded", "changed-on-disk"])
+    def test_header_only_csv_distinguishes_unknown_header_from_damage(self, tmp_path: Path, candidate: bytes, damaged: bool) -> None:
+        import asyncio
+        from uuid import UUID
 
-        from elspeth.contracts.errors import AuditIntegrityError
+        from elspeth.contracts.blobs import BlobIntegrityError
+        from elspeth.contracts.composer_effect_receipts import UserRequest
+        from elspeth.web.blobs.service import BlobServiceImpl
 
-        state = _empty_state()
-        catalog = _mock_catalog()
         engine, session_id = _session_engine_with_session()
-        uploaded_id = str(uuid4())
-        uploaded_content = b"name,email\nAlice,\xff\n"
-        uploaded_path = tmp_path / "blobs" / session_id / f"{uploaded_id}_contacts.csv"
-        uploaded_path.parent.mkdir(parents=True)
-        uploaded_path.write_bytes(uploaded_content)
-        now = datetime.now(UTC)
-        with engine.begin() as conn:
-            conn.execute(
-                blobs_table.insert().values(
-                    id=uploaded_id,
-                    session_id=session_id,
-                    filename="contacts.csv",
-                    mime_type="text/csv",
-                    size_bytes=len(uploaded_content),
-                    content_hash=_STUB_SHA256,
-                    storage_path=str(uploaded_path),
-                    created_at=now,
-                    created_by="user",
-                    source_description="uploaded contact rows",
-                    status="ready",
-                )
-            )
-
         args = _valid_pipeline_args()
+        header = "name,email\n"
         args["source"] = {
             "plugin": "csv",
             "on_success": "source_out",
             "options": {"schema": {"mode": "observed"}},
-            "inline_blob": {
-                "filename": "contacts.csv",
-                "mime_type": "text/csv",
-                "content": "name,email\n",
-            },
+            "inline_blob": {"filename": "contacts.csv", "mime_type": "text/csv", "content": header},
             "on_validation_failure": "quarantine",
         }
-        args["outputs"][0]["options"]["path"] = str(tmp_path / "outputs" / "out.csv")
-        args["outputs"][0]["options"]["mode"] = "write"
-        args["outputs"][0]["options"]["collision_policy"] = "auto_increment"
-
-        blob_provenance = _verbatim_blob_context(engine, session_id, "name,email\n")
-        with (
-            _blob_operation(engine, session_id) as (blob_authority, blob_operation_context),
-            pytest.raises(AuditIntegrityError, match="could not be decoded"),
-        ):
-            execute_tool(
-                "set_pipeline",
-                args,
-                state,
-                catalog,
-                data_dir=str(tmp_path),
-                session_engine=engine,
-                session_id=session_id,
-                session_operation_authority=blob_authority,
-                session_operation_context=blob_operation_context,
-                **blob_provenance,
+        args["outputs"][0]["options"].update(
+            path=str(tmp_path / "outputs" / session_id / "out.csv"), mode="write", collision_policy="auto_increment"
+        )
+        provenance = _verbatim_blob_context(engine, session_id, header)
+        with _blob_operation(engine, session_id) as (authority, context):
+            uploaded = asyncio.run(
+                BlobServiceImpl(engine, tmp_path).create_blob(
+                    UUID(session_id), "candidate.csv", candidate, "text/csv", session_operation_context=context, origin=UserRequest()
+                )
             )
+
+            def dispatch() -> ToolResult:
+                return execute_tool(
+                    "set_pipeline",
+                    args,
+                    _empty_state(),
+                    _mock_catalog(),
+                    data_dir=str(tmp_path),
+                    session_engine=engine,
+                    session_id=session_id,
+                    session_operation_authority=authority,
+                    session_operation_context=context,
+                    **provenance,
+                )
+
+            previous_limit = csv.field_size_limit(32)
+            try:
+                if damaged:
+                    Path(uploaded.storage_path).write_bytes(candidate[:-1] + b"!")
+                    with pytest.raises(BlobIntegrityError):
+                        dispatch()
+                else:
+                    result = dispatch()
+                    assert result.success, result.validation.errors
+                    assert Path(_default_source(result.updated_state).options["path"]).read_text(encoding="utf-8") == header
+            finally:
+                csv.field_size_limit(previous_limit)
 
     def test_set_pipeline_oversized_inline_csv_field_returns_bounded_failure(self, tmp_path: Path) -> None:
         state = _empty_state()
@@ -1346,72 +1342,6 @@ class TestSetPipeline:
         )
         assert malformed_content not in result.validation.errors[0].message
         _assert_inline_source_refusal(result, state, "inline_source_csv_inspection_failed", "No uploaded-file conflict was established")
-
-    def test_set_pipeline_candidate_csv_parser_error_escalates_as_integrity_failure(self, tmp_path: Path) -> None:
-        from datetime import UTC, datetime
-
-        from elspeth.contracts.errors import AuditIntegrityError
-
-        state = _empty_state()
-        catalog = _mock_catalog()
-        engine, session_id = _session_engine_with_session()
-        uploaded_id = str(uuid4())
-        uploaded_content = f"{'x' * 64}\nrow\n"
-        uploaded_path = tmp_path / "blobs" / session_id / f"{uploaded_id}_oversized.csv"
-        uploaded_path.parent.mkdir(parents=True)
-        uploaded_path.write_text(uploaded_content, encoding="utf-8")
-        with engine.begin() as conn:
-            conn.execute(
-                blobs_table.insert().values(
-                    id=uploaded_id,
-                    session_id=session_id,
-                    filename="oversized.csv",
-                    mime_type="text/csv",
-                    size_bytes=len(uploaded_content.encode("utf-8")),
-                    content_hash=_STUB_SHA256,
-                    storage_path=str(uploaded_path),
-                    created_at=datetime.now(UTC),
-                    created_by="user",
-                    source_description="uploaded rows",
-                    status="ready",
-                )
-            )
-        inline_content = "name,email\n"
-        args = _valid_pipeline_args()
-        args["source"] = {
-            "plugin": "csv",
-            "on_success": "source_out",
-            "options": {"schema": {"mode": "observed"}},
-            "inline_blob": {
-                "filename": "contacts.csv",
-                "mime_type": "text/csv",
-                "content": inline_content,
-            },
-            "on_validation_failure": "quarantine",
-        }
-        args["outputs"][0]["options"]["path"] = str(tmp_path / "outputs" / "out.csv")
-        args["outputs"][0]["options"]["mode"] = "write"
-        args["outputs"][0]["options"]["collision_policy"] = "auto_increment"
-        blob_provenance = _verbatim_blob_context(engine, session_id, inline_content)
-        with _blob_operation(engine, session_id) as (blob_authority, blob_operation_context):
-            previous_limit = csv.field_size_limit()
-            csv.field_size_limit(32)
-            try:
-                with pytest.raises(AuditIntegrityError, match="bounded CSV inspection"):
-                    execute_tool(
-                        "set_pipeline",
-                        args,
-                        state,
-                        catalog,
-                        data_dir=str(tmp_path),
-                        session_engine=engine,
-                        session_id=session_id,
-                        session_operation_authority=blob_authority,
-                        session_operation_context=blob_operation_context,
-                        **blob_provenance,
-                    )
-            finally:
-                csv.field_size_limit(previous_limit)
 
     def test_first_nonempty_csv_row_in_window_returns_header_when_complete_in_window(self, tmp_path: Path) -> None:
         """A header row that terminates inside the window still parses normally."""
@@ -1561,75 +1491,6 @@ class TestSetPipeline:
             in {"inline_source_csv_inspection_failed", "inline_source_comparison_incomplete", "inline_source_content_conflict"}
             for entry in result.validation.errors
         )
-
-    def test_set_pipeline_header_only_inline_csv_escalates_definitive_parse_error_before_window_end(self, tmp_path: Path) -> None:
-        """A larger backing file must not hide syntax errors raised before the
-        bounded reader reaches its prefix boundary.
-        """
-        from datetime import UTC, datetime
-
-        from elspeth.contracts.errors import AuditIntegrityError
-
-        state = _empty_state()
-        catalog = _mock_catalog()
-        engine, session_id = _session_engine_with_session()
-        uploaded_id = str(uuid4())
-        uploaded_content = '"a"x,b\n' + ("z" * (64 * 1024))
-        uploaded_path = tmp_path / "blobs" / session_id / f"{uploaded_id}_malformed.csv"
-        uploaded_path.parent.mkdir(parents=True)
-        uploaded_path.write_text(uploaded_content, encoding="utf-8")
-        now = datetime.now(UTC)
-        with engine.begin() as conn:
-            conn.execute(
-                blobs_table.insert().values(
-                    id=uploaded_id,
-                    session_id=session_id,
-                    filename="malformed.csv",
-                    mime_type="text/csv",
-                    size_bytes=len(uploaded_content.encode("utf-8")),
-                    content_hash=_STUB_SHA256,
-                    storage_path=str(uploaded_path),
-                    created_at=now,
-                    created_by="user",
-                    source_description="uploaded rows with malformed CSV syntax",
-                    status="ready",
-                )
-            )
-
-        inline_content = "name,email\n"
-        args = _valid_pipeline_args()
-        args["source"] = {
-            "plugin": "csv",
-            "on_success": "source_out",
-            "options": {"schema": {"mode": "observed"}},
-            "inline_blob": {
-                "filename": "contacts.csv",
-                "mime_type": "text/csv",
-                "content": inline_content,
-            },
-            "on_validation_failure": "quarantine",
-        }
-        args["outputs"][0]["options"]["path"] = str(tmp_path / "outputs" / session_id / "out.csv")
-        args["outputs"][0]["options"]["mode"] = "write"
-        args["outputs"][0]["options"]["collision_policy"] = "auto_increment"
-
-        blob_provenance = _verbatim_blob_context(engine, session_id, inline_content)
-        with (
-            _blob_operation(engine, session_id) as (blob_authority, blob_operation_context),
-            pytest.raises(AuditIntegrityError, match="bounded CSV inspection"),
-        ):
-            execute_tool(
-                "set_pipeline",
-                args,
-                state,
-                catalog,
-                data_dir=str(tmp_path),
-                session_engine=engine,
-                session_id=session_id,
-                session_operation_authority=blob_authority,
-                session_operation_context=blob_operation_context,
-                **blob_provenance,
-            )
 
     @pytest.mark.parametrize(
         ("candidate_count", "match_on_read", "expected_reads", "expected_error", "expected_code", "explanation_fragment"),

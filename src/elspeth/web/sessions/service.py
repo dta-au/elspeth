@@ -6889,6 +6889,7 @@ class SessionServiceImpl:
         *,
         include_private_evidence: bool = True,
         for_listing: bool = False,
+        through: UUID | None = None,
         required_work: RequiredWorkTicket | None = None,
     ) -> list[ChatMessageRecord]:
         """Get durable messages, with an explicit SQL-filtered transcript view.
@@ -6928,6 +6929,10 @@ class SessionServiceImpl:
                     .limit(limit)
                     .offset(offset)
                 )
+                if through is not None:
+                    target = chat_messages_table.alias().c
+                    end = select(target.sequence_no).where(target.session_id == str(session_id), target.id == str(through))
+                    statement = statement.where(chat_messages_table.c.sequence_no <= end.scalar_subquery())
                 if not include_private_evidence:
                     statement = statement.where(non_private_message_predicate(conn.dialect.name))
                 return [
@@ -9558,7 +9563,7 @@ class SessionServiceImpl:
         fence = authority.receipt_fence
         source_session_id = fence.session_id
         source_session = await self.get_session(source_session_id)
-        source_messages = await self.get_messages(source_session_id, limit=None, include_private_evidence=False)
+        source_messages = await self.get_messages(source_session_id, limit=None, include_private_evidence=False, through=fork_message_id)
 
         # Find the fork message — must be a user message
         fork_msg = None
