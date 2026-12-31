@@ -691,9 +691,10 @@ class ComposerAsyncWorker:
             )
             started_handoff = True
             await self._run_started(services, running, lease)
-        except SessionOperationRecordDamagedError as damage:
-            # Nobody holds the session: a turn left to be claimed again would be claimed at every scan. It ends with the damage.
-            # Once the turn has started, the damage is an error of that turn like any other.
+        except SessionOperationConflictError as conflict:
+            if conflict.run_detail is None and not isinstance(conflict, SessionOperationRecordDamagedError):
+                await _owned(run_sync_in_worker(self._authority.release_claim, claim))
+                return None
             if running is not None:
                 raise
             await _owned(
@@ -702,11 +703,10 @@ class ComposerAsyncWorker:
                     claim,
                     session_id=claim.session_id,
                     operation_id=claim.operation_id,
-                    failure=project_composer_operation_error(damage, request_id=record.request_id),
+                    failure=project_composer_operation_error(conflict, request_id=record.request_id),
+                    authoritative_failure=conflict.run_detail is not None,
                 )
             )
-        except SessionOperationConflictError:
-            await _owned(run_sync_in_worker(self._authority.release_claim, claim))
         except ComposerOperationPreconditionRefused as exc:
             await _owned(
                 run_sync_in_worker(

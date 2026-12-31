@@ -653,6 +653,8 @@ class ComposerAsyncOperationAuthority:
                 recorded = _record_from_row(old)
                 _binding(old, kind=kind, request_hash=request_hash, actor_user_id=actor_user_id, base_state_id=base_state_id)
                 return recorded, False
+            if conflict := _run_conflict(conn, str(session_id), database_now(conn)):
+                raise conflict
             damaged: _DamagedRows = []
             count = _count_toward_capacity(conn, limit=max_nonterminal, damaged=damaged)
             self._report_damaged(damaged)
@@ -807,6 +809,7 @@ class ComposerAsyncOperationAuthority:
                 or_(jobs.c.claim_token.is_(None), jobs.c.claim_expires_at <= now),
                 ~select(fences.c.session_id)
                 .where(fences.c.session_id == jobs.c.session_id, fences.c.released_at.is_(None), fences.c.lease_expires_at > now)
+                .where(fences.c.operation_kind != SessionOperationKind.EXECUTE.value)
                 .exists(),
                 select(sessions_table.c.id)
                 .where(sessions_table.c.id == jobs.c.session_id, sessions_table.c.archived_at.is_(None))
@@ -844,6 +847,7 @@ class ComposerAsyncOperationAuthority:
                         or_(jobs.c.claim_token.is_(None), jobs.c.claim_expires_at <= now),
                         ~select(fences.c.session_id)
                         .where(fences.c.session_id == str(sid), fences.c.released_at.is_(None), fences.c.lease_expires_at > now)
+                        .where(fences.c.operation_kind != SessionOperationKind.EXECUTE.value)
                         .exists(),
                         select(sessions_table.c.id).where(sessions_table.c.id == str(sid), sessions_table.c.archived_at.is_(None)).exists(),
                     )
@@ -971,6 +975,10 @@ class ComposerAsyncOperationAuthority:
                 envelope = _record_from_row(row)
                 failure = failure.model_copy(update={"body": {**failure.body, "request_id": envelope.request_id}})
             selected = _select_failure_on_connection(row, failure, now=now, authoritative_failure=authoritative_failure)
+            if selected.failure_code == "deadline_expired" and (conflict := _run_conflict(conn, str(session_id), now)):
+                from elspeth.web.sessions.composer_operation_errors import project_composer_operation_error
+
+                selected = project_composer_operation_error(conflict, request_id=row.request_id)
             result = conn.execute(
                 update(jobs).where(*predicates).values(**_terminal_values(selected, now=now, settled_by="settle_unstarted"))
             )
@@ -1379,6 +1387,15 @@ def require_composer_operation_mutation_on_connection(conn: Connection, context:
             remaining_seconds=(restore_utc(row.deadline_at) - now).total_seconds(),
             budget_seconds_at_running=(restore_utc(row.deadline_at) - restore_utc(row.created_at)).total_seconds(),
         )
+
+
+def _run_conflict(conn: Connection, session_id: str, now: datetime) -> RuntimeError | None:
+    from elspeth.web.coordination.repository import SessionOperationConflictError
+
+    row = _lease_row(conn, session_id)
+    if row is None or row.released_at is not None or row.operation_kind != SessionOperationKind.EXECUTE.value:
+        return None
+    return SessionOperationConflictError(SessionOperationKind.EXECUTE) if restore_utc(row.lease_expires_at) > now else None
 
 
 def _lease_row(conn: Connection, session_id: str, *, for_update: bool = False) -> Row[Any] | None:

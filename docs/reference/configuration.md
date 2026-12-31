@@ -1143,10 +1143,13 @@ use an existing fallback column if its schema permits that field. This also
 applies when another output created the file in the same run. A fixed schema
 limits direct rows to its declared fields.
 
-In a new CSV file with an observed or flexible schema, the first direct row that
-can be written sets the columns. A row that is refused, for example for its
-encoding, adds none. A later row with other fields is handled by
-`on_write_failure`.
+In a new local CSV file with an observed or flexible schema, the first ordinary
+row that can be written sets the columns for ordinary rows. Later ordinary
+rows with extra fields go to `on_write_failure`. Rows sent by
+`on_validation_failure` or `on_error` can add columns on the right, even when
+the same output also receives ordinary rows. Other records have empty cells
+in those columns. A refused row adds no columns. A fixed schema still limits
+source and step failures to the declared fields.
 
 For local, Azure Blob and S3 CSV outputs, map every field in a fixed or flexible schema (including optional fields) and every field in `required_fields` in `headers`, or use `headers: normalized`.
 In a CSV `headers` mapping, do not rename a field to a name ending in
@@ -1198,7 +1201,7 @@ as an unknown plugin.
 The local `csv` sink writes each object or list as single-line JSON in one cell, for example `{"tags": ["a", "b"]}`.
 Read the CSV record first, then parse that cell as JSON.
 
-With `format: csv`, the `azure_blob` sink also writes objects and lists as single-line JSON in one cell, for example `[true, null]`.
+With `format: csv`, the `azure_blob` and `aws_s3` sinks also write objects and lists as single-line JSON in one cell, for example `[true, null]`.
 Read the CSV record first, then parse that cell as JSON.
 
 ### Text sink contract
@@ -2881,10 +2884,14 @@ of rows and cannot run one row at a time.
 
 ### Trigger Configuration
 
-> **Not yet met in 0.8.22:** If any aggregation uses `trigger.count` or reads
-> `batch_count` in its condition, `elspeth join` refuses a second worker to keep
-> the groups stable. Let the running worker finish alone, or if it has stopped,
-> use `elspeth resume <run_id>` to check how to continue.
+> **Not yet met in 0.8.22.** A second worker can change which rows go into a
+> group, their order, or which branches reach a merge first. `elspeth join`
+> refuses runs with a count trigger (including a condition that reads
+> `batch_count`), an aggregation or collector fed by a split, one aggregation
+> feeding another, or a merge that can finish without all branches.
+> See [which runs can take another
+> worker](../guides/user-manual.md#adding-a-worker). Let the running worker finish
+> alone. If it has stopped, use `elspeth resume <run_id>` to check how to continue.
 
 Every trigger type is optional. Configure any combination for early flushes, or
 omit `trigger` (or use `{}`) to flush only at end of source, which is always

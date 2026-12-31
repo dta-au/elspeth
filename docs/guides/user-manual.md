@@ -557,6 +557,27 @@ web run that is already `failed` or `interrupted` can be resumed directly.
 the session lease expires 30 seconds after its last renewal by default.
 If a source is still loading, recovery can then end the run.
 
+### Adding a worker
+
+Use `elspeth join <run_id> --settings <settings_file>` with the running
+leader's settings for a live run. Keep one worker if any step can change
+the result according to which row arrives first.
+
+- An aggregation uses `trigger.count` or reads `batch_count` in its condition.
+  A second worker could change which rows go into each group.
+- An aggregation or collector receives parts of split rows, even through
+  other steps. This also applies when one aggregation feeds another.
+  Rows released together could arrive in a different order, even when the
+  group closes at the end of the input.
+- A merge can finish without every branch. This includes `first`,
+  `quorum` below the number of branches and `best_effort` with a timeout.
+  Different branches could contribute to the result.
+
+An end-of-input group of unsplit rows, a split that goes straight to an
+output, and a merge that waits for all branches can all take another worker
+if no other step needs a single worker. If the leader has stopped, use
+`elspeth resume <run_id>` to check how to continue.
+
 ### Leaderless Runs (`abandon`)
 
 In a multi-worker pack (`elspeth run` leader plus `elspeth join` followers),

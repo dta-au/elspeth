@@ -15,7 +15,7 @@ export function useComposer() {
   const error = useSessionStore((s) => s.error);
   const errorDetails = useSessionStore((s) => s.errorDetails);
   const sendMessage = useCallback(
-    (content: string) => composeRequest("send", content),
+    (content: string, restoreDraft?: () => void) => composeRequest("send", content, restoreDraft),
     [composeRequest],
   );
 

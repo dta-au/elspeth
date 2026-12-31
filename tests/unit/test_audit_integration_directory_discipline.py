@@ -16,6 +16,7 @@ PRODUCTION_PATH_AUDIT_TESTS = frozenset(
         "test_contract_violation_token_outcomes.py",
         "test_export.py",
         "test_exporter_batch_queries.py",
+        "test_merged_row_explain.py",
         "test_recorder_explain.py",
         "test_recorder_routing_events.py",
         "test_sink_boundary_orchestrator.py",

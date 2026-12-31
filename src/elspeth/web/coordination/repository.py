@@ -375,8 +375,14 @@ class SessionOperationConflictError(RuntimeError):
     server's next recovery pass releases it.
     """
 
-    def __init__(self, *, session_of_ended_run_lease: str | None = None) -> None:
+    active_run_detail = "A run is active in this session. Wait for it to finish or stop it, then try again."
+    recovering_detail = "The last run in this session was interrupted and is being recovered. Try again shortly."
+
+    def __init__(self, holder: SessionOperationKind | None = None, *, session_of_ended_run_lease: str | None = None) -> None:
         super().__init__("session operation is already active")
+        self.holder = SessionOperationKind.EXECUTE if session_of_ended_run_lease is not None else holder
+        detail = self.recovering_detail if session_of_ended_run_lease is not None else self.active_run_detail
+        self.run_detail = detail if self.holder is SessionOperationKind.EXECUTE else None
         self.session_of_ended_run_lease = session_of_ended_run_lease
 
 
@@ -3749,6 +3755,22 @@ class _RepositoryBlobMutations:
         if fork_operation_id is not None:
             raise BlobInProgressForkError(blob_id, operation_id=fork_operation_id)
 
+        if in_composer_turn(connection, state._operation_context):
+            from elspeth.web.composer.tools.blobs import _state_references_blob
+            from elspeth.web.sessions.converters import composition_record_from_row, state_from_committed_record
+
+            # Without the writer context the selector reads the published version, even mid-turn.
+            states = composition_states_table
+            head = connection.execute(
+                select(states).where(states.c.session_id == state._session_id, states.c.id == selected_state_id(state._session_id))
+            ).one_or_none()
+            if head is not None and _state_references_blob(
+                state_from_committed_record(composition_record_from_row(head)), blob_id, blob.storage_path
+            ):
+                raise BlobStateError(
+                    blob_id, message="The saved pipeline uses this file. Use create_blob for the new content and connect the new file."
+                )
+
         proposal_id = pending_proposal_reference_id(
             connection,
             session_id=state._session_id,
@@ -5812,7 +5834,7 @@ class _SessionOperationAuthorityRepository:
         lease_expires_at = _ensure_utc(row.lease_expires_at)
         if session_row.archived_at is not None:
             if released_at is None and lease_expires_at > database_now:
-                raise SessionOperationConflictError
+                raise SessionOperationConflictError(SessionOperationKind(row.operation_kind))
             raise SessionOperationFenceLost(FenceLossReason.OWNER_INACTIVE)
         if released_at is None:
             if lease_expires_at > database_now:
@@ -5846,7 +5868,7 @@ class _SessionOperationAuthorityRepository:
                         ),
                         operation_kind=operation_kind,
                     )
-                raise SessionOperationConflictError
+                raise SessionOperationConflictError(SessionOperationKind(row.operation_kind))
             if not self._expired_owner_allows_takeover(
                 conn,
                 owner_instance_id=row.owner_instance_id,

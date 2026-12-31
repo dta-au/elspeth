@@ -10,6 +10,7 @@ from threading import Lock
 from typing import Any
 
 import pytest
+import yaml
 from typer.testing import CliRunner
 
 from elspeth.cli import app
@@ -26,6 +27,7 @@ from elspeth.engine.orchestrator.follower import FollowerProcessor
 from elspeth.plugins.transforms.passthrough import PassThrough
 from tests.e2e.recovery.test_follower_join_and_drain import _build_runtime_graph, _real_follower_settings
 from tests.fixtures.landscape import expire_leader_seat, leader_token_for, make_landscape_db
+from tests.helpers.count_group_followers import exercise_restricted_follower
 
 
 def test_only_matching_running_run_names_all_and_only_count_steps(tmp_path: Path) -> None:
@@ -170,9 +172,9 @@ def _lead(command: list[str], ready: Event, release: Event, at_barrier: bool) ->
         return process(plugin, *args, **kwargs)
 
     with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(RunCoordinationRepository, "worker_heartbeat", heartbeat)
         if at_barrier:
             # For the kill case one child is durably waiting and three are still ready.
-            patch.setattr(RunCoordinationRepository, "worker_heartbeat", heartbeat)
             patch.setattr(TokenSchedulerRepository, "mark_blocked", after_block)
         else:
             patch.setattr(PassThrough, "process", before_process)
@@ -185,6 +187,119 @@ def _snapshot(db: sqlite3.Connection) -> tuple[list[tuple[Any, ...]], ...]:
         db.execute("select * from run_coordination_events order by seq").fetchall(),
         db.execute("select * from token_work_items order by creation_seq").fetchall(),
     )
+
+
+def _arrival_settings(root: Path, case: str) -> Path:
+    path = _settings(root, "")
+    config = yaml.safe_load(path.read_text())
+    source = config["sources"]["primary"]
+    source["options"]["schema"] = {"mode": "observed"}
+    if case in ("split", "plain", "serial", "routed", "forked"):
+        group = config["aggregations"][0]
+        group.update(plugin="report_assemble", options={"text_field": "text", "join_with": " ", "schema": {"mode": "observed"}})
+        del group["trigger"]
+        rows = [{"items": list("abcdef")}]
+        if case != "split":
+            rows = [{"text": letter, "value": i} for i, letter in enumerate("abcdef")]
+            source["on_success"] = "texts"
+            del config["transforms"][0]
+        if case in ("routed", "forked"):
+            source["on_success"] = "raw"
+            forked = case == "forked"
+            config["gates"] = [
+                {
+                    "name": "forker",
+                    "input": "raw",
+                    "condition": str(forked),
+                    "on_error": "discard",
+                    "routes": {"true": "fork", "false": "output" if forked else "texts"},
+                    "fork_to": ["texts" if forked else "a", "b"],
+                }
+            ]
+            service = config["transforms"][0]
+            for branch in config["gates"][0]["fork_to"]:
+                if branch != "texts":
+                    config["transforms"].append(dict(service, name=f"branch_{branch}", input=branch, on_success="output"))
+        if case == "serial":
+            source["on_success"] = "raw"
+            config["aggregations"].insert(
+                0,
+                {
+                    "name": "buffer",
+                    "plugin": "batch_rank",
+                    "input": "raw",
+                    "on_success": "texts",
+                    "on_error": "discard",
+                    "output_mode": "passthrough",
+                    "options": {"schema": {"mode": "observed"}, "value_field": "value"},
+                },
+            )
+    else:
+        rows = [{"id": 1}]
+        del config["aggregations"]
+        config["gates"] = [
+            {
+                "name": "forker",
+                "input": "raw",
+                "condition": "True",
+                "on_error": "discard",
+                "routes": {"true": "fork", "false": "output"},
+                "fork_to": list("abc"),
+            }
+        ]
+        service = config["transforms"][1]
+        config["transforms"] = [dict(service, name=f"service_{x}", input=x, on_success=f"done_{x}") for x in "abc"]
+        merge = {"name": "merged", "branches": {x: f"done_{x}" for x in "abc"}, "policy": case, "merge": "nested", "on_success": "output"}
+        if case in ("quorum", "full"):
+            merge.update(policy="quorum", quorum_count=2 if case == "quorum" else 3)
+        if case == "best_effort":
+            merge["timeout_seconds"] = 60
+        config["coalesce"] = [merge]
+    (root / "in.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
+    path.write_text(yaml.safe_dump(config))
+    return path
+
+
+@pytest.mark.timing_sensitive
+@pytest.mark.parametrize("case", ["split", "plain", "serial", "routed", "forked", "quorum", "first", "best_effort", "require_all", "full"])
+def test_join_depends_on_arrival(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str) -> None:
+    settings = _arrival_settings(tmp_path, case)
+    spawn = multiprocessing.get_context("spawn")
+    ready, release = spawn.Event(), spawn.Event()
+    leader = spawn.Process(target=_lead, args=(["run", "-s", str(settings)], ready, release, False))
+    run = FollowerProcessor.run
+
+    def drain(worker: FollowerProcessor, ctx: Any) -> Any:
+        release.set()
+        return run(worker, ctx)
+
+    monkeypatch.setattr(FollowerProcessor, "run", drain)
+    leader.start()
+    try:
+        assert ready.wait(60), leader.exitcode
+        with closing(sqlite3.connect(tmp_path / "audit.db")) as db:
+            ((run_id,),) = db.execute("select run_id from runs").fetchall()
+            before = _snapshot(db)
+            result = CliRunner().invoke(app, ["join", run_id, "-s", str(settings)])
+            if case in ("plain", "routed", "require_all", "full"):
+                assert result.exit_code == 0, result.output
+                assert db.execute("select status from run_workers where role='follower'").fetchall() == [("departed",)]
+            else:
+                assert result.exit_code == 1, result.output
+                assert _snapshot(db) == before
+                if case in ("split", "serial", "forked"):
+                    assert '"pairs"' in result.stderr and "order" in result.stderr
+                else:
+                    assert '"merged"' in result.stderr and "branches" in result.stderr
+            release.set()
+            leader.join(60)
+            assert leader.exitcode == (1 if case in ("first", "quorum") else 0)
+            if case in ("plain", "split", "serial", "routed"):
+                assert json.loads((tmp_path / "output.jsonl").read_text())["report_body"] == "a b c d e f"
+    finally:
+        if leader.is_alive():
+            leader.kill()
+        leader.join()
 
 
 @pytest.mark.timing_sensitive
@@ -240,6 +355,13 @@ def test_join_while_grouping(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tr
                 assert json.loads(result.stderr) == {"event": "join_refused", "run_id": run_id, "reason": reason}
                 assert _snapshot(db) == before
             else:
+                if trigger != "none":
+                    assert result.exit_code == 1, result.output
+                    assert '"pairs"' in result.stderr and "order" in result.stderr
+                    assert _snapshot(db) == before
+                    # Keep the successful drain proof for every original split shape.
+                    with exercise_restricted_follower():
+                        result = runner.invoke(app, args)
                 assert result.exit_code == 0, result.output
                 assert db.execute("select status from run_workers where role='follower'").fetchall() == [("departed",)]
             if kill:

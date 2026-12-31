@@ -62,6 +62,7 @@ from elspeth.plugins.infrastructure.display_headers import (
 )
 from elspeth.plugins.infrastructure.sample_connection_options import require_deployment_connection_value
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
+from elspeth.plugins.sinks._csv_cells import CSVCellError, csv_cell
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._remote_object_effects import (
     RemoteObjectCollisionError,
@@ -515,6 +516,12 @@ def _csv_scalar_text(value: Any) -> str:
         if conversion_failed:
             raise S3RecordSerializationError from None
         return rendered
+    try:
+        cell = csv_cell(value)
+    except CSVCellError:
+        raise S3RecordSerializationError from None
+    if type(cell) is str:
+        return cell
     raise S3RecordSerializationError
 
 
@@ -740,7 +747,7 @@ class AWSS3Sink(BaseSink, RestagingSinkEffectCapability):
     name = "aws_s3"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d14e1988ef0f9ef4"
+    source_file_hash: str | None = "sha256:7ab81bc7b91ea675"
     config_model = AWSS3SinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.HTTP

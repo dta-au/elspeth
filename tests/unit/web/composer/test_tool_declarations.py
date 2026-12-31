@@ -90,7 +90,7 @@ _EXPECTED_CREATE_BLOB_DEFINITION: dict[str, object] = {
 _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
     "name": "update_blob",
     "description": (
-        "Replace an unbound text file's content only if it belongs to the assistant. For file_inject, ask the user to upload the "
+        "Replace an assistant text file only if neither the saved pipeline nor the draft uses it. For file_inject, ask the user to upload the "
         "changed file and connect that upload with wire_blob_inline_ref. For other user files, bound files, PDFs or images, use "
         "create_blob and connect the new file. Keeps name and MIME type; content you write makes the file yours, not the user's, "
         "so binding it as a source needs the user's review. Returns `blob_id`, `filename`, `mime_type`, `content_hash`, "
@@ -117,7 +117,8 @@ _EXPECTED_UPDATE_BLOB_DEFINITION: dict[str, object] = {
 _EXPECTED_DELETE_BLOB_DEFINITION: dict[str, object] = {
     "name": "delete_blob",
     "description": (
-        "Delete an unbound blob belonging to the assistant and its storage. Disconnect it first, then delete it. Only the user can "
+        "Delete an unbound blob belonging to the assistant and its storage. Neither the draft nor the saved pipeline may use it. "
+        "For changes, use create_blob and connect the new file. Delete the old file in a later turn. Only the user can "
         "delete a user file, on the page. Returns the deleted `blob_id` and `deleted`: true."
     ),
     "parameters": {

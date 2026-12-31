@@ -5,7 +5,7 @@
   },
   "src/elspeth/web/coordination/composer_operation_authority.py": {
     "protected_exports": [],
-    "sha256": "331610606ff5551209b70fc19b3e40ee5021f2ca5963adbefbbf41a6bf310cd6"
+    "sha256": "7f361988a25e31ccfca43404a8c605d965335f4dcfc1986b59c97f6fd9f49847"
   },
   "src/elspeth/web/coordination/lifecycle.py": {
     "protected_exports": [],
@@ -30,7 +30,7 @@
       "worker_lost_error",
       "project_composer_operation_error"
     ],
-    "sha256": "47ff53b975fa836770f6b1e3fe502cb498af0d183aee5ebfa38d7c07fbdc3267"
+    "sha256": "b803a161fa8c69ab6dd9c1982e89ff519f59efb143dcb52ecaf372aeeaab9fd6"
   },
   "src/elspeth/web/sessions/composer_operations.py": {
     "protected_exports": [

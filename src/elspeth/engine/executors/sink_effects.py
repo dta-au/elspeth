@@ -54,6 +54,7 @@ from elspeth.contracts.sink_effects import (
     SinkEffectAttemptRequest,
     SinkEffectAttemptResult,
     SinkEffectAttemptState,
+    SinkEffectAuditContextCapability,
     SinkEffectAuditExportSnapshotInput,
     SinkEffectCommitResult,
     SinkEffectDescriptorMode,
@@ -614,7 +615,8 @@ class SinkEffectCoordinator:
                     results.append(self._load_finalized(refreshed.effect_id))
                     break
                 try:
-                    partition_request = self._request_for_effect(refreshed, request)
+                    paths = isinstance(sink, SinkEffectAuditContextCapability) and sink.requires_terminal_path
+                    partition_request = self._request_for_effect(refreshed, request, include_paths=paths)
                     results.append(self._execute_effect(refreshed, partition_request, sink, coordination_token=coordination_token))
                 except SinkEffectLeaseHeld as exc:
                     if not wait_for_lease:
@@ -1513,6 +1515,7 @@ class SinkEffectCoordinator:
         self,
         effect: SinkEffect,
         request: SinkEffectExecutionRequest,
+        include_paths: bool,
     ) -> SinkEffectExecutionRequest:
         if type(request.effect_input) is not SinkEffectPipelineMembersInput:
             return request
@@ -1534,6 +1537,7 @@ class SinkEffectCoordinator:
                     caller,
                     ordinal=durable.ordinal,
                     member_effect_id=durable.member_effect_id,
+                    terminal_path=finalization.path if include_paths else None,
                 )
             )
             # The durable ordinal is authoritative and differs whenever a batch
@@ -1606,6 +1610,10 @@ class SinkEffectCoordinator:
         )
         for predecessor in chain:
             durable_members = self._effects.get_members(predecessor.effect_id)
+            paths = {}
+            if current_members and current_members[0].terminal_path is not None:
+                accepted = {m.token_id for m in durable_members if m.prepared_disposition == "accepted"}
+                paths = self._completed_outcomes(predecessor, accepted)
             restored = (
                 {
                     member.token_id: member
@@ -1638,7 +1646,8 @@ class SinkEffectCoordinator:
                     member = replace(known, member_effect_id=durable.member_effect_id)
                 else:
                     member = self._hydrate_member(durable)
-                snapshot.append(replace(member, ordinal=len(snapshot)))
+                path = paths[durable.token_id].path if paths else member.terminal_path
+                snapshot.append(replace(member, ordinal=len(snapshot), terminal_path=path))
         current_start = len(snapshot)
         snapshot.extend(replace(member, ordinal=current_start + ordinal) for ordinal, member in enumerate(current_members))
         return tuple(snapshot), delivered_count
@@ -1657,14 +1666,7 @@ class SinkEffectCoordinator:
         token_ids = {member.token_id for member in durable_members}
         if len(token_ids) != len(durable_members) or [member.ordinal for member in durable_members] != list(range(len(durable_members))):
             raise LandscapeRecordError("sink routing context predecessor membership is not dense and unique")
-        completed: dict[str, TokenOutcome] = {}
-        for outcome in self._factory.query.get_token_outcomes_for_tokens(effect.run_id, tuple(token_ids)):
-            if outcome.run_id != effect.run_id or outcome.token_id not in token_ids:
-                raise LandscapeRecordError("sink routing context outcome has foreign ownership")
-            if outcome.completed:
-                if outcome.token_id in completed:
-                    raise LandscapeRecordError("sink routing context has ambiguous completed outcomes")
-                completed[outcome.token_id] = outcome
+        completed = self._completed_outcomes(effect, token_ids)
         restored: list[SinkEffectMember] = []
         primary_members: dict[str, defaultdict[str, list[SinkEffectMemberRecord]]] = {}
         for durable in durable_members:
@@ -1677,8 +1679,6 @@ class SinkEffectCoordinator:
                 or durable.prepared_disposition != "accepted"
             ):
                 raise LandscapeRecordError("sink routing context requires exact all-accepted predecessor membership")
-            if durable.token_id not in completed:
-                raise LandscapeRecordError("sink routing context is missing its completed outcome")
             terminal = completed[durable.token_id]
             if terminal.outcome is None:
                 raise LandscapeRecordError("sink routing context is missing its completed outcome")
@@ -1761,6 +1761,19 @@ class SinkEffectCoordinator:
         if compute_pipeline_membership_hash(members) != effect.membership_or_manifest_hash:
             raise LandscapeRecordError("sink routing context does not bind the original effect membership")
         return members
+
+    def _completed_outcomes(self, effect: SinkEffect, token_ids: set[str]) -> dict[str, TokenOutcome]:
+        completed: dict[str, TokenOutcome] = {}
+        for outcome in self._factory.query.get_token_outcomes_for_tokens(effect.run_id, tuple(token_ids)):
+            if outcome.run_id != effect.run_id or outcome.token_id not in token_ids:
+                raise LandscapeRecordError("sink routing context outcome has foreign ownership")
+            if outcome.completed:
+                if outcome.token_id in completed:
+                    raise LandscapeRecordError("sink routing context has ambiguous completed outcomes")
+                completed[outcome.token_id] = outcome
+        if completed.keys() != token_ids:
+            raise LandscapeRecordError("sink routing context is missing its completed outcome")
+        return completed
 
     def _persist_pipeline_member_payloads(self, effect_input: object) -> None:
         if type(effect_input) is not SinkEffectPipelineMembersInput:

@@ -15,6 +15,17 @@ def at_source_end(template: str) -> str:
 
 
 @contextmanager
+def exercise_restricted_follower() -> Iterator[None]:
+    """Keep testing follower execution behind the temporary arrival restriction.
+
+    Restore ordinary admission here when followers preserve group and branch
+    results. Only the arrival check is replaced, for the duration of admission.
+    """
+    with patch("elspeth.engine.orchestrator.join_admission._arrival_risk", return_value=None):
+        yield
+
+
+@contextmanager
 def allow_count_group_follower() -> Iterator[None]:
     """Keep testing follower work released by a count while input is still arriving.
 

@@ -275,6 +275,16 @@ def test_the_same_name_twice_is_named_by_its_line_without_its_value(tmp_path: Pa
     path = _file(_document(), tmp_path)
     path.write_text(path.read_text() + "retry: {max_attempts: 5}\nretry: {max_attempts: 9}\n")
     line = len(path.read_text().splitlines())
+    with pytest.raises(yaml.YAMLError) as caught:
+        load_settings(path)
+    assert str(caught.value) == f"{path}: repeated key 'retry' on line {line}. Rename or remove it."
+
+
+def test_duplicate_found_only_by_settings_scalar_rules_still_omits_values(tmp_path: Path) -> None:
+    # The settings reader understands 0o10 as octal. PyYAML reads it as text.
+    path = _file(_document(), tmp_path)
+    path.write_text(path.read_text() + "queues:\n  0o10: first\n  8: second\n")
+    line = len(path.read_text().splitlines())
     sentence = f"settings.yaml: the key in line {line} stands twice in its section; rename or remove one of them"
     with pytest.raises(ValueError, match=f"^{re.escape(sentence)}$"):
         load_settings(path)

@@ -138,6 +138,7 @@ function focusWhenShown(trigger: HTMLElement): void {
 /** User-facing reason for a failed upload: storage quota, size, file type, or a generic retry. */
 export function uploadRefusalMessage(err: unknown): string {
   const refusal = (typeof err === "object" && err !== null ? err : {}) as Partial<ApiError>;
+  if (refusal.status === 409 && refusal.detail) return refusal.detail;
   if (refusal.status === 413 && refusal.storage_quota !== undefined) return storageQuotaMessage(refusal.storage_quota);
   if (refusal.status === 413 && refusal.error_type === "storage_quota_exceeded") {
     return "Storage quota reached. Free storage or ask an administrator to review the applicable limit, then try again.";

@@ -948,6 +948,7 @@ function makeDiagnostics(overrides: Partial<RunDiagnostics> = {}): RunDiagnostic
       {
         token_id: "token-1",
         row_id: "row-1",
+        source_node_id: "source_primary",
         row_index: 0,
         lineage: [],
         join_group_id: null,
@@ -1697,15 +1698,20 @@ describe("executionStore WebSocket lifecycle", () => {
       `The model service has failed on one row since ${time.format(start)}. If it goes on failing, the row goes to the error output and the run goes on. ${limit}`,
     )).toBeInTheDocument();
     expect(screen.getAllByText(/model service/)).toHaveLength(1);
-    for (const [kind, message] of [
-      ["key_refused", "The model service refuses the key since 14:03. The run waits and goes on by itself once the key is accepted again."],
-      ["no_credit", "The model service reports no credit since 14:03. The run waits and goes on by itself once there is credit again."],
+    for (const [wait, message] of [
+      [{ kind: "key_refused", key_entry: "MODEL" }, "The model service has refused the key MODEL for step score since 14:03."],
+      [{ kind: "no_credit" }, "The model service reports no credit since 14:03. The run waits and goes on by itself once there is credit again."],
+      [{ kind: "key_refused", key_entry: null }, "The model service has refused the key for step score since 14:03."],
     ] as const) {
-      act(() => handlers.onModelWait?.({ kind, since, until, step: "score" }));
-      expect(screen.getByText(`${message} ${limit}`)).toBeInTheDocument();
-      act(() => handlers.onModelWait?.({ kind, since, until: null, step: "score" }));
-      expect(screen.getByText(message)).toBeInTheDocument();
+      const advice = wait.kind === "key_refused"
+        ? " The run resumes automatically only if the service accepts that same key again. To stop the run, select Cancel, then Cancel pipeline. Start it again with the new key."
+        : "";
+      act(() => handlers.onModelWait?.({ ...wait, since, until, step: "score" }));
+      expect(screen.getByText(`${message}${advice} ${limit} If the problem persists until then, the run gives up on this row and continues.`)).toBeInTheDocument();
+      act(() => handlers.onModelWait?.({ ...wait, since, until: null, step: "score" }));
+      expect(screen.getByText(message + advice)).toBeInTheDocument();
       expect(container).not.toHaveTextContent(limit);
+      expect(container).not.toHaveTextContent("gives up");
     }
     expect(container).not.toHaveTextContent("MODEL");
     act(() => handlers.onModelWait?.(null));

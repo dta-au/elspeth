@@ -993,6 +993,7 @@ class RunDiagnosticToken(_StrictResponse):
 
     token_id: str
     row_id: str
+    source_node_id: str
     row_index: int | None = Field(ge=0)
     lineage: list[RunDiagnosticLineageFrame]
     join_group_id: str | None

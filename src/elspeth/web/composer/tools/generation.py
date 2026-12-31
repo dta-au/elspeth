@@ -2947,6 +2947,8 @@ class UnresolvedClaimedProofBlob:
     negative branch to ``ResolvedProofBlob`` because this marker cannot be subclassed.
     """
 
+    missing: bool = False
+
 
 @final
 @dataclass(frozen=True, slots=True)

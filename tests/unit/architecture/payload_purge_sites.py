@@ -1356,6 +1356,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("SourceBoundPayloadStore.store", "store", "self._current_store.store(content)"),
         ("SourceBoundPayloadStore.exists", "exists", "self._source_store.exists(content_hash)"),
     ),
+    # Opens a template or lookup file for reading, so that a refusal can name the file.
+    "core/template_materialization.py": (("TemplateOptionMaterializer._load_content", "filesystem", "file_path.open(encoding='utf-8')"),),
     # Files that no ledger row accounts for. Canonical names take the reconcile route.
     "engine/dependency_resolver.py": (
         ("_load_depends_on", "filesystem", "settings_path.open(encoding='utf-8')"),

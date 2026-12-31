@@ -114,10 +114,14 @@ preceded by a filesystem-writability preflight. No supervisor daemon.
 
 > **31 December 2026**
 >
-> **Not yet met in 0.8.22:** If any aggregation uses `trigger.count` or reads
-> `batch_count` in its condition, `elspeth join` refuses a second worker to keep
-> the groups stable. Let the running worker finish alone, or if it has stopped,
-> use `elspeth resume <run_id>` to check how to continue.
+> **Not yet met in 0.8.22.** A second worker can change which rows go into a
+> group, their order, or which branches reach a merge first. `elspeth join`
+> refuses runs with a count trigger (including a condition that reads
+> `batch_count`), an aggregation or collector fed by a split, one aggregation
+> feeding another, or a merge that can finish without all branches.
+> See [which runs can take another
+> worker](../../guides/user-manual.md#adding-a-worker). Let the running worker finish
+> alone. If it has stopped, use `elspeth resume <run_id>` to check how to continue.
 
 Identity is `worker:{run_id}:{uuid4().hex}`, registered in `run_workers` and
 used as the scheduler `lease_owner` — extending, never reshaping, ADR-026's
