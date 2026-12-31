@@ -46,6 +46,7 @@ from elspeth.plugins.infrastructure.clients.llm import (
     ProviderConversionError,
     RateLimitError,
     ServerError,
+    completion_declares_error,
     public_llm_error_category,
 )
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
@@ -1529,6 +1530,27 @@ def test_sdk_tool_call_data_is_rejected_and_replayed(finish: str, content: str) 
     error = _round_trip_sdk_rejection(FakeOpenAIClient(response=response))
     assert isinstance(error, MalformedGenerationError)
     assert error.reason == "unexpected_tool_calls"
+
+
+@pytest.mark.parametrize(
+    ("error", "reported"),
+    [
+        (None, False),
+        ("", False),
+        ({}, False),
+        ({"message": "", "type": "", "param": None, "code": None}, False),
+        (False, False),
+        ({"message": "", "code": 0}, False),
+        ("overloaded", True),
+        ({"message": "overloaded"}, True),
+        ({"message": "", "code": 503}, True),
+        (["overloaded"], True),
+        (True, True),
+    ],
+)
+def test_only_an_error_that_says_something_counts(error: object, reported: bool) -> None:
+    assert completion_declares_error({"error": error, "choices": [{}]}) is reported
+    assert completion_declares_error({"choices": [{"error": error}]}) is reported
 
 
 @pytest.mark.parametrize("on_top", [True, False])
