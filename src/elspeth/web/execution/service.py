@@ -53,7 +53,7 @@ from elspeth.contracts.checkpoint import ResumeRefusalCause
 from elspeth.contracts.cli import ProgressEvent
 from elspeth.contracts.coordination import StopCause, StoreUnansweredPolicy
 from elspeth.contracts.database_url import InvalidDatabaseURL
-from elspeth.contracts.enums import CallType, RunStatus, is_llm_authored_creation_modality
+from elspeth.contracts.enums import CallType, CreationModality, RunStatus, is_llm_authored_creation_modality
 from elspeth.contracts.errors import (
     AuditIntegrityError,
     GracefulShutdownError,
@@ -262,6 +262,7 @@ from elspeth.web.interpretation_state import (
     with_prompt_shield_reviews,
 )
 from elspeth.web.landscape_access import audit_store_did_not_answer, open_landscape_db, read_audit_run_status, store_refuses_writes
+from elspeth.web.paths import SOURCE_LOCAL_PATH_OPTION_KEYS, source_file_lacks_binding
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, WebPluginPolicy
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import validate_plugin_policy
@@ -2484,22 +2485,42 @@ class ExecutionServiceImpl:
                         blob_reads.mark_uncacheable()
                     return UnresolvedClaimedProofBlob()
 
+            def unreviewed_source_refusal(name: str, *, needs_upload: bool = False) -> ValidationResult:
+                message = f"Source '{name}' needs review. Ask Composer to connect its file to '{name}', then review the rows."
+                if needs_upload:
+                    message += " If the file is not in this session's files, upload it first."
+                return file_refusal(
+                    source_component_id(name),
+                    "source",
+                    "source_file_review_required",
+                    message,
+                    "Connect the file, then review the rows.",
+                )
+
             for name, source in state.sources.items():
-                authoring = _source_authoring_metadata(source.options)
-                if authoring is None:
-                    continue
                 blob = verified_source(source.options["blob_ref"]) if "blob_ref" in source.options else None
-                if type(blob) is ResolvedProofBlob:
-                    if blob.verified_content_hash == authoring["content_hash"]:
-                        continue
-                    reason, advice = "has changed", "Reconnect the file"
-                elif "blob_ref" not in source.options or (type(blob) is UnresolvedClaimedProofBlob and blob.missing):
-                    reason, advice = "is missing", "Create a new file and connect it"
-                else:
-                    message = f"Source '{name}' could not be read now. Try again."
-                    return file_refusal(source_component_id(name), "source", "source_blob_unavailable", message, "Try again.")
-                message = f"Source '{name}' {reason}. Ask Composer to {advice.lower()} to '{name}', then review the rows."
-                return file_refusal(source_component_id(name), "source", "source_file_review_stale", message, advice + ".")
+                authoring = _source_authoring_metadata(source.options)
+                if authoring is not None:
+                    if type(blob) is ResolvedProofBlob:
+                        if blob.verified_content_hash == authoring["content_hash"]:
+                            continue
+                        reason, advice = "has changed", "Reconnect the file"
+                    elif "blob_ref" not in source.options or (type(blob) is UnresolvedClaimedProofBlob and blob.missing):
+                        reason, advice = "is missing", "Create a new file and connect it"
+                    else:
+                        message = f"Source '{name}' could not be read now. Try again."
+                        return file_refusal(source_component_id(name), "source", "source_blob_unavailable", message, "Try again.")
+                    message = f"Source '{name}' {reason}. Ask Composer to {advice.lower()} to '{name}', then review the rows."
+                    return file_refusal(source_component_id(name), "source", "source_file_review_stale", message, advice + ".")
+                if source_file_lacks_binding(source.options):
+                    return unreviewed_source_refusal(name, needs_upload=True)
+                if type(blob) is UnresolvedClaimedProofBlob and blob.missing:
+                    message = f"Source '{name}' is missing its file. Upload it again, then ask Composer to connect it to '{name}'."
+                    return file_refusal(
+                        source_component_id(name), "source", "source_blob_unavailable", message, "Upload the file, then connect it."
+                    )
+                if type(blob) is ResolvedProofBlob and CreationModality(blob.metadata["creation_modality"]).requires_llm_provenance():
+                    return unreviewed_source_refusal(name)
 
         diagnostics = compute_proof_diagnostics(state, context=proof)
         return _merge_authoritative_proof_diagnostics(result, diagnostics)
@@ -3311,7 +3332,7 @@ class ExecutionServiceImpl:
         # authenticated user could skip validation and execute a state that
         # reads files outside the allowed directories.
         if composition_state.sources:
-            from elspeth.web.paths import SOURCE_LOCAL_PATH_OPTION_KEYS, allowed_source_directories, resolve_data_path
+            from elspeth.web.paths import allowed_source_directories, resolve_data_path
 
             allowed_dirs = allowed_source_directories(str(self._settings.data_dir), session_id=str(session_id))
             for source_name, source in composition_state.sources.items():

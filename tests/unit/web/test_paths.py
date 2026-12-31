@@ -42,7 +42,7 @@ def test_web_admission_retains_real_session_confinement(tmp_path: Path, kind: st
     }[location]
     session_id = None if location == "no-session" else "sess-a"
     if kind == "source":
-        error = _validate_source_path({"path": path}, str(tmp_path), session_id=session_id)
+        error = _validate_source_path({"path": path, "blob_ref": "bound-source"}, str(tmp_path), session_id=session_id)
     elif kind == "sink":
         error = _validate_sink_path({"path": path}, str(tmp_path), session_id=session_id)
     else:

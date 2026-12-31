@@ -14,12 +14,14 @@ import httpx
 import litellm
 import openai
 import pytest
+from sqlalchemy import select
 
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.bounded_json import JSON_MAX_TOTAL_UTF8_BYTES
 from elspeth.web.execution.retained_inputs import read_retained_input
 from elspeth.web.execution.service import RunBridgeUnsettledError
 from elspeth.web.sessions.converters import state_from_record
+from elspeth.web.sessions.models import session_operation_fences_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.helpers import execution_custody
 from tests.helpers.composer_operations import message_body, submit_and_settle
@@ -113,7 +115,7 @@ async def _start(s: _Session) -> tuple[str, str]:
     return answers[0]["data"]["blob_id"], await _approve(s, ORIGINAL)
 
 
-async def _run(s: _Session, rows: str) -> UUID:
+async def _run(s: _Session, rows: str, *, relative_output: str | None = None) -> UUID:
     executed = await s.client.post(f"{s.url}/execute")
     assert executed.status_code == 202, executed.text
     run_id = UUID(executed.json()["run_id"])
@@ -121,7 +123,7 @@ async def _run(s: _Session, rows: str) -> UUID:
         while (run := await s.app.state.session_service.get_run(run_id)).status in {"running", "pending", "queued"}:
             await asyncio.sleep(0.02)
     assert run.status == "completed", run
-    path = Path(s.app.state.settings.data_dir) / "outputs" / str(s.session_id) / "result.csv"
+    path = Path(s.app.state.settings.data_dir) / (relative_output or f"outputs/{s.session_id}/result.csv")
     with path.open(newline="") as stream:
         assert list(csv.reader(stream)) == list(csv.reader(rows.splitlines()))
     return run_id
@@ -381,6 +383,204 @@ async def test_verbatim_source_and_upload_need_no_invented_rows_card(tmp_path, m
         assert replies[1]["success"]
         head = await s.app.state.session_service.get_current_state(s.session_id)
         assert "source_authoring" not in head.sources["source"]["options"]
+        await _ready(s)
+        await _run(s, ORIGINAL)
+
+
+@pytest.mark.asyncio
+async def test_source_file_is_reviewed_before_its_first_run(tmp_path, monkeypatch, execution_fixture):
+    async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, upload):
+        assert upload
+        s.app.state.execution_service._blob_service = s.app.state.blob_service
+        await s.answer_source_card()
+        await _ready(s)
+        replies = await _turn(s, "Use these rows exactly:\n" + ORIGINAL, _create(ORIGINAL), "connect new")
+        assert replies[1]["success"]
+        blob = replies[0]["data"]["blob_id"]
+        reviewed_version = await _head(s)
+        head = await s.app.state.session_service.get_current_state(s.session_id)
+        assert "source_authoring" not in head.sources["source"]["options"]
+        assert (await _turn(s, "Use my upload instead.", _connect(upload)))[0]["success"]
+        changed = await _turn(s, "Replace the unused file.", ("update_blob", {"blob_id": blob, "content": CHANGED}))
+        assert changed[0]["success"]
+        restored = await s.client.post(
+            f"{s.url}/state/revert",
+            json={"operation_id": str(uuid4()), "state_id": reviewed_version},
+        )
+        assert restored.status_code == 200, restored.text
+
+        executed = await s.client.post(f"{s.url}/execute")
+        assert executed.status_code == 422, executed.text
+        [error] = executed.json()["detail"]["errors"]
+        assert error["error_code"] == "source_file_review_required"
+        assert error["message"] == ("Source 'source' needs review. Ask Composer to connect its file to 'source', then review the rows.")
+        assert await s.cards() == []
+
+        rebound = await _turn(s, "Connect the file to 'source', then review the rows.", _connect(blob))
+        assert rebound[0]["success"]
+        await _approve(s, CHANGED)
+        await _run(s, CHANGED)
+
+
+@pytest.mark.asyncio
+async def test_a_source_path_is_connected_before_its_first_run(tmp_path, monkeypatch, execution_fixture):
+    async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, upload):
+        assert upload
+        s.app.state.execution_service._blob_service = s.app.state.blob_service
+        await s.answer_source_card()
+        await _ready(s)
+        service = s.app.state.session_service
+        document = state_from_record(await service.get_current_state(s.session_id)).to_dict()
+        options = document["sources"]["source"]["options"]
+        rows = Path(options["path"]).read_text()
+        del options["blob_ref"]
+        assert options.pop("mode") == "bind_source"
+        async with acquire_operation_context(service, s.session_id, SessionOperationKind.COMPOSE) as context:
+            await service.save_composition_state(
+                s.session_id,
+                CompositionStateData(
+                    sources=document["sources"],
+                    nodes=document["nodes"],
+                    edges=document["edges"],
+                    outputs=document["outputs"],
+                    metadata_=document["metadata"],
+                    is_valid=False,
+                ),
+                provenance="tool_call",
+                session_operation_context=context,
+            )
+
+        executed = await s.client.post(f"{s.url}/execute")
+        assert executed.status_code == 422, executed.text
+        [error] = executed.json()["detail"]["errors"]
+        assert error["error_code"] == "source_file_review_required"
+        assert error["message"] == (
+            "Source 'source' needs review. Ask Composer to connect its file to 'source', then review the rows. "
+            "If the file is not in this session's files, upload it first."
+        )
+        assert error["suggestion"] == "Connect the file, then review the rows."
+
+        assert (await _turn(s, "Connect the file, then review the rows.", _connect(upload)))[0]["success"]
+        await _ready(s)
+        await _run(s, rows)
+
+
+@pytest.mark.asyncio
+async def test_a_missing_upload_is_connected_again_before_run(tmp_path, monkeypatch, execution_fixture):
+    async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, upload):
+        assert upload
+        s.app.state.execution_service._blob_service = s.app.state.blob_service
+        await s.answer_source_card()
+        await _ready(s)
+        deleted = await s.client.delete(f"{s.url}/blobs/{upload}")
+        assert deleted.status_code == 204, deleted.text
+
+        executed = await s.client.post(f"{s.url}/execute")
+        assert executed.status_code == 422, executed.text
+        [error] = executed.json()["detail"]["errors"]
+        assert error["error_code"] == "source_blob_unavailable"
+        assert error["message"] == "Source 'source' is missing its file. Upload it again, then ask Composer to connect it to 'source'."
+
+        uploaded = await s.client.post(f"{s.url}/blobs", files={"file": ("rows.csv", ORIGINAL.encode(), "text/csv")})
+        assert uploaded.status_code == 201, uploaded.text
+        assert (await _turn(s, "Connect the uploaded file to 'source'.", _connect(uploaded.json()["id"])))[0]["success"]
+        await _ready(s)
+        await _run(s, ORIGINAL)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "way",
+    ["set_source_absolute", "set_source_relative", "set_pipeline"],
+    ids=["set-source-absolute", "set-source-relative", "set-pipeline"],
+)
+async def test_source_file_uses_the_reviewable_binding(tmp_path, monkeypatch, execution_fixture, way):
+    async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, _):
+        s.app.state.execution_service._blob_service = s.app.state.blob_service
+        await s.answer_source_card()
+        await _ready(s)
+        [created, *_] = await _turn(s, "Make a source file.", _create(CHANGED))
+        blob = created["data"]["blob_id"]
+        absolute = tmp_path / "blobs" / str(s.session_id) / f"{blob}_colours.csv"
+        path = str(absolute if way != "set_source_relative" else absolute.relative_to(tmp_path))
+        source = {
+            "plugin": "csv",
+            "on_success": "rows",
+            "on_validation_failure": "discard",
+            "options": {
+                "path": path,
+                "schema": {"mode": "fixed", "fields": ["colour: str", "size: str"]},
+            },
+        }
+        call: Call = ("set_pipeline", {"pipeline": _pipeline(s.session_id, source)}) if way == "set_pipeline" else ("set_source", source)
+        [refused, *_] = await _turn(s, "Use that source file.", call)
+        assert not refused["success"]
+        [error] = refused["validation"]["errors"]
+        assert error["error_code"] == "source_path_policy_invalid"
+        assert "set_source_from_blob" in error["message"]
+        assert "upload" in error["message"].lower()
+        assert await s.cards() == []
+
+        rebound = await _turn(s, "Use set_source_from_blob for that file.", _connect(blob))
+        assert rebound[0]["success"]
+        await _approve(s, CHANGED)
+        await _run(s, CHANGED)
+
+
+@pytest.mark.asyncio
+async def test_a_finished_output_can_be_used_as_the_next_source(tmp_path, monkeypatch, execution_fixture):
+    async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, _):
+        await _start(s)
+        relative_output = f"blobs/{s.session_id}/first-result.csv"
+        [patched, *_] = await _turn(
+            s,
+            "Write this result into my session files.",
+            ("patch_output_options", {"sink_name": "main", "patch": {"path": relative_output}}),
+        )
+        assert patched["success"], patched
+        before = await s.client.get(f"{s.url}/blobs")
+        assert before.status_code == 200, before.text
+        await _ready(s)
+        await _run(s, ORIGINAL, relative_output=relative_output)
+        engine = s.app.state.session_service._engine
+        async with asyncio.timeout(60):
+            while True:
+                with engine.connect() as connection:
+                    released_at = connection.execute(
+                        select(session_operation_fences_table.c.released_at).where(
+                            session_operation_fences_table.c.session_id == str(s.session_id)
+                        )
+                    ).scalar_one()
+                if released_at is not None:
+                    break
+                await asyncio.sleep(0.02)
+        after = await s.client.get(f"{s.url}/blobs")
+        assert after.status_code == 200, after.text
+        assert [item["id"] for item in after.json()] == [item["id"] for item in before.json()]
+
+        source = _connect("")[1]
+        del source["blob_id"]
+        source.update(plugin="csv")
+        source["options"]["path"] = relative_output
+        [refused, *_] = await _turn(s, "Use that finished file as the next source.", ("set_source", source))
+        assert not refused["success"]
+        [error] = refused["validation"]["errors"]
+        assert error["error_code"] == "source_path_policy_invalid"
+        assert error["message"] == (
+            "Source file path options (path or file) cannot be used in Composer. Use set_source_from_blob; "
+            "upload the file first if it is not already in this session's files."
+        )
+
+        output = tmp_path / relative_output
+        uploaded = await s.client.post(f"{s.url}/blobs", files={"file": (output.name, output.read_bytes(), "text/csv")})
+        assert uploaded.status_code == 201, uploaded.text
+        answers = await _turn(
+            s,
+            "Connect the uploaded file, then use the normal output.",
+            _connect(uploaded.json()["id"]),
+            ("patch_output_options", {"sink_name": "main", "patch": {"path": f"outputs/{s.session_id}/result.csv"}}),
+        )
+        assert all(answer["success"] for answer in answers), answers
         await _ready(s)
         await _run(s, ORIGINAL)
 

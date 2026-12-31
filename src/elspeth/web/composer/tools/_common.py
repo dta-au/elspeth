@@ -152,6 +152,7 @@ from elspeth.web.paths import (
     require_mcp_root_context,
     resolve_data_path,
     resolve_sink_data_path,
+    source_file_lacks_binding,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.ref_policy import (
@@ -2550,6 +2551,12 @@ def _path_policy_refusal_message(context: ToolContext, web_message: str) -> str:
     return web_message
 
 
+_WEB_SOURCE_FILE_BINDING_MESSAGE = (
+    "Source file path options (path or file) cannot be used in Composer. Use set_source_from_blob; "
+    "upload the file first if it is not already in this session's files."
+)
+
+
 def _validate_source_path(
     options: Mapping[str, Any],
     data_dir: str | None,
@@ -2564,6 +2571,8 @@ def _validate_source_path(
     Uses Path.resolve() + is_relative_to() to defeat ../ traversal.
     """
     require_mcp_root_context(mcp_root_authority, data_dir=data_dir, session_id=session_id)
+    if session_id is not None and mcp_root_authority is None and source_file_lacks_binding(options):
+        return _WEB_SOURCE_FILE_BINDING_MESSAGE
     if mcp_root_authority is None and data_dir is None and not require_data_dir:
         # No confinement applies on this route, so the lexical path gate has
         # nothing to protect; plugin option validation owns malformed values and

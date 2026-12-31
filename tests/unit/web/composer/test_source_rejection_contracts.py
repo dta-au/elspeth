@@ -171,7 +171,8 @@ def test_source_refusals_keep_saved_findings_and_precise_subject(surface: Surfac
 def test_source_path_is_safe_in_response_history_redaction_and_planner(tmp_path: Path, surface: Surface, tool: str) -> None:
     private_root = tmp_path / "NON-AUTHORED-SOURCE-ROOT-CANARY"
     path = "/outside-session/authored.csv"
-    raw = _validate_source_path({"path": path}, str(private_root), session_id="test-session")
+    blob_ref = str(uuid4())
+    raw = _validate_source_path({"path": path, "blob_ref": blob_ref}, str(private_root), session_id="test-session")
     assert raw is not None and str(private_root) in raw
     context = _context(data_dir=str(private_root), session_id="test-session")
     state = _saved_state("orders")
@@ -189,8 +190,8 @@ def test_source_path_is_safe_in_response_history_redaction_and_planner(tmp_path:
     assert not result.success and result.updated_state is state
     assert (entry.error_code, entry.rejected_component, entry.plugin_identity) == ("source_path_policy_invalid", "source:orders", None)
     assert entry.message == (
-        "Source file path options (path or file) must use this session's permitted source locations. "
-        "Use the session's blob binding or an authorized source path."
+        "Source file path options (path or file) cannot be used in Composer. Use set_source_from_blob; "
+        "upload the file first if it is not already in this session's files."
     )
     assert result.plugin_schemas is None
     feedback = _allowlisted_candidate_feedback(result)

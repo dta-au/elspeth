@@ -2010,6 +2010,12 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "version. Do not keep a stale hash or change unrelated graph structure.",
     ),
     DirectValidationGuidance(
+        "source_file_review_required",
+        "This source file needs the user's row review before it can run.",
+        "Follow the message: bind the intended file through set_source_from_blob (where offered), then have the user review its rows. "
+        "Upload a finished output first when it is not already in the session's files.",
+    ),
+    DirectValidationGuidance(
         "source_file_review_stale",
         "The rows of this source file were approved, and the file is now missing or holds other content.",
         "Follow the message: reconnect the file the user means to the named source, or create a new file and connect it. "
