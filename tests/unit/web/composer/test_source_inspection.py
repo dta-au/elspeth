@@ -201,6 +201,21 @@ class TestSourceKindDetection:
         if filename.endswith(".jsonl"):
             assert inspection.row_fields == (("x",),)
 
+    @pytest.mark.parametrize(
+        ("filename", "warning"),
+        [("x.json", "configured_json_document_parse_failed"), ("x.jsonl", "configured_json_record_parse_failed")],
+    )
+    def test_a_repeated_key_is_no_sound_record(self, filename: str, warning: str) -> None:
+        config = JSONSourceConfig.from_dict({"path": filename, "schema": {"mode": "observed"}, "on_validation_failure": "discard"})
+        content = b'{"amount":100,"amount":5}'
+        if filename == "x.json":
+            content = b"[" + content + b"]"
+        inspection = inspect_json_source_content(
+            content=content, filename=filename, mime_type="application/json", config=config, total_size_bytes=len(content)
+        )
+        assert not any(inspection.row_fields)
+        assert any(warning in found for found in inspection.facts.warnings)
+
     def test_cut_before_the_first_character_cannot_establish_the_array(self) -> None:
         config = JSONSourceConfig.from_dict(
             {"path": "x.json", "encoding": "utf-16-le", "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
@@ -691,6 +706,7 @@ class TestJsonInspection:
             (b"!abcde", "The JSON is malformed."),
             (b"NaN", "The JSON is malformed."),
             (b'{"x":NaN},{"y":"NaN', "The JSON is malformed."),
+            (b'{"x":1,"x":2},{"y":1', "The JSON is malformed."),
         ],
     )
     def test_error_distance_from_cut_is_measured_in_characters(self, tail: bytes, reason: str) -> None:

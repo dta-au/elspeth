@@ -35,7 +35,7 @@ from uuid import UUID
 
 from elspeth.contracts.blobs import BlobContentMissingError, BlobIntegrityError
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.json_parser import DuplicateJSONKeyError, _reject_duplicate_keys, load_source_json, parse_json_strict
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.schema import FieldDefinition
 from elspeth.plugins.infrastructure.config_base import validate_text_encoding
@@ -291,7 +291,7 @@ def _reject_nonfinite(constant: str) -> None:
 
 def _leading_json_records(text: str, data_key: str | None, warnings: list[str], *, discover: bool = False) -> list[Any]:
     """Read complete leading records. Only discovery chooses the first top-level array starting with an object."""
-    decoder = json.JSONDecoder(parse_constant=_reject_nonfinite)
+    decoder = json.JSONDecoder(parse_constant=_reject_nonfinite, object_pairs_hook=_reject_duplicate_keys)
     records: list[Any] = []
 
     def skip(position: int) -> int:
@@ -346,7 +346,7 @@ def _leading_json_records(text: str, data_key: str | None, warnings: list[str], 
             if after < len(text) and not (wrapped and text[after] == ","):
                 raise json.JSONDecodeError("Extra data", text, after)
     except (ValueError, RecursionError) as exc:
-        malformed = type(exc) is _NonFiniteNumber
+        malformed = type(exc) in (_NonFiniteNumber, DuplicateJSONKeyError)
         if type(exc) is json.JSONDecodeError:
             if exc.pos == len(text) or exc.msg.startswith("Unterminated string"):
                 return records
@@ -395,7 +395,7 @@ def inspect_json_source_content(
         warnings.append("configured_json_decode_failed: sample cannot be decoded using the source encoding")
 
     def parse_record(value: str) -> Any:
-        return json.loads(value, parse_constant=_reject_nonfinite)
+        return load_source_json(value, parse_constant=_reject_nonfinite)
 
     if kind == "jsonl":
         # Match universal-newline file iteration, including bare CR records.

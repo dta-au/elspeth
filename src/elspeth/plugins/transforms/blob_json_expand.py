@@ -44,7 +44,7 @@ from elspeth.contracts.errors import FrameworkBugError, TransformErrorReason
 from elspeth.contracts.evidence_excerpt import evidence_count, evidence_field, evidence_fields, evidence_index, evidence_type, excerpt_text
 from elspeth.contracts.evidence_fields_complete import CompleteFields
 from elspeth.contracts.freeze import freeze_fields
-from elspeth.contracts.json_parser import check_json_depth
+from elspeth.contracts.json_parser import DuplicateJSONKeyError, check_json_depth, load_source_json
 from elspeth.contracts.payload_store import IntegrityError, PayloadNotFoundError
 from elspeth.contracts.plugin_assistance import ComposerHint, PluginAssistance
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
@@ -349,11 +349,16 @@ def _decode_json(text: str, *, line_number: int | None = None) -> JsonValue:
     phase = "document" if line_number is None else "jsonl_line"
     _check_json_nesting(text, phase=phase, line_number=line_number)
     try:
-        decoded: JsonValue = json.loads(text, parse_constant=_reject_non_finite_constant)
+        decoded: JsonValue = load_source_json(text, parse_constant=_reject_non_finite_constant)
         return decoded
     except _NonFiniteJSONConstantError as exc:
         raise _BlobJSONParseError(
             TransformErrorReason(reason="invalid_json", error_type="non_finite_constant", phase=phase, error=excerpt_text(str(exc))),
+            line_number=line_number,
+        ) from exc
+    except DuplicateJSONKeyError as exc:
+        raise _BlobJSONParseError(
+            TransformErrorReason(reason="invalid_json", error_type="duplicate_key", phase=phase, error=excerpt_text(str(exc))),
             line_number=line_number,
         ) from exc
     except json.JSONDecodeError as exc:
@@ -474,7 +479,7 @@ class BlobJSONExpand(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:ba3a9bef45fb969e"
+    source_file_hash: str | None = "sha256:15cfc810570ac396"
     config_model = BlobJSONExpandConfig
     usage_when_to_use: str = (
         "Use when a row carries a JSON document — either a payload-store reference from blob_fetch or JSON text in a "
