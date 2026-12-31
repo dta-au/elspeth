@@ -12053,7 +12053,7 @@ def _reserve_sink_effect_disjoint_receipts(units):
         (
             "src/elspeth/core/payload_store.py",
             "FilesystemPayloadStore",
-            "525578502f597fbbac5d03b9a694051cb351c9a8378c2ac81b572b7e854f5638",
+            "e48798de26b3639271e87e2e8c3c3efae4434b7e6c39eec56ede07c19789d717",
         ),
         (
             "src/elspeth/engine/orchestrator/authority_guard.py",

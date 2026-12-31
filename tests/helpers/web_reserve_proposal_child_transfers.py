@@ -237,7 +237,8 @@ GRAMMARS = {
     WRAPPER: "3b187a51467d1c55fbcf39424a8ee0b2477da275583b63de2b84cd53b9b95bf9",
     # The metadata parameter has its record type; the calls are unchanged.
     # Reviewed: the settlement first checks that the stored display belongs to the proposal; its order and children are unchanged.
-    INTERNAL: "e867140bff8a238c5602bc18d697931175369adefef8c6c66e361fa63dfa4de2",
+    # Reviewed: the refusal of a closed proposal states the stored reason; condition, order and children are unchanged.
+    INTERNAL: "31f823b7788b280fb09922f98fb304d7c4b2ee1a079738b0dfbea3387453be21",
 }
 PRODUCER_GRAMMARS = {
     "begin_proposal_child": "12e18ac0cd24c08443b2170d4961359f3dfc0933dfe4f15661d1592a3f6b0534",

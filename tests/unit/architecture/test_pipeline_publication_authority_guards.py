@@ -145,6 +145,8 @@ _EXPECTED_GUARD_RECIPE = (
     "++raise AuditIntegrityError",
     "+if authority.row.audit_event_id != UUID(terminal_rows[0].id)",
     "++raise AuditIntegrityError",
+    "+if terminal_rows[0].actor != actor",
+    "++raise ProposalStateConflictError",
     "+if authority.row.committed_state_id is None",
     "++raise AuditIntegrityError",
     "+do committed_row = conn.execute(select(composition_states_table).where(composition_states_table.c.session_id == sid).where(composition_states_table.c.id == str(authority.row.committed_state_id))).one_or_none()",
