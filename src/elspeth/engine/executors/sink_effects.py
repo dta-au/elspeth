@@ -1608,12 +1608,17 @@ class SinkEffectCoordinator:
         include_disposition_reason = any(
             member.routing_context is not None and member.routing_context.disposition_reason is not None for member in current_members
         )
+        need_paths = bool(current_members and current_members[0].terminal_path is not None)
+        recent = dict(self._effects.recent_uniform_paths) if need_paths else {}
         for predecessor in chain:
             durable_members = self._effects.get_members(predecessor.effect_id)
             paths = {}
-            if current_members and current_members[0].terminal_path is not None:
+            if need_paths and predecessor.effect_id not in recent:
                 accepted = {m.token_id for m in durable_members if m.prepared_disposition == "accepted"}
                 paths = self._completed_outcomes(predecessor, accepted)
+                routes = {outcome.path for outcome in paths.values()}
+                if len(routes) == 1:
+                    self._effects.recent_uniform_paths.append((predecessor.effect_id, routes.pop()))
             restored = (
                 {
                     member.token_id: member
@@ -1647,6 +1652,8 @@ class SinkEffectCoordinator:
                 else:
                     member = self._hydrate_member(durable)
                 path = paths[durable.token_id].path if paths else member.terminal_path
+                if predecessor.effect_id in recent:
+                    path = recent[predecessor.effect_id]
                 snapshot.append(replace(member, ordinal=len(snapshot), terminal_path=path))
         current_start = len(snapshot)
         snapshot.extend(replace(member, ordinal=current_start + ordinal) for ordinal, member in enumerate(current_members))

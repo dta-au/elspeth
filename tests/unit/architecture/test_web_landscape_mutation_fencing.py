@@ -11228,7 +11228,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Reviewed: heartbeat_lease passes the retry flag to the same lifecycle owner. The reservation receiver is unchanged.
     # Reviewed: first_publication reads the first finalized publication of a stream and writes nothing.
     # Reviewed: an admitted attempt can be recorded at its first send, and a late answer names its attempt; the lifecycle owner checks both.
-    "SinkEffectRepository": "3c4582428c77af686f4f1f99f992ad6a25d3f32bc3a615a30a3fda6d7ea63458",
+    # The repository shares a bounded history of verified uniform paths across publications.
+    "SinkEffectRepository": "541e73ad00660d088c134dc5dc36081aa1b3ae41129884299ae73b446da648cf",
     # Reviewed: origins are read, and token and state rows locked, a page at a time in ascending ID order. The checks stay.
     # The read of the open states finds them by token ID and only checks the run.
     "SinkEffectReservation": "d71007d23a46fb5d92e8428f98e95cd94abe3f625bb792d9213f6313d916c94b",
@@ -11255,7 +11256,7 @@ _reserve_SINK_OWNER_DIGESTS = {
     # Pipeline claims inspect afresh. A recorded commit can keep a write on hold before restaging.
     # The same fenced begin_attempt checks first publication for both scopes.
     # A sink can request terminal paths. Accepted predecessors use the shared outcome read. Reservation is unchanged.
-    "SinkEffectCoordinator": "327565f440b549d618f84c7ecfb314955d0596a91019743f782c286f751edc22",
+    "SinkEffectCoordinator": "8fcb8769eaa99aa33a8a72783aa27c931c5e113824e9920cc00d9d0beb5eb609",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11347,7 +11348,11 @@ _reserve_SINK_COORDINATOR_USES = {
     "_commit_member": ("isinstance(sink)", "self._effects.begin_attempt()", "sink.commit_member_effect()", "sink.effect_call_type"),
     "_latest_exact_member_result": ("self._effects.get_attempts()",),
     "_request_for_effect": ("self._effects.get_members()",),
-    "_target_snapshot_members": ("self._effects.get_members()",),
+    "_target_snapshot_members": (
+        "self._effects.get_members()",
+        "self._effects.recent_uniform_paths",
+        "self._effects.recent_uniform_paths.append()",
+    ),
     "_restore_routing_context_members": (
         "self._effects.get_effect()",
         "self._effects.get_members()",
