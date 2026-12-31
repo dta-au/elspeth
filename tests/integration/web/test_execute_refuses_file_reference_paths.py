@@ -86,7 +86,9 @@ def _row_counts(app: Any) -> dict[str, int]:
     from elspeth.web.sessions.models import metadata as sessions_metadata
 
     with app.state.session_engine.connect() as conn:
-        return {table.name: conn.execute(select(func.count()).select_from(table)).scalar_one() for table in sessions_metadata.sorted_tables}
+        return {
+            table.name: conn.execute(select(func.count()).select_from(table)).scalar_one() for table in sessions_metadata.tables.values()
+        }
 
 
 def _output_files(work_dir: Path) -> list[str]:

@@ -94,7 +94,7 @@ def _session_rows_containing(engine: Engine, needle: str) -> list[str]:
     metadata.reflect(bind=engine)
     hits: list[str] = []
     with engine.connect() as conn:
-        for table in metadata.sorted_tables:
+        for table in metadata.tables.values():
             for row in conn.execute(select(table)).mappings():
                 hits.extend(f"{table.name}.{column}" for column, value in row.items() if value is not None and needle in str(value))
     return hits

@@ -2,11 +2,12 @@
 
 [CI](../../.github/workflows/ci.yaml) runs sixteen ordinary shards and calls the
 [Landscape proof workflow](../../.github/workflows/landscape-long-run.yml).
-Both use GitHub-hosted `ubuntu-24.04` runners. Each ordinary and Integration
-shard runs two pytest workers. The three `Integration (shard N)` jobs feed
-one required check named `Integration Tests`. It fails if a shard fails or
-is cancelled. An authorised Integration skip also skips the closing job.
-`CI Success` checks both results against the release gate's skip decision.
+Both use GitHub-hosted `ubuntu-24.04` runners. Each ordinary shard
+runs two pytest workers. The shards run the default selection under
+`tests/integration/` along with the rest of the suite. The required
+`Integration Tests` check passes only when both the test matrix and
+`Combined coverage` succeed. A failure, cancellation or skip in either
+makes the check fail. `CI Success` requires all three results.
 
 Repository permissions and approval for all external contributors still
 apply. Maintainers review fork code and workflow changes before moving them
@@ -25,8 +26,8 @@ Start full CI on a release PR using the
 One CI run can use at most 12 runners at once for jobs with limits of an
 hour or more. Up to four ordinary shards run alongside three Landscape
 proofs, three of the four PostgreSQL shards, Playwright and either static
-analysis or the gateway. The gateway waits for static analysis. The three
-Integration shards and one timing job wait for all ordinary shards.
+analysis or the gateway. The gateway waits for static analysis. The timing job
+waits for all ordinary shards.
 Shorter jobs and other workflow runs count separately.
 
 Container tests that open managed payload stores use the host mount under
@@ -46,8 +47,7 @@ Ordinary and proof producers first collect `tests/` using normal marker selectio
 [partition helper](../../scripts/ci_test_shards.py) requires exactly these
 three marked cases. Ordinary shards exclude them and each proof producer
 selects exactly one. The ordinary shards and the local default selection
-include the engine sweeps. The Integration job deselects those sweeps by
-function anchor. CI collects and measures coverage on Python 3.14.
+include the engine sweeps. CI collects and measures coverage on Python 3.14.
 
 Ordinary assignment uses deterministic longest-estimated-first scheduling from
 the [duration profile](../../config/cicd/pytest-duration-profile.json). Ties

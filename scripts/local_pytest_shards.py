@@ -24,11 +24,17 @@ from threading import Event
 
 import pytest
 
-from scripts.ci_test_shards import _ENGINE_SWEEP_ANCHORS, LONG_RUN_CASES, DurationProfile, load_duration_profile, ordinary_assignment
+from scripts.ci_test_shards import LONG_RUN_CASES, DurationProfile, load_duration_profile, ordinary_assignment
 
 # A signal during Popen must not lose the child before we can reap it.
 _STOP = Event()
 
+_ENGINE_SWEEP_ANCHORS = (
+    "tests/integration/pipeline/test_nested_loss_stop_and_crash.py::test_a_stop_that_leaves_nothing_to_do_is_not_interrupted",
+    "tests/integration/pipeline/test_nested_loss_stop_and_crash.py::test_a_fault_at_any_read_resumes_with_new_objects_to_the_uninterrupted_result",
+    "tests/integration/pipeline/test_stop_probe_sweep.py::test_a_stop_at_any_read_is_equal_resumable_or_declared",
+    "tests/integration/pipeline/test_stop_probe_sweep.py::test_the_sweep_sees_a_stop_that_is_not_recorded",
+)
 
 # CI runs these Landscape cases on separate jobs. The large SQLite cases
 # each use their own tmp_path. Use local measurements for these independent

@@ -132,8 +132,7 @@ def test_suites_report_independently_and_ci_success_requires_static_analysis() -
         assert jobs[name]["needs"] == ["release-gate"], name
     assert jobs["testcontainer"]["needs"] == ["release-gate", "testcontainer-shard"]
     assert jobs["coverage"]["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
-    for name in ("integration-shard", "timing-sensitive"):
-        assert jobs[name]["needs"] == ["release-gate", "test"], name
+    assert jobs["timing-sensitive"]["needs"] == ["release-gate", "test"]
     for name in ("state-engine-validation", "azure-container-apps-bicep", "gateway"):
         assert jobs[name]["needs"] == ["release-gate", "static-analysis"], name
     ci_success = jobs["ci-success"]
@@ -177,24 +176,8 @@ def test_test_job_steps_carry_no_marker_expression_of_their_own() -> None:
         assert not any(token.startswith("-m=") or token.startswith("--markexpr") for token in tokens), step.get("name")
 
 
-def test_integration_job_carries_no_marker_expression_of_its_own() -> None:
-    """Integration uses the marker selection from pyproject.toml's addopts."""
-    pytest_steps = [step for step in _job("integration-shard")["steps"] if "pytest" in str(step.get("run", ""))]
-    assert len(pytest_steps) == 1, [step.get("name") for step in pytest_steps]
-    tokens = _pytest_arguments(pytest_steps[0]["run"])
-    assert "-m" not in tokens, pytest_steps[0].get("name")
-    assert not any(token.startswith("-m=") or token.startswith("--markexpr") for token in tokens), pytest_steps[0].get("name")
-
-
 def test_no_job_restates_the_marker_selection_except_required_partition_overrides() -> None:
-    """One assertion over every job, because two job-named pins stop two jobs.
-
-    The two pins above name ``test`` and ``integration-shard``, which is the shape of
-    the defect they each fix: a copy of the marker selection drifts away from
-    pyproject addopts', the single owner. A third pytest job added later with
-    its own ``-m`` would pass both of them, and this defect has now been found
-    twice (elspeth-6128fc7f95, elspeth-7103e36698) — so the rule is stated once,
-    over ``jobs``, and holds for jobs nobody has written yet.
+    """Check every pytest job so a new job cannot drift from pyproject addopts.
 
     The testcontainer override cannot be avoided: selecting those ids REQUIRES replacing addopts'
     ``not testcontainer``. It is safe for the same reason it is narrow —

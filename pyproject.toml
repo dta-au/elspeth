@@ -528,7 +528,6 @@ markers = [
     "chaosweb: Configure ChaosWeb server for the test (preset=None, **kwargs)",
     "testcontainer: marks tests requiring Docker via testcontainers-python (deselect with '-m \"not testcontainer\"')",
     "timing_sensitive: tests that assert against a wall-clock deadline or spawn and kill real processes, fail when the host is busy while passing alone; run serially in their own CI job or locally with 'pytest tests/ -m timing_sensitive -n 0'",
-    "fingerprint_baseline: Plan A baseline capture/verify across all elspeth-lints rules",
     "live_aws: marks opt-in tests that call live AWS services with operator-approved fixtures",
     "live_provider: marks protected tests that cross a real remote-provider boundary",
     "live_azure: marks protected tests that cross a real Azure service boundary",

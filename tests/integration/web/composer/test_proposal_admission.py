@@ -295,7 +295,7 @@ def _derived_from_the_arguments(engine: Any, session_id: Any, operation: Admitte
     """Name every stored record that holds something computed from the arguments the call was admitted with."""
     found = []
     with engine.connect() as conn:
-        for table in metadata.sorted_tables:
+        for table in metadata.tables.values():
             if "session_id" not in table.c:
                 continue
             for row in conn.execute(select(table).where(table.c.session_id == str(session_id))).mappings():

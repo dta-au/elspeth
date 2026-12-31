@@ -446,7 +446,7 @@ def stored_rows(settings: WebSettings, run_id: str, *, in_landscape: bool = True
         engine = create_engine(url)
         try:
             with engine.connect() as connection:
-                for table in metadata.sorted_tables:
+                for table in metadata.tables.values():
                     if table is session_runs_table:
                         owned = table.c.id == run_id
                     elif "run_id" in table.c:
