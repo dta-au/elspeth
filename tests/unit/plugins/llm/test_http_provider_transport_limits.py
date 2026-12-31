@@ -121,7 +121,7 @@ def _response(status: int = 200) -> httpx.Response:
             "model": "test-model",
             "choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 1, "completion_tokens": 1, "cost": 0.0},
-            "error": {"code": "upstream_unavailable"},
+            **({} if status == 200 else {"error": {"code": "upstream_unavailable"}}),
         },
     )
 
@@ -453,7 +453,7 @@ def test_a_429_is_asked_again_whatever_its_body_says(harness: _Harness, body: by
 @pytest.mark.parametrize("finish", ["content_filter", "unfamiliar"])
 @respx.mock
 def test_http_service_failure_does_not_override_a_declared_stop(harness: _Harness, finish: str) -> None:
-    body = _response().json()
+    body = _response(503).json()
     body["choices"][0]["finish_reason"] = finish
     respx.post(harness.url).respond(503, json=body, headers={"X-ELSPETH-LLM-Gateway-Contract": "1"})
     with pytest.raises(LLMClientError) as caught:

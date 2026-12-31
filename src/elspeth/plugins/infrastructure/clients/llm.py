@@ -200,6 +200,7 @@ class FilteredCompletionError(ContentPolicyError):
 EMPTY_COMPLETION_FILTERED_MESSAGE: Final = "LLM returned empty content: provider refused or filtered the response"
 EMPTY_COMPLETION_LENGTH_MESSAGE: Final = "LLM exhausted the output token budget before returning content"
 EMPTY_COMPLETION_UNEXPLAINED_MESSAGE: Final = "LLM returned empty content without an explicit refusal"
+COMPLETION_ERROR_MESSAGE: Final = "LLM response reports an error beside its answer"
 UNSUPPORTED_TOOL_CALLS_MESSAGE: Final = "LLM returned tool_calls response (not supported by ELSPETH)"
 
 
@@ -255,6 +256,16 @@ def completion_declares_tools(envelope: object) -> bool:
     """Some providers set tool_calls on the message while reporting an ordinary stop."""
     match envelope:
         case {"choices": [{"message": {"tool_calls": [_, *_]}}, *_]}:
+            return True
+    return False
+
+
+def completion_declares_error(envelope: object) -> bool:
+    """A 200 can report a failed generation beside its text, on top or in the first choice."""
+    match envelope:
+        case {"error": error} if error is not None:
+            return True
+        case {"choices": [{"error": error}, *_]} if error is not None:
             return True
     return False
 
@@ -615,6 +626,8 @@ def _completion_rejection(response: LLMCallResponse, finish: str | None, complet
         return classify_empty_completion(finish, refused=True)
     if finish == "tool_calls" or (finish in (None, "stop") and completion_declares_tools(response.raw_response)):
         return classify_empty_completion("tool_calls", refused=False)
+    if completion_declares_error(response.raw_response):
+        return apply_output_contract(wire_failure(response.raw_response, COMPLETION_ERROR_MESSAGE), completion_check)
     if not response.content.strip():
         return apply_output_contract(classify_empty_completion(finish, refused=False), completion_check)
     return None

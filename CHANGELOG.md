@@ -135,7 +135,9 @@ stores only once, for this release.
 - **Runs.** The run page says when a model step waits and why, and until when
   if a time is set. Resume says which queries it repeats and which rows need
   checking at their destination. An HTTP 429 from a model service is tried again
-  up to the step's time limit, whatever its text or error code says.
+  up to the step's time limit, whatever its text or error code says. A model
+  answer that reports an error beside its text is not used, and an answer that
+  ends for an unknown reason fails its row, not the run.
 - **Records.** Web runs record every lookup of a declared secret.
   Explanations name the source and the row's position in it.
 

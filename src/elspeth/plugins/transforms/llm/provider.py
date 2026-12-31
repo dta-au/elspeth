@@ -53,7 +53,13 @@ from elspeth.core.canonical import canonical_json
 from elspeth.core.llm_pricing import provider_cost_from_response
 from elspeth.plugins.infrastructure.clients.base import CallTiming
 from elspeth.plugins.infrastructure.clients.http import ResponseParse
-from elspeth.plugins.infrastructure.clients.llm import EmptyCompletionError, public_llm_error_category, wire_failure
+from elspeth.plugins.infrastructure.clients.llm import (
+    COMPLETION_ERROR_MESSAGE,
+    EmptyCompletionError,
+    completion_declares_error,
+    public_llm_error_category,
+    wire_failure,
+)
 from elspeth.plugins.infrastructure.clients.response_text import ResponseAdmissionError, decode_response_text, parse_response_json
 
 
@@ -124,6 +130,8 @@ class CompletionParser:
         choices = data["choices"] if "choices" in data else None
         if not choices:
             raise MalformedResponseError("Empty or missing choices in response", reason=reason)
+        if completion_declares_error(data):
+            raise MalformedResponseError(COMPLETION_ERROR_MESSAGE, reason=reason)
         first_choice = choices[0] if isinstance(choices, list) else None
         if not isinstance(first_choice, dict):
             raise MalformedResponseError("Malformed response structure: choices[0]", reason=reason)
