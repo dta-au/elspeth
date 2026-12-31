@@ -13,9 +13,49 @@ stays in the commit history.
 
 ## 0.8.23 (unreleased)
 
-- **Rows and reasons with braces can be approved.** A card for rows the model made up, or for one of its
-  decisions, can be approved when its text holds braces, as nested JSON does, or a form feed. If an approval
-  is refused, the page says why.
+### Upgrade notes
+
+1. Remove any paging cookie, and any starting page other than 1, from the
+   FetchXML of Dataverse sources. ELSPETH does the paging.
+2. Before anything runs, ELSPETH checks each local file that an output will
+   append to, also when no row reaches that output. Repair a refused file or
+   choose another output.
+3. A collector whose plugin returns no rows without declaring it now ends the
+   run, as an aggregation already does. A plugin that filters rows declares
+   `passes_through_input` and `can_drop_rows`; a plugin that summarises returns
+   an error when it has nothing to give out.
+
+### Fixed
+
+- **Rows sent to a fallback output keep all their fields.** If a field already
+  has the name of one of the three added details, the detail takes the next
+  free name. This also holds with `headers: original`, and for rows that are
+  refused a second time.
+- **A replaced output file keeps its group and access bits.** The new file stays
+  private if the owners differ, if an access list is set or if the system
+  refuses. New files, numbered files and audit exports are private as before.
+- **A CSV output that gains columns keeps the existing text byte for byte.**
+  Only the new headings and empty cells are added.
+- **A Dataverse query no longer ends early without a word.** The run stops if
+  the server promises more records without a link to them.
+- **A disk that does not answer is no longer taken for a missing file.** The
+  error is reported, and unfinished clean-up is tried again.
+- **Collectors check the declared fields of a result before they release it.**
+- **Rows and reasons with braces can be approved.** A card for rows the model
+  made up, or for one of its decisions, can be approved when its text holds
+  braces, as nested JSON does, or a form feed. If an approval is refused, the
+  page says why.
+- **An approved wording reaches the model as the card shows it.** Wording that
+  would change the prompt's own instructions is refused and the card stays
+  open. With reviews switched off, such wording gets a card.
+- **A closed proposal says why it was closed** when you accept or reject it
+  again.
+- **YAML export names the decision that is still open** and where to answer it.
+- **Planning goes on when the price of a call is unknown or an answer is cut
+  off.** A call without a known price counts with an equal share of the cost
+  limit.
+- **A NUL character in a message is refused with a sentence** that says what to
+  remove.
 
 ---
 
