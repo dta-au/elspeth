@@ -2846,3 +2846,42 @@ class TestExportReadsStoredCanonicalJson:
         assert records[-1]["record_type"] == "manifest"
         assert all("signature" in record for record in records)
         assert records[0]["settings"]["threshold"] == self._BIG
+
+
+class TestExportReadsFingerprintedTelemetrySettings:
+    def test_run_settings_and_export_hold_nested_header_fingerprints(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from elspeth.contracts.hashing import canonical_json_loads
+        from elspeth.core.config import ElspethSettings, resolve_config
+        from tests.fixtures.landscape import leader_coordination_token, make_factory, make_landscape_db
+
+        values = ("invented-route-value", "invented-workload-value")
+        monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-key")
+        settings = ElspethSettings.model_validate(
+            {
+                "sources": {"primary": {"plugin": "csv_source", "on_success": "output"}},
+                "sinks": {"output": {"plugin": "csv_sink", "on_write_failure": "discard"}},
+                "telemetry": {
+                    "exporters": [
+                        {
+                            "name": "otlp",
+                            "options": {
+                                "endpoint": "https://telemetry.example.test:4317",
+                                "headers": {"x-invented-route": values[0], "x-invented-workload": values[1]},
+                            },
+                        }
+                    ]
+                },
+            }
+        )
+        resolved = resolve_config(settings)
+        db = make_landscape_db()
+        factory = make_factory(db)
+        run = factory.run_lifecycle.begin_run(config=resolved, canonical_version="v1", run_id="run-1")
+        stored = canonical_json_loads(run.settings_json)
+        factory.run_lifecycle.complete_run(RunStatus.COMPLETED, coordination_token=leader_coordination_token(factory, "run-1"))
+        exported = next(LandscapeExporter(db, compartment_id="test-compartment").export_run("run-1"))["settings"]
+
+        for recorded in (resolved, stored, exported):
+            headers = recorded["telemetry"]["exporters"][0]["options"]["headers"]
+            assert set(headers) == {"x-invented-route_fingerprint", "x-invented-workload_fingerprint"}
+            assert all(value not in repr(recorded) for value in values)

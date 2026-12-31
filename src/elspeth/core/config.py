@@ -2854,19 +2854,23 @@ def _fingerprint_process_value(
     *,
     have_key: bool,
     fail_if_no_key: bool,
+    every_string: bool = False,
 ) -> tuple[str, Any, bool]:
     """Process a single raw-options value, returning (new_key, new_value, was_secret)."""
     from elspeth.core.security import secret_fingerprint
 
     if isinstance(value, dict):
-        return key, _recurse(value, have_key=have_key, fail_if_no_key=fail_if_no_key), False
+        return key, _recurse(value, have_key=have_key, fail_if_no_key=fail_if_no_key, every_string=every_string), False
     elif isinstance(value, list):
         return (
             key,
-            [_fingerprint_process_value("", item, have_key=have_key, fail_if_no_key=fail_if_no_key)[1] for item in value],
+            [
+                _fingerprint_process_value("", item, have_key=have_key, fail_if_no_key=fail_if_no_key, every_string=every_string)[1]
+                for item in value
+            ],
             False,
         )
-    elif isinstance(value, str) and is_secret_field(key):
+    elif isinstance(value, str) and (every_string or is_secret_field(key)):
         # This is a secret field
         if have_key:
             fp = secret_fingerprint(value)
@@ -2901,13 +2905,13 @@ def _fingerprint_process_value(
     test_ref="tests/unit/core/test_config.py::TestFingerprintSecretsBoundary::test_fingerprint_collision_raises",
     test_fingerprint="8c2d9016e282ea20471e25f39ae477b685c113b0d8bd44e3a584d0548407d753",
 )
-def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool) -> dict[str, Any]:
+def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool, every_string: bool = False) -> dict[str, Any]:
     """Fingerprint every secret field in one raw-options mapping node."""
     # Detect collision: a secret field and its _fingerprint counterpart both present.
     # Without this check, the pre-existing _fingerprint value would silently overwrite
     # the computed HMAC, allowing an attacker to inject a fake fingerprint.
     for key in d:
-        if isinstance(d[key], str) and is_secret_field(key):
+        if isinstance(d[key], str) and (every_string or is_secret_field(key)):
             fp_key = f"{key}_fingerprint"
             if fp_key in d:
                 raise SecretFingerprintError(
@@ -2917,7 +2921,9 @@ def _recurse(d: dict[str, Any], *, have_key: bool, fail_if_no_key: bool) -> dict
                 )
     result = {}
     for key, value in d.items():
-        new_key, new_value, _was_secret = _fingerprint_process_value(key, value, have_key=have_key, fail_if_no_key=fail_if_no_key)
+        new_key, new_value, _was_secret = _fingerprint_process_value(
+            key, value, have_key=have_key, fail_if_no_key=fail_if_no_key, every_string=every_string
+        )
         result[new_key] = new_value
     return result
 
@@ -2926,6 +2932,7 @@ def _fingerprint_secrets(
     options: dict[str, Any],
     *,
     fail_if_no_key: bool = True,
+    every_string: bool = False,
 ) -> dict[str, Any]:
     """Recursively replace secret fields with their fingerprints.
 
@@ -2937,6 +2944,7 @@ def _fingerprint_secrets(
         fail_if_no_key: If True, raise if ELSPETH_FINGERPRINT_KEY not set
                         and secrets are found. If False, redact secrets
                         without fingerprinting (for dev mode).
+        every_string: Treat every string as a secret, whatever its key.
 
     Returns:
         New dict with secrets replaced by fingerprints (or redacted)
@@ -2951,7 +2959,7 @@ def _fingerprint_secrets(
     # get_fingerprint_key raises from — no exception swallowing here.
     have_key = fingerprint_key_available()
 
-    return _recurse(options, have_key=have_key, fail_if_no_key=fail_if_no_key)
+    return _recurse(options, have_key=have_key, fail_if_no_key=fail_if_no_key, every_string=every_string)
 
 
 def _sanitize_dsn(
@@ -3321,7 +3329,7 @@ def _fingerprint_config_for_audit(
     - transforms[*].options
     - collectors[*].options
     - aggregations[*].options
-    - telemetry.exporters[*].options
+    - telemetry.exporters[*].options (every string nested below a top-level option)
     - collection_probes[*].provider_config
     - landscape.url (DSN password)
 
@@ -3417,7 +3425,11 @@ def _fingerprint_config_for_audit(
         if type(exporters) is list:
             for exporter in exporters:
                 if type(exporter) is dict and "options" in exporter and type(exporter["options"]) is dict:
-                    exporter["options"] = _fingerprint_secrets(exporter["options"], fail_if_no_key=fail_if_no_key)
+                    options = exporter["options"]
+                    # The place decides, not the key: an exporter's nested mappings hold what it sends to authenticate.
+                    nested = {name: value for name, value in options.items() if isinstance(value, (dict, list))}
+                    options = options | _fingerprint_secrets(nested, fail_if_no_key=fail_if_no_key, every_string=True)
+                    exporter["options"] = _fingerprint_secrets(options, fail_if_no_key=fail_if_no_key)
 
     # === Collection probe provider config ===
     # Not named `options`, but the same free-form arbitrary-key mapping: the
