@@ -23,12 +23,10 @@ Start full CI on a release PR using the
 
 ## Selection and evidence
 
-One CI run can use at most 12 runners at once for jobs with limits of an
-hour or more. Up to four ordinary shards run alongside three Landscape
-proofs, three of the four PostgreSQL shards, Playwright and either static
-analysis or the gateway. The gateway waits for static analysis. The timing job
-waits for all ordinary shards.
-Shorter jobs and other workflow runs count separately.
+GitHub runs at most 20 jobs of the organisation at once. Up to eight ordinary
+shards run at a time, alongside the three Landscape proofs, the four
+PostgreSQL shards, the timing job and the shorter jobs. The gateway waits for
+static analysis. Jobs above GitHub's limit wait for a free place.
 
 Container tests that open managed payload stores use the host mount under
 `$RUNNER_TEMP` to keep payloads off the container overlay. PostgreSQL tests
@@ -99,7 +97,7 @@ requires successful completion with the process group gone. Timeout returns
 returns `128 + signal`. Cancellation during publication invalidates terminal
 evidence.
 
-Up to three proofs run concurrently. Each has a provisional process cap of
+The three proofs run at the same time. Each has a provisional process cap of
 14,400 seconds and a job cap of 350 minutes including setup and upload.
 
 Focused tests cover partition identity, retry recovery, coverage binding,

@@ -568,10 +568,9 @@ jobs:
     # Run tests even if static analysis fails, so both results are visible.
     strategy:
       fail-fast: false
-      # At most 12 hour-plus jobs at once. Timing follows Test.
-      # Allow three proofs, three PostgreSQL shards, Playwright and either
-      # static analysis or the gateway alongside these four.
-      max-parallel: 4
+      # GitHub runs at most 20 jobs of the organisation at once. Two rounds of
+      # eight leave room for the other jobs of this run and for other projects.
+      max-parallel: 8
       matrix:
         python-version: ["3.14"]
         # Sixteen parts, so that two workers stay well inside the runner's
@@ -750,11 +749,8 @@ jobs:
 
   timing-sensitive:
     name: Timing-sensitive tests (Python ${{ matrix.python-version }})
-    needs: [release-gate, test]
-    # !cancelled(), not always(): this must run after failed ordinary shards,
-    # but with always() it also started after a cancelled run and then ignored
-    # every cancel request for up to its job timeout.
-    if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
+    needs: [release-gate]
+    if: needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 350
     container:
@@ -765,7 +761,6 @@ jobs:
       COVERAGE_FILE: coverage-data
     strategy:
       fail-fast: false
-      max-parallel: 1
       matrix:
         python-version: ["3.14"]
         include:
@@ -872,8 +867,9 @@ jobs:
     container:
       image: python:3.14-bookworm@sha256:3fe825da0a80fa8e2cd79baadeb76b03c0ddf3d6cdbc8346778a0208b9d6038c
     needs: [release-gate, test, landscape-proof, timing-sensitive]
-    # !cancelled(), not always(): see the timing-sensitive job. This still runs
-    # after failed shards, and no longer starts after a cancelled run.
+    # !cancelled(), not always(): this must run after failed shards, but with
+    # always() it also started after a cancelled run and then ignored every
+    # cancel request for up to its job timeout.
     if: ${{ !cancelled() && (needs.release-gate.outputs.run_full == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)) }}
     steps:
       - name: Require every test shard and exhaustive proof to pass
@@ -990,7 +986,6 @@ jobs:
     timeout-minutes: 350
     strategy:
       fail-fast: false
-      max-parallel: 3
       matrix:
         shard: [0, 1, 2, 3]
     env:

@@ -201,7 +201,7 @@ the following jobs [EV-604].
 | `Static analysis` | actionlint, ruff, mypy, contract checks, elspeth-lints rules (§ 2.3) |
 | `Test (Python 3.14, shard 0–15)` | Sixteen deterministic shards run the default pytest selection apart from the three Landscape proofs. Every shard emits coverage data |
 | `Combined coverage` | Requires ordinary, proof and timing-sensitive jobs; validates disjoint manifests, combines 3.14 coverage and enforces every coverage floor |
-| `PostgreSQL (shard 0–3)` | Four whole-file shards of `pytest tests/ -m testcontainer -n 0` against real PostgreSQL, up to three shards at once |
+| `PostgreSQL (shard 0–3)` | Four whole-file shards of `pytest tests/ -m testcontainer -n 0` against real PostgreSQL |
 | `Testcontainer (PostgreSQL contention proofs)` | Requires all four shards to pass and verifies that their newest manifests cover the same collection exactly once |
 | `Timing-sensitive tests (Python 3.14)` | Required serial timing-sensitive selection; default tests exclude it |
 | `Landscape long-run proofs` | Three mandatory Landscape mutation-fencing proofs on Python 3.14, each with coverage, through the reusable `landscape-long-run.yml` workflow |

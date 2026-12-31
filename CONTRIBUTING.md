@@ -147,7 +147,7 @@ gate that catches it lives in a test file you did not run.
   schema, SQL, session or Landscape persistence, or a lock, also run
   `pytest tests/ -m testcontainer -n 0` (Docker required; serial because the
   web acceptance fixture shares one PostgreSQL container). CI runs four
-  whole-file shards on separate runners, up to three at once. All four must pass the required
+  whole-file shards on separate runners. All four must pass the required
   `Testcontainer (PostgreSQL contention proofs)` check.
 - The default selection also deselects `timing_sensitive`; a green
   `pytest tests/` does NOT cover those tests. Run

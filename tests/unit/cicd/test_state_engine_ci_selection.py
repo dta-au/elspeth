@@ -132,7 +132,7 @@ def test_suites_report_independently_and_ci_success_requires_static_analysis() -
         assert jobs[name]["needs"] == ["release-gate"], name
     assert jobs["testcontainer"]["needs"] == ["release-gate", "testcontainer-shard"]
     assert jobs["coverage"]["needs"] == ["release-gate", "test", "landscape-proof", "timing-sensitive"]
-    assert jobs["timing-sensitive"]["needs"] == ["release-gate", "test"]
+    assert jobs["timing-sensitive"]["needs"] == ["release-gate"]
     for name in ("state-engine-validation", "azure-container-apps-bicep", "gateway"):
         assert jobs[name]["needs"] == ["release-gate", "static-analysis"], name
     ci_success = jobs["ci-success"]
@@ -237,7 +237,7 @@ def test_testcontainer_job_selects_the_postgresql_matrix() -> None:
       P0 pin test as evidence.
     """
     job = _job("testcontainer-shard")
-    assert job["strategy"] == {"matrix": {"shard": [0, 1, 2, 3]}, "fail-fast": False, "max-parallel": 3}
+    assert job["strategy"] == {"matrix": {"shard": [0, 1, 2, 3]}, "fail-fast": False}
     assert "container" not in job and job["timeout-minutes"] == 350
     assert job["if"] == _job("test")["if"]
     assert "continue-on-error" not in job
