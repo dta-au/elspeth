@@ -318,8 +318,10 @@ for security reasons because "monkey" contains "key". Compare only:
   negative tests.
 
 Parsing a defined syntax, such as a file extension or a URL, is not matching.
-A step whose purpose is to search or filter text by words the user chose may do
-so; ELSPETH's own decisions may not.
+Plugins may offer full and partial text matching as a function, such as a
+keyword filter or a document search. ELSPETH only exposes it: the user chooses
+the words and carries the risk. What a plugin decides for itself, such as what
+an error means or what is a secret, still follows the rule.
 
 If none of these fits, the thing cannot be detected reliably: say so and record
 the accepted risk instead of building a match. When you remove such a match,
