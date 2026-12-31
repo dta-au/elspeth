@@ -145,6 +145,7 @@ def _dataverse_sink(monkeypatch: pytest.MonkeyPatch, client: _TracingDataverseCl
     ("prior", "target", "takeover"),
     [
         pytest.param((), "GET", "grant", id="fresh-lookup"),
+        pytest.param((200,), "GET", "grant", id="paged-lookup"),
         pytest.param((404,), "PATCH", "grant", id="commit"),
         pytest.param((404, 204), "GET", "grant", id="recovery-lookup"),
         pytest.param((503,), "GET", "grant", id="throttled-lookup"),
@@ -161,7 +162,8 @@ def test_dataverse_member_checks_lease_before_every_send(
     sink = inject_write_failure(DataverseSink(dataverse._config()))
     request = _request(setup, sink.name, dict(_ROW))
     effects = setup.execution.sink_effects
-    transport = MockTransport([httpx.Response(status) for status in prior])
+    continuation = {"value": [], "@odata.nextLink": f"{dataverse._ENV_URL}/api/data/v9.2/contacts?page=2"}
+    transport = MockTransport([httpx.Response(status, json=continuation) if status == 200 else httpx.Response(status) for status in prior])
     transport.add_response(httpx.Response(404 if target == "GET" else 204))
     queued = threading.Event()
     interrupted = False
