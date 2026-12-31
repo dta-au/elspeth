@@ -533,6 +533,13 @@ def answer(s: Any, n: str, k: str) -> Row:
         return dict(
             result, data={"status": "APPROVAL_REQUIRED", "proposal_id": s.pid, "tool_name": n, "summary": summary, "message": PENDING}
         )
+    result["draft_changes"] = []
+    if n == MANY:
+        result["draft_changes"].append('Source "orders", plugin: "csv" becomes "blob_rows".')
+    if n in (ONE, MANY):
+        result["draft_changes"].append('Source "orders": other settings change. Their values are hidden.')
+    if n in (PROMPT, SECRET):
+        result["draft_changes"].append('Node "classify": other settings change. Their values are hidden.')
     result["validation_delta"] = {
         "new_errors": [],
         "resolved_errors": [],
@@ -1040,7 +1047,7 @@ def record(s: Any, n: str, out: Row) -> None:
             step["answer"]["data"]["blob_id"] = step["receipt"]["result"]["data"]["blob_id"] = NEW
         steps.append(step)
     variants, shared = blocks.fold([{"steps": steps}])
-    fresh = {"teaching": labels, "web": {"variants": variants, "blocks": shared}}
+    fresh = {"teaching": read.reviewed(n, labels), "web": {"variants": variants, "blocks": shared}}
     path = read.HERE / f"{n}.json"
     if not path.exists() or canonical_json(edits.document(n)) != canonical_json(fresh):
         candidate = s.root / path.name

@@ -259,6 +259,7 @@ _EMITTED_VALIDATION_ERROR_CODES: Final[frozenset[str]] = frozenset(
         "source_blob_plugin_required",
         "source_blob_review_required",
         "source_blob_unavailable",
+        "source_file_review_stale",
         "proposal_resource_unavailable",
         "proposal_tool_not_eligible",
         "proposal_blob_reference_malformed",

@@ -46,7 +46,8 @@ class ToolProposalSummary:
 
     def with_changes(self, tool_name: str, before: CompositionState, after: CompositionState) -> ToolProposalSummary:
         """Name what differs between the draft and the draft that accepting would save."""
-        return replace(self, changes=tuple(_draft_changes(before, after, name_options=tool_name not in _OPTION_TOOLS)))
+        changes = _draft_changes(before, after, name_options=tool_name not in _OPTION_TOOLS)
+        return replace(self, changes=tuple(line for line, _ in changes))
 
 
 type _Setting = str | int | float | Sequence[str] | Mapping[str, str] | None
@@ -146,23 +147,50 @@ def _all_settings(component: _Component) -> str:
     return ", ".join(settings)
 
 
-def _draft_changes(before: CompositionState, after: CompositionState, *, name_options: bool) -> Iterator[str]:
+def answer_changes(before: CompositionState, after: CompositionState) -> tuple[str, ...]:
+    """Keep the card's lines while they fit, then use only part and field names."""
+    if before is after:
+        return ()
+    full: list[str] = []
+    brief: list[str] = []
+    remaining = compact = 2000 - len(', "draft_changes": []')  # Include JSON framing and charge escaped lines below.
+    total = 0
+    for line, fields in _draft_changes(before, after, name_options=True):
+        total += 1
+        if remaining >= 0:
+            remaining -= len(json.dumps(line)) + 2
+            if remaining >= 0:
+                full.append(line)
+        if compact >= 0:
+            compact -= len(json.dumps(fields)) + 2
+            if compact >= 40:  # leave room for the count
+                brief.append(fields)
+    if remaining >= 0:
+        return tuple(full)
+    if total > len(brief):
+        brief.append(f"{total - len(brief)} more changes.")
+    return tuple(brief)
+
+
+def _draft_changes(before: CompositionState, after: CompositionState, *, name_options: bool) -> Iterator[tuple[str, str]]:
     old, new = _components(before), _components(after)
     for key, component in old.items():
         if key not in new:
-            yield f"{component.title} is removed. It had: {_all_settings(component)}."
+            yield f"{component.title} is removed. It had: {_all_settings(component)}.", f"{component.title} removed"
     for key, component in new.items():
         if key not in old:
-            yield f"{component.title} is added: {_all_settings(component)}."
+            fields = ", ".join(component.settings)
+            yield f"{component.title} is added: {_all_settings(component)}.", f"{component.title} added ({fields})"
             continue
         earlier = old[key]
         for name in dict.fromkeys((*earlier.settings, *component.settings)):
             was = earlier.settings[name] if name in earlier.settings else "not set"
             now = component.settings[name] if name in component.settings else "not set"
             if was != now:
-                yield f"{component.title}, {name}: {was} becomes {now}."
+                field = f"{component.title}, {name}"
+                yield f"{field}: {was} becomes {now}.", field
         if name_options and earlier.options_hash != component.options_hash:
-            yield f"{component.title}: other settings change. Their values are hidden."
+            yield f"{component.title}: other settings change. Their values are hidden.", f"{component.title}, options"
     unchanged = set(before.edges).intersection(after.edges)
     descriptions: dict[EdgeSpec, str] = {}
     for left, right in ((before, after), (after, before)):
@@ -177,21 +205,21 @@ def _draft_changes(before: CompositionState, after: CompositionState, *, name_op
     edges = {edge.id: edge for edge in after.edges if edge in descriptions}
     for edge in (e for e in before.edges if e in descriptions):
         if edge.id not in edges or replace(edges[edge.id], label=edge.label) != edge:
-            yield f"{descriptions[edge]} is removed."
+            yield f"{descriptions[edge]} is removed.", f"Edge {_shown(edge.id)} removed"
         elif edge.label != edges[edge.id].label:
             label = edges.pop(edge.id).label
             was = _shown(edge.label) if edge.label is not None else "not set"
             now = _shown(label) if label is not None else "not set"
-            yield f"Edge {_shown(edge.id)}, label: {was} becomes {now}."
+            yield f"Edge {_shown(edge.id)}, label: {was} becomes {now}.", f"Edge {_shown(edge.id)}, label"
     for edge in edges.values():
-        yield f"{descriptions[edge]} is added."
+        yield f"{descriptions[edge]} is added.", f"Edge {_shown(edge.id)} added"
     # The order of the sources is the order in which a run reads them.
     kept_before = tuple(name for name in before.sources if name in after.sources)
     kept_after = tuple(name for name in after.sources if name in before.sources)
     if kept_before != kept_after:
-        yield f"Order of the sources: {_shown(kept_before)} becomes {_shown(kept_after)}."
+        yield f"Order of the sources: {_shown(kept_before)} becomes {_shown(kept_after)}.", "Order of the sources"
     if before.metadata.name != after.metadata.name or before.metadata.description != after.metadata.description:
-        yield "The name or description of the pipeline changes (values not shown)."
+        yield "The name or description of the pipeline changes (values not shown).", "Pipeline name or description"
 
 
 def _plural(count: int, singular: str) -> str:

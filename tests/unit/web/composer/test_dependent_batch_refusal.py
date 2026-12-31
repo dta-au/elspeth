@@ -32,6 +32,7 @@ from elspeth.web.interpretation_state import (
 )
 from tests.unit.web.composer import _helpers as composer_helpers
 from tests.unit.web.composer.test_compose_loop_persistence import _text_response, _tool_batch_response
+from tests.unit.web.composer.test_decision_rows_stay_owed import GATE, _gate, _state
 from tests.unit.web.composer.test_prompt_patch_reviews import _amended_approved_state
 from tests.unit.web.composer.test_tools import _empty_state
 from tests.unit.web.composer.tool_dictionary.drafts import shield_review
@@ -88,6 +89,44 @@ async def _run_batch(state, calls):
     ):
         result = await service._run_one_turn_for_test(session_id=session_id, initial_state=state)
     return result, [call.args[0] for call in handlers.call_args_list]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("remove", "args"), [("remove_node", {"id": "code_themes"}), ("remove_output", {"sink_name": "main"}), ("clear_source", {})]
+)
+async def test_refused_add_holds_removal_only_in_its_batch(remove, args):
+    state = _amended_approved_state()
+    node = _node("t1_new", "source_out")
+    node["options"]["unknown_setting"] = True
+    add = ("add", "upsert_node", node)
+    later = [("redraw", "upsert_edge", {"id": "new_edge", "from_node": "source", "to_node": "t1_new", "edge_type": "on_success"})]
+    if remove == "remove_output":
+        add = ("add", "set_output", {"sink_name": "new_sink", "plugin": "missing_plugin", "options": {}, "on_write_failure": "discard"})
+        later = []
+    removal = ("remove", remove, args)
+    result, _ = await _run_batch(state, [add, removal, *later])
+    refused, held, *rest = result.tool_outcomes_for_assertion
+    assert not refused.response.success
+    assert not held.response.success and held.response.updated_state is state
+    assert "next batch" in held.response.validation.errors[0].message
+    assert all(not outcome.response.success for outcome in rest)
+    retry, _ = await _run_batch(held.response.updated_state, [removal])
+    assert retry.tool_outcomes_for_assertion[0].response.success
+
+
+@pytest.mark.asyncio
+async def test_failed_output_replacement_keeps_the_original_even_after_a_gate_edit():
+    initial = _state(_gate())
+    add = ("add", "set_output", {"sink_name": "new_sink", "plugin": "missing_plugin", "options": {}, "on_write_failure": "discard"})
+    redirect = ("redirect", "upsert_node", GATE | {"routes": {"true": "new_sink", "false": "discard"}})
+    remove = ("remove", "remove_output", {"sink_name": "main"})
+    result, _ = await _run_batch(initial, [add, redirect, remove])
+    refused, edited, held = result.tool_outcomes_for_assertion
+    assert not refused.response.success and edited.response.success
+    assert edited.response.updated_state.nodes[0].routes["true"] == "new_sink"
+    assert not held.response.success and held.response.updated_state.outputs == initial.outputs
+    assert "next batch" in held.response.validation.errors[0].message
 
 
 @pytest.mark.asyncio

@@ -138,6 +138,7 @@ def filled_result() -> ToolResult:
         plugin_schemas={"transform/sample": {"type": "object"}},
         validation_guidance=guidance,
         applied_component=echo,
+        draft_changes=("Edge removed.",),
     )
 
 

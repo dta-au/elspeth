@@ -250,6 +250,28 @@ def test_options_that_only_seem_to_fit_are_reported_as_not_checked(
     assert ("not checked against the new file" not in " ".join(_hints(kept))) is checked
 
 
+@pytest.mark.parametrize("encoding", ["latin-1", "cp1252"])
+@pytest.mark.parametrize("name", ["René", "Rene"])
+def test_kept_encoding_names_the_other_reading_only_when_it_differs(blob_env, encoding, name):
+    state = _bound(blob_env, "old.csv", "id;name\n1;Ana\n", {**_OBSERVED, "delimiter": ";", "encoding": encoding})
+    new = _upload_csv(blob_env, "new.csv", f"id;name\n2;{name}\n")
+    kept = _call(blob_env, state, new)
+    assert kept.success and kept.updated_state.sources["source"].options["encoding"] == encoding
+    if name.isascii():
+        assert not kept.approval_notes and "utf-8" not in " ".join(_hints(kept))
+        return
+    (note,) = kept.approval_notes
+    assert note in _hints(kept) and "not checked" in note
+    assert "Reads as utf-8. Resend options except blob_ref with encoding=utf-8." in note
+    options = _read_options(blob_env, kept.updated_state, "source")
+    assert options.pop("blob_ref") == new
+    options["encoding"] = "utf-8"
+    retry = _call(blob_env, kept.updated_state, new, options)
+    assert retry.success and not retry.approval_notes
+    saved = retry.updated_state.sources["source"].options
+    assert (saved["encoding"], saved["delimiter"], saved["blob_ref"]) == ("utf-8", ";", new)
+
+
 def _read_options(env: dict[str, Any], state: CompositionState, component: str | None) -> dict[str, Any]:
     read = _execute("get_pipeline_state", {} if component is None else {"component": component}, state, env)
     assert read.success

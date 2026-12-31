@@ -167,7 +167,7 @@
               "content": "text\ncafé\n"
             },
             "answer": {
-              "$block": "4ff51e630bcba4e7"
+              "$block": "8e3555e6d1589f2f"
             },
             "receipt": {
               "status": "success",
@@ -176,7 +176,7 @@
                 "content": "text\ncafé\n"
               },
               "result": {
-                "$block": "4ff51e630bcba4e7"
+                "$block": "8e3555e6d1589f2f"
               },
               "hit": false,
               "conform": true,
@@ -308,7 +308,7 @@
           "explain_tool": "To expand an entry not listed under 'validation_guidance.codes', pass its exact error_code as error_text to explain_validation_error."
         }
       },
-      "4ff51e630bcba4e7": {
+      "8e3555e6d1589f2f": {
         "success": true,
         "validation": {
           "is_valid": true,
@@ -338,7 +338,8 @@
           "resolved_errors": [],
           "new_warnings": [],
           "resolved_warnings": []
-        }
+        },
+        "draft_changes": []
       }
     }
   }

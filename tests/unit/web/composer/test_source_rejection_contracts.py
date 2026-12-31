@@ -420,6 +420,7 @@ def test_source_credential_refusal_retains_repair_without_literal(finalized: boo
     if finalized:
         result = finalize_tool_result(
             result,
+            prior_state=state,
             tool_name=tool,
             catalog=context.catalog,
             context=context,

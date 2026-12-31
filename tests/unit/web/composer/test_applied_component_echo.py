@@ -16,6 +16,7 @@ disclosure surface.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -266,9 +267,8 @@ def blob_env(tmp_path: Path) -> dict[str, Any]:
 def _collision_state(tmp_path: Path) -> CompositionState:
     """A named source and a node that share the name 'clean'.
 
-    Both spellings are legal — sources and nodes live in separate namespaces —
-    so the affected-component vocabulary must keep them apart: a source is
-    reported as ``source:<name>``, a node as its bare id.
+    Build the two parts separately, then give the node the source's name
+    to exercise a conflict already in the draft. A new clash is refused.
     """
     state = _run(
         "set_source",
@@ -276,10 +276,10 @@ def _collision_state(tmp_path: Path) -> CompositionState:
         _empty_state(),
     ).updated_state
     state = _run("set_output", _json_output_arguments("rows_out", tmp_path / "o.json"), state).updated_state
-    return _run(
+    result = _run(
         "upsert_node",
         {
-            "id": "clean",
+            "id": "other",
             "node_type": "transform",
             "plugin": "field_mapper",
             "input": "rows",
@@ -288,7 +288,9 @@ def _collision_state(tmp_path: Path) -> CompositionState:
             "options": {"mapping": {"a": "b"}, "schema": {"mode": "observed"}},
         },
         state,
-    ).updated_state
+    )
+    assert result.success
+    return replace(result.updated_state, nodes=(replace(result.updated_state.nodes[0], id="clean"),))
 
 
 def test_inline_ref_on_a_named_source_echoes_the_source_not_a_same_named_node(

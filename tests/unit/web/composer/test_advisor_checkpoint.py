@@ -55,7 +55,6 @@ from elspeth.web.composer._compose_loop_carriers import _AdmittedAssistantMessag
 from elspeth.web.composer.advisor_audit import persist_advisor_checkpoint_pass
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner, AdvisorCheckpointVerdict
 from elspeth.web.composer.advisor_context import (
-    _node_required_input_fields,
     _pipeline_advisor_summary_units,
     advisor_checkpoint_summary_chars,
 )
@@ -5940,15 +5939,19 @@ def test_summarize_reads_prompt_from_nested_options(simple_state):
     assert "title" in annotation_line
 
 
-def test_node_required_input_fields_rejects_malformed_present_entries() -> None:
+@pytest.mark.parametrize("fields", [["title", 42], "title", {"title": True}])
+def test_node_required_input_fields_rejects_malformed_present_entries(simple_state, fields) -> None:
+    from elspeth.web.composer.advisor_context import summarize_pipeline_for_advisor
+
     node = _llm_node(
         "rate",
         prompt_template="Rate {{ row.title }}.",
-        options_extra={"required_input_fields": ["title", 42]},
+        options_extra={"required_input_fields": fields},
     )
 
-    with pytest.raises(InvariantError, match="entries must be strings"):
-        _node_required_input_fields(node)
+    summary = summarize_pipeline_for_advisor(simple_state.with_node(node))
+    assert "[requires: (invalid required_input_fields)]" in summary
+    assert "[requires: title" not in summary
 
 
 def test_summary_with_many_large_prompts_stays_under_char_cap():

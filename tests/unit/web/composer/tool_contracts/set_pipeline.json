@@ -816,7 +816,17 @@
       "Recorded, not proved"
     ],
     [
-      "Pipeline metadata: {name?, description?}",
+      "Pipeline metadata {name?, description?}.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Omission resets the name to Untitled Pipeline and clears the description.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Resend both to keep them.",
       "open",
       "Recorded, not proved"
     ],
@@ -927,7 +937,17 @@
                     "severity": "medium"
                   }
                 ]
-              }
+              },
+              "draft_changes": [
+                "Source \"source\" is removed. It had: plugin \"csv\", on_success \"main\", on_validation_failure \"discard\", other settings hidden.",
+                "Source \"zulu\" is added: plugin \"csv\", on_success \"incoming\", on_validation_failure \"discard\", other settings hidden.",
+                "Source \"alpha\" is added: plugin \"csv\", on_success \"archive\", on_validation_failure \"discard\", other settings hidden.",
+                "Node \"keep\" is added: node_type \"transform\", plugin \"passthrough\", input \"incoming\", on_success \"report\", on_error \"discard\", other settings hidden.",
+                "Node \"orphan\" is added: node_type \"transform\", plugin \"passthrough\", input \"lost\", on_success \"archive\", on_error \"discard\", other settings hidden.",
+                "Output \"report\" is added: plugin \"json\", on_write_failure \"discard\", other settings hidden.",
+                "Output \"archive\" is added: plugin \"json\", on_write_failure \"discard\", other settings hidden.",
+                "The name or description of the pipeline changes (values not shown)."
+              ]
             },
             "followups": [
               {

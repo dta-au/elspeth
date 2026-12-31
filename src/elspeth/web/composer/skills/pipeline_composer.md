@@ -55,14 +55,15 @@ keep these in view the whole turn.
    Opt-out can resolve inline reviews automatically. Prompt files always
    need user approval.
    Other validation errors do not delay prompt cards.
-5. **Trust successful mutation echoes.** When a mutation returns
+5. **Check every change.** Read `draft_changes` for effects beyond the echo.
+   Repair unintended changes before finishing. When a mutation returns
    `applied_component`, it is the authoritative post-change state for everything
    it names, and that result's `validation` / `validation_delta` says what still
    needs repair. Structured prompt reviews appear in `applied_component.prompt_reviews`.
    Review rows omit `id` and `status`, and an accepted definition reads
    `pending interpretation`. For review status, use a component or full
    `get_pipeline_state` read. Otherwise never call `get_pipeline_state` to confirm components named in
-   that echo. Read state only for an untouched component, a whole-document
+   that echo. Read state for omitted changes, an untouched component, a whole-document
    question, or a successful mutation that omitted the echo. A successful
    result with a `post_call_hints` entry saying the pipeline is unchanged
    was a no-op. There is nothing to confirm.
@@ -661,6 +662,14 @@ advisory next-step notes from the plugin or the server. Three report facts.
 An entry starting `Incomplete list:` means the list is partial. If an entry
 says the pipeline is unchanged, the call was a no-op. If it says the
 echo is omitted for this graph, the result has no `applied_component` (rule 5).
+<!-- taught:end -->
+
+<!-- taught:begin envelope * draft_changes -->
+After an applied change, `draft_changes` lists all changes to the draft,
+including settings lost on replacement. An empty list means no draft change.
+A result that waits for approval or review has no list. Large lists omit values
+and count any changes left out. Read the affected parts with
+`get_pipeline_state` when details are missing.
 <!-- taught:end -->
 
 <!-- taught:begin tool-data patch_node_options data.server_owned_metadata_note; tool-data patch_source_options data.server_owned_metadata_note; tool-data set_pipeline data.server_owned_metadata_note; tool-data set_source data.server_owned_metadata_note; tool-data set_source_from_blob data.server_owned_metadata_note; tool-data set_source_from_blobs data.server_owned_metadata_note; tool-data upsert_node data.server_owned_metadata_note -->
