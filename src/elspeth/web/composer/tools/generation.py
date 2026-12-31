@@ -4281,6 +4281,15 @@ def _compute_proof_diagnostics_for_source(
     diagnostics: list[ProofDiagnosticPayload] = []
 
     resolved_blob = blob_resolver(blob_id)
+    if type(resolved_blob) is UnresolvedClaimedProofBlob and resolved_blob.missing:
+        return [
+            _blocking_diagnostic(
+                code="source_blob_unavailable",
+                message=f"Source '{source_name}' is missing its file. Upload it again, then ask Composer to connect it to '{source_name}'.",
+                suggested_repair="Upload the file, then connect it.",
+                evidence_locator={"source": "blob", "blob_id": blob_id},
+            )
+        ]
     if resolved_blob is None or type(resolved_blob) is UnresolvedClaimedProofBlob:
         return [
             _blocking_diagnostic(

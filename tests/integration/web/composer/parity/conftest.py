@@ -173,6 +173,7 @@ def _empty_state() -> CompositionState:
 # --------------------------------------------------------------------------- #
 
 _PARITY_ALLOWLIST = (
+    "source:aws_s3",
     "transform:passthrough",
     "transform:type_coerce",
     "transform:batch_stats",

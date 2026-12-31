@@ -528,6 +528,26 @@ async def test_source_file_uses_the_reviewable_binding(tmp_path, monkeypatch, ex
 
 
 @pytest.mark.asyncio
+async def test_a_second_upload_joins_the_pipeline_in_the_next_request(tmp_path, monkeypatch, execution_fixture):
+    async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, _):
+        s.app.state.execution_service._blob_service = s.app.state.blob_service
+        await s.answer_source_card()
+        await _ready(s)
+        uploaded = await s.client.post(f"{s.url}/blobs", files={"file": ("more.csv", CHANGED.encode(), "text/csv")})
+        assert uploaded.status_code == 201, uploaded.text
+        name, arguments = _connect(uploaded.json()["id"])
+        answers = await _turn(
+            s,
+            "Add the second file.",
+            (name, {**arguments, "source_name": "more"}),
+            ("upsert_node", {"id": "rows", "node_type": "queue", "input": "rows"}),
+        )
+        assert [answer["success"] for answer in answers[:2]] == [True, True], answers
+        await _ready(s)
+        await _run(s, "colour,size\nred,large\nblue,small\nyellow,large\n")
+
+
+@pytest.mark.asyncio
 async def test_a_finished_output_can_be_used_as_the_next_source(tmp_path, monkeypatch, execution_fixture):
     async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, _):
         await _start(s)

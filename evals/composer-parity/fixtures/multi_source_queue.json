@@ -1,18 +1,18 @@
 {
   "class": "multi_source_queue",
-  "intent": "Read two independent named CSV inputs — orders and refunds — and interleave both streams through one explicit shared queue fan-in point, then process the combined stream through a transform and write it to one JSON output.",
+  "intent": "Read two independent named CSV objects from the example-inputs S3 bucket — orders.csv and refunds.csv — and interleave both streams through one explicit shared queue fan-in point, then process the combined stream through a transform and write it to one JSON output.",
   "canonical_arguments": {
     "sources": {
       "orders": {
-        "plugin": "csv",
+        "plugin": "aws_s3",
         "on_success": "inbound",
-        "options": {"path": "orders.csv", "schema": {"mode": "observed"}},
+        "options": {"bucket": "example-inputs", "key": "orders.csv", "schema": {"mode": "observed"}},
         "on_validation_failure": "discard"
       },
       "refunds": {
-        "plugin": "csv",
+        "plugin": "aws_s3",
         "on_success": "inbound",
-        "options": {"path": "refunds.csv", "schema": {"mode": "observed"}},
+        "options": {"bucket": "example-inputs", "key": "refunds.csv", "schema": {"mode": "observed"}},
         "on_validation_failure": "discard"
       }
     },
@@ -45,7 +45,7 @@
     "metadata": {"name": "multi-source-queue", "description": "Two named sources fan into one explicit queue."}
   },
   "semantic_expectations": {
-    "sources": [{"name": "orders", "plugin": "csv", "on_success": "inbound"}, {"name": "refunds", "plugin": "csv", "on_success": "inbound"}],
+    "sources": [{"name": "orders", "plugin": "aws_s3", "on_success": "inbound"}, {"name": "refunds", "plugin": "aws_s3", "on_success": "inbound"}],
     "nodes": [
       {"id": "inbound", "node_type": "queue", "input": "inbound"},
       {"id": "normalize", "node_type": "transform", "plugin": "passthrough", "input": "inbound", "on_success": "processed"}

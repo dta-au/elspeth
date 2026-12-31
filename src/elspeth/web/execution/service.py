@@ -2450,32 +2450,22 @@ class ExecutionServiceImpl:
         proof = self._authoritative_proof_blob_resolver(
             state, session_id=session_id, session_operation_context=session_operation_context, blob_reads=blob_reads
         )
-        if session_id is not None:
 
-            def file_refusal(component: str | None, kind: str, code: str, message: str, advice: str) -> ValidationResult:
-                error = ValidationError(component_id=component, component_type=kind, message=message, suggestion=advice, error_code=code)
-                blocker = ValidationReadinessBlocker(
-                    code=code, component_id=component, component_type=kind, detail=message, suggestion=advice, note=None
-                )
-                readiness = result.readiness.model_copy(
-                    update={
-                        "execution_ready": False,
-                        "completion_ready": False,
-                        "blockers": [*result.readiness.blockers, blocker],
-                    }
-                )
-                return result.model_copy(
-                    update={
-                        "is_valid": False,
-                        "errors": [*result.errors, error],
-                        "readiness": readiness,
-                    }
-                )
-
+        def file_refusal() -> ValidationReadinessBlocker | None:
+            """Return the first file whose review does not cover what would run."""
+            if session_id is None:
+                return None
             try:
                 self._assert_state_prompt_file_approvals(state, session_id=session_id, session_operation_context=session_operation_context)
             except PromptFileReviewStale as exc:
-                return file_refusal(None, "transform", exc.error_code, str(exc), "Review the current prompt file card.")
+                return ValidationReadinessBlocker(
+                    code=exc.error_code,
+                    component_id=None,
+                    component_type="transform",
+                    detail=str(exc),
+                    suggestion="Review the current prompt file card.",
+                    note=None,
+                )
 
             def verified_source(blob_id: str) -> ResolvedProofBlob | UnresolvedClaimedProofBlob | None:
                 try:
@@ -2485,17 +2475,16 @@ class ExecutionServiceImpl:
                         blob_reads.mark_uncacheable()
                     return UnresolvedClaimedProofBlob()
 
-            def unreviewed_source_refusal(name: str, *, needs_upload: bool = False) -> ValidationResult:
+            def source_refusal(name: str, code: str, message: str, advice: str) -> ValidationReadinessBlocker:
+                return ValidationReadinessBlocker(
+                    code=code, component_id=source_component_id(name), component_type="source", detail=message, suggestion=advice, note=None
+                )
+
+            def unreviewed_source_refusal(name: str, *, needs_upload: bool = False) -> ValidationReadinessBlocker:
                 message = f"Source '{name}' needs review. Ask Composer to connect its file to '{name}', then review the rows."
                 if needs_upload:
                     message += " If the file is not in this session's files, upload it first."
-                return file_refusal(
-                    source_component_id(name),
-                    "source",
-                    "source_file_review_required",
-                    message,
-                    "Connect the file, then review the rows.",
-                )
+                return source_refusal(name, "source_file_review_required", message, "Connect the file, then review the rows.")
 
             for name, source in state.sources.items():
                 blob = verified_source(source.options["blob_ref"]) if "blob_ref" in source.options else None
@@ -2509,21 +2498,43 @@ class ExecutionServiceImpl:
                         reason, advice = "is missing", "Create a new file and connect it"
                     else:
                         message = f"Source '{name}' could not be read now. Try again."
-                        return file_refusal(source_component_id(name), "source", "source_blob_unavailable", message, "Try again.")
+                        return source_refusal(name, "source_blob_unavailable", message, "Try again.")
                     message = f"Source '{name}' {reason}. Ask Composer to {advice.lower()} to '{name}', then review the rows."
-                    return file_refusal(source_component_id(name), "source", "source_file_review_stale", message, advice + ".")
+                    return source_refusal(name, "source_file_review_stale", message, advice + ".")
                 if source_file_lacks_binding(source.options):
                     return unreviewed_source_refusal(name, needs_upload=True)
-                if type(blob) is UnresolvedClaimedProofBlob and blob.missing:
-                    message = f"Source '{name}' is missing its file. Upload it again, then ask Composer to connect it to '{name}'."
-                    return file_refusal(
-                        source_component_id(name), "source", "source_blob_unavailable", message, "Upload the file, then connect it."
-                    )
                 if type(blob) is ResolvedProofBlob and CreationModality(blob.metadata["creation_modality"]).requires_llm_provenance():
                     return unreviewed_source_refusal(name)
+            return None
 
-        diagnostics = compute_proof_diagnostics(state, context=proof)
-        return _merge_authoritative_proof_diagnostics(result, diagnostics)
+        refusal = file_refusal()
+        try:
+            merged = _merge_authoritative_proof_diagnostics(result, compute_proof_diagnostics(state, context=proof))
+        except (OSError, RunBridgeUnsettledError):
+            if refusal is None:
+                raise
+            merged = result
+        if refusal is None:
+            return merged
+        # The refusal already says what to do about the file. Findings that
+        # stand without it must not wait for the next attempt.
+        known = result if merged.readiness.authoring_valid else merged
+        error = ValidationError(
+            component_id=refusal.component_id,
+            component_type=refusal.component_type,
+            message=refusal.detail,
+            suggestion=refusal.suggestion,
+            error_code=refusal.code,
+        )
+        return known.model_copy(
+            update={
+                "is_valid": False,
+                "errors": [*known.errors, error],
+                "readiness": known.readiness.model_copy(
+                    update={"execution_ready": False, "completion_ready": False, "blockers": [*known.readiness.blockers, refusal]}
+                ),
+            }
+        )
 
     async def _authoritative_state_preflight(
         self,

@@ -259,6 +259,31 @@ class TestAuthoritativeProofDiagnostics:
         )
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("sound", [True, False])
+    async def test_a_file_that_needs_review_does_not_hide_an_independent_finding(
+        self, service: ExecutionServiceImpl, tmp_path: Path, sound: bool
+    ) -> None:
+        session_id = uuid4()
+        blob_id = uuid4()
+        path = tmp_path / "amounts.csv"
+        path.write_text("amount\n750.00\n", encoding="utf-8")
+        condition = "row['amount'] == '750.00'" if sound else "row['amount'] * 2 == '55'"
+        state = _proof_gate_state(source_path=path, blob_id=blob_id, condition=condition)
+        blob_service = _install_ready_proof_blob(service, session_id=session_id, blob_id=blob_id, source_path=path)
+        blob_service.get_blob.return_value = replace(blob_service.get_blob.return_value, creation_modality=CreationModality.LLM_GENERATED)
+        with patch("elspeth.web.execution.validation.validate_pipeline", return_value=_successful_core_validation_result()):
+            context = make_blob_read_context(session_id)
+            result = await service.validate_state(state, session_operation_context=context, user_id="alice", session_id=session_id)
+
+        codes = [error.error_code for error in result.errors]
+        assert codes == [*([] if sound else ["gate_expression_unbounded_string_amplification"]), "source_file_review_required"]
+        assert [blocker.code for blocker in result.readiness.blockers] == codes
+        assert result.is_valid is False
+        assert result.readiness.authoring_valid is sound
+        assert result.readiness.execution_ready is False
+        assert result.readiness.completion_ready is False
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "custody_failure",
         ["wrong_session", "wrong_path", "not_ready", "not_found"],
