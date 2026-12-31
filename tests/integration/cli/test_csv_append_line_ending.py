@@ -23,6 +23,7 @@ from tests.fixtures.base_classes import inject_write_failure
 from tests.integration.cli.test_an_earlier_file_never_blocks_a_replacement import _release_leases
 from tests.integration.cli.test_resume_finishes_open_writes_first import _write as write_settings
 from tests.integration.pipeline.test_builtin_sink_effect_recovery import _begin, _register_sink, _tokens, _write
+from tests.unit.plugins.sinks.test_local_file_sink_effects import _CTX, _prepare
 
 
 def _csv_append_settings(root: Path) -> Path:
@@ -150,6 +151,39 @@ sinks:
     assert (first.stat().st_ino, first.stat().st_mtime_ns) == (original.st_ino, original.st_mtime_ns)
     assert first.read_text().splitlines() == ["dest,id,name", "a,0,ann"]
     assert second.read_text().splitlines() == ["dest,id,name", 'b,9,"old"', "b,1,bob", "b,2,cat"]
+
+
+def test_restore_complete_file_and_resume_after_cut_character(tmp_path: Path) -> None:
+    root = tmp_path / "run"
+    target = root / "out.csv"
+    settings = write_settings(
+        root,
+        [("a", "new")],
+        f"""sinks:
+  gate_in:
+    plugin: csv
+    on_write_failure: discard
+    options: {{path: {target}, mode: append, collision_policy: append_or_create, schema: {{mode: observed}}}}
+""",
+    )
+    sink = inject_write_failure(CSVSink({"path": str(target), "schema": {"mode": "observed"}}))
+    sink.commit_effect(_prepare(sink, effect_id="1" * 64, rows=[{"id": 9, "dest": "a", "name": "雪"}]), _CTX)
+    original = target.read_bytes()
+    target.write_bytes(original[:-3])
+    runner = CliRunner()
+    args = ["--settings", str(settings), "--execute"]
+    refused = runner.invoke(app, ["run", *args])
+    assert refused.exit_code != 0, refused.output
+    assert "Restore the complete file and resume the same run with unchanged settings." in refused.stderr
+    assert target.read_bytes() == original[:-3]
+
+    run_id = _release_leases(root)
+    target.write_bytes(original)
+    result = runner.invoke(app, ["resume", run_id, *args])
+    assert result.exit_code == 0, result.output
+    assert target.read_bytes() == original + b"0,a,new\r\n"
+    with closing(sqlite3.connect(root / "audit.db")) as conn:
+        assert conn.execute("SELECT run_id, status FROM runs").fetchall() == [(run_id, "completed")]
 
 
 def test_resume_append_with_lost_stage(tmp_path: Path) -> None:

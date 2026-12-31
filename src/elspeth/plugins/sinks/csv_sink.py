@@ -75,6 +75,7 @@ from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode_enabl
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import (
     LineByteCodec,
+    checked_append_text,
     copy_for_append,
     decoding_codec,
     line_byte_codec,
@@ -193,9 +194,9 @@ def _scan_csv_end(chunks: Iterable[str], delimiter: str) -> tuple[bool, str]:
 
 def _append_needs_ending(target: Path, *, encoding: str, delimiter: str, widening: bool, sink_node_id: str) -> bool:
     """Inspect record boundaries only. The byte copy preserves even undecodable cells."""
-    with target.open(encoding=decoding_codec(encoding), errors="replace", newline="") as stream:
-        line_byte_codec(stream, stream.encoding)
-        quoted, last = _scan_csv_end(iter(lambda: stream.read(64 * 1024), ""), delimiter)
+    with target.open("rb") as stream:
+        chunks = iter(lambda: stream.read(64 * 1024), b"")
+        quoted, last = _scan_csv_end(checked_append_text(chunks, encoding, f"CSV output {sink_node_id}", ending="\r\n"), delimiter)
     if quoted:
         message = f"Existing CSV output {sink_node_id} is incompatible: the file ends inside a quoted cell and no row can follow it."
         if widening:
@@ -404,7 +405,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f3027b4be9855a1d"
+    source_file_hash: str | None = "sha256:97e1ad9585930421"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM

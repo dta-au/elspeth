@@ -1177,9 +1177,11 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # them the reopen-resume full history (a8f8d27a... -> 41447968..., measured by the
 # production harness; with a default of 60 put back every former value holds).
 # Previous registry pin 935370f7...
-# Only the JSON source digest in json-explode-parent-child changed. Substituting
-# its former digest restores the full projection and registry pin c29e26dd...
-EXPECTED_CASE_REGISTRY_SHA256 = "54c283fd37aa209c308286f49ea50fa5b27cf34846ad54fcac4d44b048c0565e"
+# The JSON source refuses repeated keys and the JSON output checks how a file
+# ends: two plugin digests move, and with the output's the reopen-resume full
+# history (41447968... -> b5415421..., measured by the production harness).
+# Previous registry pin c29e26dd...
+EXPECTED_CASE_REGISTRY_SHA256 = "82b3b83a2759ac41c24a7370e2fa76a1efae4b3b7a8bd3caf382642121d81c84"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
