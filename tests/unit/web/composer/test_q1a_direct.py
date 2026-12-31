@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from typing import Any
+
 import pytest
 
 from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.state import SourceSpec
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from tests.helpers.tool_calls import execute_tool
 from tests.unit.web.composer.test_output_rejection_contracts import _context
@@ -60,6 +64,28 @@ def test_refusal_retains_all_facts_across_python_modes(
     (entry,) = returned.validation.errors
     assert (entry.error_code, entry.message) == ("schema_validation", message)
     assert state.to_dict() == before
+
+
+@pytest.mark.parametrize(
+    ("path", "advice", "next_paths"),
+    [
+        ("null", "field_path must start with '/', for example /options, or be empty for the whole component.", ["/options", ""]),
+        ("/options/skip_rows", "An option that is not set has no path; read /options instead.", ["/options"]),
+    ],
+)
+def test_a_refused_field_path_names_one_that_is_read(path: str, advice: str, next_paths: list[str]) -> None:
+    context = _context()
+    source = SourceSpec(plugin="csv", on_success="main", options={"path": "rows.csv"}, on_validation_failure="discard")
+    state = replace(_empty_state(), sources={"rows": source})
+
+    def read(field_path: str) -> Any:
+        arguments = {"component": "source", "field_path": field_path}
+        return execute_tool("get_pipeline_state", arguments, state, context.catalog, plugin_snapshot=context.plugin_snapshot)
+
+    refused = read(path)
+    assert refused.success is False
+    assert refused.validation.errors[0].message.endswith(advice)
+    assert all(read(next_path).success for next_path in next_paths)
 
 
 @pytest.mark.parametrize(
