@@ -1485,7 +1485,7 @@ class TestYamlEndpoint:
 
                 def check_in_worker():
                     entered.set()
-                    release.wait(timeout=3)
+                    assert release.wait(timeout=30)
                     return function(*args, **kwargs)
 
                 return await original(check_in_worker)
@@ -1545,24 +1545,21 @@ sinks:
             import_task = asyncio.create_task(client.post(f"/api/sessions/{session.id}/state/yaml", json={"yaml": yaml_text}))
             try:
                 try:
-                    for _ in range(200):
-                        if entered.is_set():
-                            break
-                        await asyncio.sleep(0.01)
-                    assert entered.is_set()
+                    assert await asyncio.to_thread(entered.wait, 60)
                     assert not import_task.done()
                     started = asyncio.get_running_loop().time()
                     response = await client.get("/api/health")
-                    assert asyncio.get_running_loop().time() - started < 0.5
+                    assert asyncio.get_running_loop().time() - started < 5
+                    assert not import_task.done()
                     assert response.json() == {"status": "ok"}
                 finally:
                     release.set()
-                imported = await import_task
+                    imported = await import_task
             finally:
                 watching = False
                 release.set()
                 await watcher
-            assert max(loop_gaps, default=0.0) < 1.0
+            assert max(loop_gaps, default=0.0) < 5
         assert imported.status_code < 500
 
     @pytest.mark.asyncio

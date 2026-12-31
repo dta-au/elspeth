@@ -10,10 +10,11 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from elspeth.core.rate_limit import RateLimiter
+from elspeth.engine.clock import MockClock
 
 
 def _wait_for_queue(limiter: RateLimiter, size: int) -> None:
-    deadline = time.monotonic() + 1
+    deadline = time.monotonic() + 5
     while time.monotonic() < deadline:
         with limiter._queue_lock:
             if len(limiter._waiters) == size:
@@ -107,7 +108,8 @@ def test_late_arrivals_cannot_pass_the_head(monkeypatch: pytest.MonkeyPatch) -> 
 @pytest.mark.parametrize("error", [TimeoutError, InterruptedError])
 def test_departure_unblocks_successors(position: int, error: type[Exception]) -> None:
     shutdown = threading.Event()
-    with RateLimiter("departure", requests_per_minute=3) as limiter, ThreadPoolExecutor(max_workers=3) as pool:
+    clock = MockClock()
+    with RateLimiter("departure", requests_per_minute=3, clock=clock) as limiter, ThreadPoolExecutor(max_workers=3) as pool:
         survivors = []
         with limiter._lock:
             if position == 1:
@@ -121,8 +123,11 @@ def test_departure_unblocks_successors(position: int, error: type[Exception]) ->
                 _wait_for_queue(limiter, position + 2)
                 if error is InterruptedError:
                     shutdown.set()
+                else:
+                    # Only expire the ticket once its successor is actually queued.
+                    clock.advance(0.25)
                 with pytest.raises(error):
-                    departing.result(timeout=0.75)
+                    departing.result(timeout=5)
                 assert type(departing.exception(timeout=0)) is error
                 _wait_for_queue(limiter, len(survivors))
             finally:

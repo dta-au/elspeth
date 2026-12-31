@@ -1460,9 +1460,11 @@ class TestBatchTransformMixinWorkerFailurePropagation:
 
         try:
             transform.accept({"data": "test"}, ctx)
-
+            # Allow the worker to run. Once emission finishes, the original
+            # failure must be available without any further waiting.
+            transform.flush_batch_processing(timeout=5)
             with pytest.raises(AuditIntegrityError, match="simulated audit integrity failure"):
-                waiter.wait(timeout=0.2)
+                waiter.wait(timeout=0)
         finally:
             if ctx.state_id is not None:
                 transform.evict_submission(token.token_id, ctx.state_id)

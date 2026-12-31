@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 from elspeth.contracts.limiter_wait import renew_claim_during_limiter_waits
+from tests.helpers.deadline_waits import long_sqlite_wait
 
 
 def _locks_available_from_another_thread(limiter: object) -> tuple[bool, bool]:
@@ -69,7 +70,7 @@ def test_blocked_acquire_wakes_on_shutdown(timeout: float | None) -> None:
 
     shutdown = Shutdown()
     failures: list[Exception] = []
-    with RateLimiter("shutdown", requests_per_minute=1, window_ms=2000) as limiter:
+    with RateLimiter("shutdown", requests_per_minute=1, window_ms=30_000) as limiter:
         limiter.acquire()
 
         def acquire() -> None:
@@ -78,18 +79,18 @@ def test_blocked_acquire_wakes_on_shutdown(timeout: float | None) -> None:
             except Exception as exc:
                 failures.append(exc)
 
-        worker = threading.Thread(target=acquire, daemon=True)
+        worker = threading.Thread(target=acquire)
         worker.start()
         try:
-            assert waiting.wait(1), "waiter never reached a full bucket"
+            assert waiting.wait(60), "waiter never reached a full bucket"
             shutdown.set()
-            worker.join(0.5)
+            worker.join(5)
             assert not worker.is_alive()
             [error] = failures
             assert type(error) is InterruptedError
         finally:
             shutdown.set()
-            worker.join(3)
+            worker.join()
 
 
 class TestRateLimiterValidation:
@@ -183,20 +184,20 @@ class TestRateLimiter:
             def hold_lock() -> None:
                 with limiter._lock:
                     held.set()
-                    release.wait(90)
+                    release.wait(30)
 
             holder = threading.Thread(target=hold_lock)
             holder.start()
-            assert held.wait(60)
-            started = time.monotonic()
             try:
+                assert held.wait(60)
+                started = time.monotonic()
                 with pytest.raises(TimeoutError, match=r"within 0\.03s timeout"):
                     limiter.acquire(timeout=0.03)
+                assert time.monotonic() - started < 5
             finally:
                 release.set()
-                holder.join(1)
-            assert time.monotonic() - started < 0.2
-            limiter.acquire(timeout=0.1)
+                holder.join()
+            limiter.acquire(timeout=5)
 
     @pytest.mark.parametrize("elapsed", [1.0, 1.25])
     def test_acquire_keeps_grant_at_or_after_deadline(self, monkeypatch: pytest.MonkeyPatch, elapsed: float) -> None:
@@ -223,6 +224,7 @@ class TestRateLimiter:
 
         db_path = tmp_path / "contended.db"
         with (
+            long_sqlite_wait(),
             RateLimiter(name="sqlite_deadline", requests_per_minute=60, persistence_path=str(db_path)) as limiter,
             sqlite3.connect(db_path) as blocker,
         ):
@@ -230,7 +232,7 @@ class TestRateLimiter:
             start = time.monotonic()
             with pytest.raises(TimeoutError, match="within"):
                 limiter.acquire(timeout=0.05)
-            assert time.monotonic() - start < 0.15
+            assert time.monotonic() - start < 5
 
     @pytest.mark.timing_sensitive
     def test_persistent_commit_refusal_releases_write_transaction(self, tmp_path: Path) -> None:
@@ -238,6 +240,7 @@ class TestRateLimiter:
 
         db_path = tmp_path / "commit_contended.db"
         with (
+            long_sqlite_wait(),
             RateLimiter(name="commit_deadline", requests_per_minute=60, persistence_path=str(db_path)) as limiter,
             sqlite3.connect(db_path) as reader,
             sqlite3.connect(db_path, timeout=0.1) as writer,
@@ -256,9 +259,9 @@ class TestRateLimiter:
                     with pytest.raises(TimeoutError, match="within"):
                         limiter.acquire(timeout=0.05)
                         sends += 1
+                    assert time.monotonic() - started < 5
                 finally:
                     reader.rollback()
-                assert time.monotonic() - started < 0.2
                 assert sends == 0
                 assert conn.in_transaction is False
                 assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == original_busy_timeout
@@ -285,7 +288,8 @@ class TestRateLimiter:
 
             monkeypatch.setattr(limiter._limiter, "try_acquire", fail_after_insert)
             with pytest.raises(error):
-                limiter.acquire(timeout=0.05)
+                # Even an unbounded caller temporarily caps each SQLite wait.
+                limiter.acquire()
             assert conn.in_transaction is False
             assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == original_busy_timeout
             assert _locks_available_from_another_thread(limiter) == (True, True)
@@ -319,7 +323,7 @@ class TestRateLimiter:
                 expected = "injected timeout restoration failure"
 
             with pytest.raises(RuntimeError, match=expected):
-                limiter.acquire(timeout=0.05)
+                limiter.acquire()
             assert _locks_available_from_another_thread(limiter) == (True, True)
             if failure == "rollback":
                 if conn.in_transaction:
@@ -339,7 +343,7 @@ class TestRateLimiter:
             conn = limiter._conn
             assert conn is not None
             original_busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
-            limiter.acquire(timeout=0.05)
+            limiter.acquire()
             assert conn.in_transaction is False
             assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == original_busy_timeout
 
@@ -415,18 +419,15 @@ class TestRateLimiter:
         ) as limiter:
             assert limiter.name == "test_api"
 
-    @pytest.mark.timing_sensitive
     def test_acquire_within_limit(self) -> None:
-        """acquire() succeeds when under limit."""
+        """acquire() succeeds without any wait when under limit."""
         from elspeth.core.rate_limit import RateLimiter
+        from elspeth.engine.clock import MockClock
 
-        with RateLimiter(name="test", requests_per_minute=600) as limiter:
-            # Should not raise or block significantly
-            start = time.monotonic()
+        clock = MockClock()
+        with RateLimiter(name="test", requests_per_minute=600, clock=clock, sleep=clock.sleep) as limiter:
             limiter.acquire()
-            elapsed = time.monotonic() - start
-
-            assert elapsed < 0.1  # Should be near-instant
+            assert clock.monotonic() == 0
 
     def test_try_acquire_returns_false_when_exceeded(self) -> None:
         """try_acquire() returns False instead of blocking."""

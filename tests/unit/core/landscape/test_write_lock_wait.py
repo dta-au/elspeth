@@ -80,9 +80,9 @@ def leader(engine: Tier1Engine) -> CoordinationToken:
 
 @contextmanager
 def write_lock_held(
-    engine: Tier1Engine, seconds: float, *, before_release: Callable[[sqlite3.Connection], None] | None = None
+    engine: Tier1Engine, seconds: float | None = None, *, before_release: Callable[[sqlite3.Connection], None] | None = None
 ) -> Iterator[None]:
-    """Another connection holds the write lock for ``seconds`` from now, as a slow commit does."""
+    """Hold until the test exits, or release after a specified delay to simulate a slow commit."""
     holder = sqlite3.connect(str(engine.url.database), isolation_level=None, check_same_thread=False)
 
     def release() -> None:
@@ -91,21 +91,44 @@ def write_lock_held(
         holder.execute("COMMIT")
 
     holder.execute("BEGIN IMMEDIATE")
-    timer = threading.Timer(seconds, release)
+    timer = threading.Timer(30 if seconds is None else seconds, release)
     timer.start()
     try:
         yield
     finally:
-        timer.join(30)
-        released = not timer.is_alive() and not holder.in_transaction
-        holder.close()
-        assert released
+        try:
+            if seconds is None:
+                timer.cancel()
+            timer.join()
+            if seconds is None:
+                assert holder.in_transaction, "the safety timer released the lock before the writer returned"
+            else:
+                assert not holder.in_transaction
+        finally:
+            holder.close()
 
 
 def _set_standing_wait(engine: Tier1Engine, milliseconds: int) -> None:
     @event.listens_for(engine, "checkout")
     def lengthen(dbapi_connection: sqlite3.Connection, record: object, proxy: object) -> None:
         dbapi_connection.execute(f"PRAGMA busy_timeout={milliseconds}")
+
+
+@contextmanager
+def _one_attempt_while_locked(engine: Tier1Engine) -> Iterator[None]:
+    """Only the writer's own cap can end the wait before the guard."""
+    _set_standing_wait(engine, 30_000)
+    attempts = 0
+
+    @event.listens_for(engine, "before_cursor_execute")
+    def count(conn: Connection, cursor: object, statement: str, parameters: object, context: object, executemany: bool) -> None:
+        nonlocal attempts
+        if statement == "BEGIN IMMEDIATE":
+            attempts += 1
+
+    with write_lock_held(engine):
+        yield
+        assert attempts == 1
 
 
 def _opener(kind: str, engine: Tier1Engine, leader: CoordinationToken) -> AbstractContextManager[Connection]:
@@ -167,7 +190,7 @@ def test_the_wait_ends_at_the_window_with_the_lock_error_and_what_to_check(
 
 
 def test_a_heartbeat_asks_once_and_stays_joinable(engine: Tier1Engine, leader: CoordinationToken) -> None:
-    with write_lock_held(engine, _HOLD_SECONDS):
+    with _one_attempt_while_locked(engine):
         started = time.monotonic()
         with (
             pytest.raises(OperationalError, match="database is locked"),
@@ -175,16 +198,16 @@ def test_a_heartbeat_asks_once_and_stays_joinable(engine: Tier1Engine, leader: C
         ):
             pytest.fail("entered without the lock")
         waited = time.monotonic() - started
-    assert waited < _HOLD_SECONDS / 2
+    assert waited < 5
 
 
 def test_a_writer_with_its_own_budget_asks_once(engine: Tier1Engine) -> None:
-    with write_lock_held(engine, _HOLD_SECONDS):
+    with _one_attempt_while_locked(engine):
         started = time.monotonic()
         with pytest.raises(OperationalError, match="database is locked"), begin_write(engine, sqlite_busy_timeout_ms=lambda: 100):
             pytest.fail("entered without the lock")
         waited = time.monotonic() - started
-    assert waited < _HOLD_SECONDS / 2
+    assert waited < 5
 
 
 def test_a_write_that_asks_once_says_that_the_lock_is_still_held(engine: Tier1Engine, leader: CoordinationToken) -> None:
@@ -355,18 +378,31 @@ def test_only_a_wait_of_the_main_thread_takes_the_second_signal(engine: Tier1Eng
             ended.append(type(stopped))
 
     def signalled() -> None:
+        deadline = time.monotonic() + 5
         while waits.held_since is None:
-            time.sleep(0.01)
+            if stop.wait(0.01) or time.monotonic() >= deadline:
+                return
         stop.set()
         answers.append(waits.second_signal())
 
-    with waits.at_work(), waits.stopped_by(stop), write_lock_held(engine, 2 * _HOLD_SECONDS):
+    @event.listens_for(engine, "checkout")
+    def lengthen_after_refusal(dbapi_connection: sqlite3.Connection, record: object, proxy: object) -> None:
+        # The first short refusal establishes held_since. Later requests must notice the stop.
+        if waits.held_since is not None:
+            dbapi_connection.execute("PRAGMA busy_timeout=30000")
+
+    with waits.at_work(), waits.stopped_by(stop), write_lock_held(engine):
         started = time.monotonic()
         other = threading.Thread(target=signalled if waiter == "main thread" else write)
         other.start()
-        (write if waiter == "main thread" else signalled)()
-        other.join(10)
-        assert time.monotonic() - started < _HOLD_SECONDS
+        try:
+            (write if waiter == "main thread" else signalled)()
+            other.join(5)
+            assert not other.is_alive()
+            assert time.monotonic() - started < 5
+        finally:
+            stop.set()
+            other.join()
     assert answers == [waiter == "main thread"]
     assert ended == [LockWaitStopped]
     assert waits.gave_up
@@ -520,7 +556,7 @@ def test_an_encrypted_database_waits_the_same_way(tmp_path: Path, monkeypatch: p
 
 
 def test_a_best_effort_event_asks_once(engine: Tier1Engine, leader: CoordinationToken) -> None:
-    with write_lock_held(engine, _HOLD_SECONDS):
+    with _one_attempt_while_locked(engine):
         started = time.monotonic()
         outcome = _record_best_effort_event(
             engine,
@@ -532,15 +568,13 @@ def test_a_best_effort_event_asks_once(engine: Tier1Engine, leader: Coordination
             context={"verb": "probe"},
         )
         waited = time.monotonic() - started
-    assert waited < _HOLD_SECONDS / 2
+    assert waited < 5
     assert outcome is BestEffortEventOutcome.LOST_TO_DB_FAULT
 
 
 def test_the_sign_in_audit_asks_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(database, "_SQLITE_STANDING_BUSY_MS", _STANDING_MS, raising=False)
-    # A complete store with the shipped five-second timeout on its connections:
-    # only the wait that the audit writer names keeps it from outlasting the hold.
-    with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db, write_lock_held(db.engine, _HOLD_SECONDS):
+    with LandscapeDB(f"sqlite:///{tmp_path / 'audit.db'}") as db, _one_attempt_while_locked(db.engine):
         started = time.monotonic()
         with pytest.raises(LandscapeRecordError):
             AuthAuditRepository(db).record_login_outcome(
@@ -555,7 +589,7 @@ def test_the_sign_in_audit_asks_once(tmp_path: Path, monkeypatch: pytest.MonkeyP
                 metadata={},
             )
         waited = time.monotonic() - started
-    assert waited < _HOLD_SECONDS / 2
+    assert waited < 5
 
 
 @pytest.mark.parametrize("in_flight", [KeyboardInterrupt, ValueError])

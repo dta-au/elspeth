@@ -806,24 +806,34 @@ class TestHealthEndpoint:
     async def test_health_responds_during_malicious_jinja_render(self, tmp_path) -> None:
         app = create_app(_settings(tmp_path))
         attempted = threading.Event()
+        release = threading.Event()
 
         def render_nested_loops() -> None:
             attempted.set()
-            PromptTemplate("{% for a in range(100000) %}{% for b in range(100000) %}{% set x = a + b %}{% endfor %}{% endfor %}").render({})
+            try:
+                PromptTemplate(
+                    "{% for a in range(100000) %}{% for b in range(100000) %}{% set x = a + b %}{% endfor %}{% endfor %}"
+                ).render({})
+            finally:
+                # Keep the worker occupied even if the render fails before health runs.
+                assert release.wait(30)
 
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             # State validation and review debt on the YAML route use this same
             # bounded pool; the synchronous child-process wait runs off-loop.
             task = asyncio.create_task(run_sync_in_worker(render_nested_loops))
-            await asyncio.sleep(0.3)
-            assert await asyncio.to_thread(attempted.wait, _WORKER_ENTRY_SECONDS)
-            assert not task.done()
-            started = asyncio.get_running_loop().time()
-            health = await client.get("/api/health")
-            assert asyncio.get_running_loop().time() - started < 0.5
-            assert health.status_code == 200
-            assert health.json() == {"status": "ok"}
+            try:
+                assert await asyncio.to_thread(attempted.wait, _WORKER_ENTRY_SECONDS)
+                started = asyncio.get_running_loop().time()
+                health = await client.get("/api/health")
+                assert asyncio.get_running_loop().time() - started < 5
+                assert not task.done()
+                assert health.status_code == 200
+                assert health.json() == {"status": "ok"}
+            finally:
+                release.set()
+                await asyncio.gather(task, return_exceptions=True)
             with pytest.raises(TemplateError):
                 await task
 
@@ -847,14 +857,17 @@ class TestHealthEndpoint:
         app = create_app(_settings(tmp_path))
         entered = threading.Event()
         release = threading.Event()
+        expired = threading.Event()
         real_resolver = readiness_module.managed_blob_directory
 
         def blocked_resolver(data_dir: str):
             timeline.mark("blob resolver entered")
             entered.set()
-            release.wait()
+            if not release.wait(30):
+                expired.set()
             return real_resolver(data_dir)
 
+        raise_readiness_deadlines(monkeypatch)
         monkeypatch.setattr("elspeth.web.readiness.managed_blob_directory", blocked_resolver)
         _record_readiness_path(timeline, app, monkeypatch)
 
@@ -873,12 +886,14 @@ class TestHealthEndpoint:
                 assert await asyncio.to_thread(wait_for_resolver)
                 started = asyncio.get_running_loop().time()
                 health = await client.get("/api/health")
-                assert asyncio.get_running_loop().time() - started < 0.5
+                assert asyncio.get_running_loop().time() - started < 5
+                assert not expired.is_set(), "the resolver unblocked before health responded"
+                assert not ready_task.done()
                 assert health.status_code == 200
                 assert health.json() == {"status": "ok"}
             finally:
                 release.set()
-            await ready_task
+                await ready_task
 
 
 class TestReadinessEndpoint:
@@ -5501,7 +5516,7 @@ class TestBootPrimeOpenRouterCatalogGate:
 
         httpx's read timeout bounds each wait for a chunk, not the whole
         response, so a trickling body is bounded only by the prime's own
-        total deadline. The fake prime keeps making progress for 2 s; the
+        total deadline. The fake prime keeps making progress for 30 s; the
         deadline is shrunk to 0.1 s.
         """
         settings = _settings(
@@ -5512,7 +5527,7 @@ class TestBootPrimeOpenRouterCatalogGate:
         finished: list[bool] = []
 
         async def _dripping_prime(*, http_get: object) -> bool:
-            for _ in range(40):
+            for _ in range(600):
                 await asyncio.sleep(0.05)
             finished.append(True)
             return True
@@ -5524,7 +5539,7 @@ class TestBootPrimeOpenRouterCatalogGate:
             asyncio.run(app_module._boot_prime_openrouter_catalog(settings))
         elapsed = time.monotonic() - started
 
-        assert elapsed < 1.0
+        assert elapsed < 5
         assert finished == []
         failed = self._event(logs, "openrouter_catalog_boot_prime_failed")
         assert failed["log_level"] == "warning"

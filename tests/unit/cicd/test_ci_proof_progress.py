@@ -90,9 +90,9 @@ def test_timeout_remains_failure_even_when_child_exits_zero_on_term(tmp_path: Pa
     report = tmp_path / "result.json"
     result = _run(
         report,
-        "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); time.sleep(60)",
-        timeout=0.25,
+        "import signal, sys, time; signal.signal(signal.SIGTERM, lambda *_: sys.exit(0)); print('handler ready', flush=True); time.sleep(30)",
     )
+    assert "handler ready" in result.stdout
     assert result.returncode == 124, result.stdout + result.stderr
     data = json.loads(report.read_text())
     assert data["outcome"] == "timeout"
@@ -137,9 +137,12 @@ def _cleanup_supervisor(child: subprocess.Popen[str], pgid: int | None) -> None:
 
 def test_timeout_kills_and_reaps_termination_ignoring_family(tmp_path: Path, family_pidfile: Path) -> None:
     report = tmp_path / "result.json"
-    result = _run(report, _family_code(family_pidfile), timeout=0.3)
+    # The supervisor's five-second budget includes interpreter startup and fork.
+    # Both processes stay alive for a minute unless the supervisor intervenes.
+    result = _run(report, _family_code(family_pidfile))
     assert result.returncode == 124, result.stdout + result.stderr
     data = json.loads(report.read_text())
+    assert data["outcome"] == "timeout"
     assert data["forced_kill"] is True
     assert data["child_returncode"] == -signal.SIGKILL
     assert data["cleanup_complete"] is True
