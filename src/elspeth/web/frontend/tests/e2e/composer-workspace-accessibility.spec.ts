@@ -146,6 +146,8 @@ test.describe("Composer workspace browser accessibility", () => {
         }),
       ).toBe("hide");
 
+      // The button takes the focus only once the page has checked the pipeline.
+      await expect(page.getByRole("button", { name: "Share inspect link" })).toBeEnabled();
       await composer.authoringPane().evaluate((pane) => {
         const focusable = Array.from(pane.querySelectorAll<HTMLElement>(
           'button:enabled, textarea:enabled, input:enabled, select:enabled, a[href], [tabindex="0"], summary',

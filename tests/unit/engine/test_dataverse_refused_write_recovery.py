@@ -325,6 +325,10 @@ def test_a_lookup_that_says_nothing_about_a_sent_row_stays_unknown(
     assert (table.sent, table.record) == (1, _EARLIER)
 
 
+def _json_page(body: bytes) -> httpx.Response:
+    return httpx.Response(200, content=body, headers={"content-type": "application/json"})
+
+
 def _lookup_page(*rows: dict[str, str], link: str | None = None) -> httpx.Response:
     return httpx.Response(200, json={"value": rows, **({"@odata.nextLink": link} if link else {})})
 
@@ -357,7 +361,7 @@ def test_paged_lookup_is_missing_only_after_empty_last_page(setup: RecorderSetup
 
 
 @pytest.mark.parametrize("fresh", [True, False], ids=["fresh", "uncertain"])
-@pytest.mark.parametrize("reason", ["empty_limit", "repeated_link", "refused_link", "no_link", "continuation_404"])
+@pytest.mark.parametrize("reason", ["empty_limit", "repeated_link", "refused_link", "broken_link", "no_link", "continuation_404"])
 def test_refused_paged_lookup_never_authorizes_a_write(
     setup: RecorderSetup, sink: DataverseSink, table: _Table, fresh: bool, reason: str
 ) -> None:
@@ -368,6 +372,7 @@ def test_refused_paged_lookup_never_authorizes_a_write(
         "empty_limit": [_lookup_page(link=f"{_NEXT}&step={i}") for i in range(3)],
         "repeated_link": [_lookup_page(link=_NEXT), _lookup_page(link=_NEXT)],
         "refused_link": [_lookup_page(link="/contacts?page=2")],
+        "broken_link": [_json_page(b'{"value": [], "@odata.nextLink": "%s\\ud800"}' % _NEXT.encode())],  # half a character
         "no_link": [httpx.Response(200, json={"value": [], "@Microsoft.Dynamics.CRM.morerecords": True})],
         "continuation_404": [_lookup_page(link=_NEXT), httpx.Response(404)],
     }[reason]
