@@ -1177,7 +1177,9 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # them the reopen-resume full history (a8f8d27a... -> 41447968..., measured by the
 # production harness; with a default of 60 put back every former value holds).
 # Previous registry pin 935370f7...
-EXPECTED_CASE_REGISTRY_SHA256 = "c29e26dd2a2182df94db88825c4ee44b0d82b78ede296939526dfa5f604d7bef"
+# Only the JSON source digest in json-explode-parent-child changed. Substituting
+# its former digest restores the full projection and registry pin c29e26dd...
+EXPECTED_CASE_REGISTRY_SHA256 = "54c283fd37aa209c308286f49ea50fa5b27cf34846ad54fcac4d44b048c0565e"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",
