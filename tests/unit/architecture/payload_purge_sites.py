@@ -1742,7 +1742,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         # Opened for reading only: the output file whose text gets further columns in the staging file. Nothing is removed.
         ("_widened_records", "filesystem", "target.open(encoding=decoding_codec(encoding), newline='')"),
         # Opened for reading only: the header of the output file. Nothing is removed.
-        ("_header_in_file", "filesystem", "target.open(encoding=decoding_codec(encoding), newline='')"),
+        ("_header_in_file", "filesystem", "target.open(encoding=decoding_codec(encoding), errors=BYTE_ESCAPE_ERRORS, newline='')"),
         # Opened for reading only: the end of the output file, before rows follow it. Nothing is removed.
         ("_append_needs_ending", "filesystem", "target.open('rb')"),
         # Opened for reading only: the byte-order mark of the output file. Nothing is removed.

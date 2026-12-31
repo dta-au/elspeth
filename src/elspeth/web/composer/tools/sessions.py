@@ -2979,7 +2979,7 @@ def _execute_get_pipeline_state(
     elif component == "source":
         data = {"sources": {name: _serialize_source(source) for name, source in state.sources.items()}}
     elif component is not None:
-        # Try node, then output
+        # Try node, then output, then source
         node = next((n for n in state.nodes if n.id == component), None)
         if node is not None:
             data = {"node": _serialize_node(node)}
@@ -2987,13 +2987,15 @@ def _execute_get_pipeline_state(
             output = next((o for o in state.outputs if o.name == component), None)
             if output is not None:
                 data = {"output": _serialize_output(output)}
+            elif component in state.sources:
+                data = {"sources": {name: _serialize_source(source) for name, source in state.sources.items() if name == component}}
             elif _is_full_state_component_alias(component):
                 data = _serialize_full_pipeline_state(state, requested_component=component)
                 whole_graph = True
             else:
                 return _failure_result(
                     state,
-                    f"Component '{component}' not found. Specify 'source', a node ID, an output name, "
+                    f"Component '{component}' not found. Specify 'source', a source name, a node ID, an output name, "
                     "or a full-state alias ('full', 'all', 'pipeline', or empty string).",
                 )
     else:
@@ -3059,7 +3061,7 @@ _GET_PIPELINE_STATE_DECLARATION = ToolDeclaration(
             "component": {
                 "type": "string",
                 "description": (
-                    "Use 'source' for all sources. Exact node IDs and output names take precedence over full-state aliases. "
+                    "Use 'source' for all sources. Exact node IDs, output names and source names take precedence over full-state aliases. "
                     "For full state omit component, or pass 'full', 'all', 'pipeline', "
                     "or pass the empty string. Use 'set_pipeline_arguments' for the flat authoring document; "
                     'the web set_pipeline call requires {"pipeline": <document>}. '

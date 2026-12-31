@@ -129,6 +129,6 @@ def test_exact_selectors_and_component_ids_take_precedence_over_aliases(path: Pa
     wrong_case = pick("SOURCE")
     assert not wrong_case.success
     assert wrong_case.validation.errors[0].message == (
-        "Component 'SOURCE' not found. Specify 'source', a node ID, an output name, "
+        "Component 'SOURCE' not found. Specify 'source', a source name, a node ID, an output name, "
         "or a full-state alias ('full', 'all', 'pipeline', or empty string)."
     )

@@ -1027,6 +1027,9 @@ def check_read(n: str, live: Any, doc: Row, fixtures: dict[str, Start], calls: l
             assert raw(query({"component": alias}, named))["data"]["node"]["id"] == alias
             named = replace(state, outputs=(replace(output, name=alias),))
             assert raw(query({"component": alias}, named))["data"]["output"]["sink_name"] == alias
+            named = replace(state, sources={alias: src, "two": src})
+            assert set(raw(query({"component": alias}, named))["data"]["sources"]) == {alias}
+        assert raw(query({"component": "two", "field_path": "/sources/two/on_success"}, multiple))["data"]["content"] == src.on_success
         ordered = replace(multiple, sources={"two": src, "one": src})
         reordered = query({"since_start": True}, ordered, baseline=multiple, baseline_kind="request_start")
         assert raw(reordered)["data"]["changes"] == [{"operation": "set", "path": ["sources_order"], "value": ["two", "one"]}]

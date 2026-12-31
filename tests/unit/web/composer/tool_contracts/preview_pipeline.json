@@ -7,7 +7,7 @@
     ["On a proposal-only surface, states 1 and 2 are replaced by one: your terminal proposal, carrying every required row, was accepted. `preview_pipeline` there reads the saved graph, not your unemitted proposal.", "open", "recorded, not proved"],
     ["| `gate_expression_preview_memory_exhaustion` | Preview ran out of memory evaluating the gate against sampled rows — a resource failure, not a typing mismatch.", "open", "recorded, not proved"],
     ["Simplify the gate condition so it does not build large intermediate values, then re-run `preview_pipeline`. |", "open", "recorded, not proved"],
-    ["- **State / preview:** `get_pipeline_state` (for full state omit component or pass null if required, as node IDs and output names override full, all, pipeline and the empty string), `preview_pipeline`, `diff_pipeline`", "open", "recorded, not proved"],
+    ["- **State / preview:** `get_pipeline_state` (for full state omit component or pass null if required, as node IDs, output names and source names override full, all, pipeline and the empty string), `preview_pipeline`, `diff_pipeline`", "open", "recorded, not proved"],
     ["`preview_pipeline` reports structure and contract verdicts.", "check_read", "Structure, edge contracts and preview verdict"],
     ["`preview_pipeline` returned `preview_is_valid: true` (its `data` verdict, which already folds in the runtime check and the source proof).", "open", "recorded, not proved"],
     ["Do not call `preview_pipeline` yet.", "open", "recorded, not proved"],

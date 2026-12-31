@@ -27,11 +27,14 @@ def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def load_source_json(text: str, *, parse_constant: Callable[[str], None]) -> Any:
-    """Decode JSON from outside for a row. An object that names a key twice is refused, not shortened."""
+    """Decode JSON from outside for a row. An object that names a key twice is refused, not shortened.
+
+    The key itself is input of any length and stays out of the reason.
+    """
     try:
         return json.loads(text, object_pairs_hook=_reject_duplicate_keys, parse_constant=parse_constant)
-    except DuplicateJSONKeyError as exc:
-        raise DuplicateJSONKeyError(f"{exc} appears twice in one object") from exc
+    except DuplicateJSONKeyError:
+        raise DuplicateJSONKeyError("A JSON key appears twice in one object") from None
 
 
 def _reject_non_finite(constant: str) -> None:

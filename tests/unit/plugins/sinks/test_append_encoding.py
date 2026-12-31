@@ -103,11 +103,32 @@ def test_jsonl_append_at_character_boundary(tmp_path: Path, encoding: str, mark:
     assert [json.loads(line) for line in path.read_bytes().decode(encoding).splitlines()] == [{"id": 0, "name": "雪~"}, {"id": 1}]
 
 
-def test_csv_append_preserves_damage_in_middle(tmp_path: Path) -> None:
+@pytest.mark.parametrize("before", [0, 65536])
+def test_csv_append_preserves_damage_in_middle(tmp_path: Path, before: int) -> None:
     path = tmp_path / "out.csv"
-    sink, original = _write_original(path, "utf-8", b"", "a" * 65536 + "雪z")
+    sink, original = _write_original(path, "utf-8", b"", "a" * before + "雪z")
     damaged = original.replace("雪".encode(), b"\xff")
     assert damaged != original
     path.write_bytes(damaged)
     sink.commit_effect(_prepare(sink, effect_id="2" * 64, rows=[{"id": 1, "name": "new"}]), _CTX)
     assert path.read_bytes() == damaged + b"1,new\r\n"
+
+
+def test_csv_append_refuses_a_damaged_header(tmp_path: Path) -> None:
+    path = tmp_path / "out.csv"
+    sink, original = _write_original(path, "utf-8", b"", "x")
+    damaged = original.replace(b"name", b"na\xffe")
+    path.write_bytes(damaged)
+    with pytest.raises(ValueError, match=r"its header is not valid utf-8\. Restore the complete file and resume the same run"):
+        _prepare(sink, effect_id="2" * 64, rows=[{"id": 1, "name": "new"}])
+    assert path.read_bytes() == damaged
+
+
+def test_csv_append_keeps_a_shifted_file_without_final_line_ending(tmp_path: Path) -> None:
+    """In this encoding a line ending takes back the shift, and the output writes one before the new record."""
+    path = tmp_path / "out.csv"
+    sink, original = _write_original(path, "iso2022_kr", b"", "한")
+    assert original.endswith(b"\x0f\r\n")
+    path.write_bytes(original.removesuffix(b"\x0f\r\n"))
+    sink.commit_effect(_prepare(sink, effect_id="2" * 64, rows=[{"id": 1, "name": "new"}]), _CTX)
+    assert path.read_bytes().decode("iso2022_kr").splitlines()[1:] == ["0,한", "1,new"]

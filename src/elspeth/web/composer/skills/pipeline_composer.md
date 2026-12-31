@@ -362,7 +362,7 @@ Proposal mode omits edits, including `wire_secret_ref`.
 
 <!-- BEGIN AUTOGEN: tool-inventory (generate_skill_inventory.py) -->
 - **Discovery:** `list_sources`, `get_plugin_schema`, `get_expression_grammar`, `get_plugin_assistance`, `get_audit_info`, `list_models`, `list_transforms`, `list_sinks`, `inspect_prompt_targets`
-- **State / preview:** `get_pipeline_state` (for full state omit component or pass null if required, as node IDs and output names override full, all, pipeline and the empty string), `preview_pipeline`, `diff_pipeline`
+- **State / preview:** `get_pipeline_state` (for full state omit component or pass null if required, as node IDs, output names and source names override full, all, pipeline and the empty string), `preview_pipeline`, `diff_pipeline`
 - **Build / edit:** `set_source`, `patch_source_options`, `clear_source`, `set_pipeline`, `upsert_node`, `splice_transform`, `upsert_edge`, `remove_node`, `remove_edge`, `set_metadata`, `patch_node_options`, `change_substring`, `set_output`, `remove_output`, `patch_output_options`
 - **Diagnostics:** `explain_validation_error`, `request_advisor_hint`, `request_interpretation_review`
 - **Blobs:** `list_blobs`, `list_composer_blobs`, `get_blob_metadata`, `get_blob_content`, `read_attachment`, `create_blob`, `update_blob`, `delete_blob`, `wire_blob_inline_ref`, `set_source_from_blob`, `set_source_from_blobs`, `inspect_source`, `report_composer_bug`

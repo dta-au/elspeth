@@ -1982,6 +1982,7 @@ SecretResolutionOccurrenceKind = Literal[
 
 _SECRET_RESOLUTION_SOURCES = frozenset(get_args(SecretResolutionSource))
 _SECRET_RESOLUTION_OUTCOMES = frozenset(get_args(SecretResolutionOutcome))
+_SECRET_RESOLUTION_SUCCESS: Final = "success"  # of a secret, not of a row
 _SECRET_RESOLUTION_FAILURE_CLASSES = frozenset(get_args(SecretResolutionFailureClass))
 _SECRET_RESOLUTION_OCCURRENCE_KINDS = frozenset(get_args(SecretResolutionOccurrenceKind))
 
@@ -2091,7 +2092,7 @@ class SecretResolution:
         if self.outcome == "pending":
             if any(value is not None for value in (self.settled_at, self.failure_class, self.fingerprint, self.resolution_latency_ms)):
                 raise ValueError("Pending secret resolutions cannot carry terminal facts")
-        elif self.outcome == "success":
+        elif self.outcome == _SECRET_RESOLUTION_SUCCESS:
             if self.settled_at is None or self.failure_class is not None or self.source is None:
                 raise ValueError("Successful secret resolutions require settlement and source, without a failure class")
         elif self.settled_at is None or self.failure_class is None or self.fingerprint is not None:

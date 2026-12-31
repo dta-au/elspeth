@@ -167,7 +167,7 @@ _CATEGORY_BY_KIND: Final[dict[ToolKind, str]] = {
 # needs an inline hint adds one entry here; a new tool that does not (the
 # common case) emits as a bare backticked name.
 _TOOL_ANNOTATIONS: Final[dict[str, str]] = {
-    "get_pipeline_state": " (for full state omit component or pass null if required, as node IDs and output names override full, all, pipeline and the empty string)",
+    "get_pipeline_state": " (for full state omit component or pass null if required, as node IDs, output names and source names override full, all, pipeline and the empty string)",
 }
 
 

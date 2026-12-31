@@ -351,14 +351,10 @@ def _decode_json(text: str, *, line_number: int | None = None) -> JsonValue:
     try:
         decoded: JsonValue = load_source_json(text, parse_constant=_reject_non_finite_constant)
         return decoded
-    except _NonFiniteJSONConstantError as exc:
+    except (_NonFiniteJSONConstantError, DuplicateJSONKeyError) as exc:
+        error_type = "duplicate_key" if type(exc) is DuplicateJSONKeyError else "non_finite_constant"
         raise _BlobJSONParseError(
-            TransformErrorReason(reason="invalid_json", error_type="non_finite_constant", phase=phase, error=excerpt_text(str(exc))),
-            line_number=line_number,
-        ) from exc
-    except DuplicateJSONKeyError as exc:
-        raise _BlobJSONParseError(
-            TransformErrorReason(reason="invalid_json", error_type="duplicate_key", phase=phase, error=excerpt_text(str(exc))),
+            TransformErrorReason(reason="invalid_json", error_type=error_type, phase=phase, error=excerpt_text(str(exc))),
             line_number=line_number,
         ) from exc
     except json.JSONDecodeError as exc:
@@ -479,7 +475,7 @@ class BlobJSONExpand(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.IO_READ
     plugin_version = "2.0.0"
-    source_file_hash: str | None = "sha256:15cfc810570ac396"
+    source_file_hash: str | None = "sha256:0bc4c2392e65a2cd"
     config_model = BlobJSONExpandConfig
     usage_when_to_use: str = (
         "Use when a row carries a JSON document — either a payload-store reference from blob_fetch or JSON text in a "

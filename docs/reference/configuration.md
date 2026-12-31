@@ -813,6 +813,7 @@ directing the operator to rewrite it as `sources: { <name>: { ... } }`.
 | `"null"` | Empty source for resume |
 
 If a key appears twice in one JSON object, `json`, `aws_s3` and `azure_blob` reject that line in JSON Lines or stop reading the array document.
+The transform `blob_json_expand` refuses the row, and an `llm` step or source refuses the answer.
 
 ### CSV field and record limits
 

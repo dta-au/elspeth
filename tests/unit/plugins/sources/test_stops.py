@@ -205,7 +205,7 @@ def test_duplicate_key_costs_only_its_json_line(tmp_path: Path, plugin: str, bad
     if plugin == "aws_s3":
         assert source.errors == ["JSON parse error at line 1"]
     else:
-        assert "'amount' appears twice in one object" in source.errors[0]
+        assert "A JSON key appears twice in one object" in source.errors[0]
 
 
 @pytest.mark.parametrize("plugin", PLUGINS)
@@ -219,7 +219,7 @@ def test_duplicate_key_stops_json_document(tmp_path: Path, plugin: str, bad: byt
     if plugin == "aws_s3":
         assert "amount" not in reason and "twice in one object" in reason
     else:
-        assert "'amount' appears twice in one object" in reason
+        assert "A JSON key appears twice in one object" in reason
 
 
 @pytest.mark.parametrize("plugin", PLUGINS)

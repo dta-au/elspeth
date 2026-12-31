@@ -74,8 +74,10 @@ from elspeth.plugins.infrastructure.output_paths import (
 from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode_enabled
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
 from elspeth.plugins.infrastructure.text_decoding import (
+    BYTE_ESCAPE_ERRORS,
     LineByteCodec,
     checked_append_text,
+    contains_escaped_bytes,
     copy_for_append,
     decoding_codec,
     line_byte_codec,
@@ -146,9 +148,13 @@ _APPEND_GUIDANCE = "When appending to an existing file, direct rows may use its 
 
 def _header_in_file(target: Path, *, encoding: str, delimiter: str) -> list[str]:
     """Return the first record that is not blank, as the CSV source finds its header; empty if the file has none."""
-    with target.open(encoding=decoding_codec(encoding), newline="") as stream:
+    with target.open(encoding=decoding_codec(encoding), errors=BYTE_ESCAPE_ERRORS, newline="") as stream:
         line_byte_codec(stream, stream.encoding)
-        return next((record for record in csv.reader(stream, delimiter=delimiter) if record), [])
+        header = next((record for record in csv.reader(stream, delimiter=delimiter) if record), [])
+    if any(contains_escaped_bytes(name) for name in header):
+        message = f"Existing CSV output is incompatible: its header is not valid {encoding}."
+        raise UnicodeError(message + " Restore the complete file and resume the same run with unchanged settings.")
+    return header
 
 
 def _scan_csv_end(chunks: Iterable[str], delimiter: str) -> tuple[bool, str]:
@@ -405,7 +411,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:97e1ad9585930421"
+    source_file_hash: str | None = "sha256:0537c0a1eeb70252"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM

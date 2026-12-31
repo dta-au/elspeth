@@ -557,7 +557,7 @@ class TestStep3DiscoveryTierMigration:
                     "component": {
                         "type": "string",
                         "description": (
-                            "Use 'source' for all sources. Exact node IDs and output names take precedence over full-state aliases. For "
+                            "Use 'source' for all sources. Exact node IDs, output names and source names take precedence over full-state aliases. For "
                             "full state omit component, or pass 'full', 'all', 'pipeline', or pass the empty string. Use "
                             "'set_pipeline_arguments' for the flat authoring document; the web set_pipeline call requires {\"pipeline\": "
                             "<document>}. That document is refused when a source bound with set_source_from_blob is named other than "

@@ -144,14 +144,14 @@ class DetachedPromptGuardEvidence:
     def __post_init__(self) -> None:
         # A caller may retain aliases to the detached SDK containers. Capture
         # the complete subject of trust before any of those containers escape.
-        bound = deep_freeze(self._bound_messages)
+        object.__setattr__(self, "_bound_messages", deep_freeze(self._bound_messages))
+        bound = self._bound_messages
         if any(type(row) is not MappingProxyType for row in bound):
             raise AuditIntegrityError("Prompt guard evidence requires a message object for every bound row")
         if type(self.credential_scan_message_indexes) is not frozenset or any(
             type(index) is not int or index < 0 or index >= len(bound) for index in self.credential_scan_message_indexes
         ):
             raise AuditIntegrityError("Credential-scan evidence lacks exact message positions")
-        object.__setattr__(self, "_bound_messages", bound)
 
     def for_transport(self, messages: Sequence[Mapping[str, object]]) -> list[ProviderMessage]:
         """Check the prepared wire against producer evidence without serializing it.

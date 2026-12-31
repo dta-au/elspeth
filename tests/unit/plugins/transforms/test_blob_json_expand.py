@@ -1053,7 +1053,7 @@ def test_a_repeated_key_is_refused_with_its_name(fmt: str) -> None:
     result = _run_blob(b"[" + record + b"]" if fmt == "json" else b'{"value":1}\n' + record, format=fmt, fields=["value"])
     assert result.status == "error" and result.retryable is False
     assert result.reason["reason"] == "invalid_json" and result.reason["error_type"] == "duplicate_key"
-    assert "'value' appears twice in one object" in result.reason["error"]
+    assert result.reason["error"] == "A JSON key appears twice in one object"
     assert result.reason.get("line_number") == (2 if fmt == "jsonl" else None)
 
 

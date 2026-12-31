@@ -15,7 +15,7 @@
     ["Without a baseline, `validation.errors` starts with `diff_baseline_unavailable` and the failure gives `error` and `error_code` in `data`.", "check_read", "First validation error and exact failure data without a baseline"],
     ["This tool takes no semantic arguments.", "check_rules", "closed schema, decoder and retry"],
     ["Call it with {\"_elspeth_no_arguments\": true} exactly.", "check_rules", "closed schema, decoder and retry"],
-    ["- **State / preview:** `get_pipeline_state` (for full state omit component or pass null if required, as node IDs and output names override full, all, pipeline and the empty string), `preview_pipeline`, `diff_pipeline`", "open", "recorded, not proved"],
+    ["- **State / preview:** `get_pipeline_state` (for full state omit component or pass null if required, as node IDs, output names and source names override full, all, pipeline and the empty string), `preview_pipeline`, `diff_pipeline`", "open", "recorded, not proved"],
     ["Web chat `diff_pipeline` uses the latest prior validated version or, after edits, the valid starting state (`baseline_kind` of `last_validated`).", "open", "recorded, not proved"],
     ["This tool takes no arguments.", "check_read", "literal repair instruction"],
     ["Call it with {}.", "check_read", "literal repair instruction"]

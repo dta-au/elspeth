@@ -278,7 +278,8 @@ class DataversePageResponse:
 
     @property
     def announces_more(self) -> bool:
-        return self.next_link is not None or self.more_records is True or self.paging_cookie is not None
+        cookie_counts = self.more_records is None and self.paging_cookie is not None
+        return self.next_link is not None or self.more_records is True or cookie_counts
 
     def _protocol_error(self, message: str) -> DataverseClientError:
         return DataverseClientError(
@@ -1246,6 +1247,10 @@ class DataverseClient:
                 page = self.get_page(url, annotations=annotations, before_send=before_send, page_number=current_page)
             yield page
 
+            # No more pages
+            if page.next_link is None:
+                break
+
             # Empty-page guard
             if not page.rows:
                 consecutive_empty += 1
@@ -1264,10 +1269,6 @@ class DataverseClient:
                     )
             else:
                 consecutive_empty = 0
-
-            # No more pages
-            if page.next_link is None:
-                break
 
             # The nextLink is Tier-3 data and the next request carries this
             # environment's bearer token, so it must stay on the configured
