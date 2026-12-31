@@ -36,6 +36,7 @@ from elspeth.contracts.freeze import deep_freeze, deep_thaw
 from elspeth.contracts.secrets import WebSecretResolver
 from elspeth.contracts.session_operation import SessionOperationContext
 from elspeth.web.catalog.policy_view import PolicyCatalogView
+from elspeth.web.composer.graph_recovery import component_name_clashes
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.protocol import REQUEST_INTERPRETATION_REVIEW_KIND_VALUES, ToolArgumentError
 from elspeth.web.composer.received_arguments import DispatchableArguments, ReceivedToolArguments, ReviewedPipelineArguments
@@ -780,6 +781,7 @@ def _augment_with_validation_guidance(result: ToolResult, tool_name: str) -> Too
 def finalize_tool_result(
     result: ToolResult,
     *,
+    prior_state: CompositionState,
     tool_name: str,
     catalog: PolicyCatalogView,
     context: ToolContext,
@@ -791,6 +793,10 @@ def finalize_tool_result(
         if not isinstance(contract, MutationResponseContract):
             raise FrameworkBugError(f"Missing mutation response contract for {tool_name}")
         contract.admit(success=result.success, data=result.data)
+        if result.success:
+            from elspeth.web.composer.proposals import answer_changes
+
+            result = replace(result, draft_changes=answer_changes(prior_state, result.updated_state))
         result = _inject_prior_validation(result, prior_validation)
     result = _augment_with_plugin_schemas(result, tool_name, catalog, context)
     result = normalize_tool_result_validation(result, catalog)
@@ -813,6 +819,21 @@ def _enforce_composition_interpretation_gate(
     if not result.success:
         return result
     if EffectDomain.GRAPH in effects.domains:
+        # A repair may remove one of three owners and still leave two.
+        for clash in component_name_clashes(result.updated_state):
+            if clash.reason != "graph_namespace_collision":
+                continue
+            if (
+                (clash.source and clash.name not in prior_state.sources)
+                or (clash.node_type is not None and all(n.id != clash.name for n in prior_state.nodes))
+                or (clash.output and all(o.name != clash.name for o in prior_state.outputs))
+            ):
+                return _saved_graph_rejection_result(
+                    prior_state,
+                    f"{clash.sentence()} Choose a different name for the new part and update its routes and edges.",
+                    error_code="checkpoint_ineligible" if clash.node_type is None else "node_id_collides_with_source_or_sink",
+                    rejected_component=None,
+                )
         # An edit answers for the shared routes it adds. A draft that already
         # holds one stays editable step by step. Validation and run start
         # refuse every shared route.
@@ -1111,10 +1132,10 @@ def execute_tool(
         if EffectDomain.BLOB_STORE in bound.effects.domains and callable(effect_origin):
             context = replace(context, effect_origin=effect_origin())
         result = bound.run(state, context)
+        if result.updated_state is not state and (not result.success or EffectDomain.GRAPH not in bound.effects.domains):
+            raise FrameworkBugError(f"{tool_name} changed the graph against its declared effects")
         if (
-            result.success
-            and result.updated_state is not state
-            and EffectDomain.GRAPH in bound.effects.domains
+            result.updated_state is not state
             and tool_name != "set_pipeline"
             and (session_id is not None or not context.plugin_snapshot.is_trained_operator)
         ):
@@ -1149,6 +1170,7 @@ def execute_tool(
 
         return finalize_tool_result(
             result,
+            prior_state=state,
             tool_name=tool_name,
             catalog=catalog,
             context=context,
@@ -1207,6 +1229,7 @@ def execute_discovery_tool_with_context(
     result = bound.run(state, context)
     return finalize_tool_result(
         result,
+        prior_state=state,
         tool_name=tool_name,
         catalog=context.catalog,
         context=context,

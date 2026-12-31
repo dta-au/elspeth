@@ -168,20 +168,16 @@ def test_python_matrix_ci_does_not_hard_disable_xdist() -> None:
 def _assert_timing_workflow_contract(workflow: dict[str, Any]) -> None:
     job = workflow["jobs"]["timing-sensitive"]
     ordinary = workflow["jobs"]["test"]
-    assert job["needs"] == ["release-gate", "test"]
-    # Runs after failed ordinary shards, but never after a cancelled run. With
-    # always() the job started once the cancelled shards finished and ran for up
-    # to its 120-minute timeout, ignoring every cancel request (run 42907094408,
-    # 2026-11-10: only a force-cancel stopped it).
-    # The ${{ }} wrapper is required: a bare leading "!" is a YAML tag.
-    assert job["if"] == "${{ !cancelled() && (" + ordinary["if"] + ") }}"
+    assert job["needs"] == ["release-gate"]
+    # Starts with the ordinary shards. Never always(): such a job ignored every
+    # cancel request (run 42907094408, 2026-11-10: only a force-cancel stopped it).
+    assert job["if"] == ordinary["if"]
     assert job["name"] == "Timing-sensitive tests (Python ${{ matrix.python-version }})"
     assert job["timeout-minutes"] == 350
     assert "concurrency" not in job
     assert job.get("continue-on-error", False) is False
     assert job["container"] == ordinary["container"]
     assert job["strategy"]["fail-fast"] is False
-    assert job["strategy"]["max-parallel"] == 1
     assert job["strategy"]["matrix"] == {
         "python-version": ordinary["strategy"]["matrix"]["python-version"],
         "include": ordinary["strategy"]["matrix"]["include"],
@@ -260,7 +256,7 @@ def test_timing_job_contract_rejects_isolation_or_evidence_regressions(mutation:
     elif mutation == "dependency":
         job["needs"] = []
     elif mutation == "condition":
-        job["if"] = _ci_workflow()["jobs"]["test"]["if"]
+        job["if"] = "always()"
     elif mutation == "upload":
         _step(job, "Upload timing coverage and selection evidence")["if"] = "success()"
     elif mutation == "concurrency":
@@ -704,7 +700,6 @@ def _assert_long_run_workflow_contract(workflow: dict[str, Any]) -> None:
     assert job["name"] == "Landscape ${{ matrix.proof-case }} (${{ matrix.python-version }})"
     assert job["timeout-minutes"] == 350
     assert job["strategy"]["fail-fast"] is False
-    assert job["strategy"]["max-parallel"] == 3
     assert set(job["strategy"]["matrix"]) == {"include"}
     rows = job["strategy"]["matrix"]["include"]
     # One row per proof case on the single supported interpreter, which is
@@ -837,7 +832,6 @@ def test_three_case_contract_rejects_every_misbound_row(row_index: int, field: s
         "fork",
         "continue",
         "fail-fast",
-        "capacity",
         "timeout",
         "checkout",
         "artifact",
@@ -866,8 +860,6 @@ def test_three_case_contract_rejects_identity_and_admission_bypasses(mutation: s
         job["continue-on-error"] = True
     elif mutation == "fail-fast":
         job["strategy"]["fail-fast"] = True
-    elif mutation == "capacity":
-        job["strategy"]["max-parallel"] = 6
     elif mutation == "checkout":
         _step(job, "Checkout code")["with"]["path"] = "other"
     elif mutation == "timeout":

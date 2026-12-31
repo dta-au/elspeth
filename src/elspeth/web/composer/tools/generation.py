@@ -1075,7 +1075,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"pipeline_decision_unregistered",
         "A pipeline_decision interpretation review may only use one of the registered decision kinds — novel decision terms can never be reviewed or resolved.",
-        "Remove the pipeline_decision entry from the node's interpretation_requirements (record the rationale in metadata.description instead), or use an llm_prompt_template review for prompt-shaped decisions. "
+        "Remove the unregistered pipeline_decision entry from the node's interpretation_requirements and record the rationale in metadata.description. "
         f"Registered kinds: {', '.join(sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS))}.",
     ),
     (
@@ -2008,6 +2008,12 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "The artifact changed while its source binding was being checked. The attempted binding was not applied.",
         "Re-read the intended artifact's current metadata and content evidence, then retry the binding against that "
         "version. Do not keep a stale hash or change unrelated graph structure.",
+    ),
+    DirectValidationGuidance(
+        "source_file_review_stale",
+        "The rows of this source file were approved, and the file is now missing or holds other content.",
+        "Follow the message: reconnect the file the user means to the named source, or create a new file and connect it. "
+        "The user then reviews the rows again. Do not restore the old approval.",
     ),
     DirectValidationGuidance(
         "content_protection_error_route_shares_output",

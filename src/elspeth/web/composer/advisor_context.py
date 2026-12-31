@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast
 from uuid import UUID
 
@@ -19,6 +18,7 @@ from elspeth.contracts.prompt_guard import PROMPT_GUARD_MAX_TEXT_CHARACTERS, Pro
 from elspeth.contracts.schema import FieldDefinition, SchemaConfig
 from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.templates import TemplateSourceRefusedError, extract_jinja2_fields
+from elspeth.web.composer import state as draft
 from elspeth.web.composer._validation_probe import inline_content_reference
 from elspeth.web.composer.advisor_prompt_files import (
     UNREAD_PROMPT_FILES,
@@ -1649,31 +1649,14 @@ def truncate_advisor_text(value: str, limit: int = _ADVISOR_SUMMARY_VALUE_MAX_CH
 def _node_required_input_fields(node: NodeSpec) -> list[str]:
     """Extract a node's declared ``required_input_fields`` as plain strings.
 
-    Reads the option in either the flat or nested ``options`` shape (mirroring
-    state.py's declared-input lookup). Absence yields no contract detail; a
-    present malformed value is internal composer-state drift and raises.
+    Null declares no contract. Never present a partial malformed list as valid.
     """
-    raw: Any
-    if "required_input_fields" in node.options:
-        raw = node.options["required_input_fields"]
-    elif "options" in node.options:
-        nested = node.options["options"]
-        if type(nested) not in (dict, MappingProxyType):
-            raise InvariantError("_node_required_input_fields: nested options must be dict-shaped when present")
-        nested_options = cast(Mapping[str, Any], nested)
-        if "required_input_fields" not in nested_options:
-            return []
-        raw = nested_options["required_input_fields"]
-    else:
+    raw = draft._declared_input_fields_option(node.options)
+    if raw is None or raw is draft._MISSING_DECLARED_INPUT_FIELDS:
         return []
-    if type(raw) not in (list, tuple):
-        raise InvariantError("_node_required_input_fields: required_input_fields must be a list or tuple when present")
-    fields: list[str] = []
-    for field in raw:
-        if type(field) is not str:
-            raise InvariantError("_node_required_input_fields: required_input_fields entries must be strings")
-        fields.append(field)
-    return fields
+    if (type(raw) is not list and type(raw) is not tuple) or any(type(field) is not str for field in raw):
+        return ["(invalid required_input_fields)"]
+    return list(raw)
 
 
 @observation_boundary(

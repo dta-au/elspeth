@@ -627,12 +627,11 @@ def teaching(tool: str, offer: Row, steps: list[Row]) -> list[list[str]]:
 
 def recording(tool: str, offer: Row, steps: list[Row], tmp_path: Path) -> None:
     variants, shared = blocks.fold([{"steps": steps}])
-    actual = {"teaching": teaching(tool, offer, steps), "web": {"variants": variants, "blocks": shared}}
+    actual = {"teaching": read.reviewed(tool, teaching(tool, offer, steps)), "web": {"variants": variants, "blocks": shared}}
     path = read.HERE / f"{tool}.json"
     if path.exists():
         prior = json.loads(path.read_text(), object_pairs_hook=_unique_json_object)
-        assert prior["teaching"] == actual["teaching"]
-        if blocks.unfold(prior["web"]) == [{"steps": steps}]:
+        if prior["teaching"] == actual["teaching"] and blocks.unfold(prior["web"]) == [{"steps": steps}]:
             return
     candidate = tmp_path / path.name
     candidate.write_text(json.dumps(actual, ensure_ascii=False, indent=2) + "\n")

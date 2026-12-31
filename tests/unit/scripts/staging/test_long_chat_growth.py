@@ -40,10 +40,11 @@ def test_turn_cost_at_depth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
         run = app.battery(session, {})
         run.client = client
         samples: list[float] = []
-        first = "Which output format can I use for archive 001?"
+        asked: list[str] = []
         for depth in range(1, 501):
             run.keep_token_fresh()
             question = f"Which output format can I use for archive {depth:03}?"
+            asked.append(question)
             model.prompts.clear()
             operation = str(uuid4())
             start = perf_counter()
@@ -55,6 +56,9 @@ def test_turn_cost_at_depth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> 
             check_exchange(model.prompts, question)
             if depth in (50, 200, 500):
                 print(f"turn={depth} seconds={samples[-1]:.4f} last_10_median={median(samples[-10:]):.4f}", flush=True)
-                assert first not in model.prompts[0], "no compaction in the planner"
+                # Earlier requests stay while they fit. At the limit only the oldest are left out.
+                kept = [earlier in model.prompts[0] for earlier in asked]
+                assert kept == sorted(kept) and kept[0] is (depth < 500), "wrong earlier requests"
+                assert "Done as you asked." not in model.prompts[0], "no compaction in the planner"
         with pytest.raises(AssertionError, match="incomplete current request"):
             check_exchange([*model.prompts[:-1], model.prompts[-1].replace(question, question[:-1])], question)

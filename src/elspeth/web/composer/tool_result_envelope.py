@@ -37,6 +37,7 @@ TOOL_RESULT_OPTIONAL_KEYS: Final[tuple[str, ...]] = (
     "plugin_schemas",
     "validation_guidance",
     "applied_component",
+    "draft_changes",
 )
 """Emitted only when set / non-empty, in emission order."""
 

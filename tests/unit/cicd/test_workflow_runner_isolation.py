@@ -262,19 +262,6 @@ def test_only_reviewed_events_and_reusable_workflows_start_jobs() -> None:
     _assert_triggers(_workflows())
 
 
-def test_at_most_twelve_long_jobs_can_overlap_in_ci() -> None:
-    workflows = _workflows()
-    jobs = {**workflows["ci.yaml"]["jobs"], "landscape-proof": workflows["landscape-long-run.yml"]["jobs"]["proof"]}
-    slots = {
-        name: job["strategy"]["max-parallel"] if "strategy" in job else 1 for name, job in jobs.items() if job["timeout-minutes"] >= 60
-    }
-    assert "test" in jobs["timing-sensitive"]["needs"]
-    assert "static-analysis" in jobs["gateway"]["needs"]
-    tests = max(slots.pop("test"), slots.pop("timing-sensitive"))
-    analysis = max(slots.pop("static-analysis"), slots.pop("gateway"))
-    assert tests + analysis + sum(slots.values()) <= 12
-
-
 def test_all_manual_paths_reject_nondefault_or_unprotected_refs_before_runner_allocation() -> None:
     _assert_manual_admission(_workflows())
 

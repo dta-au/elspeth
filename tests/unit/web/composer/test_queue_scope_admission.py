@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from dataclasses import replace
 from itertools import combinations
 from pathlib import Path
 from typing import Any, Literal
@@ -71,7 +72,7 @@ def _queue_name_collision_args(tmp_path: Path) -> dict[str, Any]:
 
 
 def _queue_name_collision(args: dict[str, Any], context: ToolContext) -> ToolResult:
-    """Reach the collision through the incremental tools; a full replacement refuses it."""
+    """Every tool refuses to add the collision, so it is put into a stored draft here. Such a draft stays repairable."""
     refused = dispatch("set_pipeline", args, _empty_state(), context)
     assert not refused.success
     assert refused.updated_state == _empty_state()
@@ -82,8 +83,17 @@ def _queue_name_collision(args: dict[str, Any], context: ToolContext) -> ToolRes
     (queue,) = (node for node in args["nodes"] if node["node_type"] == "queue")
     saved = dispatch("set_pipeline", args | {"nodes": [n for n in args["nodes"] if n is not queue], "edges": []}, _empty_state(), context)
     assert saved.success, saved.validation.errors
-    collided = dispatch("upsert_node", queue, saved.updated_state, context)
-    assert collided.success, collided.validation.errors
+    added = dispatch("upsert_node", queue, saved.updated_state, context)
+    assert not added.success
+    assert added.updated_state is saved.updated_state
+    assert [entry.error_code for entry in added.validation.errors if entry.component == "rejected_mutation"] == [
+        "node_id_collides_with_source_or_sink"
+    ]
+    parked = dispatch("upsert_node", queue | {"id": "parked", "input": "parked"}, saved.updated_state, context)
+    assert parked.success, parked.validation.errors
+    (node,) = (node for node in parked.updated_state.nodes if node.id == "parked")
+    draft = saved.updated_state.with_node(replace(node, id=queue["id"], input=queue["input"]))
+    collided = replace(saved, updated_state=draft, validation=draft.validate())
     assert any(
         entry.error_code == "queue_name_collision" and entry.component == f"node:{queue['id']}" for entry in collided.validation.errors
     )

@@ -57,7 +57,7 @@ from elspeth.web.composer.control_messages import advisor_signoff_withheld_contr
 from elspeth.web.composer.discovery_cache import (
     RuntimePreflightCache as _RuntimePreflightCache,
 )
-from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
+from elspeth.web.composer.graph_recovery import checkpoint_identity_problems, qualify_editable_checkpoint
 from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.no_tool_policy import (
@@ -210,7 +210,9 @@ async def _attempt_checkpoint_repair(
         UserMessage(
             "[composer-system] This draft cannot be saved in the editor ("
             + ", ".join(qualification.reason_codes)
-            + "). Within the user's request, repair the affected graph elements before finishing. "
+            + "). "
+            + " ".join(sentence for code, sentence in checkpoint_identity_problems(state) if code == "graph_namespace_collision")
+            + " Within the user's request, repair the affected graph elements before finishing. "
             "For an unresolved edge, add its missing endpoint or correct or remove the edge. "
             "The draft may remain incomplete."
         )

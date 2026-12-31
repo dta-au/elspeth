@@ -412,7 +412,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:d30f12a5876b5641"
+    source_file_hash: str | None = "sha256:7eb82e054998f86f"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -1095,7 +1095,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "collision_policy: 'fail_if_exists', 'auto_increment', or 'append_or_create' (only with mode: append). Unset is the default and OVERWRITES/truncates an existing file — set it deliberately to protect prior runs.",
+                        "In Composer, set collision_policy explicitly for mode: write. Use 'auto_increment' to keep prior files or 'fail_if_exists' to stop on a name clash. Use 'append_or_create' only with mode: append.",
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(

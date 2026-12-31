@@ -1105,6 +1105,9 @@ async def check(s: Any, n: str, path: str, out: Row, doc: Row) -> None:
                 want = {"success": True, "data": data, "version": state.version, "affected_nodes": [], "validation": prior}
             else:
                 del want["validation_delta"]
+                # The Web recording is for the applied edit. Approval is still pending here.
+                assert "draft_changes" not in wire
+                del want["draft_changes"]
                 want.update(data=wire["data"], version=state.version)
         else:
             answer(n, k, state, wire)
@@ -1163,7 +1166,7 @@ async def test_edit(n: str, path: str, tmp_path: Path, monkeypatch: pytest.Monke
             await check(s, n, path, out, fresh)
             live = request.getfixturevalue("live")
             if n in GRAPH:
-                fresh["teaching"] = graph_teaching(n, live[0])
+                fresh["teaching"] = read.reviewed(n, graph_teaching(n, live[0]))
             if obs._json(fresh) != obs._json(doc):
                 candidate = tmp_path / existing.name
                 candidate.write_text(json.dumps(fresh, ensure_ascii=False, indent=None if n in GRAPH else 2) + "\n")
@@ -1373,13 +1376,13 @@ def test_teaching(n: str, live: Any) -> None:
         }
         assert {text: (check, source) for text, check, source in proofs if check in checks_used} == evidence(n)
         for text, check, source in proofs:
-            assert source.strip()
+            assert source.strip() or check == "advice"
             if text == bullet or text in evidence(n):
                 continue
             if check == "known":
                 assert any(key in text and line == source for key, line in KNOWN[n].items())
             else:
-                assert (check, source) == ("open", "recorded, not proved")
+                assert check in ("open", "advice")
                 assert not any(key in text for key in KNOWN.get(n, {}))
         (record,) = blocks.unfold(document(n)["web"])
         for step in record["steps"]:
