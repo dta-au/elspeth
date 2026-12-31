@@ -1531,6 +1531,23 @@ def test_sdk_tool_call_data_is_rejected_and_replayed(finish: str, content: str) 
     assert error.reason == "unexpected_tool_calls"
 
 
+@pytest.mark.parametrize("on_top", [True, False])
+@pytest.mark.parametrize(
+    ("finish", "expected"),
+    [("stop", MalformedGenerationError), ("content_filter", ContentPolicyError), ("provider-private", LLMClientError)],
+)
+def test_sdk_answer_beside_an_error_is_rejected_and_replayed(finish: str, expected: type[LLMClientError], on_top: bool) -> None:
+    """The declared stop still decides first."""
+    failure = {"error": {"code": 502, "message": "provider-private"}}
+    choice = {"finish_reason": finish, "message": {"content": "ordinary output"}}
+    raw_response = {"choices": [choice], **failure} if on_top else {"choices": [{**choice, **failure}]}
+    response = provider_response(content="ordinary output", finish_reason=finish, raw_response=raw_response)
+    error = _round_trip_sdk_rejection(FakeOpenAIClient(response=response))
+    assert isinstance(error, expected)
+    assert error.retryable is (finish == "stop")
+    assert "provider-private" not in str(error)
+
+
 @pytest.mark.parametrize(
     ("finish", "refusal", "content"),
     [("stop", "declined", "ordinary output"), ("provider-private", None, ""), ("content_filter", None, "")],

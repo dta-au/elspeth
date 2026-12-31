@@ -126,7 +126,7 @@ async def test_the_server_stays_up_and_releases_the_leases_once_the_store_takes_
             assert _left(logs) == [(session_id, "OperationalError") for session_id in sorted(sessions)]
 
             store.on = False
-            await _more_passes(app, passes, 1)
+            await _more_passes(app, passes, 2)  # the first may have begun while the store still refused
             assert _released(app, sessions) == [True, True]
             registry = app.state.execution_lease_release_registry
             assert not any(registry.ended_run_lease_was_left(session_id) for session_id in sessions)
@@ -159,7 +159,7 @@ async def test_the_server_stays_up_while_runs_wait_for_recovery(tmp_path: Path, 
             assert [_stored_run(app, run_id) for run_id in runs] == before
 
             store.on = False
-            await _more_passes(app, passes, 1)
+            await _more_passes(app, passes, 2)  # the first may have begun while the store still refused
             assert _released(app, sessions) == [True, True]
             assert _said(logs, *said)[1:] == [("run_recovery_list_answered", "OperationalError")]
             assert app.state.execution_lease_release_registry._failures == [] and not app.state.instance_draining.is_set()

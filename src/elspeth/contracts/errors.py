@@ -581,6 +581,7 @@ TransformErrorCategory = Literal[
     "empty_choices",
     "empty_completion",
     "unexpected_tool_calls",
+    "unexpected_finish_reason",
     "malformed_response",
     "missing_output_field",
     "response_truncated",
