@@ -1508,7 +1508,7 @@ class TestSetSourceFromBlobMode:
 
         assert result.success is False
         assert result.updated_state is state
-        assert "interpretation_requirements_invalid" in result.validation.errors[0].message
+        assert result.validation.errors[0].error_code == "interpretation_requirements_invalid"
         assert "sensitive-source-review" not in result.validation.errors[0].message
 
     def test_set_source_from_blob_emits_explicit_bind_source_mode(self, blob_env: dict[str, Any]) -> None:

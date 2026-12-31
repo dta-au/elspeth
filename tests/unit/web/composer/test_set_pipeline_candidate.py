@@ -2240,9 +2240,9 @@ def _semantic_failure_cases(tmp_path: Path) -> list[tuple[str, dict[str, Any], T
             "and retry set_pipeline with exactly kind, user_term, and draft, with optional display_title "
             "(a non-empty string of at most 200 characters). Author only vague_term and registered "
             "pipeline_decision rows; never author invented_source, llm_prompt_template, llm_model_choice or "
-            "source_data_contract rows, which the server stages. Where request_interpretation_review is offered, "
-            "call it as the review ownership rules direct; on a proposal-only surface the rows you author ride in "
-            "the proposal and there is no review call.",
+            "source_data_contract rows. Remove any such row; the server owns it and adds it when applicable. Where "
+            "request_interpretation_review is offered, call it as the review ownership rules direct; on a proposal-only "
+            "surface the rows you author ride in the proposal and there is no review call.",
             "interpretation_requirements_invalid",
         ),
     ]
@@ -2266,6 +2266,18 @@ def test_current_executor_semantic_failures_are_atomic(tmp_path: Path, case_inde
     assert result.validation.errors[0].error_code == expected_error_code
     assert result.to_dict()["version"] == state.version
     assert "literal-secret-must-not-leak" not in repr(result.to_dict())
+
+
+def test_resolver_owned_refusal_keeps_the_author_and_review_repairs(tmp_path: Path) -> None:
+    _case, args, context, _expected_error, _expected_error_code = _semantic_failure_cases(tmp_path)[8]
+
+    result = call_declared_tool("set_pipeline", args, _empty_state(), context)
+
+    message = result.validation.errors[0].message
+    assert "Author only vague_term and registered pipeline_decision rows" in message
+    assert "Remove any such row; the server owns it and adds it when applicable" in message
+    assert "request_interpretation_review is offered" in message
+    assert "on a proposal-only surface the rows you author ride in the proposal" in message
 
 
 @pytest.mark.parametrize("case_index", range(9))
@@ -2518,6 +2530,8 @@ def test_inline_blob_canonical_b_failure_precedes_blob_persistence(tmp_path: Pat
     assert result.success is False
     assert result.updated_state is state
     assert result.validation.errors[0].error_code == "interpretation_requirements_invalid"
+    assert "vague_term is owned by a node" in result.validation.errors[0].message
+    assert "Move this row to its owning node" in result.validation.errors[0].message
     assert "sk-sensitive-inline-review" not in result.validation.errors[0].message
     assert blob_rows == 0
     assert blob_files == ()

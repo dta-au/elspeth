@@ -800,6 +800,14 @@ class TestAwsS3SourceComposerPolicy:
         ("structural_columns", {"columns": ["a"], "schema": {"guaranteed_fields": ["a"]}}, None, False, False, False),
         ("hash_bound", {"schema": {"guaranteed_fields": ["a"]}}, None, True, False, False),
         ("exact_stamp", {"schema": {"guaranteed_fields": ["a"]}}, {"schema": {"guaranteed_fields": ["a"]}}, False, False, False),
+        (
+            "model_authored_contract_is_not_an_echo",
+            {"schema": {"mode": "observed", "guaranteed_fields": ["a"]}},
+            {"schema": {"mode": "flexible", "fields": ["a: str"], "guaranteed_fields": ["a"]}},
+            False,
+            False,
+            True,
+        ),
     ],
 )
 def test_every_guarantee_stamp_admission_condition_is_explicit(

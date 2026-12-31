@@ -7,7 +7,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from elspeth.contracts.blobs import STORAGE_MIME_TYPES
+from elspeth.contracts.blobs import STORAGE_MIME_TYPES, BlobQuotaExceededError
 from elspeth.web.blobs.protocol import (
     AllowedMimeType,
     BlobCreator,
@@ -27,6 +27,19 @@ BLOB_PREVIEW_RESPONSE = {
     "content": _BLOB_BYTES_CONTENT,
     "headers": {"X-Preview-Truncated": {"schema": {"type": "boolean"}}, "X-Preview-Limit": {"schema": {"type": "integer"}}},
 }
+
+
+def session_storage_quota_detail(exc: BlobQuotaExceededError) -> dict[str, str | None]:
+    return {
+        "error_type": "storage_quota_exceeded",
+        "dimension": "storage",
+        "scope": "session",
+        "limit": str(exc.limit_bytes),
+        "cap": None,
+        "ceiling": None,
+        "usage": str(exc.current_bytes),
+    }
+
 
 # Wire-form Literal mirror of contracts.enums.CreationModality (Phase 5a
 # Task 2.5). The API surface uses a Literal alias rather than the StrEnum

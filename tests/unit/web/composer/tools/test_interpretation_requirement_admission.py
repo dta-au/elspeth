@@ -12,9 +12,11 @@ from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Final
+from uuid import UUID
 
 import pytest
 
+from elspeth.contracts.composer_effect_receipts import ProposalAcceptance
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.plugins.infrastructure.manager import PluginManager
@@ -69,6 +71,11 @@ def test_source_review_owner_matrix_and_repair_advice(kind: InterpretationKind) 
     assert error is not None
     assert f"{kind.value} is owned by a node" in error
     assert "Source review rows may only be invented_source or source_data_contract" in error
+    if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
+        assert "Remove this row. The server adds it when applicable." in error
+        assert "Move this row" not in error
+    else:
+        assert "Move this row to its owning node" in error
     assert _resolver_owned_interpretation_requirement_error(options, tool_name="upsert_node", component_id="step") is None
 
 
@@ -82,6 +89,10 @@ def test_canonical_source_review_owner_matrix(kind: InterpretationKind) -> None:
         assert error is None
     else:
         assert error is not None and f"{kind.value} is owned by a node" in error
+        if kind in (InterpretationKind.LLM_PROMPT_TEMPLATE, InterpretationKind.LLM_MODEL_CHOICE):
+            assert "Remove this row. The server adds it when applicable." in error
+        else:
+            assert "Move this row to its owning node" in error
 
 
 @pytest.mark.parametrize(
@@ -270,6 +281,103 @@ def test_source_writers_admit_only_exact_current_or_full_review_echoes(
         assert not result.success and result.updated_state is state
         assert result.validation.errors[0].error_code == "interpretation_requirements_invalid"
         assert _SENSITIVE_SENTINEL not in repr(result.to_dict())
+
+
+@pytest.mark.parametrize(
+    "writer",
+    (
+        "set_source",
+        "patch_source_options",
+        "set_source_from_blob",
+        "set_source_from_blobs",
+        "set_pipeline_source",
+        "set_pipeline_sources",
+        "set_pipeline_blob_id",
+        "set_pipeline_inline_blob",
+    ),
+)
+def test_every_source_writer_refuses_an_equal_stamp_from_an_explicit_contract(writer: str, harness, tmp_path: Path) -> None:
+    engine, _, session_id = harness
+    blob_id = _create_ready_blob(harness, content=b"colour\nred\n", filename="colours.csv", mime_type="text/csv")
+    record = _sync_get_blob(engine, blob_id, session_id)
+    assert record is not None
+    state = _resolved_source_contract_state(required_fields=["colour"])
+    source = state.sources["source"]
+    source = replace(
+        source,
+        options={
+            "path": record["storage_path"],
+            "schema": {"mode": "flexible", "fields": ["colour: str"], "guaranteed_fields": ["colour"]},
+        },
+    )
+    state = replace(
+        state,
+        sources={"orders" if writer == "set_pipeline_sources" else "source": source},
+        outputs=tuple(replace(output, options={**output.options, "path": f"outputs/{session_id}/out.jsonl"}) for output in state.outputs),
+    )
+    catalog = _catalog()
+    snapshot = PluginAvailabilitySnapshot.for_trained_operator(catalog)
+    policy = PolicyCatalogView.for_trained_operator(catalog, snapshot)
+    with fenced_operation_context(engine, session_id) as operation:
+        context = {
+            "plugin_snapshot": snapshot,
+            "data_dir": str(tmp_path),
+            "session_engine": engine,
+            "session_id": session_id,
+            "session_operation_context": operation,
+            "session_operation_authority": SQLiteLocalSessionOperationAuthority(engine),
+            "effect_origin": ProposalAcceptance(UUID("00000000-0000-0000-0000-000000000002")),
+            "user_message_id": "00000000-0000-0000-0000-000000000001",
+            "user_message_content": "Use exactly this file:\ncolour\nred\n",
+        }
+        observed = {"mode": "observed", "guaranteed_fields": ["colour"]}
+        if writer == "set_source":
+            arguments = {
+                "plugin": "csv",
+                "on_success": "in",
+                "on_validation_failure": "discard",
+                "options": {"path": record["storage_path"], "schema": observed},
+            }
+            tool = writer
+        elif writer == "patch_source_options":
+            arguments = {"patch": {"schema": {**observed, "fields": None}}}
+            tool = writer
+        elif writer in ("set_source_from_blob", "set_source_from_blobs"):
+            arguments = {"on_success": "in", "on_validation_failure": "discard", "options": {"schema": observed}}
+            arguments["blob_id" if writer == "set_source_from_blob" else "blob_ids"] = (
+                blob_id if writer == "set_source_from_blob" else [blob_id]
+            )
+            tool = writer
+        else:
+            arguments, error = _serialize_set_pipeline_arguments(replace(state, sources={}))
+            assert error is None and arguments is not None
+            arguments.pop("sources", None)
+            source_arguments = {
+                "plugin": "csv",
+                "on_success": "in",
+                "on_validation_failure": "discard",
+                "options": {"schema": observed},
+            }
+            if writer == "set_pipeline_blob_id":
+                source_arguments["blob_id"] = blob_id
+            elif writer == "set_pipeline_inline_blob":
+                source_arguments["inline_blob"] = {
+                    "filename": "colours.csv",
+                    "mime_type": "text/csv",
+                    "content": "colour\nred\n",
+                }
+            else:
+                source_arguments["options"]["path"] = record["storage_path"]
+            if writer == "set_pipeline_sources":
+                arguments["sources"] = {"orders": source_arguments}
+            else:
+                arguments["source"] = source_arguments
+            tool = "set_pipeline"
+        result = _execute_tool(tool, arguments, state, policy, **context)
+
+    assert result.success is False
+    assert result.updated_state is state
+    assert result.validation.errors[0].error_code == "source_data_contract_required"
 
 
 _SENSITIVE_SENTINEL: Final[str] = "sensitive-requirement-value"

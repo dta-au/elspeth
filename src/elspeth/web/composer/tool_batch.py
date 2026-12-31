@@ -773,7 +773,12 @@ def _preserve_candidate_review_requirements(
     def with_reviews(component: _ValidatedReviewComponent, canonical_options: object) -> dict[str, JsonValue]:
         options = _parse_review_json_object(deep_thaw(canonical_options))
         if INTERPRETATION_REQUIREMENTS_KEY not in options:
-            return component.authored
+            if INTERPRETATION_REQUIREMENTS_KEY not in component.options:
+                return component.authored
+            return {
+                **component.authored,
+                "options": {key: value for key, value in component.options.items() if key != INTERPRETATION_REQUIREMENTS_KEY},
+            }
         requirements = options[INTERPRETATION_REQUIREMENTS_KEY]
         if INTERPRETATION_REQUIREMENTS_KEY in component.options and component.options[INTERPRETATION_REQUIREMENTS_KEY] == requirements:
             return component.authored

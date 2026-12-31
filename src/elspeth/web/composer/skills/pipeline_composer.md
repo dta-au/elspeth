@@ -556,8 +556,10 @@ step needs the same rows, build a fork yourself: `upsert_node` a gate
 connection and whose `fork_to` lists one new branch name per step (at most
 32). Point each transform or gate's `input` at its branch. For an aggregation,
 first add a transform that passes each row through unchanged (one the catalog
-offers). Give it the branch as `input` and a new connection as `on_success`.
-Send the aggregation with that connection as `input`.
+offers), with `options={"schema":{"mode":"observed"}}` and `on_error="discard"`.
+Give it the branch as `input` and a new connection as `on_success`. The
+aggregation is re-sent whole with `upsert_node`, routing the aggregation
+through `input` set to that connection.
 
 For a coalesce or row union, keep the original fork's branch names as keys
 in `branches`. Map each to itself for a direct join or to its last step's
@@ -1522,8 +1524,8 @@ wait too.
 | `vague_term` | YOU | YOU | For authored judgement semantics, wire a `prompt_template_parts` `interpretation_ref` slot in the same mutation. Call with `affected_node_id` and stable `user_term`; leave the staged draft to the server. |
 | `invented_source` | backend, when it binds source rows you generated | YOU, where your palette offers the review tool; otherwise the accepted proposal | NEVER author this row on any surface: on generated rows the server's row replaces it, and on the user's own data bound verbatim (which gets no row) it survives as a false review card. Includes artifacts generated from user-provided values. Find it in `options.interpretation_requirements` on the bound source under `source` or `sources`. Its draft is the exact artifact. Bind first, let the server resolve the draft, and keep the staged row on later edits. |
 | `pipeline_decision` | YOU | YOU | Stage on the implementing node for authored row-shaping, retention, cleanup, routing or filtering choices not mechanically specified by the user. REGISTERED terms only, from `review_registry`; never mint a term. Unregistered decisions go in `metadata.description`. Policy-required rows remain required even for user-specified decisions. |
-| `llm_prompt_template` | backend (auto-staged on every LLM node) | backend | Never author the row; never call the review tool for it. |
-| `llm_model_choice` | server for `options.model` | YOU | Never author the row. Web profiles need no model-choice card. Local MCP has no review tool. Where the tool is offered, use `user_term="llm_model_choice:<node_id>"`. Call for every `options.model`, including a slug the user named. |
+| `llm_prompt_template` | backend (auto-staged on every LLM node) | backend | Never author the row; remove it if supplied. The server adds it when applicable. Never call the review tool for it. |
+| `llm_model_choice` | server for `options.model` | YOU | Never author the row; remove it if supplied. The server adds it when applicable. Web profiles need no model-choice card. Local MCP has no review tool. Where the tool is offered, use `user_term="llm_model_choice:<node_id>"`. Call for every `options.model`, including a slug the user named. |
 | `source_data_contract` | backend (computed from current graph demand) | YOU | Request on current missing source fields for a source the composer cannot preflight. Leave the draft to the server. Never author a row or field list. |
 
 A registered `pipeline_decision` demanded by policy or this skill is NEVER

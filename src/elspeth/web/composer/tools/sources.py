@@ -791,7 +791,11 @@ def _planner_guarantee_stamp_error(
             continue
         if stored_options is not None:
             stored_present, stored_value = _supplied_guarantee_fields(stored_options, schema_key)
-            if stored_present and stable_hash(deep_thaw(supplied_value)) == stable_hash(deep_thaw(stored_value)):
+            if (
+                stored_present
+                and _guarantee_stamp_is_card_owned(stored_options, stored_options=None, schema_key=schema_key)
+                and stable_hash(deep_thaw(supplied_value)) == stable_hash(deep_thaw(stored_value))
+            ):
                 continue
         return (
             f"{tool_name} must not author '{schema_key}.guaranteed_fields' on this source: its content is "
@@ -1589,7 +1593,6 @@ def _execute_set_source_from_blob(
         tool_name="set_source_from_blob",
         component_id=_source_component_id(source_name),
         source=True,
-        defer_source_owner_error=True,
     )
     if review_metadata_error is not None:
         return _saved_graph_rejection_result(

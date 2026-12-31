@@ -2275,8 +2275,8 @@ PLANNER_TERMINAL_INSTRUCTION: Final[str] = (
     "patch_node_options, create_blob), no request_interpretation_review, no request_advisor_hint and no "
     "applied_component echo: skip any step that calls one, and do not look for it. Author vague_term and "
     "registered pipeline_decision rows inside the proposal's node options; never author invented_source, "
-    "llm_prompt_template, llm_model_choice or source_data_contract rows, which the server stages. Acceptance "
-    "raises their cards. Argument refusals carry error and error_code. Candidate and schema refusals carry validation.errors. "
+    "llm_prompt_template, llm_model_choice or source_data_contract rows, which the server owns and stages when applicable. "
+    "Acceptance raises any resulting cards. Argument refusals carry error and error_code. Candidate and schema refusals carry validation.errors. "
     "Each entry names its component and error_code and may carry explanation, suggested_fix, detail and "
     "plugin_contracts. Repair from those fields."
 )
