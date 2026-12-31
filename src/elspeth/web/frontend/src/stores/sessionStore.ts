@@ -478,9 +478,10 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   const beforeVersion = beforeState?.version ?? null;
   let result: import("@/types/index").MessageWithStateResponse | null = null;
   let failure: unknown = null;
+  const restoreDraft = useSessionStore.getState().composeRequests.get(sessionId)?.restoreDraft;
   try {
     const options = {
-      signal, current, reconciliationOnly,
+      signal, current, reconciliationOnly, restoreDraft,
       progress: (snapshot: ComposerProgressSnapshot) => { if (current() && !reconciliationOnly) useSessionStore.setState({ composerProgress: snapshot }); },
       timeout: () => {
         if (!current()) return;
@@ -509,9 +510,7 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   let proposals: api.SavedRows<CompositionProposal> | null = null;
   let refreshed = false;
   const error = failure as ApiError | null;
-  const restoreDraft = useSessionStore.getState().composeRequests.get(sessionId)?.restoreDraft;
   if (submit && localMessageId && restoreDraft && error?.error_type === "session_run_active") {
-    restoreDraft();
     const messages = messagesAtReadDispatch.filter((row) => row.id !== localMessageId);
     useSessionStore.setState({ messages, error: error.detail, errorDetails: null, composerProgress: null });
     return;

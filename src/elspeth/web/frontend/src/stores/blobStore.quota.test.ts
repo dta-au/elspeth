@@ -14,6 +14,13 @@ describe("retrying the same file", () => {
     ["busy session", { status: 409 }, true],
     ["timeout", { status: 408 }, true],
     ["busy service", { status: 503 }, true],
+    ["rate limited", { status: 429 }, true],
+    ["server failure", { status: 500 }, true],
+    ["gateway failure", { status: 504 }, true],
+    ["bad request", { status: 400 }, false],
+    ["unauthorized", { status: 401 }, false],
+    ["forbidden", { status: 403 }, false],
+    ["missing session", { status: 404 }, false],
     ["lost connection", new TypeError("Failed to fetch"), true],
     ["storage full", { status: 413, error_type: "storage_quota_exceeded" }, true],
     ["measured storage", { status: 413, storage_quota: { scope: "session" } }, true],
@@ -53,7 +60,7 @@ describe("upload refusal copy", () => {
     expect(screen.queryByText(/995 B used of 100 B/)).not.toBeInTheDocument();
   });
 
-  it("keeps legacy unscoped storage refusal generic rather than presenting a guessed cap", async () => {
+  it("reports storage exhaustion without guessing a cap when usage is unavailable", async () => {
     vi.mocked(api.uploadBlob).mockRejectedValue({ status: 413, error_type: "storage_quota_exceeded" });
     await expect(useBlobStore.getState().uploadBlob("session", new File(["x"], "data.csv"))).rejects.toBeDefined();
     expect(useBlobStore.getState().error).toContain("administrator to review the applicable limit");

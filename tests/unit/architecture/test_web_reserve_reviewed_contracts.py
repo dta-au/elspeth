@@ -338,6 +338,10 @@ def test_reviewed_source_guard_matches_live_source_and_refuses_changed_bytes(pat
             "src/elspeth/web/coordination/composer_operation_authority.py",
             "21ce974db2b688f578141feb109a49abb96721deb9b7b1ba27111bbb4f09b66b",
         ),
+        (
+            "src/elspeth/web/coordination/composer_operation_authority.py",
+            "7f361988a25e31ccfca43404a8c605d965335f4dcfc1986b59c97f6fd9f49847",
+        ),
         ("src/elspeth/web/sessions/composer_operation_errors.py", "990f34740742ced097f6199cf174cfe9e3e79a9071ea3d8102d492bcc89ddc19"),
         ("src/elspeth/web/sessions/composer_operations.py", "895edd79e2c73867f8a22d5d5ed44dc325dcb0a3fba3c484b6a1666492474f01"),
         (TURN, "387e76e614f5835265f5940c61f0c96342933fc3ecacdd23843ae7b54b15c3ce"),

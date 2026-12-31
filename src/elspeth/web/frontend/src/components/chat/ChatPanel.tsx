@@ -982,7 +982,7 @@ export function ChatPanelContent({
 
   const handleSend = useCallback(
     (content: string) => {
-      sendMessage(content, () => setInputText((current) => current || content));
+      sendMessage(content, () => setInputText((current) => current ? `${content}\n\n${current}` : content));
       // Explicit send means user has returned to live conversation —
       // force-scroll to bottom and resume auto-scroll.
       setShowScrollButton(false);

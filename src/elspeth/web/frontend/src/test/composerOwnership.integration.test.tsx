@@ -77,6 +77,50 @@ describe("shared composer ownership across authoring surfaces", () => {
   afterEach(() => { detachComposerObservers(); useSessionStore.getState().reset(); purgeComposerCustody(); });
 
   const refusal = { status: 409, error_type: "session_run_active", detail: "A run is active in this session. Wait for it to finish or stop it, then try again." };
+  it.each(["same session", "switch during admission", "return during admission", "switch before worker refusal"])("restores refused text before later typing in the original draft (%s)", async (when) => {
+    let reject!: (error: unknown) => void;
+    const atWorker = when === "switch before worker refusal";
+    if (!atWorker) vi.mocked(api.submitComposerOperation).mockImplementationOnce(() => new Promise((_, fail) => { reject = fail; }));
+    render(<ChatPanel />);
+    const input = () => screen.getByRole("textbox", { name: "Message input" });
+    fireEvent.change(input(), { target: { value: "  original  " } });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    if (atWorker) await admitted();
+    fireEvent.change(input(), { target: { value: "more typing" } });
+    if (when !== "same session") {
+      await act(async () => useSessionStore.getState().selectSession(sessionB));
+      fireEvent.change(input(), { target: { value: "other draft" } });
+    }
+    if (when === "return during admission") {
+      vi.mocked(api.fetchComposerOperation).mockResolvedValue({ kind: "operation_missing" });
+      vi.useFakeTimers();
+      try {
+        await act(async () => useSessionStore.getState().selectSession(sessionA));
+        expect(api.fetchComposerOperation).toHaveBeenCalledTimes(1);
+        await act(async () => reject(refusal));
+        await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+        expect(api.fetchComposerOperation).toHaveBeenCalledTimes(1);
+        expect(input()).toHaveValue("  original  \n\nmore typing");
+        expect(useSessionStore.getState().isComposing).toBe(false);
+        return;
+      } finally { vi.useRealTimers(); }
+    }
+    await act(async () => {
+      if (!atWorker) return reject(refusal);
+      const job = operation();
+      job.settle({ ...snapshot(job.descriptor, "failed"), cancel_requested: false,
+        error: { http_status: 409, failure_code: "http_error", error_type: refusal.error_type, diagnostic_id: null,
+          body: { detail: refusal.detail, error_type: refusal.error_type } } });
+    });
+    if (when !== "same session") {
+      expect(input()).toHaveValue("other draft");
+      expect(useSessionStore.getState().error).toBeNull();
+      await act(async () => useSessionStore.getState().selectSession(sessionA));
+    }
+    await waitFor(() => expect(input()).toHaveValue("  original  \n\nmore typing"));
+    expect(useSessionStore.getState().isComposing).toBe(false);
+  });
+
   it.each(["at admission", "at worker start"])("keeps the draft and permits Cancel and resend %s", async (when) => {
     if (when === "at admission") vi.mocked(api.submitComposerOperation).mockRejectedValueOnce(refusal);
     vi.mocked(api.cancelRun).mockResolvedValue({ status: "running", cancel_requested: true });
