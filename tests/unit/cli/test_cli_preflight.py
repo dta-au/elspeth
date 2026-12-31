@@ -84,6 +84,9 @@ class _FakeGraph:
     def validate(self) -> None:
         """Match the ExecutionGraph API used by the CLI run command."""
 
+    def get_sink_id_map(self) -> dict[str, str]:
+        return {"output": "sink_output"}
+
 
 class _EffectCapableSink(SinkEffectContract):
     effect_call_type = CallType.FILESYSTEM
