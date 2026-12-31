@@ -722,7 +722,7 @@ def validate_pipeline_decision_semantics(
             f"{context}: pipeline_decision user_term {user_term!r} is not a registered decision kind; "
             f"registered kinds: {sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS)}. Novel decisions cannot "
             "be reviewed or resolved — drop the requirement and record the rationale in "
-            "metadata.description, or use an llm_prompt_template review for prompt-shaped decisions."
+            "metadata.description."
         )
     if _is_gate_condition_authored_decision(user_term=user_term):
         if node_type != "gate":

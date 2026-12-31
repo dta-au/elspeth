@@ -179,6 +179,9 @@ class ComponentNameClash:
     node_type: str | None = None
     output: bool = False
 
+    def sentence(self) -> str:
+        return _CLASH_SENTENCES[self.reason].format(name=self.name, users=self.describe_users())
+
     def describe_users(self) -> str:
         """Name the kinds of component that share this name."""
         users = ["a source"] if self.source else []
@@ -229,10 +232,7 @@ def checkpoint_identity_problems(state: CompositionState) -> tuple[tuple[str, st
     Partial drafts are allowed. The sentences hold candidate names, so only
     the author of the candidate may receive them.
     """
-    problems: list[tuple[str, str]] = [
-        (clash.reason, _CLASH_SENTENCES[clash.reason].format(name=clash.name, users=clash.describe_users()))
-        for clash in component_name_clashes(state)
-    ]
+    problems: list[tuple[str, str]] = [(clash.reason, clash.sentence()) for clash in component_name_clashes(state)]
     for source_name in state.sources:
         try:
             validate_composer_source_name(source_name)

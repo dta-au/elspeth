@@ -462,6 +462,7 @@ def test_transform_literal_credential_refusal_retains_complete_repair_payload(fi
     if finalized:
         result = finalize_tool_result(
             result,
+            prior_state=state,
             tool_name=tool,
             catalog=context.catalog,
             context=context,

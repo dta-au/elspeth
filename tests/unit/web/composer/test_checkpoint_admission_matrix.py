@@ -36,6 +36,7 @@ def test_successful_graph_edit_round_trips(fixture: ToolParityFixture, request: 
         arguments = {"field_path": "node:classify.options.prompt_template", "blob_id": blobs._BLOB_ID}
     result = _execute(fixture.tool_name, arguments, ParitySurface.DIRECT, before, context)
     assert result.success, result.validation.errors
+    assert "draft_changes" in result.to_dict()
     after = result.updated_state
     assert after.version > before.version
     assert qualify_editable_checkpoint(after).eligible
@@ -88,6 +89,8 @@ async def test_final_repair_names_the_structural_error_and_refuses_exhaustion(re
     assert await repair(candidate, 0)
     (request,) = messages
     assert isinstance(request, UserMessage) and f"({reason})" in request.content
+    if reason == "graph_namespace_collision":
+        assert "The name 'sink' is used by" in request.content
     with pytest.raises(ComposerConvergenceError) as caught:
         await repair(candidate, 2)
     assert caught.value.partial_state == candidate

@@ -50,6 +50,7 @@ def test_registry_tuples_are_disjoint_and_in_emission_order() -> None:
         "plugin_schemas",
         "validation_guidance",
         "applied_component",
+        "draft_changes",
     )
     assert not set(required) & set(optional)
     assert env.TOOL_RESULT_POST_DISPATCH_KEYS == ("pipeline_content_hash_schema", "pipeline_content_hash")
@@ -174,6 +175,7 @@ def test_full_result_orders_the_bounded_display_and_full_delta_independently() -
         plugin_schemas={"transform/example": {"type": "object"}},
         validation_guidance={"codes": {}, "explain_tool": "explain_validation_error"},
         applied_component={"nodes": []},
+        draft_changes=("Edge removed.",),
         _wire_validation=replace(after, warnings=()),
     )
     error_payload = {
@@ -247,6 +249,7 @@ def test_full_result_orders_the_bounded_display_and_full_delta_independently() -
         "plugin_schemas": {"transform/example": {"type": "object"}},
         "validation_guidance": {"codes": {}, "explain_tool": "explain_validation_error"},
         "applied_component": {"nodes": []},
+        "draft_changes": ["Edge removed."],
     }
     raw = result.to_dict()
     assert tuple(raw) == env.tool_result_keys(data=True)

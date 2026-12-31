@@ -156,7 +156,7 @@
               }
             },
             "answer": {
-              "$block": "8d02cc2a9e0066d4"
+              "$block": "47416674299593de"
             },
             "receipt": {
               "status": "success",
@@ -166,7 +166,7 @@
                 }
               },
               "result": {
-                "$block": "8d02cc2a9e0066d4"
+                "$block": "47416674299593de"
               },
               "hit": false,
               "conform": true,
@@ -196,7 +196,7 @@
               }
             },
             "answer": {
-              "$block": "2760f4ed3cd6ff11"
+              "$block": "c5c8f798bb3e7407"
             },
             "receipt": {
               "status": "success",
@@ -206,7 +206,7 @@
                 }
               },
               "result": {
-                "$block": "2760f4ed3cd6ff11"
+                "$block": "c5c8f798bb3e7407"
               },
               "hit": false,
               "conform": true,
@@ -235,7 +235,7 @@
               }
             },
             "answer": {
-              "$block": "775c0b45b99cc10a"
+              "$block": "1d575a4d48e2f496"
             },
             "receipt": {
               "status": "success",
@@ -245,7 +245,7 @@
                 }
               },
               "result": {
-                "$block": "775c0b45b99cc10a"
+                "$block": "1d575a4d48e2f496"
               },
               "hit": false,
               "conform": true,
@@ -381,7 +381,7 @@
         "semantic_contracts": [],
         "graph_repair_suggestions": []
       },
-      "8d02cc2a9e0066d4": {
+      "47416674299593de": {
         "success": true,
         "validation": {
           "$block": "9e169d287b7a0ba2"
@@ -398,7 +398,10 @@
           "resolved_errors": [],
           "new_warnings": [],
           "resolved_warnings": []
-        }
+        },
+        "draft_changes": [
+          "The name or description of the pipeline changes (values not shown)."
+        ]
       },
       "c38611cc1ed51406": {
         "version": 2,
@@ -436,7 +439,7 @@
           }
         ]
       },
-      "2760f4ed3cd6ff11": {
+      "c5c8f798bb3e7407": {
         "success": true,
         "validation": {
           "$block": "9e169d287b7a0ba2"
@@ -452,7 +455,8 @@
           "resolved_errors": [],
           "new_warnings": [],
           "resolved_warnings": []
-        }
+        },
+        "draft_changes": []
       },
       "1af7fafff49a666a": {
         "version": 3,
@@ -490,7 +494,7 @@
           }
         ]
       },
-      "775c0b45b99cc10a": {
+      "1d575a4d48e2f496": {
         "success": true,
         "validation": {
           "$block": "9e169d287b7a0ba2"
@@ -507,7 +511,10 @@
           "resolved_errors": [],
           "new_warnings": [],
           "resolved_warnings": []
-        }
+        },
+        "draft_changes": [
+          "The name or description of the pipeline changes (values not shown)."
+        ]
       }
     }
   }

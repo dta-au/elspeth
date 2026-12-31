@@ -1075,7 +1075,7 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
     (
         r"pipeline_decision_unregistered",
         "A pipeline_decision interpretation review may only use one of the registered decision kinds — novel decision terms can never be reviewed or resolved.",
-        "Remove the pipeline_decision entry from the node's interpretation_requirements (record the rationale in metadata.description instead), or use an llm_prompt_template review for prompt-shaped decisions. "
+        "Remove the unregistered pipeline_decision entry from the node's interpretation_requirements and record the rationale in metadata.description. "
         f"Registered kinds: {', '.join(sorted(REGISTERED_PIPELINE_DECISION_USER_TERMS))}.",
     ),
     (

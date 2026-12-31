@@ -2551,7 +2551,7 @@ def can_ship(tool: str) -> frozenset[str]:
     """Top-level keys ``tool``'s results can carry, derived from the dispatcher's own registries."""
     keys = set(env.TOOL_RESULT_REQUIRED_KEYS) | {"data"}
     if tool in _dispatch._ALL_MUTATION_TOOL_NAMES:
-        keys |= {"validation_delta", "validation_guidance", "applied_component"}
+        keys |= {"validation_delta", "validation_guidance", "applied_component", "draft_changes"}
     if tool in _tools_calling("_attach_post_call_hints"):
         keys |= {"post_call_hints"}
     if _registry.should_augment_with_plugin_schemas(tool):

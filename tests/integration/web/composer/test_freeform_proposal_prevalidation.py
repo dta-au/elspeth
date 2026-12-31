@@ -3078,6 +3078,8 @@ async def test_identical_canonical_candidate_returns_unchanged_without_proposal(
     assert any("unchanged" in event.headline for event in progress_events)
     assert not any("has updated the pipeline" in event.headline for event in progress_events)
     assert json.loads(_persisted_tool_content(harness, "call_identical"))["version"] == 7
+    feedback = next(message for message in llm.message_snapshots[1] if message.get("tool_call_id") == "call_identical")
+    assert json.loads(feedback["content"])["draft_changes"] == []
     assert "PREVALIDATION_REJECTED" not in canonical_json(outcome.response.to_dict())
     assert _count_rows(harness.engine, blobs_table) == 0
 

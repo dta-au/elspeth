@@ -132,6 +132,8 @@ class AdmittedDiscoveryResult:
             payload["validation_guidance"] = envelope["validation_guidance"]
         if "applied_component" in envelope:
             payload["applied_component"] = envelope["applied_component"]
+        if "draft_changes" in envelope:
+            payload["draft_changes"] = envelope["draft_changes"]
         return payload
 
 

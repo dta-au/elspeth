@@ -56,10 +56,11 @@ repetition window but does not un-supply anything already read: a fact stays
 supplied for the whole request, so repair through step 3's structured-repair
 reads, which carry what a re-read cannot. Where your palette also carries
 state-mutating tools, a turn's calls apply in order against the state each one
-leaves behind. `applied_component` gives the authoritative post-change state
+leaves behind. Check `draft_changes` for changes outside the echo, including
+lost settings. `applied_component` gives the authoritative post-change state
 in authoring form. For named components, do not call `get_pipeline_state` to confirm.
 Review rows omit `id` and `status` and the echo lists structured prompt reviews under `applied_component.prompt_reviews`.
-Use `get_pipeline_state` only for untouched components, whole-document questions,
+Use `get_pipeline_state` for omitted changes, untouched components, whole-document questions,
 review status or a missing echo after success. Never recheck an echo or a
 successful no-op. For applied routing-only edits, trust `routing_update`
 instead of the echo for the routes it names.

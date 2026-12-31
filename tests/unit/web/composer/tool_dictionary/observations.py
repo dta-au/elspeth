@@ -114,6 +114,7 @@ class ReturnedObservation:
             ("plugin_schemas", result.plugin_schemas),
             ("validation_guidance", result.validation_guidance),
             ("applied_component", result.applied_component),
+            ("draft_changes", result.draft_changes),
             ("_validation_snapshot_hash", result._validation_snapshot_hash),
         ):
             if value is not None:

@@ -1105,6 +1105,9 @@ async def check(s: Any, n: str, path: str, out: Row, doc: Row) -> None:
                 want = {"success": True, "data": data, "version": state.version, "affected_nodes": [], "validation": prior}
             else:
                 del want["validation_delta"]
+                # The Web recording is for the applied edit. Approval is still pending here.
+                assert "draft_changes" not in wire
+                del want["draft_changes"]
                 want.update(data=wire["data"], version=state.version)
         else:
             answer(n, k, state, wire)

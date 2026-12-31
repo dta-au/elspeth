@@ -3657,6 +3657,7 @@ class _ToolResultResponseModel(BaseModel):
     plugin_schemas: _SafeResponseEnvelope = None
     validation_guidance: _SafeResponseEnvelope = None
     applied_component: _SafeResponseEnvelope = None
+    draft_changes: _SafeResponseEnvelope = None
     pipeline_content_hash_schema: Literal["composer.pipeline-dispatch-result.v1"] | None = None
     pipeline_content_hash: Annotated[str | None, Sensitive(summarizer=_summarize_external_response_value)] = None
 

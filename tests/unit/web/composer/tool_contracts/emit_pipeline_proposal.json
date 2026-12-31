@@ -126,7 +126,17 @@
       "Recorded, not proved"
     ],
     [
-      "Pipeline metadata: {name?, description?}",
+      "Pipeline metadata {name?, description?}.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Omission resets the name to Untitled Pipeline and clears the description.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Resend both to keep them.",
       "open",
       "Recorded, not proved"
     ],

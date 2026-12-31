@@ -2899,7 +2899,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
             "metadata": {
                 "type": ["object", "null"],
                 "additionalProperties": False,
-                "description": "Pipeline metadata: {name?, description?}",
+                "description": "Pipeline metadata {name?, description?}. Omission resets the name to Untitled Pipeline and clears the description. Resend both to keep them.",
                 "properties": {
                     "name": {"type": ["string", "null"]},
                     "description": {"type": ["string", "null"]},

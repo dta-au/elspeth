@@ -181,6 +181,13 @@ def _build_json_explode_input_requirements(
 _MAX_ROWS_IN_CALL_ESTIMATE = 100_000
 
 
+_PARSE_LIST_ADVICE = (
+    'For JSON text like [{"items":[1,2]}] in content, first use blob_json_expand with source: field, '
+    "text_field: content, format: json and fields: [items]. Then use json_explode with array_field: items. "
+    "Use schema: {mode: observed} on both steps."
+)
+
+
 class JSONExplodeConfig(DataPluginConfig):
     """Configuration for JSON explode transform.
 
@@ -307,7 +314,7 @@ class JSONExplode(BaseTransform, TimeBoundedCall):
     declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7174be43108cffad"
+    source_file_hash: str | None = "sha256:8b2606749f19f61a"
     config_model = JSONExplodeConfig
     usage_when_to_use: str = (
         "Use when one JSON array field in each row must become multiple rows, with the surrounding "
@@ -419,7 +426,7 @@ class JSONExplode(BaseTransform, TimeBoundedCall):
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
-                        "A JSON-looking STRING is not an array_field, and there is no transform that parses one into a list — the value must arrive list-shaped from the source.",
+                        _PARSE_LIST_ADVICE,
                         requires_tools=frozenset(),
                     ),
                     ComposerHint(
@@ -448,7 +455,7 @@ class JSONExplode(BaseTransform, TimeBoundedCall):
             ),
             suggested_fixes=(
                 "Read the data with a source that parses structure natively — a json source over nested arrays delivers a real list. Type the field 'any' in the source schema and give json_explode schema {mode: observed}; examples/json_explode is the working shape.",
-                "Do not look for a parser transform to convert JSON text into a list — none exists, and type_coerce only targets int/float/bool/str. Change where the data enters the pipeline instead.",
+                _PARSE_LIST_ADVICE,
                 "For single-query llm output, do not wire response_field directly to json_explode; the response_field is a string.",
             ),
         )

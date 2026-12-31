@@ -1135,6 +1135,7 @@ Present only when set:
 | `data` | most tools | The tool-specific payload; each tool's description names its keys. A failure carries `error`, and `error_code` when the failure has a closed code. A credential-wiring failure adds `credential_fields`, `components`, and `repair`; a proposal under approval custody carries `status: "APPROVAL_REQUIRED"` with `proposal_id` in place of applied file details. A prevalidation rejection carries `status: "PREVALIDATION_REJECTED"` with `applied: false` |
 | `runtime_preflight` | `preview_pipeline` | Runtime readiness check: `is_valid`, `checks`, `readiness`, `errors`, `warnings`, `semantic_contracts` |
 | `validation_delta` | successful mutations | `new_errors`, `resolved_errors`, `new_warnings`, `resolved_warnings` relative to the state before the call |
+| `draft_changes` | successful mutations | Changes to the draft, including effects outside the echo. An empty list means no draft change. Long lists omit values and count any changes left out. |
 | `post_call_hints` | when guidance applies, including after mutations and incomplete blob listings | A list of strings with next steps or notices about omitted files |
 | `plugin_schemas` | failed option-shape mutations | `"<kind>/<plugin>"` → the plugin's schema (`json_schema`, `knob_schema`, `composer_hints`, `secret_requirements`, …) |
 | `validation_guidance` | failed mutations | `codes`: each `error_code` → `explanation` and `suggested_fix`; `explain_tool` when a code had no catalogue entry |

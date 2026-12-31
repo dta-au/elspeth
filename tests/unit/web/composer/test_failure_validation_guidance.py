@@ -353,6 +353,7 @@ class TestValidationGuidanceSeesTheNormalizedErrorSet:
 
         finalized = finalize_tool_result(
             handler_result,
+            prior_state=state,
             tool_name="set_source",
             catalog=view,
             context=_trained_context(view, snapshot),

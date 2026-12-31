@@ -972,6 +972,7 @@ class ToolResultAugmentations(TypedDict):
     plugin_schemas: NotRequired[dict[str, dict[str, JsonValue]]]
     validation_guidance: NotRequired[ValidationGuidance]
     applied_component: NotRequired[AppliedComponentEcho]
+    draft_changes: NotRequired[list[str]]
 
 
 class ToolResultPayload(_ToolResultFraming, _ToolResultDataField, ToolResultAugmentations):
@@ -1091,6 +1092,7 @@ class ToolResult:
     plugin_schemas: Mapping[str, Mapping[str, JsonValue]] | None = None
     validation_guidance: ValidationGuidance | None = None
     applied_component: AppliedComponentEcho | None = None
+    draft_changes: tuple[str, ...] | None = None
     # Present only for a returned admission refusal. Its ordered public
     # payload is in data. The category is a Python and audit fact.
     argument_error_category: ToolArgumentErrorCategory | None = None
@@ -1124,6 +1126,10 @@ class ToolResult:
         _require_plugin_schemas(self.plugin_schemas)
         _require_validation_guidance(self.validation_guidance)
         _require_applied_component(self.applied_component)
+        if self.draft_changes is not None and (
+            type(self.draft_changes) is not tuple or any(type(s) is not str for s in self.draft_changes)
+        ):
+            raise AuditIntegrityError("ToolResult.draft_changes requires a tuple of strings")
         validate_hint_requirements(self.post_call_hints)
         freeze_fields(self, "affected_nodes", "post_call_hints", "approval_notes")
         if self.data is not None:
@@ -1186,6 +1192,8 @@ class ToolResult:
 
         if self.applied_component:
             result["applied_component"] = deep_thaw(self.applied_component)
+        if self.draft_changes is not None:
+            result["draft_changes"] = list(self.draft_changes)
 
         return result
 

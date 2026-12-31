@@ -532,6 +532,13 @@ def answer(s: Any, n: str, k: str) -> Row:
         return dict(
             result, data={"status": "APPROVAL_REQUIRED", "proposal_id": s.pid, "tool_name": n, "summary": summary, "message": PENDING}
         )
+    result["draft_changes"] = []
+    if n == MANY:
+        result["draft_changes"].append('Source "orders", plugin: "csv" becomes "blob_rows".')
+    if n in (ONE, MANY):
+        result["draft_changes"].append('Source "orders": other settings change. Their values are hidden.')
+    if n in (PROMPT, SECRET):
+        result["draft_changes"].append('Node "classify": other settings change. Their values are hidden.')
     result["validation_delta"] = {
         "new_errors": [],
         "resolved_errors": [],

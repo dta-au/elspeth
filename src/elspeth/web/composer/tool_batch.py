@@ -265,6 +265,7 @@ def _unapplied_admission(
             affected_nodes=(),
             prior_validation=None,
             applied_component=None,
+            draft_changes=() if disposition == "no_change" else None,
             post_call_hints=(
                 (
                     *result.post_call_hints,
@@ -1715,6 +1716,17 @@ async def run_tool_batch(
             blocked = reject(state, containment[1], error_code="approval_batch_not_atomic", rejected_component=None)
         elif containment is not None:
             blocked = reject(state, containment[1], error_code="approval_proposal_pending", rejected_component=None)
+        elif tool_name in ("remove_node", "remove_output", "clear_source") and any(
+            kind in ("node", "source", "output") for kind, _ in refused_resources
+        ):
+            blocked = reject(
+                state,
+                "An earlier call in this batch failed to add a part. Nothing was removed. "
+                "If this removal is independent, send it alone in the next batch. "
+                "Otherwise add the replacement successfully before removing the original.",
+                error_code="batch_dependency_refused",
+                rejected_component=None,
+            )
         elif is_mutation_tool(tool_name) and has_unavailable_prerequisite(tool_name, arguments, refused_resources, state):
             blocked = reject(
                 state,
@@ -1727,6 +1739,7 @@ async def run_tool_batch(
         if blocked is not None:
             blocked = finalize_tool_result(
                 blocked,
+                prior_state=state,
                 tool_name=tool_name,
                 catalog=ctx.policy_catalog,
                 context=ToolContext(catalog=ctx.policy_catalog, plugin_snapshot=ctx.plugin_snapshot),
@@ -1959,6 +1972,7 @@ async def run_tool_batch(
                     unapplied_admission = _unapplied_admission(
                         finalize_tool_result(
                             candidate.result,
+                            prior_state=state,
                             tool_name=tool_name,
                             catalog=ctx.policy_catalog,
                             context=candidate_context,
@@ -1997,6 +2011,7 @@ async def run_tool_batch(
                 ):
                     finalized_candidate_result = finalize_tool_result(
                         candidate.result,
+                        prior_state=state,
                         tool_name=tool_name,
                         catalog=ctx.policy_catalog,
                         context=candidate_context,
@@ -2126,6 +2141,7 @@ async def run_tool_batch(
                                 )
                         finalized_candidate_result = finalize_tool_result(
                             candidate_result,
+                            prior_state=state,
                             tool_name=tool_name,
                             catalog=ctx.policy_catalog,
                             context=candidate_context,
@@ -2233,6 +2249,7 @@ async def run_tool_batch(
                                     catalog=ctx.policy_catalog,
                                     context=safe_candidate_context,
                                     prior_validation=candidate_prior_validation,
+                                    prior_state=state,
                                 )
                             else:
                                 pipeline_custody_result = "ready"
@@ -2246,6 +2263,7 @@ async def run_tool_batch(
                                     raise AuditIntegrityError("Custody-safe proposal retains prepared inline files")
                                 finalized_candidate_result = finalize_tool_result(
                                     candidate.result,
+                                    prior_state=state,
                                     tool_name=tool_name,
                                     catalog=ctx.policy_catalog,
                                     context=safe_candidate_context,
