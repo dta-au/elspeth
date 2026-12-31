@@ -293,6 +293,8 @@ class DataverseSourceConfig(DataPluginConfig):
                 ) from exc
             if root.tag != "fetch":
                 raise ValueError(f"FetchXML root element must be <fetch>, got <{root.tag}>.")
+            if root.get("page") not in (None, "1") or "paging-cookie" in root.attrib:
+                raise ValueError('ELSPETH handles FetchXML paging, so omit paging-cookie and either omit page or set page="1".')
             # _load_rows derives the entity set URL from this element, so a
             # query without exactly one named <entity> can never run.
             entity_elems = root.findall("entity")
@@ -312,14 +314,17 @@ class DataverseSource(BaseSource):
     """Load rows from Microsoft Dataverse via OData v4 REST API.
 
     Supports structured OData queries ($select, $filter, $orderby, $top)
-    and FetchXML queries with automatic pagination. All responses are
-    validated at the Tier 3 boundary (JSON parse, NaN/Infinity rejection).
+    and FetchXML queries with automatic pagination. FetchXML may specify
+    count and page 1 but must omit paging-cookie. If a structured query
+    promises more records without @odata.nextLink, the read stops before
+    releasing any rows from that page. All responses are validated at the
+    Tier 3 boundary (JSON parse, NaN/Infinity rejection).
     """
 
     _normalizes_external_names = True
     name = "dataverse"
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c727a0c9b5d3728a"
+    source_file_hash: str | None = "sha256:20398b39ed6b2fb4"
     determinism = Determinism.EXTERNAL_CALL  # Live REST API, not static file read
     config_model = DataverseSourceConfig
 
@@ -1021,7 +1026,7 @@ class DataverseSource(BaseSource):
                 page_iterator = self._client.paginate_fetchxml(entity_set_name, self._fetch_xml, annotations=annotations)
 
             for received_page in page_iterator:
-                page = received_page.for_source_read()
+                page = received_page.for_source_read(require_odata_link=self._entity is not None)
                 # Record successful page fetch — use the actual URL from the
                 # response DTO, not the rebuilt initial URL. For pages 2+, the
                 # actual URL is the nextLink from the previous page.
@@ -1213,7 +1218,10 @@ class DataverseSource(BaseSource):
                         frozenset(),
                     ),
                     ComposerHint(
-                        "Choose exactly one of entity (structured OData) or fetch_xml (FetchXML); select/filter/orderby/top require entity and cannot accompany fetch_xml.",
+                        "Choose exactly one of entity (structured OData) or fetch_xml (FetchXML). "
+                        "The options select/filter/orderby/top require entity and cannot accompany fetch_xml. "
+                        "ELSPETH handles FetchXML paging. You can set count and page 1, but omit paging-cookie. "
+                        "If OData promises more records without @odata.nextLink, the read stops before returning that page's rows.",
                         frozenset(),
                     ),
                     ComposerHint(

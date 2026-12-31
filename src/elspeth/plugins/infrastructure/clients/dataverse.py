@@ -293,8 +293,10 @@ class DataversePageResponse:
             request_headers=self.request_headers,
         )
 
-    def for_source_read(self) -> Self:
+    def for_source_read(self, *, require_odata_link: bool = False) -> Self:
         """Admit pagination metadata before the source records or advances this page."""
+        if require_odata_link and self.next_link is None and self.announces_more:
+            raise self._protocol_error("Dataverse indicated more records for a structured query without providing @odata.nextLink.")
         try:
             if self.next_link is not None:
                 self.next_link.encode("utf-8")
