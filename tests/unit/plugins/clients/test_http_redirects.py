@@ -322,6 +322,7 @@ def test_successful_redirect_archives_complete_hop_for_replay(ssrf_validator, ht
 
 def test_redirect_limiter_wait_uses_service_cap_and_records_refusal(ssrf_validator, http_client, monkeypatch):
     http_client._timeout = 0.2
+    monkeypatch.setattr(time, "monotonic", lambda: 10.0)
     ssrf_validator.queue(_make_ssrf_request("https://example.com/end"))
     http_client._test_ephemeral_client.queue_get(_make_final_response())
     waits = 0
@@ -923,7 +924,8 @@ def test_terminal_redirect_agrees_with_parent_before_replay_writes(http_client, 
 
 @pytest.mark.timing_sensitive
 def test_redirect_dns_uses_remaining_request_budget_and_records_one_refusal(http_client, monkeypatch):
-    http_client._timeout = 0.05
+    # The first answer and its record use the same budget; the lookup must still be reached.
+    http_client._timeout = 1.0
     http_client._test_ephemeral_client.queue_get(_make_redirect_response("/end"), _make_final_response())
     monkeypatch.setattr(http_client_module, "validate_url_for_ssrf", web_security.validate_url_for_ssrf)
 
