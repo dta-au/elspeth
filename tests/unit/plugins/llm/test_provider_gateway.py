@@ -531,7 +531,7 @@ class TestAnswerInFrontOfTheGateway:
         assert _failure_of(provider, httpx.Response(status, **_FOREIGN_BODIES[body])).service_away is _BY_STATUS[status][1]
 
     @respx.mock
-    @pytest.mark.parametrize("status", _BY_STATUS)
+    @pytest.mark.parametrize("status", [status for status in _BY_STATUS if status != 429])
     @pytest.mark.parametrize(
         ("code", "expected"),
         [
@@ -543,7 +543,7 @@ class TestAnswerInFrontOfTheGateway:
             ("upstream_timeout", _THIS_REQUEST),
         ],
     )
-    def test_the_code_of_the_gateway_decides_whatever_the_status(
+    def test_the_code_of_the_gateway_decides_unless_the_status_says_busy(
         self, provider: GatewayLLMProvider, status: int, code: str, expected: tuple[bool, bool]
     ) -> None:
         error = _failure_of(provider, _gateway_response(_error_body(code), status_code=status))
@@ -551,7 +551,7 @@ class TestAnswerInFrontOfTheGateway:
         assert error.refusal is None
 
     @respx.mock
-    @pytest.mark.parametrize("status", [401, 402, 429, 502, 503, 504, 521])
+    @pytest.mark.parametrize("status", [401, 402, 502, 503, 504, 521])
     @pytest.mark.parametrize(
         "declared", [{"error": {"code": "content_policy_rejected"}}, {"choices": [{"finish_reason": "content_filter"}]}]
     )

@@ -20,7 +20,6 @@ from elspeth.contracts.generation import ModelCheckRefused
 from elspeth.core.landscape.execution_repository import ExecutionRepository
 from elspeth.plugins.infrastructure.clients.llm import (
     AuditedLLMClient,
-    ContextLengthError,
     LLMClientError,
     NetworkError,
     RateLimitError,
@@ -168,11 +167,18 @@ def test_413_preserves_the_specific_refusal(message: str, category: str) -> None
     assert error.category == category and not error.retryable and not error.service_away
 
 
-def test_oversized_request_is_final_even_with_a_429() -> None:
-    error = _failure(_azure, "deployment", 429, "Request too large for deployment on tokens per min (TPM): Limit 1000, Requested 1100")
-    assert isinstance(error, ContextLengthError)
-    assert not error.retryable and not error.service_away
-    busy = _failure(_azure, "deployment", 429, "Rate limit reached for tokens per min (TPM)")
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Rate limit reached for tokens per min (TPM)",
+        "Request too large for deployment on tokens per min (TPM): Limit 1000, Requested 1100",
+        "Busy, shrink your context window",
+        "See our content policy",
+    ],
+)
+@_SDKS
+def test_a_429_is_asked_again_whatever_its_text_says(make: Callable[[httpx.MockTransport], Any], model: str, message: str) -> None:
+    busy = _failure(make, model, 429, message)
     assert isinstance(busy, RateLimitError) and busy.retryable and busy.service_away
 
 
