@@ -58,6 +58,7 @@ from elspeth.web.sessions.proposal_authority import (
 )
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
+    ProposalStateConflictError,
     StaleComposeStateError,
     TrustModeAutoCommitRevokedError,
 )
@@ -667,6 +668,8 @@ async def test_atomic_pipeline_settlement_exact_retry_returns_same_state_and_eve
     second = await service.settle_pipeline_composition_proposal(**kwargs)
 
     assert second == first
+    with pytest.raises(ProposalStateConflictError, match="already closed"):
+        await service.settle_pipeline_composition_proposal(**{**kwargs, "actor": "user:other"})
     with service._engine.begin() as conn:
         assert conn.execute(select(func.count()).select_from(composition_states_table)).scalar_one() == 1
         assert (
@@ -1259,7 +1262,7 @@ async def test_same_call_success_with_corrupt_audit_kind_fails_closed(
             draft_hash=plan.proposal.draft_hash,
             reason="candidate_executor_mismatch",
             dispatch=binding,
-            actor="system:pipeline-commit",
+            actor="system:pipeline_commit:user:alice",
         )
         await _persist_cloned_audit_envelope(service, session_id, malformed)
         with pytest.raises(AuditIntegrityError):
@@ -1335,7 +1338,7 @@ async def test_rejection_rejects_duplicate_successful_dispatch_evidence(service:
             draft_hash=plan.proposal.draft_hash,
             reason="candidate_executor_mismatch",
             dispatch=binding,
-            actor="system:pipeline-commit",
+            actor="system:pipeline_commit:user:alice",
         )
 
 
@@ -1346,6 +1349,7 @@ async def test_pipeline_rejection_uses_closed_versioned_reason_and_is_exactly_id
     _insert_session(service, session_id)
     plan = _plan()
     row = await _create(service, session_id, plan)
+    actor = "user:alice" if reason == "operator_rejected" else "system:pipeline_commit:user:alice"
 
     first = await service.reject_pipeline_composition_proposal(
         session_id=session_id,
@@ -1353,7 +1357,7 @@ async def test_pipeline_rejection_uses_closed_versioned_reason_and_is_exactly_id
         draft_hash=plan.proposal.draft_hash,
         reason=reason,
         dispatch=None,
-        actor="user:alice",
+        actor=actor,
     )
     second = await service.reject_pipeline_composition_proposal(
         session_id=session_id,
@@ -1361,7 +1365,7 @@ async def test_pipeline_rejection_uses_closed_versioned_reason_and_is_exactly_id
         draft_hash=plan.proposal.draft_hash,
         reason=reason,
         dispatch=None,
-        actor="user:alice",
+        actor=actor,
     )
 
     assert first == second
@@ -1585,7 +1589,7 @@ async def test_pipeline_candidate_executor_mismatch_rejection_binds_dispatch_and
         draft_hash=plan.proposal.draft_hash,
         reason="candidate_executor_mismatch",
         dispatch=binding,
-        actor="system:pipeline-commit",
+        actor="system:pipeline_commit:user:alice",
     )
 
     assert rejected.status == "rejected"
@@ -2546,7 +2550,7 @@ async def test_owned_pipeline_executor_mismatch_binds_hash_and_supports_recovery
         draft_hash=plan.proposal.draft_hash,
         reason="candidate_executor_mismatch",
         dispatch=recovery.binding,
-        actor="system:pipeline-commit",
+        actor="system:pipeline_commit:user:alice",
     )
     assert rejected.status == "rejected"
     assert await service.get_current_state(session_id) is None
@@ -2637,7 +2641,7 @@ async def test_sparse_presence_durable_recovery_and_terminal_retry(service: Sess
             "draft_hash": plan.proposal.draft_hash,
             "reason": "candidate_executor_mismatch",
             "dispatch": binding,
-            "actor": "system:pipeline-commit",
+            "actor": "system:pipeline_commit:user:alice",
         }
         assert await service.reject_pipeline_composition_proposal(**kwargs) == await service.reject_pipeline_composition_proposal(**kwargs)
     events = await service.list_proposal_events(session_id)
@@ -2824,7 +2828,7 @@ async def test_rejected_dispatch_custody_reads_history_once_and_still_refuses_du
         draft_hash=plan.proposal.draft_hash,
         reason="candidate_executor_mismatch",
         dispatch=binding,
-        actor="system:pipeline-commit",
+        actor="system:pipeline_commit:user:alice",
     )
 
     with _ToolCallsHistoryReads(service._engine) as counter:

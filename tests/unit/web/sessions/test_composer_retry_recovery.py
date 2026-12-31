@@ -282,7 +282,7 @@ async def test_saved_pipeline_proposal_lifecycle_controls_second_planning(tmp_pa
                         draft_hash=proposal.pipeline_metadata.draft_hash,
                         reason="request_cancelled",
                         dispatch=None,
-                        actor="composer-web:user:alice",
+                        actor="system:auto_reject_request_cancelled",
                         session_operation_context=context,
                     )
             settled = await submit_and_settle(

@@ -399,7 +399,7 @@ async def _settle_pipeline_proposal_under_compose_lock(
         replay_cancellation.raise_if_requested()
         return outcome
     if proposal.status != "pending":
-        raise HTTPException(status_code=409, detail="Only pending proposals can be accepted.")
+        raise HTTPException(status_code=409, detail=authority.closure_detail)
 
     current_graph = await _required_preparation_read(
         proposal_work,

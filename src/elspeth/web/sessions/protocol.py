@@ -996,6 +996,7 @@ class AuthoritativePipelineProposal:
     candidate_evidence_id: str | None
     composer_operation: ComposerOperationBinding | None = None
     creation_actor: str | None = None
+    closure_detail: str | None = field(default=None, compare=False)
 
 
 @dataclass(frozen=True, slots=True)

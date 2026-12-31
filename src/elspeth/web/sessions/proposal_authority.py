@@ -25,6 +25,7 @@ from elspeth.web.composer.pipeline_planner import PipelinePlanResult
 from elspeth.web.composer.pipeline_proposal import (
     composition_content_hash,
 )
+from elspeth.web.composer.redaction import semantic_redacted_pipeline_arguments_hash
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, indexed_invocation_call_id
 from elspeth.web.composer_metadata import ComposerMetadata
 from elspeth.web.coordination.repository import (
@@ -38,6 +39,7 @@ from elspeth.web.sessions.models import (
     composition_states_table,
     proposal_blob_effect_receipts_table,
     proposal_events_table,
+    sessions_table,
 )
 from elspeth.web.sessions.pipeline_settlement_payloads import PipelineAcceptedEvidence
 from elspeth.web.sessions.proposal_decoder import (
@@ -105,6 +107,7 @@ _PROPOSAL_COMPOSER_PROVENANCE_FIELDS = (
 
 
 _PIPELINE_REJECTION_REASONS = frozenset(literal_values(PipelineProposalRejectionReason))
+_EVENT_WITH_OWNER = select(proposal_events_table, sessions_table.c.user_id).join(sessions_table)
 
 _PIPELINE_REJECTED_FIELDS = frozenset(
     {
@@ -623,6 +626,11 @@ def _validate_tool_call_id_set_equality(
         )
 
 
+def _dispatch_matches_proposal(dispatch: PipelineDispatchAuditBinding, authority: AuthoritativePipelineProposal) -> bool:
+    arguments_hash = semantic_redacted_pipeline_arguments_hash(authority.row.arguments_redacted_json)
+    return dispatch.tool_call_id == authority.row.tool_call_id and dispatch.arguments_hash == arguments_hash
+
+
 def _verify_committed_pipeline_authority(
     conn: Connection,
     *,
@@ -634,8 +642,7 @@ def _verify_committed_pipeline_authority(
     sid = str(authority.row.session_id)
     pid = str(authority.row.id)
     terminal_rows = conn.execute(
-        select(proposal_events_table)
-        .where(proposal_events_table.c.session_id == sid)
+        _EVENT_WITH_OWNER.where(proposal_events_table.c.session_id == sid)
         .where(proposal_events_table.c.proposal_id == pid)
         .where(proposal_events_table.c.event_type.in_(("proposal.accepted", "proposal.rejected")))
     ).fetchall()
@@ -664,6 +671,8 @@ def _verify_committed_pipeline_authority(
         raise AuditIntegrityError("committed pipeline proposal creation operation mismatch")
     if (
         payload.tool_call_id != authority.row.tool_call_id
+        or terminal.actor != f"user:{terminal_rows[0].user_id}"
+        or not _dispatch_matches_proposal(dispatch, authority)
         or payload.draft_hash != authority.proposal.draft_hash
         or payload.committed_state_id != str(state_record.id)
         or payload.committed_state_content_hash != state_hash
@@ -674,18 +683,31 @@ def _verify_committed_pipeline_authority(
         raise AuditIntegrityError("committed pipeline proposal dispatch audit is missing or duplicated")
 
 
+def _pipeline_rejection_rules(owner_id: str) -> dict[PipelineProposalRejectionReason, tuple[tuple[str, ...], str]]:
+    commit = (f"system:pipeline_commit:user:{owner_id}",)
+    return {
+        "operator_rejected": ((f"user:{owner_id}",), "It was rejected."),
+        "request_cancelled": (("system:auto_reject_request_cancelled",), "The request was cancelled."),
+        "superseded": (("composer_route", "composer_graph_recovery", "composer_turn"), "The working draft was replaced."),
+        "candidate_executor_mismatch": (commit, "The result did not match the proposed pipeline."),
+        "validation_failed": (commit, "The proposal did not pass the checks."),
+        "no_change": (commit, "The proposal made no change to the pipeline."),
+        "policy_changed": (commit, "The pipeline requirements changed."),
+        "base_conflict": (commit, "The saved pipeline changed."),
+    }
+
+
 def _verify_rejected_pipeline_authority(
     conn: Connection,
     *,
     authority: AuthoritativePipelineProposal,
     dispatch_index: PipelineDispatchEnvelopeIndex | None = None,
-) -> None:
+) -> str:
     """Verify the closed terminal authority for a canonical rejection."""
     sid = str(authority.row.session_id)
     pid = str(authority.row.id)
     terminal_rows = conn.execute(
-        select(proposal_events_table)
-        .where(proposal_events_table.c.session_id == sid)
+        _EVENT_WITH_OWNER.where(proposal_events_table.c.session_id == sid)
         .where(proposal_events_table.c.proposal_id == pid)
         .where(proposal_events_table.c.event_type.in_(("proposal.accepted", "proposal.rejected")))
     ).fetchall()
@@ -701,16 +723,22 @@ def _verify_rejected_pipeline_authority(
     reason = _validated_pipeline_rejection_reason(payload["reason_code"])
     dispatch_payload = payload["dispatch"]
     dispatch = PipelineDispatchAuditBinding.from_payload(dispatch_payload) if dispatch_payload is not None else None
+    actors, explanation = _pipeline_rejection_rules(terminal_rows[0].user_id)[reason]
     if reason == "candidate_executor_mismatch" and dispatch is None:
         raise AuditIntegrityError("rejected pipeline proposal mismatch outcome is missing dispatch evidence")
     expected = _pipeline_rejected_payload(authority=authority, reason=reason, dispatch=dispatch)
-    if payload != expected:
+    if payload != expected or terminal.actor not in actors:
         raise AuditIntegrityError("rejected pipeline proposal exact terminal binding mismatch")
+    if dispatch is not None:
+        failed_commit = expected["outcome"] == "failed" and reason != "request_cancelled"
+        if not failed_commit or not _dispatch_matches_proposal(dispatch, authority):
+            raise AuditIntegrityError("rejected pipeline proposal dispatch does not fit the decision")
     if (
         dispatch is not None
         and len(_persisted_pipeline_dispatch_content_hashes(conn, session_id=sid, dispatch=dispatch, dispatch_index=dispatch_index)) != 1
     ):
         raise AuditIntegrityError("rejected pipeline proposal dispatch audit is missing or duplicated")
+    return f"This proposal is already closed. {explanation}"
 
 
 def _verify_pipeline_lifecycle_authority(
@@ -719,19 +747,18 @@ def _verify_pipeline_lifecycle_authority(
     service: SessionServiceImpl,
     authority: AuthoritativePipelineProposal,
     dispatch_index: PipelineDispatchEnvelopeIndex | None = None,
-) -> None:
+) -> str | None:
     """Verify the complete canonical lifecycle before exposing or mutating it."""
     is_fork_transaction = type(conn) is _ForkCreationTransaction
     if authority.row.status == "committed":
         if is_fork_transaction:
             raise AuditIntegrityError("fork source proposal must remain pending")
         _verify_committed_pipeline_authority(cast(Connection, conn), service=service, authority=authority, dispatch_index=dispatch_index)
-        return
+        return "This proposal is already closed. The pipeline was applied."
     if authority.row.status == "rejected":
         if is_fork_transaction:
             raise AuditIntegrityError("fork source proposal must remain pending")
-        _verify_rejected_pipeline_authority(cast(Connection, conn), authority=authority, dispatch_index=dispatch_index)
-        return
+        return _verify_rejected_pipeline_authority(cast(Connection, conn), authority=authority, dispatch_index=dispatch_index)
     if authority.row.status != "pending":
         raise AuditIntegrityError("pipeline proposal lifecycle status is malformed")
     sid = str(authority.row.session_id)
@@ -754,3 +781,4 @@ def _verify_pipeline_lifecycle_authority(
         raise AuditIntegrityError("pending pipeline proposal must not have a terminal event")
     if authority.row.audit_event_id != authority.creation_event_id or authority.row.committed_state_id is not None:
         raise AuditIntegrityError("pending pipeline proposal row authority binding is malformed")
+    return None

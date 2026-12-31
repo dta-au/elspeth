@@ -3695,11 +3695,12 @@ class SessionServiceImpl:
                     creation_event=_proposal_event_record_from_row(creation_rows[0]),
                 )
                 if authority.pipeline is not None:
-                    _verify_pipeline_lifecycle_authority(
+                    detail = _verify_pipeline_lifecycle_authority(
                         conn,
                         service=self,
                         authority=authority.pipeline,
                     )
+                    return replace(authority, pipeline=replace(authority.pipeline, closure_detail=detail))
                 return authority
 
         return cast(
@@ -3983,7 +3984,7 @@ class SessionServiceImpl:
                     row=_proposal_record_from_row(row),
                     creation_event=_proposal_event_record_from_row(creation_rows[0]),
                 )
-                _verify_pipeline_lifecycle_authority(conn, service=self, authority=authority)
+                detail = _verify_pipeline_lifecycle_authority(conn, service=self, authority=authority)
                 if authority.proposal.draft_hash != draft_hash:
                     raise StaleComposeStateError("pipeline proposal draft hash echo is stale or mismatched")
                 if dispatch.tool_call_id != authority.row.tool_call_id:
@@ -4004,6 +4005,8 @@ class SessionServiceImpl:
                         raise AuditIntegrityError("committed pipeline proposal terminal event authority is malformed")
                     if authority.row.audit_event_id != UUID(terminal_rows[0].id):
                         raise AuditIntegrityError("committed pipeline proposal terminal event pointer is malformed")
+                    if terminal_rows[0].actor != actor:
+                        raise ProposalStateConflictError(detail)
                     if authority.row.committed_state_id is None:
                         raise AuditIntegrityError("committed pipeline proposal is missing committed state")
                     committed_row = conn.execute(
@@ -4031,7 +4034,7 @@ class SessionServiceImpl:
                         False,
                     )
                 if authority.row.status != "pending":
-                    raise ProposalStateConflictError(f"Proposal {pid} must be pending to commit; got {authority.row.status!r}")
+                    raise ProposalStateConflictError(detail)
                 if terminal_rows:
                     raise AuditIntegrityError("pending pipeline proposal already has a terminal event")
                 if required_trust_mode is not None:
@@ -4891,7 +4894,7 @@ class SessionServiceImpl:
                     row=_proposal_record_from_row(row),
                     creation_event=_proposal_event_record_from_row(creation_rows[0]),
                 )
-                _verify_pipeline_lifecycle_authority(conn, service=self, authority=authority)
+                detail = _verify_pipeline_lifecycle_authority(conn, service=self, authority=authority)
                 if expected is not None:
                     enriched = replace(authority.row, pipeline_metadata=_pipeline_public_metadata(authority))
                     if replace(authority, row=enriched) != expected.authority:
@@ -4931,14 +4934,14 @@ class SessionServiceImpl:
                         len(terminal_rows) != 1
                         or terminal_rows[0].event_type != "proposal.rejected"
                         or authority.row.audit_event_id != UUID(terminal_rows[0].id)
-                        or terminal_rows[0].payload != expected_payload
-                        or (expected is not None and terminal_rows[0].actor != actor)
                     ):
                         raise AuditIntegrityError("rejected pipeline proposal terminal binding mismatch")
+                    if terminal_rows[0].payload != expected_payload or terminal_rows[0].actor != actor:
+                        raise ProposalStateConflictError(detail)
                     record = replace(authority.row, pipeline_metadata=_pipeline_public_metadata(authority))
                     return PipelineRejectionWriteResult(record, _proposal_event_record_from_row(terminal_rows[0]), False)
                 if authority.row.status != "pending":
-                    raise ProposalStateConflictError(f"Proposal {pid} must be pending to reject; got {authority.row.status!r}")
+                    raise ProposalStateConflictError(detail)
                 if terminal_rows:
                     raise AuditIntegrityError("pending pipeline proposal already has a terminal event")
                 event_id = str(uuid.uuid4())
