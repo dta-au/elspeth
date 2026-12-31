@@ -1,0 +1,113 @@
+"""A new record must decode the same way at the end of the existing output."""
+
+import codecs
+import json
+from pathlib import Path
+
+import pytest
+
+from elspeth.plugins.sinks.csv_sink import CSVSink
+from elspeth.plugins.sinks.json_sink import JSONSink
+from tests.fixtures.base_classes import inject_write_failure
+from tests.unit.plugins.sinks.test_csv_sink_fallback_columns import _fallback
+from tests.unit.plugins.sinks.test_local_file_sink_effects import _CTX, _prepare
+
+_WIDE = [
+    ("utf-16-le", b""),
+    ("utf-16-be", b""),
+    ("utf-16", codecs.BOM_UTF16_LE),
+    ("utf-16", codecs.BOM_UTF16_BE),
+    ("utf-32-le", b""),
+    ("utf-32-be", b""),
+    ("utf-32", codecs.BOM_UTF32_LE),
+    ("utf-32", codecs.BOM_UTF32_BE),
+]
+
+
+def _write_original(path: Path, encoding: str, mark: bytes, name: str) -> tuple[CSVSink | JSONSink, bytes]:
+    # A mark-only target lets the sink write either byte order on any host.
+    if mark:
+        path.write_bytes(mark)
+    config = {"path": str(path), "mode": "append", "schema": {"mode": "observed"}, "encoding": encoding}
+    sink = inject_write_failure(JSONSink(config) if path.suffix == ".jsonl" else CSVSink(config))
+    sink.commit_effect(_prepare(sink, effect_id="1" * 64, rows=[{"id": 0, "name": name}]), _CTX)
+    original = path.read_bytes()
+    assert original.startswith(mark)
+    return sink, original
+
+
+def _refuse_cut(sink: CSVSink | JSONSink, path: Path, cut: bytes, *, widen: bool) -> None:
+    path.write_bytes(cut)
+    before = set(path.parent.iterdir())
+    with pytest.raises(ValueError) as exc:
+        _prepare(sink, effect_id="2" * 64, rows=[_fallback(id=1, name="new") if widen else {"id": 1, "name": "new"}], fallback=widen)
+    kind = "JSONL" if path.suffix == ".jsonl" else "CSV"
+    assert str(exc.value) == (
+        f"Existing {kind} output {_CTX.sink_node_id} is incompatible: the file ends in the middle of a character. "
+        "Restore the complete file and resume the same run with unchanged settings."
+    )
+    assert path.read_bytes() == cut
+    assert set(path.parent.iterdir()) == before
+
+
+@pytest.mark.parametrize("widen", [False, True], ids=["copy", "widen"])
+@pytest.mark.parametrize(
+    "encoding,mark,remove",
+    [
+        *((encoding, mark, 1) for encoding, mark in _WIDE),
+        ("utf-8", b"", 3),  # inside 雪
+        ("utf-7", b"", 3),  # inside the shifted text
+        ("hz", b"", 4),  # complete character, still shifted
+        ("iso2022_jp", b"", 6),  # first byte of a two-byte character
+        ("latin-1", b"", 0),
+    ],
+)
+def test_csv_append_at_character_boundary(tmp_path: Path, encoding: str, mark: bytes, remove: int, widen: bool) -> None:
+    path = tmp_path / "out.csv"
+    name = "é" if encoding == "latin-1" else "雪"
+    sink, original = _write_original(path, encoding, mark, name)
+    assert original.decode(encoding) == f"id,name\r\n0,{name}\r\n"
+    if remove:
+        _refuse_cut(sink, path, original[:-remove], widen=widen)
+        path.write_bytes(original)
+    row: dict[str, object] = _fallback(id=1, name="new") if widen else {"id": 1, "name": "new"}
+    sink.commit_effect(_prepare(sink, effect_id="2" * 64, rows=[row], fallback=widen), _CTX)
+    if widen:
+        assert path.read_bytes().decode(encoding) == (
+            f"id,name,__diversion_reason,__diverted_from,__diversion_timestamp\r\n0,{name},,,\r\n1,new,r,out,t\r\n"
+        )
+    else:
+        assert path.read_bytes().startswith(original)
+        assert path.read_bytes().decode(encoding) == f"id,name\r\n0,{name}\r\n1,new\r\n"
+
+
+@pytest.mark.parametrize("encoding,mark", [*_WIDE, *((codec, b"") for codec in ("utf-8", "utf-7", "hz", "iso2022_jp", "latin-1"))])
+def test_jsonl_append_at_character_boundary(tmp_path: Path, encoding: str, mark: bytes) -> None:
+    path = tmp_path / "out.jsonl"
+    sink, original = _write_original(path, encoding, mark, "雪~")
+    # JSON escapes non-ASCII characters. The backslash shifts UTF-7 and the tilde doubles in HZ.
+    if (encoding, mark) in _WIDE:
+        _refuse_cut(sink, path, original[:-1], widen=False)
+    elif encoding == "utf-7":
+        _refuse_cut(sink, path, original[: original.index(b"+AFw") + 2], widen=False)
+    elif encoding == "hz":
+        _refuse_cut(sink, path, original[: original.index(b"~~") + 1], widen=False)
+    else:
+        path.write_bytes(original[:-1])
+        with pytest.raises(ValueError, match="LF record boundary"):
+            _prepare(sink, effect_id="2" * 64, rows=[{"id": 1}])
+        assert path.read_bytes() == original[:-1]
+    path.write_bytes(original)
+    sink.commit_effect(_prepare(sink, effect_id="2" * 64, rows=[{"id": 1}]), _CTX)
+    assert path.read_bytes().startswith(original)
+    assert [json.loads(line) for line in path.read_bytes().decode(encoding).splitlines()] == [{"id": 0, "name": "雪~"}, {"id": 1}]
+
+
+def test_csv_append_preserves_damage_in_middle(tmp_path: Path) -> None:
+    path = tmp_path / "out.csv"
+    sink, original = _write_original(path, "utf-8", b"", "a" * 65536 + "雪z")
+    damaged = original.replace("雪".encode(), b"\xff")
+    assert damaged != original
+    path.write_bytes(damaged)
+    sink.commit_effect(_prepare(sink, effect_id="2" * 64, rows=[{"id": 1, "name": "new"}]), _CTX)
+    assert path.read_bytes() == damaged + b"1,new\r\n"

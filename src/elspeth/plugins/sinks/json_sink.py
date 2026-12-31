@@ -64,7 +64,7 @@ from elspeth.plugins.infrastructure.output_paths import (
 )
 from elspeth.plugins.infrastructure.preflight import plugin_preflight_mode_enabled
 from elspeth.plugins.infrastructure.schema_factory import create_schema_from_config
-from elspeth.plugins.infrastructure.text_decoding import copy_for_append, line_byte_codec
+from elspeth.plugins.infrastructure.text_decoding import checked_append_text, copy_for_append, line_byte_codec
 from elspeth.plugins.sinks._diversion_attribution import DiversionAttribution, build_diversion_attribution
 from elspeth.plugins.sinks._local_file_effects import (
     commit_local_effect,
@@ -147,7 +147,7 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
     name = "json"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:8ca12fcd74bac245"
+    source_file_hash: str | None = "sha256:a8c10c109bf54595"
     config_model = JSONSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -437,7 +437,6 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
         request: SinkEffectPrepareRequest,
         ctx: RestrictedSinkEffectContext,
     ) -> SinkEffectPlan:
-        del ctx
         effect_input = request.effect_input
         if type(effect_input) is SinkEffectAuditExportSnapshotInput:
             if effect_input.export_format is not AuditExportFormat.JSON:
@@ -534,6 +533,9 @@ class JSONSink(BaseSink, ReplanningSinkEffectCapability):
 
         def jsonl_chunks() -> Iterator[bytes]:
             if include_baseline and target_was_present(request.inspection):
+                if not predecessor_declared:
+                    for _ in checked_append_text(iter_path_chunks(target), self._encoding, f"JSONL output {ctx.sink_node_id}", start='{"'):
+                        pass
                 validation = self._validate_output_target(display_map, fallback_map)
                 if not validation.valid:
                     raise ValueError(f"Existing JSONL output is incompatible: {validation.error_message}")

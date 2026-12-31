@@ -1744,7 +1744,7 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         # Opened for reading only: the header of the output file. Nothing is removed.
         ("_header_in_file", "filesystem", "target.open(encoding=decoding_codec(encoding), newline='')"),
         # Opened for reading only: the end of the output file, before rows follow it. Nothing is removed.
-        ("_append_needs_ending", "filesystem", "target.open(encoding=decoding_codec(encoding), errors='replace', newline='')"),
+        ("_append_needs_ending", "filesystem", "target.open('rb')"),
         # Opened for reading only: the byte-order mark of the output file. Nothing is removed.
         ("CSVSink.prepare_effect.chunks", "filesystem", "target.open('rb')"),
     ),
