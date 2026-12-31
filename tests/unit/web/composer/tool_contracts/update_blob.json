@@ -1,7 +1,7 @@
 {
   "teaching": [
     [
-      "Replace an unbound text file's content only if it belongs to the assistant.",
+      "Replace an assistant text file only if neither the saved pipeline nor the draft uses it.",
       "test_prompt",
       "File rules exercised by test_prompt and test_source_file_edits"
     ],

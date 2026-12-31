@@ -3755,6 +3755,22 @@ class _RepositoryBlobMutations:
         if fork_operation_id is not None:
             raise BlobInProgressForkError(blob_id, operation_id=fork_operation_id)
 
+        if in_composer_turn(connection, state._operation_context):
+            from elspeth.web.composer.tools.blobs import _state_references_blob
+            from elspeth.web.sessions.converters import composition_record_from_row, state_from_committed_record
+
+            # Without the writer context the selector reads the published version, even mid-turn.
+            states = composition_states_table
+            head = connection.execute(
+                select(states).where(states.c.session_id == state._session_id, states.c.id == selected_state_id(state._session_id))
+            ).one_or_none()
+            if head is not None and _state_references_blob(
+                state_from_committed_record(composition_record_from_row(head)), blob_id, blob.storage_path
+            ):
+                raise BlobStateError(
+                    blob_id, message="The saved pipeline uses this file. Use create_blob for the new content and connect the new file."
+                )
+
         proposal_id = pending_proposal_reference_id(
             connection,
             session_id=state._session_id,

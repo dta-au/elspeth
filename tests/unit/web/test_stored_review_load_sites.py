@@ -513,8 +513,8 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         Behind((_RUN_START,), "checks the tutorial head before a run; the run itself starts through the run-start refusal"),
     ),
     "web/coordination/repository.py:_RepositoryBlobMutations._require_blob_deletion_retention_clear": (
-        frozenset({"pipeline_dict_from_record", "_active_run_state_record"}),
-        ReadOnlyRender("reads an active run's blob references to decide whether a blob may be deleted; writes nothing from them"),
+        frozenset({"pipeline_dict_from_record", "_active_run_state_record", "composition_record_from_row", "state_from_committed_record"}),
+        ReadOnlyRender("checks active runs and the published pipeline for file references without copying or changing their reviews"),
     ),
     "web/coordination/repository.py:_RepositoryInterpretationMutations._create_pending": (
         frozenset({_EVENT_TARGET, "state_from_record"}),

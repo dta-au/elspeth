@@ -782,7 +782,8 @@ rejoins:
 
 ### Blob Source
 
-Only update or delete an unbound assistant file. Disconnect it before deleting it.
+Only update or delete an assistant file when neither the saved pipeline nor the draft uses it.
+After switching files, wait until a later turn to delete the old file.
 Only the user can delete a user file, on the page. For file_inject, ask the user
 to upload the changed file and connect that upload with wire_blob_inline_ref.
 For other changes to user or bound files use create_blob and connect the new file.

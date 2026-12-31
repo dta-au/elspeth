@@ -272,7 +272,11 @@ def test_disconnect_and_delete(blob_env: Any) -> None:
     )
     assert wired.success
     result = files._execute("delete_blob", {"blob_id": key}, wired.updated_state, blob_env)
-    assert not result.success and "Disconnect" in result.validation.errors[0].message
+    assert not result.success
+    [error] = result.validation.errors
+    assert error.error_code == "blob_bound_delete"
+    assert "create_blob" in error.message and "connect the new file" in error.message
+    assert "later turn" in error.message
     patch = files._execute(
         "patch_node_options", {"node_id": "classify", "patch": {"system_prompt": "Rate each row."}}, wired.updated_state, blob_env
     )

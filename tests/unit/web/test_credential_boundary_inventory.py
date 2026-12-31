@@ -658,6 +658,7 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     "src/elspeth/web/audit_readiness/service.py:ReadinessService.compute_snapshot._state_from_record": "read_only_diagnostics",
     "src/elspeth/web/composer/tutorial_service.py:_require_tutorial_launch_readiness.state_from_committed_record": "validation_guard_downstream",
     "src/elspeth/web/execution/routes.py:create_execution_router.validate_session_pipeline.state_from_committed_record": "validation_guard_downstream",
+    "src/elspeth/web/coordination/repository.py:_RepositoryBlobMutations._require_blob_deletion_retention_clear.state_from_committed_record": "own_state_not_rescanned",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl._execute_locked.state_from_committed_record": "own_state_not_rescanned",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl._run_pipeline.state_from_committed_record": "prompt_file_approval_guard",
     "src/elspeth/web/execution/service.py:ExecutionServiceImpl._approval_inputs_from_frozen.state_from_committed_record": "prompt_file_approval_guard",
