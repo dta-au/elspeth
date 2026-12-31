@@ -1426,6 +1426,10 @@ again. Other rows stay where they are, and the run goes on afterwards.
   `project_spend_limit_exceeded`, `api_key_spend_limit_exceeded` or `organization_usage_limit_exceeded`.
 - When the service is busy or away (429, 502, 503, 521, 522, 523, 529, or it
   cannot be reached), the row waits up to `max_capacity_retry_seconds`.
+  An HTTP 429 is always tried again within that time, whatever its text or any
+  other error code in it says. **Not yet met in 0.8.22:** a 429 whose compressed
+  body cannot be unpacked. Azure ends the row at once, and the other services
+  use the shorter limit for the fault of one request.
 - For a gateway response without a gateway error code, the step retries
   only the statuses above plus 504 and 524. It treats 408, 500, 507 and 520
   as final on the first response. The gateway code `internal_error` is also final.

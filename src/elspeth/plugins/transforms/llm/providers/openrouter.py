@@ -427,9 +427,10 @@ class OpenRouterLLMProvider:
             except httpx.HTTPStatusError as e:
                 valid = parser.observe_error(e.response)
                 declared = wire_failure(parser.data, "OpenRouter request failed")
-                if not declared.retryable:
-                    raise declared from e
                 status_code = e.response.status_code
+                # Whatever its body says, a 429 means: try again later.
+                if status_code != 429 and not declared.retryable:
+                    raise declared from e
                 body, detail = _summarize_http_error_body(e.response)
                 code = None
                 match parser.data:
@@ -462,6 +463,8 @@ class OpenRouterLLMProvider:
             except HTTPResponseAuditRejectedError as e:
                 raise LLMClientError("Provider response violated image audit policy", retryable=False) from e
             except HTTPResponseBodyRefused as e:
+                if e.response_payload.status_code == 429:
+                    raise RateLimitError("Rate limited (HTTP 429)") from e
                 if isinstance(e.reason, MalformedResponseReason):
                     raise MalformedGenerationError("malformed_response", message="Provider returned a malformed HTTP body") from e
                 raise LLMClientError("Provider response exceeded HTTP transport limits", retryable=False) from e

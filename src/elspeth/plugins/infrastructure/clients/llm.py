@@ -404,6 +404,8 @@ def _classify_llm_error(exception: Exception) -> LLMErrorCategory:
     status_code = _http_status(exception)
     if refusal := model_refusal(status_code, code=exception.__dict__.get("code")):
         return refusal
+    if status_code == 429:
+        return "rate_limit"
     error_str = str(exception).lower()
 
     if any(pattern in error_str for pattern in _CONTENT_POLICY_PATTERNS):
@@ -414,8 +416,6 @@ def _classify_llm_error(exception: Exception) -> LLMErrorCategory:
     if isinstance(_http_failure(exception), _NO_ANSWER_ERRORS):
         return "network"
     if status_code is not None:
-        if status_code == 429:
-            return "context_length" if "request too large" in error_str else "rate_limit"
         if status_code == 408:
             return "network"
         if 500 <= status_code <= 599:

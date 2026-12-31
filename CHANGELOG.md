@@ -134,7 +134,8 @@ stores only once, for this release.
   characters; use a file for longer ones.
 - **Runs.** The run page says when a model step waits and why, and until when
   if a time is set. Resume says which queries it repeats and which rows need
-  checking at their destination.
+  checking at their destination. An HTTP 429 from a model service is tried again
+  up to the step's time limit, whatever its text or error code says.
 - **Records.** Web runs record every lookup of a declared secret.
   Explanations name the source and the row's position in it.
 

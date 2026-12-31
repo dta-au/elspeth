@@ -423,6 +423,33 @@ def test_local_charset_refusal_stays_terminal_for_structured_requests(harness: _
     assert isinstance(caught.value, ContentPolicyError) is (finish == "content_filter")
 
 
+@pytest.mark.parametrize(
+    ("body", "headers"),
+    [
+        *(
+            (json.dumps({"error": {"message": "no", "code": code}}).encode(), {})
+            for code in ("content_policy_rejected", "context_length_exceeded", "internal_error", "upstream_timeout", "a_later_code")
+        ),
+        (b'{"error":{"message":"See our content policy"}}', {}),
+        (b'{"choices":[{"finish_reason":"content_filter"}]}', {}),
+        (b"<html>slow down</html>", {"content-type": "text/html"}),
+        (b'{"error": {"message": "x', {}),
+        (b"{}", {"content-type": "application/json; charset=latin1"}),
+        (b"slow down", {"content-encoding": "br"}),
+    ],
+)
+@respx.mock
+def test_a_429_is_asked_again_whatever_its_body_says(harness: _Harness, body: bytes, headers: dict[str, str]) -> None:
+    answer = {"content-type": "application/json", "X-ELSPETH-LLM-Gateway-Contract": "1", **headers}
+    respx.post(harness.url).mock(
+        side_effect=lambda request: httpx.Response(429, stream=httpx.ByteStream(body), headers=answer, request=request)
+    )
+    with pytest.raises(LLMClientError) as caught:
+        _query(harness, [ChatMessage(role="user", content="hello")])
+    assert type(caught.value) is RateLimitError
+    assert caught.value.retryable and caught.value.service_away
+
+
 @pytest.mark.parametrize("finish", ["content_filter", "unfamiliar"])
 @respx.mock
 def test_http_service_failure_does_not_override_a_declared_stop(harness: _Harness, finish: str) -> None:

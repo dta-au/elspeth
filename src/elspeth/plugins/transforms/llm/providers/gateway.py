@@ -381,6 +381,9 @@ def _failure_without_gateway_code(status_code: int) -> LLMClientError:
 
 def _classify_gateway_http_error(response: httpx.Response, contract_major: int, parser: CompletionParser) -> LLMClientError:
     valid = parser.observe_error(response)
+    if response.status_code == 429:
+        # Whatever its body says, a 429 means: try again later.
+        return _failure_without_gateway_code(429)
     observed = _gateway_wire_failure(parser.data, _STATIC_GATEWAY_ERROR)
     if not observed.retryable:
         # A declared stop decides first, even if the rest of the reply is malformed.
@@ -784,6 +787,8 @@ class GatewayLLMProvider:
                 headers={"Content-Type": "application/json"},
             )
         except HTTPResponseBodyRefused as e:
+            if e.response_payload.status_code == 429:
+                raise RateLimitError(_STATIC_GATEWAY_ERROR) from e
             if isinstance(e.reason, MalformedResponseReason):
                 raise MalformedGenerationError("malformed_response", message=_STATIC_GATEWAY_ERROR) from e
             raise LLMClientError(_STATIC_GATEWAY_ERROR, retryable=False) from e
