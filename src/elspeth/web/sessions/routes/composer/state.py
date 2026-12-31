@@ -35,6 +35,7 @@ from elspeth.web.compartments import CompositionIngressRecord, compartment_ingre
 from elspeth.web.composer.graph_recovery import checkpoint_identity_problems, qualify_editable_checkpoint
 from elspeth.web.composer.inline_prompt_limit import INLINE_PROMPT_MAX_CHARACTERS, INLINE_PROMPT_MAX_WORDS, new_long_inline_prompt
 from elspeth.web.composer.invariants import InvariantError
+from elspeth.web.composer.no_tool_policy import is_pending_interpretation_handoff
 from elspeth.web.composer.reviewed_source_authority import _canonical_blob_id
 from elspeth.web.composer.state import (
     CompositionRestoreError,
@@ -84,6 +85,7 @@ from elspeth.web.execution._validation_materialization import (
 )
 from elspeth.web.interpretation_state import (
     INTERPRETATION_REQUIREMENTS_KEY,
+    INTERPRETATION_REVIEW_PENDING_CODE,
     InconsistentSessionDataError,
     InterpretationReviewCapacityError,
     InterpretationReviewIntegrityError,
@@ -2644,6 +2646,10 @@ async def _require_yaml_export_preflight(
         source="yaml_export",
     )
     if not runtime_validation.is_valid:
+        if is_pending_interpretation_handoff(runtime_validation):
+            review = next(item for item in runtime_validation.readiness.blockers if item.code == INTERPRETATION_REVIEW_PENDING_CODE)
+            decision = f"the decision for {review.component_id!r}" if review.component_id is not None else "each open decision"
+            raise HTTPException(status_code=409, detail=f"Answer {decision} on its card in chat before exporting YAML.")
         raise HTTPException(
             status_code=409,
             detail="Current composition state failed runtime preflight. Fix validation errors before exporting YAML.",
