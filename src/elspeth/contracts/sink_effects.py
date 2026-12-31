@@ -762,8 +762,11 @@ class SinkEffectMember:
     member_effect_id: str | None = None
     primary_effect_id: str | None = None
     routing_context: SinkEffectRoutingContext | None = None
+    terminal_path: TerminalPath | None = None  # Publication only, from finalization or an accepted predecessor.
 
     def __post_init__(self) -> None:
+        if self.terminal_path is not None and type(self.terminal_path) is not TerminalPath:
+            raise TypeError("terminal_path must be an exact TerminalPath or None")
         require_int(self.ordinal, "ordinal", min_value=0)
         require_int(self.ingest_sequence, "ingest_sequence", min_value=0)
         _require_nonempty_string(self.token_id, "token_id")
@@ -2015,6 +2018,8 @@ class SinkEffectContract:
 
 class SinkEffectAuditContextCapability:
     """Nominal opt-in for an audit-context rendering representation."""
+
+    requires_terminal_path = False
 
     @property
     def requires_audit_context(self) -> bool:

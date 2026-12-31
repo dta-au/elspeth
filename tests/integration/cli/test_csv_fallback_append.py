@@ -130,9 +130,13 @@ def test_quarantine_and_good_rows_use_existing_columns(tmp_path: Path, custom: b
         assert [row["Extra"] for row in rows] == ["keep", "", "", "", ""]
 
 
-def test_a_row_that_cannot_be_written_opens_no_column_for_later_rows(tmp_path: Path) -> None:
+@pytest.mark.parametrize("quarantine_second", [False, True])
+def test_a_row_that_cannot_be_written_opens_no_column_for_later_rows(tmp_path: Path, quarantine_second: bool) -> None:
     settings = _quarantine_settings(tmp_path)
     config = yaml.safe_load(settings.read_text())
+    if not quarantine_second:
+        # Let the row without a name arrive through the gate and set the ordinary columns.
+        config["sources"]["rows"]["options"]["schema"] = {"mode": "flexible", "fields": ["id: int", "dest: str"]}
     config["sinks"]["aux"]["options"]["encoding"] = "ascii"
     config["sinks"]["out"]["on_write_failure"] = "discard"
     settings.write_text(yaml.safe_dump(config, sort_keys=False))
@@ -144,13 +148,17 @@ def test_a_row_that_cannot_be_written_opens_no_column_for_later_rows(tmp_path: P
     ]
     (tmp_path / "in.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
     _run(settings, expected=1)
-    # The first row that is written decides the columns, as if the refused one had never come.
-    assert (tmp_path / "aux.csv").read_text(encoding="ascii") == "dest,id\naux,5\n"
+    written = (tmp_path / "aux.csv").read_text(encoding="ascii")
+    if quarantine_second:
+        # The first ordinary row can still introduce name after a quarantine row.
+        assert written == "dest,id,name\naux,5,\naux,2,good2\naux,3,good3\n"
+    else:
+        assert written == "dest,id\naux,5\n"
     with closing(sqlite3.connect(tmp_path / "audit.db")) as conn:
         assert conn.execute("SELECT count(*) FROM token_outcomes WHERE completed = 1").fetchone() == (len(rows),)
         errors = [text for (text,) in conn.execute("SELECT error_json FROM node_states WHERE error_json IS NOT NULL")]
     assert sum("CSV encoding (ascii) failed" in text for text in errors) == 1
-    assert sum("fields outside the established columns: name" in text for text in errors) == 2
+    assert sum("fields outside the established columns: name" in text for text in errors) == (0 if quarantine_second else 2)
 
 
 def test_two_outputs_share_a_new_file(tmp_path: Path) -> None:

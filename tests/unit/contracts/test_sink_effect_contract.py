@@ -61,6 +61,7 @@ from elspeth.contracts.sink_effects import (
     _verify_content_bytes,
     _verify_signed_manifest_bytes,
 )
+from elspeth.core.landscape.execution.sink_effect_identity import compute_pipeline_membership_hash
 
 EXACT_DESCRIPTOR = ArtifactDescriptor(
     artifact_type="file",
@@ -386,6 +387,7 @@ def test_sink_effect_protocol_has_independent_kind_capability_and_exact_methods(
                 "member_effect_id",
                 "primary_effect_id",
                 "routing_context",
+                "terminal_path",
             ),
         ),
         (SinkEffectMemberCandidate, ("token_id", "row", "pending_identity", "primary_effect_id", "routing_context")),
@@ -469,6 +471,17 @@ def test_sink_effect_protocol_has_independent_kind_capability_and_exact_methods(
 )
 def test_public_value_objects_have_exact_field_shapes(record_type: type[object], expected_fields: tuple[str, ...]) -> None:
     assert tuple(field.name for field in fields(record_type)) == expected_fields
+
+
+def test_publication_path_leaves_reserved_membership_unchanged() -> None:
+    reserved = _member()
+    assert reserved.terminal_path is None
+    for path in (TerminalPath.DEFAULT_FLOW, TerminalPath.ON_ERROR_ROUTED, TerminalPath.QUARANTINED_AT_SOURCE):
+        published = replace(reserved, terminal_path=path)
+        assert published.terminal_path is path
+        assert compute_pipeline_membership_hash([published]) == compute_pipeline_membership_hash([reserved])
+    with pytest.raises(TypeError, match="terminal_path"):
+        replace(reserved, terminal_path=TerminalPath.ON_ERROR_ROUTED.value)
 
 
 def test_reconcile_result_is_closed_and_exact_descriptor_is_required() -> None:
