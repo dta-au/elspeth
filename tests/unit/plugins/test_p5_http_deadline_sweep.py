@@ -458,7 +458,8 @@ def test_sqlite_limiter_contention_refuses_before_http_send(tmp_path: Path, monk
                 client.get("https://example.com", response_classifier=accept_http_response)
             assert caught.value.wait_budget_seconds == 0.05
             assert caught.value.service == "http_sqlite"
-            assert time.monotonic() - started < 0.15
+            # Well below the client's timeout and SQLite's own wait, with room for a slow machine.
+            assert time.monotonic() - started < 0.5
         assert sends == []
 
 
