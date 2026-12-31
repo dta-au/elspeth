@@ -1426,8 +1426,6 @@ again. Other rows stay where they are, and the run goes on afterwards.
   `project_spend_limit_exceeded`, `api_key_spend_limit_exceeded` or `organization_usage_limit_exceeded`.
 - When the service is busy or away (429, 502, 503, 521, 522, 523, 529, or it
   cannot be reached), the row waits up to `max_capacity_retry_seconds`.
-  **Not yet met in 0.8.22:** with Azure OpenAI or Bedrock, a 429 without a credit code whose
-  text contains certain words, such as “request too large”, still sends the row to `on_error` immediately.
 - For a gateway response without a gateway error code, the step retries
   only the statuses above plus 504 and 524. It treats 408, 500, 507 and 520
   as final on the first response. The gateway code `internal_error` is also final.
