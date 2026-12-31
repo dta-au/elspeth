@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Self, overload
 
 import elspeth.contracts.payload_store as payload_contracts
 from elspeth.contracts.payload_store import PayloadNotFoundError
+from elspeth.core.file_queries import lstat_if_present
 
 if TYPE_CHECKING:
     from elspeth.contracts.payload_identity import PayloadBinding
@@ -45,6 +46,22 @@ except AttributeError as exc:
     raise RuntimeError("FilesystemPayloadStore requires O_DIRECTORY and O_NOFOLLOW support for symlink-safe access") from exc
 
 
+def _payload_directory_present(path: Path, *, create: bool) -> bool:
+    """Set permissions only on a directory this writer created."""
+    observed = lstat_if_present(path)
+    if observed is None and create:
+        try:
+            path.mkdir(mode=0o700, parents=True)
+        except FileExistsError:
+            observed = path.lstat()
+        else:
+            os.chmod(path, 0o700)
+            return True
+    if observed is not None and stat.S_ISLNK(observed.st_mode):
+        raise ValueError(f"Invalid payload store directory: symlinks are not allowed: {path}")
+    return observed is not None
+
+
 class FilesystemPayloadStore:
     """Filesystem-based payload store.
 
@@ -61,13 +78,8 @@ class FilesystemPayloadStore:
             base_path: Root directory for payload storage
         """
         raw_base_path = base_path.expanduser()
-        if raw_base_path.is_symlink():
-            raise ValueError(f"Invalid payload store directory: base path must not be a symlink: {raw_base_path}")
-        existed = raw_base_path.exists()
-        raw_base_path.mkdir(mode=0o700, parents=True, exist_ok=True)
+        _payload_directory_present(raw_base_path, create=True)
         self.base_path = raw_base_path.resolve()
-        if not existed:
-            os.chmod(self.base_path, 0o700)
         self._validate_store_directory(self.base_path)
 
     @classmethod
@@ -142,15 +154,8 @@ class FilesystemPayloadStore:
     def _open_payload_parent(self, parent: Path, *, create: bool) -> int | None:
         """Open the hash-prefix directory, optionally creating it first."""
         self._validate_store_directory(self.base_path)
-        if not create and not parent.exists() and not parent.is_symlink():
+        if not _payload_directory_present(parent, create=create):
             return None
-        if parent.is_symlink():
-            raise ValueError(f"Invalid payload store directory: symlinks are not allowed: {parent}")
-        if create:
-            existed = parent.exists()
-            parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if not existed:
-                os.chmod(parent, 0o700)
         return self._open_validated_directory(parent)
 
     @overload

@@ -1284,11 +1284,10 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
     ),
     # Raw store. Root and shard creation, temporary writes, install and temporary file cleanup.
     "core/payload_store.py": (
+        ("_payload_directory_present", "filesystem", "path.mkdir(mode=448, parents=True)"),
+        ("_payload_directory_present", "filesystem", "os.chmod(path, 448)"),
         ("FilesystemPayloadStore.__init__", "path", "raw_base_path = base_path.expanduser()"),
-        ("FilesystemPayloadStore.__init__", "filesystem", "raw_base_path.mkdir(mode=448, parents=True, exist_ok=True)"),
         ("FilesystemPayloadStore.__init__", "path", "self.base_path = raw_base_path.resolve()"),
-        ("FilesystemPayloadStore.__init__", "argument", "os.chmod[0] = self.base_path"),
-        ("FilesystemPayloadStore.__init__", "filesystem", "os.chmod(self.base_path, 448)"),
         ("FilesystemPayloadStore.__init__", "argument", "self._validate_store_directory[0] = self.base_path"),
         ("FilesystemPayloadStore.open_existing", "route", "store._open_validated_directory(binding.root)"),
         ("FilesystemPayloadStore._validate_store_directory", "argument", "resolved.is_relative_to[0] = self.base_path"),
@@ -1296,8 +1295,6 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("FilesystemPayloadStore._open_validated_directory", "filesystem", "os.open(directory, flags)"),
         ("FilesystemPayloadStore._open_validated_directory", "argument", "resolved.is_relative_to[0] = self.base_path"),
         ("FilesystemPayloadStore._open_payload_parent", "argument", "self._validate_store_directory[0] = self.base_path"),
-        ("FilesystemPayloadStore._open_payload_parent", "filesystem", "parent.mkdir(mode=448, parents=True, exist_ok=True)"),
-        ("FilesystemPayloadStore._open_payload_parent", "filesystem", "os.chmod(parent, 448)"),
         ("FilesystemPayloadStore._open_payload_parent", "route", "self._open_validated_directory(parent)"),
         ("FilesystemPayloadStore._read_payload_file", "filesystem", "os.open(filename, os.O_RDONLY | _O_NOFOLLOW, dir_fd=dir_fd)"),
         ("FilesystemPayloadStore._write_temp_payload_file", "path", "flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _O_NOFOLLOW"),

@@ -16,3 +16,11 @@ def stat_if_present(path: Path) -> os.stat_result | None:
         return os.stat(path)
     except FileNotFoundError:
         return None
+
+
+def lstat_if_present(path: Path, *, directory_fd: int | None = None) -> os.stat_result | None:
+    """Inspect the entry itself, using its basename inside a pinned directory."""
+    try:
+        return os.stat(path if directory_fd is None else path.name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None

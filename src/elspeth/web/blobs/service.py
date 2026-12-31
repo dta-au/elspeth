@@ -40,6 +40,7 @@ from elspeth.contracts.errors import AuditIntegrityError, GracefulShutdownError,
 from elspeth.contracts.hashing import canonical_json, canonical_json_loads
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.core.descriptor import close_on_error
+from elspeth.core.file_queries import lstat_if_present
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import (
     ALLOWED_MIME_TYPES,
@@ -744,7 +745,7 @@ def _remove_blob_temp_artifacts(storage: Path) -> None:
 def _stage_blob_deletion(storage: Path) -> _StagedBlobDeletion:
     """Atomically move canonical bytes aside while metadata is transactional."""
 
-    if not storage.exists():
+    if not _regular_custody_file_exists(storage):
         return _StagedBlobDeletion(storage=storage, tombstone=None)
     tombstone = storage.with_name(f".{_blob_storage_id(storage)}.delete-{uuid4().hex}")
     os.replace(storage, tombstone)
@@ -761,14 +762,14 @@ def _restore_staged_blob_deletion(stage: _StagedBlobDeletion, primary_exc: BaseE
     """Restore canonical bytes after a SQL/delete-commit failure."""
 
     tombstone = stage.tombstone
-    if tombstone is None or not tombstone.exists():
-        return
     try:
-        if stage.storage.exists():
+        if tombstone is None or not _regular_custody_file_exists(tombstone):
+            return
+        if lstat_if_present(stage.storage) is not None:
             raise FileExistsError(f"refusing to overwrite replacement blob content at {stage.storage}")
         os.replace(tombstone, stage.storage)
         _fsync_parent_directory(stage.storage.parent)
-    except OSError as rollback_exc:
+    except (OSError, AuditIntegrityError) as rollback_exc:
         primary_exc.add_note(
             f"Rollback failed: could not restore deleted blob file {stage.storage} from tombstone "
             f"{tombstone} ({type(rollback_exc).__name__}: {rollback_exc}). "
@@ -829,7 +830,7 @@ def _atomic_blob_deletion_stage(
     data_dir: Path,
 ) -> _StagedBlobDeletion:
     stage = _validated_atomic_blob_deletion_paths(obligation, data_dir=data_dir)
-    if stage.storage.exists() or stage.storage.is_symlink():
+    if lstat_if_present(stage.storage) is not None:
         raise AuditIntegrityError("committed atomic deletion unexpectedly retained canonical bytes")
     return stage
 
@@ -904,9 +905,9 @@ def _registered_blob_deletion_stage(
     tombstone = storage.with_name(f".{blob_id}.delete-{token}")
     if Path(plan.tombstone_path) != tombstone:
         raise AuditIntegrityError("blob deletion cleanup tombstone is not the exact operation-qualified path")
-    if storage.exists() or storage.is_symlink():
+    if lstat_if_present(storage) is not None:
         raise AuditIntegrityError("committed blob deletion unexpectedly retained canonical bytes")
-    if tombstone.exists():
+    if _regular_custody_file_exists(tombstone):
         BlobServiceImpl._require_exact_deletion_bytes(tombstone, plan)
     return _StagedBlobDeletion(storage=storage, tombstone=tombstone)
 
@@ -966,15 +967,9 @@ def _inline_custody_artifact_blob_id(artifact: Path) -> str:
 
 def _regular_custody_file_exists(path: Path, *, directory_fd: int | None = None) -> bool:
     """Check one custody entry without following its final symlink."""
-    if directory_fd is None:
-        if not os.path.lexists(path):
-            return False
-        observed = os.stat(path, follow_symlinks=False)
-    else:
-        try:
-            observed = os.stat(path.name, dir_fd=directory_fd, follow_symlinks=False)
-        except FileNotFoundError:
-            return False
+    observed = lstat_if_present(path, directory_fd=directory_fd)
+    if observed is None:
+        return False
     if not stat.S_ISREG(observed.st_mode):
         raise AuditIntegrityError(f"Blob custody candidate is not a regular file: {path}")
     return True
@@ -982,7 +977,7 @@ def _regular_custody_file_exists(path: Path, *, directory_fd: int | None = None)
 
 def _open_stable_custody_root(custody_root: Path) -> int | None:
     """Pin the blob root without following a repository-controlled symlink."""
-    if not os.path.lexists(custody_root):
+    if lstat_if_present(custody_root) is None:
         return None
     try:
         descriptor = os.open(
@@ -1581,7 +1576,7 @@ def _write_or_validate_reserved_blob(
     blob_id: str,
     write_guard: Callable[[], None] | None = None,
 ) -> bool:
-    if storage.exists():
+    if _regular_custody_file_exists(storage):
         existing_content = _read_size_probe(storage, len(content))
         actual_hash = content_hash(existing_content)
         if not hmac.compare_digest(existing_content, content) or not hmac.compare_digest(actual_hash, expected_hash):
@@ -2715,19 +2710,20 @@ class BlobServiceImpl:
             self._session_operation_authority.compare_and_swap(context)
             storage, tombstone, _temp = self._validated_blob_deletion_paths(plan)
             if plan.phase in {"intent", "staged"}:
+                canonical, parked = _regular_custody_file_exists(storage), _regular_custody_file_exists(tombstone)
                 if plan.expected_file_present:
-                    if storage.exists() and tombstone.exists():
+                    if canonical and parked:
                         raise AuditIntegrityError("uncommitted blob deletion retained canonical and tombstone bytes")
-                    if tombstone.exists():
+                    if parked:
                         self._require_exact_deletion_bytes(tombstone, plan)
                         self._session_operation_authority.compare_and_swap(context)
                         os.replace(tombstone, storage)
                         _fsync_parent_directory(storage.parent)
-                    elif storage.exists():
+                    elif canonical:
                         self._require_exact_deletion_bytes(storage, plan)
                     else:
                         raise AuditIntegrityError("uncommitted blob deletion lost its exact bytes")
-                elif storage.exists() or tombstone.exists():
+                elif canonical or parked:
                     raise AuditIntegrityError("absent-file deletion obligation unexpectedly retained bytes")
                 self._session_operation_authority.compare_and_swap(context)
                 if context.operation_kind is not SessionOperationKind.BLOB_READ:
@@ -2738,8 +2734,8 @@ class BlobServiceImpl:
             if plan.phase == "purge_pending":
                 if context.operation_kind is SessionOperationKind.BLOB_READ:
                     continue
-                if storage.exists():
-                    if tombstone.exists():
+                if _regular_custody_file_exists(storage):
+                    if _regular_custody_file_exists(tombstone):
                         raise AuditIntegrityError("committed blob deletion retained canonical and tombstone bytes")
                     self._require_exact_deletion_bytes(storage, plan)
                     self._session_operation_authority.compare_and_swap(context)
@@ -2875,7 +2871,7 @@ class BlobServiceImpl:
             with _blob_custody_session_lock(self._engine, str(session_id)):
                 self._reconcile_blob_deletions_locked(session_operation_context)
                 self._reconcile_abandoned_creations_locked(session_operation_context)
-                if storage.exists() and not idempotent:
+                if not idempotent and _regular_custody_file_exists(storage):
                     try:
                         self._fenced_blob_record(blob_id, session_operation_context)
                     except BlobNotFoundError:
@@ -2900,7 +2896,7 @@ class BlobServiceImpl:
                     reserved = self._fenced_blob_record(blob_id, session_operation_context)
                     if reserved.status == "ready" and not storage.exists():
                         raise BlobContentMissingError(str(blob_id), storage_path=str(storage))
-                    if storage.exists():
+                    if _regular_custody_file_exists(storage):
                         existing = _read_size_probe(storage, len(content))
                         actual_hash = content_hash(existing)
                         if len(existing) != len(content) or not hmac.compare_digest(actual_hash, reservation.content_hash or ""):
@@ -2939,7 +2935,7 @@ class BlobServiceImpl:
                     if reconciled is not None and not idempotent:
                         try:
                             self._session_operation_authority.compare_and_swap(session_operation_context)
-                            if storage.exists():
+                            if _regular_custody_file_exists(storage):
                                 actual_hash = content_hash(_read_size_probe(storage, reservation.size_bytes))
                                 if not hmac.compare_digest(actual_hash, reservation.content_hash or ""):
                                     raise BlobIntegrityError(
@@ -3246,7 +3242,8 @@ class BlobServiceImpl:
         storage, tombstone, _temp = self._validated_blob_deletion_paths(plan)
         self._session_operation_authority.compare_and_swap(context)
         try:
-            self._require_uncommitted_deletion_presence(plan, canonical_present=storage.exists(), tombstone_present=tombstone.exists())
+            canonical, parked = _regular_custody_file_exists(storage), _regular_custody_file_exists(tombstone)
+            self._require_uncommitted_deletion_presence(plan, canonical_present=canonical, tombstone_present=parked)
             if plan.expected_file_present:
                 if storage.exists():
                     self._require_exact_deletion_bytes(storage, plan)
@@ -3299,8 +3296,8 @@ class BlobServiceImpl:
         except (SessionOperationFenceLost, SQLAlchemyError):
             raise primary_exc from None
         try:
-            if tombstone.exists():
-                if storage.exists():
+            if _regular_custody_file_exists(tombstone):
+                if _regular_custody_file_exists(storage):
                     raise AuditIntegrityError("cannot restore deletion tombstone over canonical bytes")
                 self._require_exact_deletion_bytes(tombstone, plan)
                 self._session_operation_authority.compare_and_swap(context)
@@ -3329,9 +3326,10 @@ class BlobServiceImpl:
     ) -> BlobDeletionPlan:
         storage, tombstone, _temp = self._validated_blob_deletion_paths(plan)
         self._session_operation_authority.compare_and_swap(context)
-        self._require_uncommitted_deletion_presence(plan, canonical_present=storage.exists(), tombstone_present=tombstone.exists())
+        canonical, parked = _regular_custody_file_exists(storage), _regular_custody_file_exists(tombstone)
+        self._require_uncommitted_deletion_presence(plan, canonical_present=canonical, tombstone_present=parked)
         if plan.expected_file_present:
-            if storage.exists() and not tombstone.exists():
+            if canonical:
                 self._require_exact_deletion_bytes(storage, plan)
                 self._session_operation_authority.compare_and_swap(context)
                 os.replace(storage, tombstone)
@@ -3372,12 +3370,12 @@ class BlobServiceImpl:
 
         storage, tombstone, temp = self._validated_blob_deletion_paths(plan)
         self._session_operation_authority.compare_and_swap(context)
-        if storage.exists() or storage.is_symlink():
+        if _regular_custody_file_exists(storage):
             raise AuditIntegrityError("committed blob deletion unexpectedly retained canonical bytes")
         atomic_temp = storage.with_name(f".{storage.name}.custody.tmp")
         temp_exists = _regular_custody_file_exists(temp)
         atomic_temp_exists = _regular_custody_file_exists(atomic_temp)
-        if tombstone.exists():
+        if _regular_custody_file_exists(tombstone):
             self._require_exact_deletion_bytes(tombstone, plan)
             self._session_operation_authority.compare_and_swap(context)
             tombstone.unlink()
