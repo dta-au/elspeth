@@ -3805,6 +3805,21 @@ describe("sessionStore", () => {
       expect(state.sessions).toEqual([child]);
     });
 
+    it.each([
+      [409, {}, "Source 'sales' is missing file 1. Fork from an earlier message or start a new session."],
+      [500, { error_type: "audit_integrity_error" }, "A saved reply is damaged. Fork from an earlier user message before that reply, or start a new session."],
+    ])("shows why a fork was refused (%i)", async (status, type, detail) => {
+      const apiClient = await import("@/api/client");
+      vi.mocked(apiClient.forkFromMessage).mockImplementationOnce(() => apiClient.parseResponse(new Response(
+        JSON.stringify({ ...type, detail }), { status },
+      )));
+      useSessionStore.setState({ compositionStateLoaded: true, activeSessionId: parentId });
+
+      await useSessionStore.getState().forkFromMessage("message-1", "edited");
+
+      expect(useSessionStore.getState().error).toBe(detail);
+    });
+
     it("reuses the exact operation id after an ambiguous POST failure", async () => {
       const apiClient = await import("@/api/client");
       (apiClient.forkFromMessage as ReturnType<typeof vi.fn>)

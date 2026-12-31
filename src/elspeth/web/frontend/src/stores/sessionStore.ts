@@ -2025,6 +2025,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       useInterpretationEventsStore.getState().refreshInBackground(result.session_id);
     } catch (err) {
       const inconsistentConversation = inconsistentConversationMessage(err);
+      const refusal = err as Partial<ApiError> | null;
       if (childPublished && get().activeSessionId !== activeSessionId) {
         clearSessionOperationRetry(retry);
       }
@@ -2039,7 +2040,10 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         set({
           isComposing: false,
           composerProgress: null,
-          error: inconsistentConversation === null ? "Failed to fork conversation. Please try again." : null,
+          error: inconsistentConversation === null
+            ? (refusal?.status === 409 || refusal?.error_type === "audit_integrity_error" ? refusal.detail : null)
+              ?? "Failed to fork conversation. Please try again."
+            : null,
           inconsistentConversation,
         });
       }

@@ -2087,10 +2087,13 @@ def _first_nonempty_csv_row(content: str, *, delimiter: str = ",") -> tuple[str,
     return None
 
 
-def _first_nonempty_csv_row_of_blob(storage: Path, *, session_id: str, blob_id: str) -> tuple[str, ...] | None:
+def _first_nonempty_csv_row_of_blob(storage: Path, *, session_id: str, blob_id: str) -> tuple[str, ...] | Literal["unreadable"] | None:
     """Return the CSV header of one stored blob from a bounded prefix of its own file."""
     with open_blob_custody_content(storage, session_id=session_id, blob_id=blob_id) as handle:
-        return _first_nonempty_csv_row_in_window(handle.read(_INLINE_CSV_HEADER_READ_BYTES + 1))
+        try:
+            return _first_nonempty_csv_row_in_window(handle.read(_INLINE_CSV_HEADER_READ_BYTES + 1))
+        except (UnicodeDecodeError, _CsvContentBoundaryError):
+            return "unreadable"
 
 
 def _first_nonempty_csv_row_in_window(raw: bytes) -> tuple[str, ...] | None:
@@ -2100,7 +2103,7 @@ def _first_nonempty_csv_row_in_window(raw: bytes) -> tuple[str, ...] | None:
     two situations that both start out looking like a parse failure:
 
     * The file genuinely ends within the window and the parser still can't
-      complete a record — real corruption, which the caller escalates.
+      complete a record. The caller checks the stored bytes for corruption.
     * The file continues past the window and its first record (typically a
       long quoted cell) simply straddles the boundary, so the truncated
       prefix ends mid-record. This is expected truncation of an otherwise
@@ -2197,21 +2200,12 @@ def _header_only_inline_csv_conflict(
         blob = _blob_row_to_tool_dict(row)
         try:
             candidate_header = _first_nonempty_csv_row_of_blob(Path(blob["storage_path"]), session_id=session_id, blob_id=blob["id"])
-            if candidate_header == header:
-                # The refusal below rests on this file, so all of it must be the stored version.
+            if candidate_header == header or candidate_header == "unreadable":
                 with open_blob_custody_content(Path(blob["storage_path"]), session_id=session_id, blob_id=blob["id"]) as handle:
                     read_verified_custody_content(handle, blob_id=blob["id"], expected_hash=blob["content_hash"], prefix_bytes=1)
-        except UnicodeDecodeError as exc:
-            raise AuditIntegrityError(
-                f"Ready uploaded blob '{blob['id']}' storage_path could not be decoded during set_pipeline inline CSV custody check"
-            ) from exc
         except (BlobContentMissingError, OSError) as exc:
             raise AuditIntegrityError(
                 f"Ready uploaded blob '{blob['id']}' storage_path could not be read during set_pipeline inline CSV custody check"
-            ) from exc
-        except _CsvContentBoundaryError as exc:
-            raise AuditIntegrityError(
-                f"Ready uploaded blob '{blob['id']}' could not be parsed within bounded CSV inspection limits"
             ) from exc
         if candidate_header == header:
             matches.append(blob)

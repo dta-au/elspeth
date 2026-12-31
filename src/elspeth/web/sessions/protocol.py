@@ -3631,6 +3631,7 @@ class SessionServiceProtocol(Protocol):
         *,
         include_private_evidence: bool = True,
         for_listing: bool = False,
+        through: UUID | None = None,
         required_work: RequiredWorkTicket | None = None,
     ) -> list[ChatMessageRecord]: ...
 

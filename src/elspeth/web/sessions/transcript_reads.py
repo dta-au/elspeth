@@ -50,11 +50,14 @@ def _assistant_calls(value: object) -> TypeGuard[list[StoredAssistantToolCall]]:
     return True
 
 
+class UnreadableAssistantCalls(AuditIntegrityError): ...
+
+
 def read_assistant_calls(value: object) -> list[StoredAssistantToolCall] | None:
     """Admit the writer's exact shape without re-serializing the display arguments."""
     if value is None or _assistant_calls(value):
         return value
-    raise AuditIntegrityError("Stored assistant tool calls are unreadable")
+    raise UnreadableAssistantCalls("Stored assistant tool calls are unreadable")
 
 
 def chat_message_from_row(row: RowMapping, *, operation_id: str | None = None, for_listing: bool = False) -> ChatMessageRecord:

@@ -35,6 +35,7 @@ from elspeth.web.compartments import CompositionIngressRecord, compartment_ingre
 from elspeth.web.composer.graph_recovery import checkpoint_identity_problems, qualify_editable_checkpoint
 from elspeth.web.composer.inline_prompt_limit import INLINE_PROMPT_MAX_CHARACTERS, INLINE_PROMPT_MAX_WORDS, new_long_inline_prompt
 from elspeth.web.composer.invariants import InvariantError
+from elspeth.web.composer.reviewed_source_authority import _canonical_blob_id
 from elspeth.web.composer.state import (
     CompositionRestoreError,
     CompositionState,
@@ -2659,30 +2660,23 @@ async def _verified_yaml_export_blob_ids(
 ) -> dict[str, str]:
     """Verify every public-export blob sidecar entry against live custody."""
     source_blob_ids: dict[str, str] = {}
-    parsed_blob_ids: list[tuple[SourceSpec, UUID]] = []
+    parsed_blob_ids: list[tuple[str, SourceSpec, UUID]] = []
     for source_name, source in state.sources.items():
         if "blob_ref" not in source.options:
             continue
-        blob_ref = source.options["blob_ref"]
-        if type(blob_ref) is not str:
-            raise AuditIntegrityError("YAML export source blob_ref must be a canonical UUID")
-        try:
-            blob_id = UUID(blob_ref)
-        except ValueError as exc:
-            raise AuditIntegrityError("YAML export source blob_ref must be a canonical UUID") from exc
-        if str(blob_id) != blob_ref:
-            raise AuditIntegrityError("YAML export source blob_ref must be a canonical UUID")
+        blob_ref = _canonical_blob_id(source.options["blob_ref"], field_name="YAML export source blob_ref")
         source_blob_ids[source_name] = blob_ref
-        parsed_blob_ids.append((source, blob_id))
+        parsed_blob_ids.append((source_name, source, UUID(blob_ref)))
 
     if not parsed_blob_ids:
         return source_blob_ids
     blob_service: BlobServiceProtocol = request.app.state.blob_service
-    for source, blob_id in parsed_blob_ids:
+    for name, source, blob_id in parsed_blob_ids:
         try:
             blob = await blob_service.get_blob(blob_id, session_operation_context=session_operation_context)
         except BlobNotFoundError:
-            raise AuditIntegrityError("YAML export blob custody verification failed") from None
+            detail = f"Source '{name}' is missing its file. Upload a replacement and ask Composer to use it for '{name}' before exporting."
+            raise HTTPException(status_code=409, detail=detail) from None
         # ``BlobServiceProtocol`` is structural, so an implementation could
         # hand back anything; ``BlobRecord`` is an owned, unsubclassed frozen
         # dataclass, so exact-type is the closed check (ADR-032) and it fails
