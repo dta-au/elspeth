@@ -11254,7 +11254,8 @@ _reserve_SINK_OWNER_DIGESTS = {
     # A refused answer is still recorded by _build_returned_record. Reservation is unchanged.
     # Pipeline claims inspect afresh. A recorded commit can keep a write on hold before restaging.
     # The same fenced begin_attempt checks first publication for both scopes.
-    "SinkEffectCoordinator": "b22757dcce89f439072f9ac150b8726ee3f982cb5fc7ff6430a2e20b8cf55078",
+    # A sink can request terminal paths. Accepted predecessors use the shared outcome read. Reservation is unchanged.
+    "SinkEffectCoordinator": "327565f440b549d618f84c7ecfb314955d0596a91019743f782c286f751edc22",
 }
 # Every member the coordinator keeps, with the value its constructor gives it.
 _reserve_SINK_COORDINATOR_MEMBERS = (
@@ -11282,7 +11283,13 @@ _reserve_SINK_COORDINATOR_MEMBERS = (
 _reserve_SINK_COORDINATOR_USES = {
     "execute": ("self._execute(sink)",),
     "execute_with_lease_wait": ("self._execute(sink)",),
-    "_execute": ("self._effects.get_members()", "self._effects.reserve()", "self._execute_effect(sink)"),
+    "_execute": (
+        "isinstance(sink)",
+        "self._effects.get_members()",
+        "self._effects.reserve()",
+        "self._execute_effect(sink)",
+        "sink.requires_terminal_path",
+    ),
     "_wait_until_predecessor_finalized": ("self._effects.get_effect()",),
     "_held_lease_remaining_seconds": ("self._effects.lease_validity_seconds()",),
     "_member_attempt_context": ("self._effects.begin_attempt()", "self._factory.execution"),
@@ -11346,8 +11353,8 @@ _reserve_SINK_COORDINATOR_USES = {
         "self._effects.get_members()",
         "self._factory",
         "self._factory",
-        "self._factory.query.get_token_outcomes_for_tokens()",
     ),
+    "_completed_outcomes": ("self._factory.query.get_token_outcomes_for_tokens()",),
     "_persist_pipeline_member_payloads": ("self._factory.payload_store",),
     "_hydrate_member": ("self._factory.payload_store",),
     "_prepare": (

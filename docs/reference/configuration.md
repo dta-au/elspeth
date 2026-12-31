@@ -1143,10 +1143,13 @@ use an existing fallback column if its schema permits that field. This also
 applies when another output created the file in the same run. A fixed schema
 limits direct rows to its declared fields.
 
-In a new CSV file with an observed or flexible schema, the first direct row that
-can be written sets the columns. A row that is refused, for example for its
-encoding, adds none. A later row with other fields is handled by
-`on_write_failure`.
+In a new local CSV file with an observed or flexible schema, the first ordinary
+row that can be written sets the columns for ordinary rows. Later ordinary
+rows with extra fields go to `on_write_failure`. Rows sent by
+`on_validation_failure` or `on_error` can add columns on the right, even when
+the same output also receives ordinary rows. Other records have empty cells
+in those columns. A refused row adds no columns. A fixed schema still limits
+source and step failures to the declared fields.
 
 For local, Azure Blob and S3 CSV outputs, map every field in a fixed or flexible schema (including optional fields) and every field in `required_fields` in `headers`, or use `headers: normalized`.
 In a CSV `headers` mapping, do not rename a field to a name ending in
@@ -1198,7 +1201,7 @@ as an unknown plugin.
 The local `csv` sink writes each object or list as single-line JSON in one cell, for example `{"tags": ["a", "b"]}`.
 Read the CSV record first, then parse that cell as JSON.
 
-With `format: csv`, the `azure_blob` sink also writes objects and lists as single-line JSON in one cell, for example `[true, null]`.
+With `format: csv`, the `azure_blob` and `aws_s3` sinks also write objects and lists as single-line JSON in one cell, for example `[true, null]`.
 Read the CSV record first, then parse that cell as JSON.
 
 ### Text sink contract

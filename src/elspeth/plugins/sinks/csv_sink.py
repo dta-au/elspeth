@@ -23,6 +23,7 @@ from pydantic import Field, model_validator
 
 from elspeth.contracts import CallType, Determinism, PluginSchema
 from elspeth.contracts.diversion import OutputRefusalKind, SinkWriteResult
+from elspeth.contracts.enums import TerminalPath
 from elspeth.contracts.errors import AuditIntegrityError, SinkEffectCapabilityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json
@@ -411,7 +412,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:0537c0a1eeb70252"
+    source_file_hash: str | None = "sha256:d30f12a5876b5641"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -651,6 +652,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         # Store schema config for audit trail
         # PathConfig (via DataPluginConfig) ensures schema_config is not None
         self._schema_config = cfg.schema_config
+        self.requires_terminal_path = not self._include_audit_context and self._schema_config.mode != "fixed"
 
         # CSV supports all schema modes via infer-and-lock:
         # - mode='fixed': columns from config, extras rejected at write time
@@ -837,7 +839,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
                     current_member = current_by_effect_id[snapshot_member.member_effect_id]
                 else:
                     current_member = None
-                extra_fields = set(row) - (all_fields if snapshot_member.primary_effect_id is not None else columns.direct_fields)
+                extra_fields = set(row) - (all_fields if self._widens(snapshot_member) else columns.direct_fields)
                 if refusals and snapshot_member.ordinal in refusals:
                     reason, kind = refusals[snapshot_member.ordinal]
                 elif extra_fields:
@@ -921,6 +923,11 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         except csv.Error:
             raise CSVCellError("CSV serialization failed: csv.Error") from None
 
+    def _widens(self, member: SinkEffectMember) -> bool:
+        return member.primary_effect_id is not None or (
+            self.requires_terminal_path and member.terminal_path in (TerminalPath.ON_ERROR_ROUTED, TerminalPath.QUARANTINED_AT_SOURCE)
+        )
+
     def _columns(
         self,
         existing: Sequence[str],
@@ -963,9 +970,9 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
             # column or one empty in every earlier record remains usable.
             labels = [header for header in existing if header]
             direct = [display_name_for(by_header, header) for header in labels]
-        elif self._schema_config.mode != "fixed" and any(member.primary_effect_id is None for member in emitted):
+        elif self._schema_config.mode != "fixed" and any(not self._widens(member) for member in emitted):
             for member in snapshot:
-                if member.primary_effect_id is not None or missing_header_reason(self, member.row, self._schema_config):
+                if self._widens(member) or missing_header_reason(self, member.row, self._schema_config):
                     continue
                 candidate, names = self._get_field_names_and_display(dict(member.row))
                 if writable(member, names[len(labels) :]):
@@ -979,7 +986,10 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
         fields = dict(zip(labels, direct, strict=True))
         known = set(direct).union(display_name_for(by_header, header) for header in existing)
         for member in emitted:
-            if member.primary_effect_id is None or member.row.keys() <= known:
+            if not self._widens(member) or member.row.keys() <= known:
+                continue
+            if member.primary_effect_id is None and (reason := missing_header_reason(self, member.row.keys() - known, self._schema_config)):
+                refusals[member.ordinal] = (reason, OutputRefusalKind.SCHEMA)
                 continue
             additions: dict[str, str] = {}
             for field in member.row:
