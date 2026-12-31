@@ -21,7 +21,6 @@ import subprocess
 import sys
 import textwrap
 import threading
-import time
 from typing import Any
 
 import pytest
@@ -271,15 +270,10 @@ def test_an_interrupt_while_the_handling_is_set_up_or_taken_down_leaves_no_threa
 
 @pytest.mark.parametrize("received", [signal.SIGTERM, signal.SIGINT])
 def test_the_stop_follows_the_signal_at_once(received: signal.Signals) -> None:
-    """The event is set by another thread: a waiting main thread still sees it without a noticeable delay."""
-    slowest = 0.0
+    """The signal thread must wake the waiting main thread before the handler is torn down."""
     for _ in range(50):
-        with shutdown_handler_context() as (event, _named):
-            sent_at = time.perf_counter()
-            try:
-                signal.raise_signal(received)
-                assert event.wait(timeout=_GIVE_UP_AFTER_SECONDS)
-            finally:
-                slowest = max(slowest, time.perf_counter() - sent_at)
-
-    assert slowest < 0.5, f"the slowest of 50 stops came {slowest:.3f} s after its signal"
+        with shutdown_handler_context() as (event, named):
+            assert not event.is_set()
+            signal.raise_signal(received)
+            assert event.wait(timeout=5), f"{received.name} did not wake the main thread"
+            assert named() is StopCause.HOST

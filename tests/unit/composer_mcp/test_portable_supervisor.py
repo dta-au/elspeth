@@ -146,14 +146,21 @@ def test_finish_timeout_retains_timeline_stderr_and_reaps_process(tmp_path):
     (tmp_path / "timeline.jsonl").write_text("controlled child-started timeline\n")
     (tmp_path / "diagnostics.txt").write_text("controlled alarm diagnostics\n")
     process = subprocess.Popen(
-        [sys.executable, "-c", "import sys, time; print('controlled stderr', file=sys.stderr, flush=True); time.sleep(60)"],
+        [
+            sys.executable,
+            "-c",
+            "import pathlib, sys, time; print('controlled stderr', file=sys.stderr, flush=True); pathlib.Path(sys.argv[1]).touch(); time.sleep(30)",
+            str(tmp_path / "stderr-ready"),
+        ],
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         start_new_session=os.name == "posix",
     )
     try:
-        with pytest.raises(AssertionError) as failure:
+        wait_event(process, tmp_path, "stderr-ready")
+        with pytest.raises(AssertionError, match="Portable supervisor timed out") as failure:
             finish(process, tmp_path, timeout=0.5)
+        assert isinstance(failure.value.__cause__, subprocess.TimeoutExpired)
         message = str(failure.value)
         assert "controlled child-started timeline" in message
         assert "controlled alarm diagnostics" in message

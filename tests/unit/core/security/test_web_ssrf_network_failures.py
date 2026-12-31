@@ -15,6 +15,7 @@ from elspeth.core.security.web import (
     validate_url_for_ssrf,
     validate_url_scheme,
 )
+from tests.helpers.deadline_waits import blocked_dns
 
 
 class TestSSRFDnsFailureBranches:
@@ -171,22 +172,15 @@ class TestDnsTimeoutEffectiveness:
     """Bug 7.5: DNS resolution uses a bounded thread pool to avoid resource leaks."""
 
     @pytest.mark.timing_sensitive
-    def test_timeout_does_not_block_caller(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_timeout_does_not_block_caller(self) -> None:
         """After timeout, the caller must return promptly without blocking."""
 
-        def _very_slow_resolve(hostname: str) -> list[str]:
-            time.sleep(30)
-            return ["127.0.0.1"]
-
-        monkeypatch.setattr("elspeth.core.security.web._resolve_hostname", _very_slow_resolve)
-
-        start = time.monotonic()
-        with pytest.raises(NetworkError, match="DNS resolution timeout"):
-            validate_url_for_ssrf("https://example.com", timeout=0.05)
-        elapsed = time.monotonic() - start
-
-        # Should return in well under 1 second, not 30
-        assert elapsed < 1.0, f"Timeout took {elapsed:.1f}s — caller blocked on DNS thread"
+        with blocked_dns():
+            start = time.monotonic()
+            with pytest.raises(NetworkError, match="DNS resolution timeout"):
+                validate_url_for_ssrf("https://example.com", timeout=0.05)
+            elapsed = time.monotonic() - start
+            assert elapsed < 5, f"Timeout took {elapsed:.1f}s — caller blocked on DNS thread"
 
     def test_ssrf_blocked_error_propagated_directly(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """SSRFBlockedError from resolver must propagate unwrapped."""

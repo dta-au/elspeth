@@ -6,7 +6,7 @@ import time
 from collections.abc import Callable, Iterator, Sequence
 from datetime import UTC, datetime, timedelta
 from itertools import chain, repeat
-from threading import Event, Timer
+from threading import Event
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock
@@ -392,7 +392,7 @@ def test_a_later_failure_does_not_carry_the_earlier_one(clock: _Clock) -> None:
 class _Engine:
     """The part of the engine that gives a row to the step and waits for it."""
 
-    def __init__(self, way: str) -> None:
+    def __init__(self, way: str, **options: int) -> None:
         factory = _make_factory()
         self._executor = TransformExecutor(
             factory.execution,
@@ -402,7 +402,7 @@ class _Engine:
             check_coordination_latch=None,
             stop_cause=None,
         )
-        self.transform, self.provider = _make_transform_with_mock_provider(_make_config(**_EVERY_WAY[way]))
+        self.transform, self.provider = _make_transform_with_mock_provider(_make_config(**(_EVERY_WAY[way] | options)))
         self.transform.node_id = "llm"
         self._executor._get_batch_adapter(self.transform)
 
@@ -465,40 +465,41 @@ def test_a_claim_lost_in_the_wait_ends_the_tries_too(engine: _Engine, status: in
     assert not asked_again.wait(2.5), "A step without its claim still asks the service"
 
 
-@_THREE_WAYS
+@pytest.mark.parametrize("way", _EVERY_WAY)
 @pytest.mark.parametrize("status", [429, 402])
-def test_a_stop_ends_the_wait_at_once(engine: _Engine, status: int) -> None:
+def test_a_stop_ends_the_wait_at_once(way: str, status: int, monkeypatch: pytest.MonkeyPatch) -> None:
     """The engine then decides by the cause of the stop. The step makes no further request."""
+    # Hold the first retry well past the guard in both sequential and pooled execution.
+    monkeypatch.setattr("elspeth.plugins.transforms.llm.service_wait._FIRST_PAUSE_SECONDS", 30.0)
+    engine = _Engine(way, max_dispatch_delay_ms=30_000, recovery_step_ms=30_000)
     shutdown, asked_again = Event(), Event()
-    stops: list[Timer] = []
     signalled: list[float] = []
 
     def stop_run() -> None:
-        signalled.append(time.monotonic())
-        shutdown.set()
+        # The engine renews the claim when the worker is in its service wait.
+        if not shutdown.is_set():
+            signalled.append(time.monotonic())
+            shutdown.set()
 
     def before() -> None:
         if shutdown.is_set():
             asked_again.set()
-        if not stops:
-            stops.append(Timer(0.2, stop_run))
-            stops[0].start()
 
     if status == 429:
         _away_for(engine, 3, before=before)
     else:
         _answers(engine.provider, iter([_failure_without_gateway_code(status), "too late"]), before=before)
-    started = time.monotonic()
     try:
-        # The step can deliver its own words for the stop before the engine sees the signal.
-        result = engine.invoke(shutdown=shutdown, renew=lambda: None)
-    except InterruptedError:
-        pass
-    else:
-        assert result.reason is not None and result.reason["reason"] == "shutdown_requested"
+        try:
+            result = engine.invoke(shutdown=shutdown, renew=stop_run)
+        except InterruptedError:
+            pass
+        else:
+            assert result.reason is not None and result.reason["reason"] == "shutdown_requested"
+        # The engine may return before the worker. Check both before closing the transform.
+        assert signalled
+        engine.transform.flush_batch_processing(timeout=5)
+        assert time.monotonic() - signalled[0] < 5
+        assert not asked_again.is_set(), "A stopped step still asks the service"
     finally:
-        for stop in stops:
-            stop.join()
-    assert time.monotonic() - started < 2
-    assert time.monotonic() - signalled[0] < 1
-    assert not asked_again.wait(2.5), "A stopped step still asks the service"
+        engine.transform.close()

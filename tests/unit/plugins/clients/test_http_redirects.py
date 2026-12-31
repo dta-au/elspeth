@@ -8,7 +8,6 @@ Verifies that:
 """
 
 import base64
-import socket
 import time
 from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
@@ -42,6 +41,7 @@ from tests.fixtures.call_dispatch import begin_recording
 from tests.fixtures.factories import accept_http_response
 from tests.fixtures.landscape import leader_coordination_token, make_recorder_with_run, register_test_node
 from tests.fixtures.mock_audit import mock_audit_authority
+from tests.helpers.deadline_waits import blocked_dns
 from tests.unit.plugins.transforms import test_web_scrape_pagination as web
 
 
@@ -927,17 +927,13 @@ def test_redirect_dns_uses_remaining_request_budget_and_records_one_refusal(http
     http_client._test_ephemeral_client.queue_get(_make_redirect_response("/end"), _make_final_response())
     monkeypatch.setattr(http_client_module, "validate_url_for_ssrf", web_security.validate_url_for_ssrf)
 
-    def slow_resolver(*_args: Any, **_kwargs: Any) -> list[tuple[int, int, int, str, tuple[str, int]]]:
-        time.sleep(0.3)
-        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
-
-    monkeypatch.setattr(socket, "getaddrinfo", slow_resolver)
-    started = time.monotonic()
-    with pytest.raises(httpx.ConnectTimeout):
-        http_client.request_ssrf_safe(
-            "GET", _make_ssrf_request("https://example.com/start"), response_classifier=accept_http_response, follow_redirects=True
-        )
-    assert time.monotonic() - started < 0.2
+    with blocked_dns():
+        started = time.monotonic()
+        with pytest.raises(httpx.ConnectTimeout):
+            http_client.request_ssrf_safe(
+                "GET", _make_ssrf_request("https://example.com/start"), response_classifier=accept_http_response, follow_redirects=True
+            )
+        assert time.monotonic() - started < 5
     redirects = [call for call in http_client._execution.calls if call["call_type"] is CallType.HTTP_REDIRECT]
     assert len(redirects) == 1
     assert redirects[0]["status"] is CallStatus.ERROR

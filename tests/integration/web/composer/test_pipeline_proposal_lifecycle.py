@@ -1809,7 +1809,7 @@ async def test_prepare_pipeline_commit_runs_blocking_policy_validation_off_event
     def blocking_validate(state: CompositionState):
         validation_thread_ids.append(threading.get_ident())
         started.set()
-        release.wait(timeout=0.4)
+        assert release.wait(timeout=30)
         return original_validate(state)
 
     monkeypatch.setattr(policy, "validate_composition_state", blocking_validate)
@@ -1831,23 +1831,20 @@ async def test_prepare_pipeline_commit_runs_blocking_policy_validation_off_event
                     user_message_content=None,
                     max_blob_storage_per_session_bytes=1_000_000,
                     runtime_preflight=None,
-                    timeout_seconds=2.0,
+                    timeout_seconds=30.0,
                 ),
                 recorder=BufferingRecorder(),
                 actor="user:alice",
             )
         )
-        for _ in range(50):
-            if started.is_set():
-                break
-            await asyncio.sleep(0.01)
-        assert started.is_set()
-        assert not task.done()
-        assert validation_thread_ids == [validation_thread_ids[0]]
-        assert validation_thread_ids[0] != event_loop_thread_id
-        release.set()
-
-        await task
+        try:
+            assert await asyncio.to_thread(started.wait, 60)
+            assert not task.done()
+            assert validation_thread_ids == [validation_thread_ids[0]]
+            assert validation_thread_ids[0] != event_loop_thread_id
+        finally:
+            release.set()
+            await task
 
 
 @pytest.mark.asyncio

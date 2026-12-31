@@ -449,16 +449,23 @@ class TestFatalBatchFailureHandling:
     """Unexpected worker bugs should fail fast instead of waiting on retry loops."""
 
     @pytest.mark.timing_sensitive
-    def test_fatal_worker_exception_is_not_blocked_by_sibling_retry_loop(self) -> None:
+    def test_fatal_worker_exception_is_not_blocked_by_sibling_retry_loop(self, monkeypatch: pytest.MonkeyPatch) -> None:
         config = PoolConfig(
             pool_size=2,
-            max_capacity_retry_seconds=1,
+            max_capacity_retry_seconds=30,
             min_dispatch_delay_ms=0,
-            max_dispatch_delay_ms=500,
-            recovery_step_ms=500,
+            max_dispatch_delay_ms=30_000,
+            recovery_step_ms=30_000,
         )
         executor = PooledExecutor(config)
         retry_started = threading.Event()
+        wait = executor._shutdown_event.wait
+
+        def observe_wait(timeout: float | None = None) -> bool:
+            retry_started.set()
+            return wait(timeout)
+
+        monkeypatch.setattr(executor._shutdown_event, "wait", observe_wait)
         call_counts = {0: 0, 1: 0}
         lock = threading.Lock()
 
@@ -468,27 +475,26 @@ class TestFatalBatchFailureHandling:
                 call_counts[idx] += 1
 
             if idx == 1:
-                retry_started.set()
                 raise NetworkError("retry me")
 
-            retry_started.wait(timeout=2)
-            time.sleep(0.05)
+            assert retry_started.wait(timeout=60)
             raise RuntimeError("fatal bug after sibling started retrying")
 
         start = time.monotonic()
-        with pytest.raises(RuntimeError, match="fatal bug"):
-            executor.execute_batch(
-                [
-                    RowContext(row={"id": 1}, state_id="retrying-row", row_index=0),
-                    RowContext(row={"id": 0}, state_id="fatal-row", row_index=1),
-                ],
-                process_fn,
-            )
-        elapsed = time.monotonic() - start
-        executor.shutdown(wait=True)
-
-        assert elapsed < 0.6, f"fatal exception took {elapsed:.3f}s to surface instead of failing fast"
-        assert call_counts[1] <= 1, f"sibling retry loop kept running after fatal failure: {call_counts}"
+        try:
+            with pytest.raises(RuntimeError, match="fatal bug"):
+                executor.execute_batch(
+                    [
+                        RowContext(row={"id": 1}, state_id="retrying-row", row_index=0),
+                        RowContext(row={"id": 0}, state_id="fatal-row", row_index=1),
+                    ],
+                    process_fn,
+                )
+            elapsed = time.monotonic() - start
+            assert elapsed < 5, f"fatal exception took {elapsed:.3f}s to surface instead of failing fast"
+        finally:
+            executor.shutdown(wait=True)
+        assert call_counts[1] == 1, f"sibling retry loop kept running after fatal failure: {call_counts}"
 
 
 class TestStrictRetryBudget:

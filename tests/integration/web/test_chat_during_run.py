@@ -7,7 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 from threading import Event
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import create_autospec
 from uuid import UUID, uuid4
 
 import pytest
@@ -179,7 +179,7 @@ async def test_message_queues_until_completed_run_releases_lease(tmp_path: Path,
             assert run.stored_status() == "completed"
             with monkeypatch.context() as pause:
                 # Drive one real worker attempt while the release is still held.
-                paused_claim = AsyncMock(return_value=0)
+                paused_claim = create_autospec(worker._claim_once, return_value=0)
                 pause.setattr(worker, "_claim_once", paused_claim)
                 worker.notify_work()
                 await run.until(lambda: paused_claim.await_count > 0)
