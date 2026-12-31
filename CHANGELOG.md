@@ -169,6 +169,11 @@ stores only once, for this release.
 - In the Web, type the options of a source directly. An option that takes its
   text from a file can fail in validation or when the run starts. The data
   file of a source is not affected.
+- In the Web, a card for data that Composer made up, or for one of its
+  decisions, cannot be approved if its text contains two curly braces in a
+  row, as compact nested JSON does. The approval ends with a server error. For
+  data, ask for the rows as a new file without nesting. For a decision, ask
+  Composer to write the step again with a reason that has no braces.
 - When a run is replayed, a number such as `1.0` in a column that the source
   schema does not declare comes back as `1`. If that changes an output, replay
   stops with exit code 4. Declare the column as `float`.
