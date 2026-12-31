@@ -135,7 +135,7 @@ Earlier releases refuse stores created by 0.8.21. Resuming
 a run across a release is not supported; finish or abandon interrupted runs
 before upgrading. Upgrading from 0.8.19 or earlier means applying the 0.8.20
 and 0.8.19 upgrade notes first; the upgrading section below lists what each
-earlier release requires. There is no
+release from 0.8.18 on requires. There is no
 backwards compatibility before 1.0; 1.0 will carry full backwards
 compatibility. This release authorizes no in-place migration, reset or
 downgrade. Package metadata
@@ -146,8 +146,8 @@ tag and image digest before installing a published image.
 ## Upgrading from earlier releases
 
 Apply each release's upgrade actions in order, oldest first. This section
-holds only what an operator must do or know; the [release notes](CHANGELOG.md)
-carry each release's full upgrade notes, and the
+holds only what an operator must do or know from 0.8.18 on; the
+[release notes](CHANGELOG.md) carry every release's full upgrade notes, and the
 [deployment runbooks](docs/runbooks/index.md) cover the procedures. There is
 no backwards compatibility before 1.0; 1.0 will carry full backwards
 compatibility. None of these releases authorizes an in-place migration,
@@ -212,129 +212,11 @@ a web run admitted under 0.8.17 is refused on resume as
 - On PostgreSQL, size `max_connections` for 12 session-database connections
   per web process.
 
-### 0.8.17
+### 0.8.17 and earlier
 
-0.8.17 changed no schema epoch; 0.8.16 session and Landscape stores open
-unchanged. Existing stores need no action. Finish interrupted web runs before
-upgrading: a web run admitted under 0.8.16 is refused on resume as
-`IMPLEMENTATION_CHANGED`. Upgrading from 0.8.15 or earlier means applying the
-0.8.16 upgrade notes first.
-
-- The `get_pipeline_state` tool description and the advisor's evidence header
-  gained one sentence each; clients or tests pinning those prompts must follow
-  the 0.8.17 release notes.
-
-### 0.8.16
-
-0.8.16 changed no schema epoch; 0.8.15 session and Landscape stores open
-unchanged.
-
-- Web runs admitted under 0.8.15 do not resume, because the plugin policy hash
-  changes: finish interrupted web runs before upgrading, or run them again
-  afterwards. A run approval recorded under 0.8.15 must be given again.
-- Long inline prompts belong in files: a Composer edit that adds or changes an
-  inline LLM prompt over 100 words or 1,000 characters is refused, and the
-  composer puts the text in a file instead. Existing long inline prompts still
-  validate and run, but the composer cannot change them in place.
-- An inline prompt the template check refuses (over the size limit for one
-  template, nested too deeply or holding a number literal too long to read)
-  now makes the pipeline invalid; it used to be valid with a warning.
-- The advisor reply cap now defaults to 16384 tokens (was 8192) and the
-  advisor timeout to 180 seconds (was 60); explicit settings are used as given.
-- Clients or tests that pin Composer tool results must follow the 0.8.16 tool
-  changes in the release notes.
-
-### 0.8.15
-
-It superseded 0.8.14, which was tagged but never published as a release or
-version-tagged image, so the 0.8.14 changes shipped for the first time there:
-upgrading from 0.8.13 or earlier means moving to Python 3.14, and the 0.8.14
-upgrade actions apply.
-
-- A run interrupted before upgrading to 0.8.15 cannot be resumed after it;
-  finish or re-run interrupted runs first.
-- Session epoch 79 replaced session epoch 78 and Landscape epoch 51 replaced
-  epoch 50. The session store added `prompt_review_snapshots` and
-  `prompt_file_approvals`, and the Landscape store added `run_prompt_inputs`.
-  Startup refuses the older stores; preserve them and use separately
-  provisioned new ones.
-- API clients that approve prompt review cards must send `reviewed_anchor`.
-
-### 0.8.14
-
-0.8.14 moves ELSPETH to Python 3.14. It changed no schema epoch.
-
-- Python 3.14 is now required for `elspeth`, `elspeth-lints` and the LLM
-  gateway; 3.12 and 3.13 are no longer supported or tested. The release image
-  carries its own CPython under `/opt/python`, so it has no
-  `/usr/bin/python3`.
-- Startup refuses `JSON_LOGS=true`; unset it.
-- The runtime-validation manifest hash changes with the interpreter, so a run
-  checkpointed under 3.13 refuses to resume under 3.14 and a web approval
-  recorded under 3.13 no longer matches: drain in-flight runs and pending
-  approvals before upgrading. Web runs admitted before the upgrade also refuse
-  to resume, because the plugin policy hash changes.
-- A Web Composer graph that feeds `report_assemble` straight into a `text`
-  sink is refused; insert `line_explode`.
-- New shares are stored under `shares/` in the payload store. Library entries
-  published earlier must be republished before they can be forked.
-- CI runs one Python 3.14 lane, so required status-check names change and the
-  repository ruleset must be updated to match.
-- Many plugin configurations and inputs that used to load are now refused, and
-  some outputs and error shapes change; check the 0.8.14 upgrade notes against
-  your pipelines.
-
-### 0.8.13
-
-0.8.13 adds the Composer context budget. Two configuration changes are
-breaking:
-
-- `ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS` is required and has no
-  default: the web server does not start without it. Set it to the
-  prompt-token limit of the model gateway in front of the Composer.
-- The default of `ELSPETH_WEB__COMPOSER_PLANNER_MAX_REQUEST_BYTES` drops from
-  2 MiB to 960 KiB and now also bounds the compose loop.
-
-### 0.8.12
-
-0.8.12 is the Composer tool remediation.
-
-- MCP file paths are confined to the configured data directory.
-- Langfuse tracing now needs Langfuse Cloud or a self-hosted server at 4.59.0
-  or later.
-- Under explicit approval, one composition proposal is pending at a time: a
-  response carrying more than one mutation is refused whole.
-
-### 0.8.10
-
-0.8.10 carries the Composer performance remediation; its schema epochs are
-those of 0.8.9.
-
-- Composer and advisor models must be reasoning models:
-  `ELSPETH_WEB__COMPOSER_*_REASONING_EFFORT=none` is refused at startup, and
-  gateway adapters must declare the `reasoning` capability to serve the
-  Composer. `.env` discovery starts from the working directory.
-- Session epoch 78 replaces session epoch 77 and retains its committed
-  graph-review authority while strengthening quota custody and shared
-  rate-limit policy binding. Landscape epoch 50 replaces epoch 49 and records
-  durable provider-attempt identity on run calls. Preserve epoch 75, both
-  epoch 76 session-store contracts, epoch 77 session stores and epoch 49
-  Landscape stores; use a separately provisioned epoch 78 session store and
-  epoch 50 Landscape store. Keep old workers isolated from the new stores.
-  Compatible stores still require exact schema admission; unsupported stores
-  are preserved and refused before incompatible writes.
-- Quota API quantities now use decimal strings for exact signed-64-bit values;
-  older numeric clients must adapt their response parsing.
-- Proxy deployments must explicitly configure
-  `ELSPETH_WEB__TRUSTED_PROXY_HOSTS` with their actual numeric forwarding
-  peers; the default trusts no forwarding headers.
-
-### 0.8.1 and earlier
-
-Upgrading to 0.8.0 and to 0.8.1 was a paired session and Landscape database
-cutover with no in-place migration; see those releases' notes. Stores older
-than the current epochs are refused at startup: preserve them and provision
-new ones.
+The [release notes](CHANGELOG.md) carry the upgrade notes of 0.8.17 and every
+earlier release. Stores older than the current epochs are refused at startup:
+preserve them and provision new ones.
 
 ## Recovery and deployment
 
