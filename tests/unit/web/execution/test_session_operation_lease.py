@@ -88,6 +88,7 @@ from elspeth.web.execution.schemas import ProgressData, RunEvent, ValidationRead
 from elspeth.web.execution.service import ExecutionServiceImpl, run_lease_owned_in_thread
 from elspeth.web.execution_lease_cleanup import ExecutionSettlement
 from elspeth.web.required_executor import RequiredExecutorGenerationCustodian, RequiredGenerationUnavailable
+from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import run_events_table
 from elspeth.web.sessions.protocol import (
     CompositionStateData,
@@ -97,6 +98,7 @@ from elspeth.web.sessions.protocol import (
     SessionOperationAuthority,
     SessionServiceProtocol,
 )
+from elspeth.web.sessions.schema import initialize_session_schema
 from elspeth.web.sessions.service import SessionServiceImpl
 from elspeth.web.sessions.telemetry import build_sessions_telemetry
 from tests.fixtures.identities import ensure_test_identity, wire_test_pipeline_user_authority
@@ -111,6 +113,16 @@ from tests.helpers.execution_custody import (
 from tests.helpers.secret_audit import scoped_secret_service_without_secrets
 from tests.helpers.web_reserve_proposal_child_transfers import copy_ast_fields
 from tests.unit.web.sessions.session_test_authority import FencedSessionServiceHarness
+
+
+@pytest.fixture
+def engine(request: pytest.FixtureRequest, tmp_path: Path) -> Engine:
+    """A database file, as the server has. Workers here run beside the test, and one shared connection holds one transaction."""
+    eng = create_session_engine(f"sqlite:///{tmp_path / 'sessions.db'}", connect_args={"check_same_thread": False})
+    request.addfinalizer(eng.dispose)
+    initialize_session_schema(eng)
+    return eng
+
 
 execution_fixture = execution_custody.execution_fixture
 
@@ -2566,14 +2578,44 @@ def _is_exact_blob_metadata_callback_edge(call: ast.Call, keyword: ast.keyword, 
     )
 
 
-def _is_exact_proof_resolver_consumer_call(call: ast.Call) -> bool:
-    """The proof consumer receives the exact factory's owned context directly."""
+def _single_use_binding(function: _FunctionNode, name: str) -> ast.expr | None:
+    """The value of ``name``, when it only serves ``name.resolve(...)`` and the proof consumer.
+
+    One plain assignment binds the name, nested bodies included. Any other
+    reading of the name could hand the context on.
+    """
+    if len(_binding_nodes(function, tuple(ast.walk(function)), name=name)) != 1:
+        return None
+    if any(isinstance(node, ast.arg) and node.arg == name for node in ast.walk(function)):
+        return None
+    values = [
+        statement.value
+        for statement in function.body
+        if isinstance(statement, ast.Assign) and [ast.unparse(target) for target in statement.targets] == [name]
+    ]
+    allowed: set[int] = set()
+    for node in ast.walk(function):
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "resolve":
+                allowed.add(id(node.func.value))
+            elif isinstance(node.func, ast.Name) and node.func.id == "compute_proof_diagnostics":
+                allowed.update(id(keyword.value) for keyword in node.keywords if keyword.arg == "context")
+    readings = [
+        node for node in ast.walk(function) if isinstance(node, ast.Name) and node.id == name and not isinstance(node.ctx, ast.Store)
+    ]
+    return values[0] if len(values) == 1 and all(id(node) in allowed for node in readings) else None
+
+
+def _is_exact_proof_resolver_consumer_call(call: ast.Call, function: _FunctionNode) -> bool:
+    """The proof consumer receives the exact factory's owned context, directly or by a name that serves nothing else."""
     if not (isinstance(call.func, ast.Name) and call.func.id == "compute_proof_diagnostics"):
         return False
     resolver_keywords = [keyword for keyword in call.keywords if keyword.arg == "context"]
     if len(resolver_keywords) != 1:
         return False
-    resolver = resolver_keywords[0].value
+    resolver: ast.expr | None = resolver_keywords[0].value
+    if isinstance(resolver, ast.Name):
+        resolver = _single_use_binding(function, resolver.id)
     return (
         isinstance(resolver, ast.Call)
         and isinstance(resolver.func, ast.Attribute)
@@ -2851,7 +2893,7 @@ def _execution_reachability(owner: ast.ClassDef) -> _ExecutionReachability:
                 and call.func.attr in members
             ):
                 pending.append(members[call.func.attr])
-            if exact_diagnostics_bound and _is_exact_proof_resolver_consumer_call(call):
+            if exact_diagnostics_bound and _is_exact_proof_resolver_consumer_call(call, function):
                 exact_consumer_calls.append(call)
             callable_edges: list[ast.expr] = []
             if isinstance(call.func, ast.Name):
@@ -5064,6 +5106,7 @@ _DIRECT_CONSUMPTION = (
 )
 _ALIASED_CONSUMPTION = (
     "resolver = self.{member}(state, session_id=session_id, session_operation_context=session_operation_context)\n"
+    "        {use}\n"
     "        return {consumer}(state, {keyword}=resolver)"
 )
 
@@ -5111,7 +5154,17 @@ def _proof_resolver_case(
         ("other-member-escapes", _proof_resolver_case(member="_staging_blob_resolver", admitted=False)),
         ("other-callee-escapes", _proof_resolver_case(consumer="score_proof", admitted=False)),
         ("other-keyword-escapes", _proof_resolver_case(keyword="resolver", admitted=False)),
-        ("aliased-consumption-escapes", _proof_resolver_case(consumption=_ALIASED_CONSUMPTION, admitted=False)),
+        *(
+            (name, _proof_resolver_case(consumption=_ALIASED_CONSUMPTION.replace("{use}", use), admitted=admitted))
+            for name, use, admitted in (
+                ("named-context-admitted", "resolver.resolve(state.blob_id)", True),
+                ("named-context-handed-on-escapes", "self._keep(resolver)", False),
+                ("named-context-renamed-escapes", "other = resolver", False),
+                ("named-context-rebound-escapes", "resolver = state.resolver", False),
+                ("named-context-member-taken-escapes", "read = resolver.resolve", False),
+                ("named-context-shadowed-escapes", "read = lambda resolver: resolver.resolve(state.blob_id)", False),
+            )
+        ),
         ("other-module-binding-escapes", _proof_resolver_case(module="elspeth.web.composer.tools.staging", admitted=False)),
         ("other-context-constructor-escapes", _proof_resolver_case(constructor="OtherContext", admitted=False)),
         ("other-context-module-escapes", _proof_resolver_case(context_module="elspeth.web.composer.tools.staging", admitted=False)),
