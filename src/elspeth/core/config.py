@@ -15,7 +15,6 @@ snapshot is taken from ``settings.model_dump()`` in ``resolve_config()``, so the
 residual mutability window is first-party in-process only.
 """
 
-import ast
 import re
 import warnings
 from collections.abc import Callable, Mapping
@@ -584,46 +583,12 @@ class TriggerConfig(BaseModel):
         # Trigger conditions are batch-level only: row may only expose these keys.
         allowed_row_keys = frozenset({"batch_count", "batch_age_seconds"})
 
-        def _extract_string_key(node: ast.AST) -> str | None:
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
-                return node.value
-            return None
-
-        parsed = ast.parse(v, mode="eval")
-        invalid_keys: set[str] = set()
-
-        for node in ast.walk(parsed):
-            key: str | None = None
-
-            # row['key']
-            if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == "row":
-                key = _extract_string_key(node.slice)
-                if key is None:
-                    raise ValueError(
-                        "Trigger condition row keys must be string literals. Allowed keys: row['batch_count'], row['batch_age_seconds']."
-                    )
-
-            # row.get('key') / row.get('key', default)
-            elif (
-                isinstance(node, ast.Call)
-                and isinstance(node.func, ast.Attribute)
-                and isinstance(node.func.value, ast.Name)
-                and node.func.value.id == "row"
-                and node.func.attr == "get"
-                and node.args
-            ):
-                key = _extract_string_key(node.args[0])
-                if key is None:
-                    raise ValueError(
-                        "Trigger condition row.get() keys must be string literals. "
-                        "Allowed keys: row['batch_count'], row['batch_age_seconds']."
-                    )
-
-            if key is None:
-                continue
-            if key not in allowed_row_keys:
-                invalid_keys.add(key)
-
+        reads = parser.static_field_reads()
+        if not reads.complete:
+            raise ValueError(
+                "Trigger condition row keys must be string literals. Allowed keys: row['batch_count'], row['batch_age_seconds']."
+            )
+        invalid_keys = reads.fields - allowed_row_keys
         if invalid_keys:
             invalid_display = ", ".join(sorted(repr(key) for key in invalid_keys))
             raise ValueError(
@@ -643,6 +608,13 @@ class TriggerConfig(BaseModel):
                 f"to create conditions like: row['batch_count'] >= 100"
             )
         return v
+
+    @property
+    def groups_by_count(self) -> bool:
+        from elspeth.core.expression_parser import ExpressionParser
+
+        condition = self.condition
+        return self.has_count or (condition is not None and "batch_count" in ExpressionParser(condition).static_field_reads().fields)
 
     @property
     def has_count(self) -> bool:

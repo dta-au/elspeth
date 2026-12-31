@@ -11,6 +11,7 @@ other worker joined, with every row written once.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from contextlib import nullcontext
 from pathlib import Path
 from threading import Event
 from typing import Any
@@ -31,6 +32,7 @@ from elspeth.engine.processor import RowProcessor
 from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.e2e.recovery.test_follower_eof_convergence import join_as_follower
+from tests.helpers.count_group_followers import allow_count_group_follower, at_source_end
 from tests.integration.pipeline.test_nested_loss_stop_and_crash import (
     _HEAD,
     _INNER_SCOPE,
@@ -138,7 +140,8 @@ class _FailingWorker:
                 select(func.count()).select_from(rows_table).where(rows_table.c.run_id == leader.run_id)
             ).scalar_one()
         self._env = _build(self._root, self._shape, docs=_DOCS)
-        follower, ctx = join_as_follower(self._env, leader.run_id)
+        with allow_count_group_follower() if self._shape.endswith("-while-reading") else nullcontext():
+            follower, ctx = join_as_follower(self._env, leader.run_id)
         self._working = True
         try:
             with pytest.raises(FrameworkBugError, match="the joined worker fails"):
@@ -156,7 +159,7 @@ class _FailingWorker:
 def shapes(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Each pipeline twice: releasing each row while the source is still read, or all of them at its end."""
     for name, settings in (("coalesce", _COALESCE), ("row-union", _ROW_UNION)):
-        monkeypatch.setitem(_SHAPES, f"{name}-at-the-end", (settings, lambda *_: False))
+        monkeypatch.setitem(_SHAPES, f"{name}-at-the-end", (at_source_end(settings), lambda *_: False))
         monkeypatch.setitem(_SHAPES, f"{name}-while-reading", (settings.replace("count: 100", "count: 1"), lambda *_: False))
     yield
 

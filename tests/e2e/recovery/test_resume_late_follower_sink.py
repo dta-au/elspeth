@@ -36,6 +36,7 @@ from elspeth.engine.orchestrator.leader_follower_drain import LeaderFollowerDrai
 from elspeth.engine.processor import RowProcessor
 from elspeth.engine.scheduler_drain import SchedulerDrainCoordinator
 from elspeth.plugins.transforms.value_transform import ValueTransform
+from tests.helpers.count_group_followers import at_source_end
 from tests.integration.pipeline.test_nested_loss_stop_and_crash import _HEAD, _SHAPES, _TWO_DOCS, _build, _mark, _ProcessFault
 from tests.integration.pipeline.test_stop_probe_sweep import _lose, _run, _writes
 
@@ -81,7 +82,7 @@ def test_resume_writes_local_and_late_follower_sinks_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, schedule: Literal["solo", "joined", "stop-before-drain"]
 ) -> None:
     shape = "resume-late-follower"
-    settings = _HEAD.partition("gates:")[0] + "transforms:" + _mark("mark", "fork_input", "out", "b")
+    settings = at_source_end(_HEAD).partition("gates:")[0] + "transforms:" + _mark("mark", "fork_input", "out", "b")
     monkeypatch.setitem(_SHAPES, shape, (settings, _writes("b")))
     fresh = _build(tmp_path, shape, docs=_TWO_DOCS)
     claim = SchedulerDrainCoordinator._claim_ready
@@ -178,7 +179,7 @@ def test_resume_writes_local_and_late_follower_sinks_once(
 @pytest.mark.parametrize("schedule", ["fresh", "resume", "resume-local"])
 def test_stop_counts_only_this_attempts_follower_decisions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, schedule: str) -> None:
     shape = "stop-during-peer-wait"
-    settings = _HEAD.partition("gates:")[0] + "transforms:" + _mark("mark", "fork_input", "out", "b")
+    settings = at_source_end(_HEAD).partition("gates:")[0] + "transforms:" + _mark("mark", "fork_input", "out", "b")
     docs = [*_TWO_DOCS, dict(_TWO_DOCS[1], id=3)]
     if schedule == "fresh":
         docs = docs[1:]

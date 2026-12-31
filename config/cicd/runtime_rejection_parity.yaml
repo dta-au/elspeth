@@ -1909,16 +1909,6 @@ sites:
   disposition: mirrored
   counterpart:
   - aggregation_trigger_invalid
-- key: 28eda14355b6f21f
-  path: src/elspeth/core/config.py
-  qualname: TriggerConfig.validate_condition_expression
-  exception: ValueError
-  message: 'Trigger condition row.get() keys must be string literals. Allowed keys: row[''batch_count''],
-    row[''batch_age_seconds''].'
-  ordinal: 0
-  disposition: mirrored
-  counterpart:
-  - aggregation_trigger_invalid
 - key: 24cc364d4c88276f
   path: src/elspeth/core/config.py
   qualname: TriggerConfig.validate_condition_expression
