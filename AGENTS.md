@@ -306,9 +306,10 @@ Which tests and whole-tree gates to run is under
 
 ## No brittle text matching
 
-Never decide anything by part of a name or a text: no endings, prefixes, word
-pieces, keywords in prose or guesses at intent, not even as defence in depth.
-`sort_key` is not a secret because it ends in `_key`. Compare only:
+Never decide anything by matching full or partial text: no keywords in prose,
+endings, prefixes, word pieces or guesses at intent, not even as defence in
+depth. Partial matches are the worst kind: a paper about monkeys gets blocked
+for security reasons because "monkey" contains "key". Compare only:
 
 - exact whole names from a closed list;
 - fields that their schema or plugin declares;
@@ -317,6 +318,9 @@ pieces, keywords in prose or guesses at intent, not even as defence in depth.
   negative tests.
 
 Parsing a defined syntax, such as a file extension or a URL, is not matching.
+A step whose purpose is to search or filter text by words the user chose may do
+so; ELSPETH's own decisions may not.
+
 If none of these fits, the thing cannot be detected reliably: say so and record
 the accepted risk instead of building a match. When you remove such a match,
 search for its siblings and name the ones that stay.
