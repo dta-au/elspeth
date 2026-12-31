@@ -32,7 +32,7 @@ from elspeth.plugins.infrastructure.results import TransformResult
 from elspeth.plugins.transforms.value_transform import ValueTransform
 from tests.e2e.recovery import test_multi_worker_leader_finalize as plain
 from tests.fixtures.landscape import expire_lease, leader_token_for
-from tests.helpers.count_group_followers import allow_count_group_follower, at_source_end
+from tests.helpers.count_group_followers import allow_count_group_follower, at_source_end, exercise_restricted_follower
 from tests.integration.pipeline.test_nested_loss_stop_and_crash import (
     _HEAD,
     _SHAPES,
@@ -116,7 +116,8 @@ def _joined_sibling(root: Path, pipe: Connection, schedule: _Schedule, lose: boo
     env = _pipeline(root, schedule)
     pipe.send("ready")
     assert pipe.poll(60)
-    with allow_count_group_follower() if schedule == "before-flush" else nullcontext():
+    admission = allow_count_group_follower() if schedule == "before-flush" else nullcontext()
+    with exercise_restricted_follower() if schedule == "two-batches" else admission:
         processor, ctx = join_as_follower(env, pipe.recv())
     assert ctx.member_token is not None
     worker_id = ctx.member_token.worker_id

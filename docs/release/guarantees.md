@@ -682,10 +682,14 @@ This is the audit-primacy rule from §7 applied to the session subsystem: a muta
 - **No compute parallelism within a worker.** Token lifecycles overlap (a token can be durably parked while later tokens advance), but each worker computes one token at a time. §7.1's performance non-guarantee stands.
 - **No unbounded or distributed parallelism.** 0.6.0 supports one leader plus claim-only follower workers against the same run, joined via `elspeth join <run_id>` and coordinated by lease/CAS-guarded durable work state on a shared WAL-mode landscape database on a single host (ADR-030). ELSPETH does not promise multi-host distribution, shared-memory threading, or that adding workers yields proportional speedup.
 
-  > **Not yet met in 0.8.22:** If any aggregation uses `trigger.count` or reads
-  > `batch_count` in its condition, `elspeth join` refuses a second worker to keep
-  > the groups stable. Let the running worker finish alone, or if it has stopped,
-  > use `elspeth resume <run_id>` to check how to continue.
+  > **Not yet met in 0.8.22.** A second worker can change which rows go into a
+  > group, their order, or which branches reach a merge first. `elspeth join`
+  > refuses runs with a count trigger (including a condition that reads
+  > `batch_count`), an aggregation or collector fed by a split, one aggregation
+  > feeding another, or a merge that can finish without all branches.
+  > See [which runs can take another
+  > worker](../guides/user-manual.md#adding-a-worker). Let the running worker finish
+  > alone. If it has stopped, use `elspeth resume <run_id>` to check how to continue.
 - **No cross-source joining at ingest.** Queue fan-in nodes coordinate scheduling only; they do not merge row data or join source schemas.
 
 ---

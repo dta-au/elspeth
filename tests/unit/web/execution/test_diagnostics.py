@@ -67,6 +67,7 @@ def _diagnostic_token(**overrides: object) -> RunDiagnosticToken:
     payload: dict[str, object] = {
         "token_id": "token-1",
         "row_id": "row-1",
+        "source_node_id": "source_primary",
         "row_index": 0,
         "lineage": [],
         "join_group_id": None,

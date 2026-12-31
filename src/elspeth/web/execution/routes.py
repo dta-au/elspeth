@@ -2177,7 +2177,8 @@ async def _say_whether_it_waits(websocket: WebSocket, run_id: str, said: _Waits)
         await websocket.send_json(RunWaitingFrame(run_id=run_id, since=since).model_dump(mode="json"))
     model = model_wait_of_run(run_id)
     if model != said[1]:
-        await websocket.send_json(ModelWaitFrame(run_id=run_id, wait=model).model_dump(mode="json", exclude={"wait": {"key_entry"}}))
+        exclude = None if model is not None and model.kind == "key_refused" else {"wait": {"key_entry"}}
+        await websocket.send_json(ModelWaitFrame(run_id=run_id, wait=model).model_dump(mode="json", exclude=exclude))
     return since, model
 
 

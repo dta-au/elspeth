@@ -1774,7 +1774,7 @@ def explain(
     from elspeth.core.landscape import explain as explain_lineage
     from elspeth.core.landscape.factory import RecorderFactory
     from elspeth.core.landscape.lineage import DamagedAttemptError
-    from elspeth.core.landscape.lineage_text import LineageTextFormatter
+    from elspeth.core.landscape.lineage_text import PAYLOAD_UNCHECKED, LineageTextFormatter
     from elspeth.core.landscape.serialization import dataclass_to_dict
 
     if database is None:
@@ -1786,7 +1786,6 @@ def explain(
         raise typer.Exit(1) from None
 
     # Explain always names an existing SQLite Landscape explicitly.
-    settings_path = Path(settings) if settings else None
     try:
         assert database is not None
         db_url = _explicit_database_url(database)
@@ -1801,14 +1800,11 @@ def explain(
     # the explicitly selected Landscape until the command finishes.
     explain_settings: ElspethSettings | None = None
     loaded_explain_settings: LoadedCLISettings | None = None
-    if settings_path is not None and settings_path.exists():
+    if settings is not None:
         try:
-            loaded_explain_settings = _load_settings_with_secrets(Path(settings_path).expanduser())
+            loaded_explain_settings = _load_settings_with_secrets(Path(settings).expanduser())
             explain_settings = loaded_explain_settings.settings
         except (FileNotFoundError, yaml.YAMLError, YamlParserError, YamlScannerError) as e:
-            # User explicitly provided --settings (guarded by settings_path is not None
-            # on line above), so YAML errors are fatal — don't silently proceed
-            # with passphrase=None.
             if json_output:
                 machine_document().write(json_module.dumps({"error": f"Settings YAML error: {e}"}))
             else:
@@ -1903,12 +1899,14 @@ def explain(
             # Output based on mode
             if json_output:
                 lineage_data = dataclass_to_dict(lineage_result)
+                if explain_settings is None:
+                    lineage_data["source_row"].update(payload_available=None, payload_note=PAYLOAD_UNCHECKED)
                 lineage_data["verification_decisions"] = [dataclass_to_dict(decision) for decision in verification_decisions]
                 machine_document().write(json_module.dumps(lineage_data, indent=2))
                 raise typer.Exit(0)
             elif no_tui:
                 formatter = LineageTextFormatter()
-                typer.echo(formatter.format(lineage_result))
+                typer.echo(formatter.format(lineage_result, payload_checked=explain_settings is not None))
                 if verification_decisions:
                     typer.echo("--- Verification decisions ---")
                     for decision in verification_decisions:
@@ -4875,6 +4873,10 @@ def join(
     The joining process uses the same settings file as the leader to verify
     pipeline config-hash compatibility.  Settings are REQUIRED — a missing or
     divergent settings file results in an admission refusal.
+
+    Live runs can add workers unless a group uses a count, an aggregation
+    or collector receives split rows or another group's output, or a merge
+    can finish early (first, partial quorum or best_effort with a timeout).
 
     Exits 0 on a clean departure after the run reaches any terminal status,
     including failed or interrupted; the departure message names the status.

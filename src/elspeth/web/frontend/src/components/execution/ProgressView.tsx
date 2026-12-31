@@ -47,10 +47,13 @@ function modelWaitNotice(wait: ModelWait): string {
   const limit = wait.until === null ? "" : ` The retry limit for this row is ${waitTime(wait.until)}.`;
   if (wait.kind === "key_refused" || wait.kind === "no_credit") {
     const since = new Date(wait.since).toTimeString().slice(0, 5);
-    const reason = wait.kind === "key_refused"
-      ? `The model service refuses the key since ${since}. The run waits and goes on by itself once the key is accepted again.`
-      : `The model service reports no credit since ${since}. The run waits and goes on by itself once there is credit again.`;
-    return reason + limit;
+    const deadline = limit ? `${limit} If the problem persists until then, the run gives up on this row and continues.` : "";
+    if (wait.kind === "no_credit") {
+      return `The model service reports no credit since ${since}. The run waits and goes on by itself once there is credit again.${deadline}`;
+    }
+    const key = wait.key_entry ? `key ${wait.key_entry}` : "key";
+    const step = wait.step ? ` for step ${wait.step}` : "";
+    return `The model service has refused the ${key}${step} since ${since}. The run resumes automatically only if the service accepts that same key again. To stop the run, select Cancel, then Cancel pipeline. Start it again with the new key.${deadline}`;
   }
   const since = waitTime(wait.since);
   const away = `The model service is not answering or is busy since ${since}.`;

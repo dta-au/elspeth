@@ -460,6 +460,10 @@ the same forked source row, not unrelated rows with equal business keys.
 | `merge: union` | Combine fields; choose `union_collision_policy: last_wins`, `first_wins`, or `fail`. The default is `last_wins` in declared branch order. |
 | `merge: select` + `select_branch` | Use the named branch's row. |
 
+Only merges that wait for every branch (`require_all` or a full `quorum`)
+can take a second worker. With `first`, a smaller `quorum` or `best_effort`
+with a timeout, the result can depend on which branch arrives first.
+
 Branch arrival policy and union field-collision policy are separate decisions.
 If both branches carry `id` or `amount`, `union_collision_policy: fail` rejects
 that overlap even when the values agree. Use `nested` when both full rows are
@@ -540,6 +544,12 @@ the aggregation's `on_error` policy with its original values.
 An aggregation's `group_by` plugin option groups within each flushed batch;
 it does not turn a count window into a complete business-object group. See
 [batch aggregation](../../examples/batch_aggregation/settings.yaml).
+
+Use one worker for count triggers, conditions that read `batch_count`,
+any aggregation or collector fed by a split, and aggregations that receive
+the output of another aggregation. This includes groups
+that close at the end of the input. Unsplit rows can still be grouped
+at the end of the input with [another worker](user-manual.md#adding-a-worker).
 
 ### Scopes and collectors: finish one parent's expansion
 
