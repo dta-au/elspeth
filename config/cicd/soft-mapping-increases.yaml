@@ -1509,10 +1509,6 @@ reasons:
     sites:
       - {file: src/elspeth/web/composer/advisor_context.py, context: '_node_prompt_template_value', position: 'annassign:raw', form: 'erasure:Any', boundary: false, count: 1}
       - {file: src/elspeth/web/composer/advisor_context.py, context: '_node_prompt_template_value', position: 'return', form: 'erasure:object', boundary: false, count: 1}
-  - reason: The option required_input_fields, or the nested options around it, before the check that follows.
-    sites:
-      - {file: src/elspeth/web/composer/advisor_context.py, context: '_node_required_input_fields', position: 'annassign:raw', form: 'erasure:Any', boundary: false, count: 1}
-      - {file: src/elspeth/web/composer/advisor_context.py, context: '_node_required_input_fields', position: 'cast', form: 'Mapping[str, Any]', boundary: false, count: 1}
   - reason: The schema block of a plugin's options as written; SchemaConfig parses it here or refuses.
     sites:
       - {file: src/elspeth/web/composer/advisor_context.py, context: '_render_schema_for_advisor', position: 'param:raw_schema', form: 'erasure:object', boundary: false, count: 1}
