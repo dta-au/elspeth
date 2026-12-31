@@ -166,15 +166,13 @@ def tool_result_segments(
     return segments, positions
 
 
-def previously_shed_keys(history: ContextBudgetHistory, calls: Iterable[ComposerLLMCall]) -> frozenset[str]:
-    """The session's previously shed history united with every key recorded on ``calls``."""
-    shed = set(history.previously_shed_history)
-    for call in calls:
-        if call.context_budget is not None:
-            shed.update(f"history:{index}" for index in call.context_budget.shed_history_indices)
-            shed.update(f"tool:{tool_call_id}" for tool_call_id in call.context_budget.stubbed_tool_call_ids)
-            shed.update(f"hatch:{index}" for index in call.context_budget.shed_hatch_event_indices)
-    return frozenset(shed)
+def previously_shed_keys(history: ContextBudgetHistory, calls: Sequence[ComposerLLMCall]) -> frozenset[str]:
+    """Use the latest history and hatch decisions, including releases, and all stubs this turn."""
+    shed = history.shed_history_after(calls) | held_tool_keys(calls)
+    for call in reversed(calls):
+        if (budget := call.context_budget) is not None and budget.surface == "hatch":
+            return shed.union(f"hatch:{index}" for index in budget.shed_hatch_event_indices)
+    return shed
 
 
 def held_tool_keys(calls: Iterable[ComposerLLMCall]) -> frozenset[str]:

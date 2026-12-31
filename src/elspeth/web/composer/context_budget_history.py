@@ -1,7 +1,7 @@
 """Context-budget history derived from a session's stored composer call records.
 
 The session retains which history messages an earlier call already shed, so
-the same messages stay shed and the provider prefix stays stable. This lives in
+assistant prose can stay omitted while user requests are reconsidered. This lives in
 the public ``llm_call_audit`` envelopes on
 ``role="audit"`` rows. Those rows are ELSPETH's own stored data (Tier 1): a
 present-but-malformed envelope raises, it is never skipped.

@@ -40,9 +40,9 @@ _FLOOR_AUTHORED_BYTES = 277_963
 _GRAPH_BYTES = 205_000
 
 
-def _history(*sizes: int) -> list[SheddableSegment]:
-    kinds = (SheddableKind.ASSISTANT_PROSE, SheddableKind.USER_REQUEST)
-    return [SheddableSegment(kind=kinds[index % 2], key=f"history:{index}", saving_bytes=size) for index, size in enumerate(sizes)]
+def _history(*sizes: int, prose_only: bool = False) -> list[SheddableSegment]:
+    kinds = (SheddableKind.ASSISTANT_PROSE,) if prose_only else (SheddableKind.ASSISTANT_PROSE, SheddableKind.USER_REQUEST)
+    return [SheddableSegment(kind=kinds[index % len(kinds)], key=f"history:{index}", saving_bytes=size) for index, size in enumerate(sizes)]
 
 
 def test_the_first_call_with_a_200_kb_pipeline_keeps_its_history() -> None:
@@ -159,12 +159,16 @@ def test_shed_history_comes_back_at_the_low_mark_of_the_same_price() -> None:
     assert decision.shed_keys == ()
 
 
-def test_control_shed_history_stays_shed_above_the_low_mark() -> None:
+@pytest.mark.parametrize("prose_only", [False, True])
+def test_control_shed_prose_stays_shed_above_the_low_mark(prose_only: bool) -> None:
     decision = decide_context_budget(
-        policy=_POLICY, request_bytes=400_000, segments=_history(6_000, 5_000), previously_shed=frozenset({"history:0", "history:1"})
+        policy=_POLICY,
+        request_bytes=400_000,
+        segments=_history(6_000, 5_000, prose_only=prose_only),
+        previously_shed=frozenset({"history:0", "history:1"}),
     )
 
-    assert set(decision.shed_keys) == {"history:0", "history:1"}
+    assert decision.shed_keys == (("history:0", "history:1") if prose_only else ("history:0",))
 
 
 @pytest.mark.parametrize(
@@ -180,18 +184,21 @@ def test_control_shed_history_stays_shed_above_the_low_mark() -> None:
         (None, 0, 0),
     ],
 )
-def test_the_restore_decision_never_uses_the_anchor(anchor_tokens: int | None, anchor_wire_bytes: int, anchor_shared_bytes: int) -> None:
-    """At the shipped rate, 400 KB is 133,334 tokens: above the low mark of 120,000, so what was shed stays shed.
+@pytest.mark.parametrize("prose_only", [False, True])
+def test_the_restore_decision_never_uses_the_anchor(
+    anchor_tokens: int | None, anchor_wire_bytes: int, anchor_shared_bytes: int, prose_only: bool
+) -> None:
+    """At the shipped rate, 400 KB is 133,334 tokens: above the low mark of 120,000, so omitted prose stays out.
 
     The high mark (850,000) is out of reach, so nothing here is shed for being over: only the
     restore rule decides. No anchor, a sparse one, one at the policy rate, a very dense one
     and one that would price the request under the low mark all give the same answer: an
-    anchor arriving or vanishing releases nothing.
+    anchor arriving or vanishing cannot release prose or keep user requests out here.
     """
     decision = decide_context_budget(
         policy=ContextBudgetPolicy(max_prompt_tokens=1_000_000, max_request_bytes=960 * 1024, shed_above=0.85, shed_to=0.12),
         request_bytes=400_000,
-        segments=_history(6_000, 5_000),
+        segments=_history(6_000, 5_000, prose_only=prose_only),
         previously_shed=frozenset({"history:0", "history:1"}),
         anchor_tokens=anchor_tokens,
         anchor_wire_bytes=anchor_wire_bytes,
@@ -199,7 +206,7 @@ def test_the_restore_decision_never_uses_the_anchor(anchor_tokens: int | None, a
         anchor_status="anchored" if anchor_tokens is not None else "no_previous_call",
     )
 
-    assert set(decision.shed_keys) == {"history:0", "history:1"}
+    assert decision.shed_keys == (("history:0", "history:1") if prose_only else ("history:0",))
 
 
 @pytest.mark.parametrize(("anchor_tokens", "anchor_wire_bytes"), [(None, 0), (60_000, 300_000), (290_000, 300_000)])
