@@ -119,6 +119,8 @@ Registry freezes at bootstrap; orchestrator asserts equality between the registe
 
 ### Neutral
 
+> 2027-01-01 — In SQLite, read `$.context.exception_type` from `node_states.error_json`. For aggregate triage use `WHERE json_extract(error_json, '$.context.is_aggregate') = 1` throughout this record.
+
 - `PassThroughContractViolation` continues to exist as a dedicated subclass with its 9-key payload; it co-exists with the generic `DeclarationContractViolation` to preserve triage SQL that filters on `exception_type = 'PassThroughContractViolation'`. New contracts may reuse the generic form or introduce their own subclass.
 - Reversibility: the framework is additive — removing it would require unpicking all decorator usages and re-introducing the hand-written `TIER_1_ERRORS` tuple. Non-trivial but not destructive. Review date 2026-10-19 is the formal reversibility checkpoint.
 
@@ -144,6 +146,7 @@ where the 27 µs N=1 baseline = 25 µs (ADR-008 direct `verify_pass_through` on 
 **Claim.** Every `DeclarationContractViolation` payload is validated against its subclass's `payload_schema` at construction time, BEFORE deep-freeze and BEFORE any serialization path. Undeclared keys and missing-required keys raise immediately.
 
 **Why the gate is at construction.** The Landscape audit record is the legal record. The `scrub_payload_for_audit` helper is a closed-set regex list — it can only redact secret formats it has been taught about. A new contract author who accidentally includes an undeclared field (`debug_connection_string`, `raw_response`, `parent_url`) could slip a secret format past the scrubber. The construction-time gate flips the posture: a violation whose payload carries undeclared keys cannot be instantiated, so unknown secret formats never reach the scrubber. The scrubber remains as defence-in-depth for keys that ARE declared but carry a value that matches a known pattern.
+*Note (2027-01-01). “Legal record” here refers to the authoritative audit trail and makes no claim about its legal status.*
 
 **Mechanism.** `DeclarationContractViolation.payload_schema` is a `ClassVar[type]` defaulting to an empty `_EmptyPayload` TypedDict. Subclasses MUST override with a purpose-built TypedDict. `__init__` resolves `get_type_hints(schema, include_extras=True)` so `NotRequired[...]` / `Required[...]` wrappers are respected even when the defining module uses `from __future__ import annotations` (the metaclass-populated `__required_keys__` / `__optional_keys__` are unreliable under future annotations). Keys are classified via `typing.get_origin(annotation)`:
 

@@ -1,9 +1,9 @@
 # 00 — Assurance-pack lifecycle and completion plan
 
-**Status:** maintained lifecycle guide · **Product source compared with:** ELSPETH `0.8.21` @
+**Status:** reviewed by AI, not by a person · **Product source compared with:** ELSPETH `0.8.21` @
 `bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
-selected statements checked again for `0.8.22` @
-`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) · **Owner:** DTA Cloud Engineering
+selected checks for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) and `b64331d190` · **Owner:** DTA Cloud Engineering
 
 This document defines how to maintain the reusable ELSPETH security-assurance
 baseline and how an individual installation turns that baseline into a
@@ -39,17 +39,16 @@ enabled integrations, identities and role holders, data and classification,
 providers and contracts, retention, monitoring, incident contacts, testing,
 control applicability and accepted risks.
 
-Do not populate this public repository with facts about the current device,
-server or any other installation. Deployment facts and sensitive evidence stay
+Do not populate this public repository with facts about any installation. Deployment facts and sensitive evidence stay
 in the controlled copy. If an assessment discovers a reusable product
 correction, apply that correction to this public baseline without copying the
 deployment's sensitive facts back with it.
 
 ## 2. Completion states
 
-Each document reports three independent states:
+The [pack index](README.md) distinguishes three states.
 
-- **Product baseline:** whether reusable product content has been reviewed.
+- **Product baseline:** who checked the reusable content and what remains open.
 - **Deployment template:** whether the controlled-copy fields and completion
   method are ready to use.
 - **Deployment record:** always *unpopulated by design* in this repository.
@@ -174,7 +173,7 @@ it does not by itself prove the security claims.
 4. Replace every `DEPLOYMENT-TODO:` with an evidenced value or a justified
    *not applicable* decision.
 5. Import the selected ISM control set into [05](05-statement-of-applicability.md)
-   and reconcile source, imported and excluded counts.
+   and reconcile source, imported, unique, duplicate and omitted counts.
 6. Import all risk sources required by [15](15-risk-register.md), including
    residual and deployment-conditional threats, privacy and AI findings,
    control gaps, test findings and vulnerability exceptions.
@@ -187,11 +186,9 @@ it does not by itself prove the security claims.
 
 ## 7. Pre-submission readiness checklist
 
-The reviewed public product baseline has no open generic-documentation
-blocker. The following work is required in the controlled deployment copy
-before it is submitted for assessment. Treat an item as complete only when
-the stated outcome is recorded and supported by evidence; a plan to obtain
-the evidence is not a completed item.
+A person must review the pack before submission. AI compared the 0.8.21
+text with the source and checked selected 0.8.22 statements. Complete the
+following work in the controlled copy and record evidence for each outcome.
 
 | Gate | Required outcome before submission | Primary records |
 |---|---|---|
@@ -222,7 +219,7 @@ authorised, time-bounded acceptance:
    no re-sign command for an existing bundle. For evidence relied upon as
    authentic, configure `authentication_policy: required`, use HMAC signing,
    retain every historical signer key for the evidence-retention period and
-   exercise `elspeth audit-export verify` against the delivered artifact
+   exercise `elspeth audit-export verify` against the delivered artefact
    [EV-316].
 2. **Retention automation.** Stored payload files cannot currently be
    removed [EV-325] [EV-326]. An administrator must request pending-identity
@@ -239,7 +236,7 @@ authorised, time-bounded acceptance:
    restore exercise against the assessed architecture [EV-804].
 4. **Non-browser Web API identity.** Unattended machine-to-Web-API access is
    outside the assessed use case. The `service` identity discriminator
-   is reserved, and the reviewed Web API has no service credential or
+   is reserved, and the Web API has no service credential or
    service-authenticated route. A future assessed use case that requires this
    access must implement and assess a separate credential and authorisation
    contract; a human bearer token is not a service credential. See
@@ -261,47 +258,11 @@ exceptions list.
 
 ### 7.2 Assessment-discovered engineering backlog
 
-The assurance review also found the following product and repository-control
-gaps. Correcting prose does not close these items. Each needs an implemented
-change with regression evidence, or an explicit decision that the affected
-capability is outside the submitted scope. Where the capability remains in
-scope, an assessor or accepting authority may make the item release-blocking.
-
-The two High IAM findings from the preceding baseline are resolved at the
-baseline commit: the configured pending-identity retention now has an explicit
-admin-only purge operation [EV-812], and Web workload admission now requires a
-live unscoped `user` grant at request and durable chargeable boundaries
-[EV-104]. Unattended machine-to-Web-API access is resolved for this assessment
-by its explicit scope exclusion; this disposition does not claim a
-service-identity feature.
-
-The source-level gateway finding is also resolved: the reference gateway has a
-separate frozen lock and update path, required dependency, licence, image and
-conformance checks, and an exact-digest GHCR publication contract [EV-722]. A
-successful GitHub run and published-digest evidence remain submission evidence
-to collect when the gateway is in the assessed deployment. The unmatched
-PyJWT audit exception was removed; the current frozen audit and its remaining
-dated exceptions are recorded in [EV-708].
-
-The credential-boundary finding is resolved for the Web and Composer control
-plane by the versioned bounded detector and admission points described in
-[EV-227]. Credential-shaped plain reasoning is withheld with value-free audit
-evidence while retaining the turn. Final replies with credential-shaped native thinking
-withhold the complete block list with a value-free stored event. Native thinking required by an active tool
-loop cannot be edited or omitted, so a readable hit there still refuses the
-request. Opaque encrypted reasoning and native signatures/data are not
-pattern-scanned. This is a finite recogniser, not universal data-loss prevention.
-Pipeline rows, inline blob bodies, runtime model data, telemetry content and
-sink output remain outside that detector. Keep `R-008`, the user guidance and
-destination-specific controls wherever those data-plane surfaces are in the
-assessed scope.
-
-The additional judge lint and quality workflow is intentionally advisory and
-outside the standard enforcement package. Its absence from branch protection
-is therefore not a defect and is not included in this backlog [EV-611]. No
-assessment-discovered source-remediation row remains open at this reviewed
-baseline. Deployment evidence, scope decisions, the independent penetration
-test and any controlled residual-risk decisions remain necessary under § 7.1.
+Check the current controls against the evidence for pending accounts [EV-812],
+workload access [EV-104], the gateway [EV-722] and Web credentials [EV-227].
+The Python audits allow no exceptions [EV-708]. Judge checks are advisory
+[EV-611]. Keep R-008 for data outside the credential checks. Obtain publication
+evidence for any gateway in scope. Record unresolved work and its owner.
 
 The independent penetration test may add further software defects. Add each
 validated finding to the engineering tracker and controlled risk register,

@@ -26,8 +26,8 @@ Composer/execution work. An interrupted provider request is not automatically
 resumed. Automatic run handoff is implemented for durable admission,
 permit-bound PREPARED initialization and eligible checkpoint resume, with
 fresh web and Landscape authority and explicit `recovery_required` exclusions.
-Integrated verification is recorded in the
-[ACA plan](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification); see the
+Local PostgreSQL tests cover run handoff in
+`tests/testcontainer/web/test_cross_process_engine_handoff_postgres.py`. See the
 [handoff contract](../../docs/reference/deployment-platforms.md#durable-run-handoff).
 
 Verification is limited to local PostgreSQL mechanism and integration evidence;

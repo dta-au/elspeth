@@ -465,8 +465,8 @@ consulted.
 |-------|------|----------|---------|-------------|
 | `auth_provider` | string | No | `"local"` | `local`, `entra`, `google`, `oidc`, or `vanguard`. Selects the profile that decides every other rule in this section |
 | `registration_mode` | string | No | `"open"` | `open`, `email_verified`, or `closed`. Governs **local** self-registration only. Under any identity provider it is accepted and inert: an SSO first login is always pending an administrator regardless of this value |
-| `workflow_governance` | string | No | `"off"` | `off` or `on`. Declares the workflow-governance mode for later approval, review, and library authorities. With `on`, readiness refuses local authentication with `registration_mode: open` (R11) and requires a valid `compartment_id`. The configured value remains `on` when readiness fails |
-| `dev_admin_user` | string | `local` only | - | Names the one local-auth user granted the in-app user-management surface (`/api/auth/admin/users`). Unset removes that surface entirely. Setting it under any identity provider refuses at load: `dev_admin_user requires auth_provider=local; IdP deployments must not carry it`. A blank value is refused too |
+| `workflow_governance` | string | No | `"off"` | `off` or `on`. See [run approval and readiness requirements](environment-variables.md#elspeth_web__workflow_governance). |
+| `dev_admin_user` | string | `local` only | - | Allows one named local user to manage local accounts (`/api/auth/admin/users`). Active administrators retain access when unset. Setting it under any identity provider refuses at load: `dev_admin_user requires auth_provider=local; IdP deployments must not carry it`. A blank value is refused too |
 
 `registration_mode: email_verified` on a non-local host (anything other than
 `127.0.0.1`, `localhost` or `::1`) additionally requires a publicly reachable
@@ -558,8 +558,7 @@ provider cannot be reached, the process exits with `FATAL: SSO discovery
 failed`.
 
 **What skipping discovery costs, and why these are not for permanent use.**
-The exact-issuer check lives inside the discovery path: it is the comparison
-that produces `discovery document failed the exact issuer check`. With the
+Discovery checks the exact issuer [at startup](../guides/identity-providers.md#the-task-starts-and-immediately-exits). With the
 trio configured, the provider's document is never fetched, so that check never
 runs, and the origin policy is the only remaining tie between the configured
 issuer and the endpoints in use. Second, `sso_jwks_uri` becomes a fixed
@@ -1186,6 +1185,9 @@ For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can mak
 
 Before dependencies or rows run, ELSPETH checks every local append file, even an unused one, and asks you to repair an incompatible file or choose another output.
 
+Without `collision_policy`, `mode: write` replaces an existing file. Choose
+`fail_if_exists` or `auto_increment` to preserve earlier results.
+
 **One path for two outputs.** Two outputs of one run may name the same local
 file only if each uses `append_or_create` (all rows in one file) or
 `auto_increment` (one numbered file each). Appending also needs one file format
@@ -1246,7 +1248,7 @@ from the ordinary AWS default credential chain, so on ECS you grant the task
 role access to the target prefix rather than configuring keys. The sink calls
 `HeadObject` before `PutObject` — to reconcile an existing object against the
 run's write plan — so the identity needs `s3:GetObject` as well as
-`s3:PutObject` on the key it writes.
+`s3:PutObject` on the key it writes and `s3:ListBucket` on the bucket to distinguish an absent object.
 
 ```yaml
 sinks:
@@ -3838,7 +3840,8 @@ sources:
       path: data/prompts.csv
       on_validation_failure: discard
       schema:
-        mode: observed
+        mode: flexible
+        fields: ["text: str"]
 
 transforms:
   # First LLM transform
@@ -4019,8 +4022,8 @@ transforms:
 Configure operational telemetry exports (OTLP, Azure Monitor, Datadog, console). Telemetry provides **real-time operational visibility** alongside the Landscape audit trail.
 
 **Key distinction:**
-- **Landscape**: Legal record, complete lineage, persisted forever, source of truth
-- **Telemetry**: Operational visibility, real-time streaming, ephemeral, for dashboards/alerting
+- **Landscape**: Authoritative audit record with complete lineage, persisted forever
+- **Telemetry**: Operational visibility, real-time streaming, ephemeral, for dashboards/alerting. Delivery is not guaranteed
 
 ```yaml
 telemetry:
@@ -4054,7 +4057,7 @@ telemetry is disabled.
 |-------|----------------|--------|----------|
 | `lifecycle` | Run start/complete, phase transitions | ~10-20/run | Production monitoring |
 | `rows` | Lifecycle + row creation, transform completion, gate routing, field-resolution mapping | N × M events | Debugging, progress tracking |
-| `full` | Rows + external call details (LLM prompts/responses, HTTP, SQL) | High | Deep debugging, call analysis |
+| `full` | Rows + external call details (LLM prompts/responses, HTTP, SQL) | High | Deep debugging with [approved destinations](../guides/telemetry.md#granularity-levels) |
 
 **Choosing a granularity:**
 
@@ -4094,13 +4097,11 @@ telemetry:
 
 | Mode | Behavior | Trade-off |
 |------|----------|-----------|
-| `block` | Block pipeline when exporters can't keep up | Complete telemetry, may slow pipeline |
+| `block` | Wait up to 30 seconds for queue space, then drop the incoming event | Fewer lost events, may slow pipeline |
 | `drop` | Evict the oldest queued event to admit the newest when full | No pipeline impact, lossy telemetry |
 | `slow` | Reserved | Refused at runtime |
 
-**Not yet met in 0.8.22:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
-
-**Recommendation:** Use `block` for debugging sessions (complete data), `drop` for production (no pipeline impact).
+**Recommendation:** Use `drop` in production, so that a run does not wait for monitoring. Use `block` while debugging, to lose fewer events. Neither mode guarantees delivery. The complete record is Landscape.
 
 ### Exporter Configuration
 
@@ -4457,6 +4458,9 @@ gates:
 
 ## Complete Example
 
+Load `OTEL_TOKEN` and the [fingerprint key](environment-variables.md#elspeth_fingerprint_key)
+from your secret store. This example sends telemetry to a local collector on port 4317.
+
 ```yaml
 # Sources - where data comes from (one or more named sources)
 sources:
@@ -4480,6 +4484,7 @@ sinks:
     on_write_failure: discard
     options:
       path: output/normal.csv
+      collision_policy: fail_if_exists
       schema:
         mode: observed
 
@@ -4488,6 +4493,7 @@ sinks:
     on_write_failure: discard
     options:
       path: output/high_values.csv
+      collision_policy: fail_if_exists
       schema:
         mode: observed
 
@@ -4496,6 +4502,7 @@ sinks:
     on_write_failure: discard
     options:
       path: output/quarantine.csv
+      collision_policy: fail_if_exists
       schema:
         mode: observed
 

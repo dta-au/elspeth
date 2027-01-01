@@ -107,6 +107,8 @@ currently have no automatic pruning policy.
 The integrated implementation has completed default-suite and serial
 PostgreSQL verification, including local process-crash evidence; see
 [final verification](https://github.com/dta-au/elspeth/blob/58b25d524d9c5a2550b0f895ea8f70e1dea9ea51/docs/plans/2026-09-10-aca-pivot-and-replica-residuals.md#final-verification).
+**Correction (2027-01-01).** The linked results cover the feature tree before
+the merge. The plan records release verification as pending.
 The executable surfaces are
 `tests/testcontainer/web/test_cross_process_run_control_postgres.py`,
 `tests/testcontainer/web/test_cross_process_run_reconciliation_postgres.py`

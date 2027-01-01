@@ -464,7 +464,7 @@ CoalesceExecutor.accept(token, coalesce_name, coordination_token=leader)
     │
     ├── Validate branch_name is in expected branches
     │
-    ├── Record token arrival and begin_node_state(PENDING)
+    ├── Record token arrival with begin_node_state() (OPEN)
     │
     ├── Evaluate merge condition via _should_merge(settings, pending)
     │   │
@@ -488,7 +488,7 @@ CoalesceExecutor.accept(token, coalesce_name, coordination_token=leader)
         ├── TokenManager.coalesce_tokens(parents, merged_data, node_id,
         │                             parent_completions, coordination_token=leader)
         ├── Record COALESCED outcome for all consumed tokens
-        ├── Complete all pending node_states with COMPLETED
+        ├── Complete all held node_states with COMPLETED
         ├── Mark key as completed (for late arrival detection)
         └── Return CoalesceOutcome(merged_token=...)
 ```
@@ -631,7 +631,7 @@ run — two sources never share a `row_id`. Three operational consequences:
 
 | Record | Contents |
 |--------|----------|
-| `node_states` | One per arriving branch (PENDING until merge, then COMPLETED). One for merged output. |
+| `node_states` | One per arriving branch (OPEN while held, then COMPLETED on merge or FAILED on group failure). One for merged output. |
 | `token_outcomes` | Consumed tokens: `outcome=success, path=coalesced`. Merged token: outcome determined by downstream journey. |
 | `routing_events` | Edge from coalesce node to next node (MOVE mode) |
 | Metadata | `policy`, `expected_branches`, `branches_arrived`, `arrival_order`, `wait_duration_ms`, `union_field_collisions` (if any) |

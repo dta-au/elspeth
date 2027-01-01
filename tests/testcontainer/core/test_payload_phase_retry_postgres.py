@@ -18,7 +18,7 @@ from tests.fixtures.payload_files import _DATA, _KEY
 from tests.helpers.payload_arbitration import limits
 from tests.helpers.payload_waits import Counts, first_call_fails, hold_database, record_counts, shipped_store
 from tests.helpers.postgres_target import postgres_test_target, provisioned_postgres_url
-from tests.unit.core.payload_ledger.test_phase_retry import PhaseRetryCases, _store, expected, read, register, registered
+from tests.unit.core.payload_ledger.test_phase_retry import PhaseRetryCases, _store, expected, read, register, registered, save, write_file
 
 from elspeth.contracts.payload_policy import ArbitrationLimits, OperationDeadline
 from elspeth.core.landscape.database import LandscapeDB
@@ -235,9 +235,10 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
             conn.exec_driver_sql("SELECT pg_sleep(0.9)")
             return result
 
+        fact = write_file(store, _DATA)
         # Three attempts of 0.3, 0.6 and 0.9 s, with 0.5 s for everything that is not work.
         with caplog.at_level("WARNING", logger=arbitration.__name__), patch.object(module, target, side_effect=slow):
-            register(store, _DATA, deadline=OperationDeadline(monotonic() + 0.5))
+            save(store, fact, deadline=OperationDeadline(monotonic() + 0.5))
         assert allowed == ["300ms", "600ms", "1200ms"]
         messages = [record.getMessage() for record in caplog.records if record.name == arbitration.__name__]
         assert len(messages) == 2
@@ -254,8 +255,9 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
 
         # The next operation starts with the ordinary limit again.
         allowed.clear()
+        fact = write_file(store, b"next")
         with patch.object(module, target, side_effect=slow):
-            register(store, b"next", deadline=OperationDeadline(monotonic() + 0.5))
+            save(store, fact, deadline=OperationDeadline(monotonic() + 0.5))
         assert allowed[0] == "300ms"
 
     @pytest.mark.timing_sensitive
@@ -298,13 +300,14 @@ class TestPostgresPhaseRetry(PhaseRetryCases):
             sleep(0.5)
             conn.exec_driver_sql("DO $$ BEGIN RAISE EXCEPTION 'chosen as the victim' USING ERRCODE = '40P01'; END $$")
 
+        fact = write_file(store, _DATA)
         deadline = OperationDeadline(monotonic() + 2.0)
         with (
             RunLockWaits(ledger_db.engine, run_id="a-run", stop=None).at_work() if at_work else nullcontext(),
             patch.object(module, "write_uses_on", side_effect=loses),
             pytest.raises(PayloadContentionError) as failure,
         ):
-            register(store, _DATA, deadline=deadline)
+            save(store, fact, deadline=deadline)
         assert "elspeth resume" in failure.value.__notes__[0] and "last wait was: deadlock" in failure.value.__notes__[0]
         # The first eight losses of a run at work are free. Then both use the budget up.
         assert 2 <= len(claims) - (8 if at_work else 0) <= 4

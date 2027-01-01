@@ -27,7 +27,7 @@ ELSPETH has three fundamentally different trust tiers with distinct handling rul
 
 **Why this matters for audit integrity:**
 
-The audit trail is the legal record. Silently coercing bad data is evidence tampering. If an auditor asks "why did row 42 get routed here?" and we give a confident wrong answer because we coerced garbage into a valid-looking value, we've committed fraud.
+The audit trail must show what happened. If ELSPETH turned a damaged value into one that looked valid, an auditor asking “Why was row 42 routed here?” could get the wrong answer without any sign of the fault. ELSPETH stops when it detects damaged audit data.
 
 **Examples of Tier 1 data:**
 - `landscape.query.get_node_states_for_token(token_id)` results
@@ -46,7 +46,7 @@ node_id = node_states[0].node_id  # Direct access - crash if missing
 node_states = landscape.query.get_node_states_for_token(token_id)
 node_id = getattr(node_states[0], 'node_id', None)  # NO! Hides corruption
 if node_id is None:
-    node_id = "unknown"  # NO! Evidence tampering
+    node_id = "unknown"  # Wrong: records a value that was never there
 ```
 
 ### Tier 2: Pipeline Data (Post-Source) - ELEVATED TRUST ("Probably OK")
@@ -89,18 +89,18 @@ first = row["items"][0]  # 💥 IndexError - wrap this!
 
 **Correct handling:**
 ```python
-def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
     # Wrap operations that can fail on valid-typed but problematic values
     try:
         result = row["numerator"] / row["denominator"]
     except ZeroDivisionError:
-        return TransformResult.error({"reason": "division_by_zero"})
+        return TransformResult.error({"reason": "invalid_input", "error_type": "division_by_zero", "field": "denominator"})
 
     output = row.to_dict()
     output["result"] = result
     return TransformResult.success(
-        PipelineRow(output, row.contract),
-        success_reason={"action": "calculated_result", "fields_added": ["result"]},
+        PipelineRow(output, self._align_output_contract(row.contract)),
+        success_reason={"action": "transformed", "fields_added": ["result"]},
     )
 ```
 
@@ -160,7 +160,7 @@ Transforms that make external calls (LLM APIs, HTTP requests, database queries) 
 ### The Pattern for External Calls
 
 ```python
-def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
     # row enters as Tier 2 (pipeline data - trust the schema)
     customer_id = row["customer_id"]  # Direct access OK - it's Tier 2
 
@@ -182,7 +182,7 @@ def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
     output = row.to_dict()
     output["llm_classification"] = parsed["category"]  # Safe - validated above
     return TransformResult.success(
-        PipelineRow(output, row.contract),
+        PipelineRow(output, self._align_output_contract(row.contract)),
         success_reason={"action": "classified", "fields_added": ["llm_classification"]},
     )
 ```
@@ -314,7 +314,7 @@ The recorded call remains intact.
 
 | Scenario | Correct Response | WRONG Response |
 |----------|------------------|----------------|
-| Plugin method throws exception | **CRASH** - bug in our code | Catch and log silently |
+| Plugin method throws an unexpected exception | **CRASH** - bug in our code | Catch and log silently |
 | Plugin returns wrong type | **ROUTE the row as a `PluginContractViolation`** (Tier 2), recording the bug as evidence with the field, both type names, who declared the type (`declared_by`: the operator's schema, the plugin itself, or upstream) and whether the transform created the field or rewrote an input field (`authorship`) ([ADR-050](../architecture/adr/050-transform-outputs-declare-sources-infer-and-lock.md)); a plugin that emits a field it never declared is Tier 1 and **CRASHES** | Coerce to expected type |
 | Plugin missing expected attribute | **CRASH** - interface violation | Use `getattr(x, 'attr', default)` |
 | User data has wrong type | Quarantine row, continue | Crash the pipeline |
@@ -341,7 +341,7 @@ except Exception:
 result = transform.process(row, ctx)  # Let it crash
 ```
 
-If `transform.process()` has a bug, we MUST know about it. Silently passing through the original row means the audit trail now contains data that "looks processed" but wasn't - this is evidence tampering.
+A bug in `transform.process()` must be visible. Passing the original row through silently would record it as processed even though the transform failed.
 
 ### NOT a Plugin Marketplace
 
@@ -399,20 +399,20 @@ Even type-valid row data can cause operation failures. Wrap these operations:
 
 ```python
 # CORRECT - wrapping operations on their data
-def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
     try:
         result = row["numerator"] / row["denominator"]  # Their data can be 0
     except ZeroDivisionError:
-        return TransformResult.error({"reason": "division_by_zero"})
+        return TransformResult.error({"reason": "invalid_input", "error_type": "division_by_zero", "field": "denominator"})
     output = row.to_dict()
     output["result"] = result
     return TransformResult.success(
-        PipelineRow(output, row.contract),
-        success_reason={"action": "calculated_result", "fields_added": ["result"]},
+        PipelineRow(output, self._align_output_contract(row.contract)),
+        success_reason={"action": "transformed", "fields_added": ["result"]},
     )
 
 # WRONG - wrapping access to OUR internal state
-def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
+def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
     try:
         batch_avg = self._total / self._batch_count  # OUR bug if _batch_count is 0
     except ZeroDivisionError:
@@ -426,17 +426,12 @@ def process(self, row: PipelineRow, ctx: PluginContext) -> TransformResult:
 - **External API responses**: Validating JSON structure from LLM providers or HTTP endpoints before processing
 - **Source plugin input**: Coercing/validating external data at ingestion (see Tier 3 above)
 
-```python
-# CORRECT - external API response is Tier 3
-try:
-    response = requests.get(url)
-    data = response.json()
-except (requests.RequestException, json.JSONDecodeError) as e:
-    return TransformResult.error({"reason": "api_call_failed", "error": str(e)})
+Use the [audited client](../contracts/plugin-protocol.md) for the request.
+After decoding the reply, check its structure before reading the result:
 
-# Validate structure before trusting
+```python
 if not isinstance(data, dict) or "result" not in data:
-    return TransformResult.error({"reason": "invalid_response_structure"})
+    return TransformResult.error({"reason": "malformed_response"})
 ```
 
 #### 3. Framework Boundaries
@@ -504,7 +499,7 @@ Ask yourself these questions:
 3. **What's the failure mode?**
    - User data problem: Quarantine row, continue pipeline, audit records problem
    - Our bug: Crash immediately, fix the code
-   - External system down: Return error, retry policy handles it
+   - For a transient outage, raise `PluginRetryableError` with `retryable=True`, `ConnectionError` or `TimeoutError` to request another attempt. A returned error goes straight to `on_error`.
 
 4. **Is this defensive pattern hiding a bug?**
    - If removing the pattern would reveal a bug in our code: Remove it, fix the bug

@@ -1,6 +1,12 @@
 # Runbook: Incident Response
 
-Investigate and resolve production pipeline issues.
+If you suspect unauthorised access, disclosure or damage to audit records,
+stop here. Follow [incident response and continuity][security] before restarting
+services or changing data.
+
+[security]: ../security-assurance/13-incident-response-and-continuity.md
+
+[Confirm the audit database](database-maintenance.md#assess-current-state) before using the example path `runs/audit.db`. The CLI default is `data/audit.db`.
 
 ---
 
@@ -63,14 +69,18 @@ Investigate and resolve production pipeline issues.
 
 ### Recovery Steps
 
-1. **If process crashed:**
+1. **If the CLI process crashed**, work from the original directory with the
+   original `settings.yaml`. For another filename, add `--settings` and its path
+   to both commands. Confirm that it names the right Landscape database.
+
    ```bash
-   # Process the rows that are not finished
-   elspeth resume <RUN_ID> --execute
+   umask 077
+   elspeth resume "${RUN_ID:?set the run ID}"
    ```
 
-   Run `elspeth resume <RUN_ID>` without `--execute` only when you want to
-   inspect whether the run can resume without continuing processing.
+   [Review eligibility and uncertain writes](resume-failed-run.md) before
+   continuing. An unfinished request can be sent and charged again. Once safe,
+   use `elspeth resume <RUN_ID> --execute`, substituting the checked ID.
 
    If a web server started the run and it is still `running`, restart the web
    server: it continues the run. `elspeth resume` refuses such a run. To take
@@ -132,7 +142,7 @@ Investigate and resolve production pipeline issues.
 
 1. **Identify affected rows:**
    ```bash
-   sqlite3 runs/audit.db "
+   sqlite3 -readonly runs/audit.db "
      SELECT r.row_id, r.row_index, o.sink_name
      FROM token_outcomes o
      JOIN tokens t ON o.token_id = t.token_id
@@ -150,7 +160,7 @@ Investigate and resolve production pipeline issues.
 
 3. **Check configuration:**
    ```bash
-   sqlite3 runs/audit.db "
+   sqlite3 -readonly runs/audit.db "
      SELECT settings_json FROM runs WHERE run_id = '<RUN_ID>';
    " | python -m json.tool
    ```
@@ -188,7 +198,7 @@ Investigate and resolve production pipeline issues.
 
 1. **Check source row creation rate:**
    ```bash
-   sqlite3 runs/audit.db "
+   sqlite3 -readonly runs/audit.db "
      SELECT
        strftime('%Y-%m-%d %H:%M', created_at) as minute,
        COUNT(*) as rows_per_minute
@@ -216,7 +226,7 @@ Investigate and resolve production pipeline issues.
    "
 
    # Database query plan
-   sqlite3 runs/audit.db "EXPLAIN QUERY PLAN SELECT * FROM node_states ns JOIN tokens t ON ns.token_id = t.token_id WHERE t.row_id = 'xxx';"
+   sqlite3 -readonly runs/audit.db "EXPLAIN QUERY PLAN SELECT * FROM node_states ns JOIN tokens t ON ns.token_id = t.token_id WHERE t.row_id = 'xxx';"
    ```
 
 3. **Check rate limiting.** Compare the measured waits with the run's
@@ -230,7 +240,7 @@ Investigate and resolve production pipeline issues.
 
 | Symptom | Likely Cause | Fix |
 |---------|--------------|-----|
-| Steady slowdown | Database bloat | Run VACUUM, add indexes |
+| Steady slowdown | Database bloat | [Check slow queries](database-maintenance.md#slow-queries) |
 | Sudden slowdown | External API throttling | Check rate limits |
 | Memory growth | Large payloads | Check payload sizes |
 | CPU spike | Complex transforms | Profile transform code |
@@ -251,10 +261,7 @@ Investigate and resolve production pipeline issues.
          requests_per_minute: 30
    ```
 
-3. **Vacuum database**:
-   ```bash
-   sqlite3 runs/audit.db "VACUUM;"
-   ```
+3. Stop writers and verify a backup before [database maintenance](database-maintenance.md#vacuum-and-analyze).
 
 ---
 
@@ -307,7 +314,7 @@ Prevention: [What changes will prevent recurrence]
 |-----------|-------------|
 | P1 not resolved in 30 min | Engineering lead |
 | Data integrity concerns | Data team lead + compliance |
-| Security incident | Security team |
+| Security incident | [Incident response and continuity][security] |
 | External API issues | Vendor support |
 
 ---
@@ -325,6 +332,8 @@ Prevention: [What changes will prevent recurrence]
 ---
 
 ## See Also
+
+- [Security incidents][security]
 
 - [Resume Failed Run](resume-failed-run.md)
 - [Investigate Routing](investigate-routing.md)

@@ -57,19 +57,23 @@ sudo chown -R 1654:1654 ./data
 sudo chmod 0700 ./data ./data/blobs ./data/outputs
 ```
 
-Generate fresh signing keys in the shell, then pass all required web settings
-into the container. The durable Composer job budget is five minutes, independent of the transport idle ceiling.
+For a new installation, generate both signing keys once in your secret store.
+For example, have the store capture `openssl rand -hex 32` for `ELSPETH_WEB__SECRET_KEY`
+and `openssl rand -base64 32` for `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY`
+without displaying either result. Export both variables and provide your [models, credentials and prompt
+guards](../reference/environment-variables.md#web-llm-configuration) through an
+owner-only Docker environment file named by `WEB_ENV_FILE`. The durable Composer job budget is five minutes, independent of the transport idle ceiling.
 The declared ceiling is six minutes; any proxy in front must support that ceiling:
 
 ```bash
-export ELSPETH_WEB_SECRET_KEY="$(openssl rand -hex 32)"
-export ELSPETH_WEB_SHAREABLE_LINK_SIGNING_KEY="$(openssl rand -base64 32)"
-
+: "${ELSPETH_WEB__SECRET_KEY:?load the saved key}"
+: "${ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY:?load the saved key}"
 docker run --rm --name elspeth-web \
   -p 8451:8451 \
+  --env-file "${WEB_ENV_FILE:?set the file path}" \
   -e ELSPETH_WEB__DATA_DIR=/app/data \
-  -e ELSPETH_WEB__SECRET_KEY="${ELSPETH_WEB_SECRET_KEY}" \
-  -e ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY="${ELSPETH_WEB_SHAREABLE_LINK_SIGNING_KEY}" \
+  -e ELSPETH_WEB__SECRET_KEY \
+  -e ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY \
   -e ELSPETH_WEB__COMPOSER_MAX_COMPOSITION_TURNS=15 \
   -e ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS=200000 \
   -e ELSPETH_WEB__COMPOSER_MAX_DISCOVERY_TURNS=10 \
@@ -82,7 +86,7 @@ docker run --rm --name elspeth-web \
 ```
 
 `ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS` is required; `200000` is a
-placeholder. Set it to your model gateway's prompt-token limit, reserving room for completion tokens and provider overhead. The Composer uses a conservative estimate: the shipped skill and tools use a measured static rate before usage is available, while foreign content costs one token per byte. Large protected content can therefore be refused before the model's actual token limit.
+placeholder. Set it to your model gateway's prompt-token limit, reserving room for completion tokens and provider overhead. See [Web deployment variables](../reference/environment-variables.md#web-deployment-variables) for history and request limits.
 
 The explicit `0.0.0.0` bind is required for Docker's published port to reach
 the process; the native CLI keeps its safer `127.0.0.1` default. From another
@@ -92,8 +96,20 @@ terminal, check readiness with:
 curl -fsS http://127.0.0.1:8451/api/ready
 ```
 
-For persistent deployments, store both generated keys in a secret manager and
-reuse them across restarts. Rotating `ELSPETH_WEB__SECRET_KEY` invalidates
+For a new installation with local sign-in, create the first administrator
+in the running container. Choose a private password at the prompt.
+
+```bash
+docker exec -it elspeth-web elspeth composer users add admin1 \
+  --display-name "Administrator" --email admin1@example.com --data-dir /app/data
+docker exec elspeth-web elspeth composer users bootstrap-admin local admin1 \
+  --note "First administrator" --data-dir /app/data
+```
+
+Sign in as `admin1`. In **People & access**, create a separate local account
+and admit it with the `user` role to build and run pipelines.
+
+Reuse both keys across restarts. Rotating `ELSPETH_WEB__SECRET_KEY` invalidates
 sessions; rotating `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` invalidates
 existing shareable links. Never bake either key into an image or commit it.
 
@@ -141,11 +157,14 @@ one persistent host. Azure production requires external Azure Database for
 PostgreSQL. Azure VM SQLite is supported only for explicitly non-production use
 on one persistent host.
 
+Load both keys from the secret store. A live OpenRouter pipeline sends row
+content to OpenRouter and the model provider at your account’s expense.
+
 ```bash
 docker run --rm \
   -e DATABASE_URL="sqlite:////app/data/audit.db" \
-  -e OPENROUTER_API_KEY="${OPENROUTER_API_KEY}" \
-  -e ELSPETH_FINGERPRINT_KEY="${ELSPETH_FINGERPRINT_KEY}" \
+  -e OPENROUTER_API_KEY \
+  -e ELSPETH_FINGERPRINT_KEY \
   -v $(pwd)/config:/app/config:ro \
   -v $(pwd)/input:/app/input:ro \
   -v $(pwd)/output:/app/output \
@@ -205,7 +224,7 @@ docker run --rm \
 Set `ROW_ID` to a Landscape row ID from the latest run, for example:
 
 ```bash
-ROW_ID=$(docker run --rm --entrypoint python -v "$(pwd)/data:/app/data:ro" \
+ROW_ID=$(docker run --rm --entrypoint python -v "$(pwd)/data:/app/data" \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG} -c '
 import sqlite3
 db = sqlite3.connect("file:/app/data/audit.db?mode=ro", uri=True)
@@ -322,15 +341,13 @@ must establish fresh connections.
 1. Create the repository-root `.env`:
 
    ```bash
+   umask 077
    cp deploy/compose/.env.example .env
    chmod 600 .env
    ```
 
-2. Generate each of the five database passwords independently:
-
-   ```bash
-   openssl rand -hex 24
-   ```
+2. Have your secret store capture `openssl rand -hex 24` independently for
+   each password without displaying the results.
 
    Store distinct results in `.env` as `POSTGRES_PASSWORD`,
    `POSTGRES_SESSION_SCHEMA_PASSWORD`, `POSTGRES_LANDSCAPE_SCHEMA_PASSWORD`,
@@ -667,12 +684,15 @@ For general ELSPETH troubleshooting (API errors, configuration issues, etc.), se
 
 **Cause:** Missing required environment variable.
 
-**Fix:** Pass the key when you are ready to execute the pipeline.
+**Fix:** Load the original `ELSPETH_FINGERPRINT_KEY` from your secret store.
+For a new installation, generate it once with `openssl rand -hex 32` and
+save it for every run and resume. Export it before starting the container.
+
 ```bash
-export ELSPETH_FINGERPRINT_KEY="$(openssl rand -hex 32)"
+: "${ELSPETH_FINGERPRINT_KEY:?load the saved key}"
 : "${IMAGE_TAG:?set the confirmed published image tag}"
 docker run --rm \
-  -e ELSPETH_FINGERPRINT_KEY="${ELSPETH_FINGERPRINT_KEY}" \
+  -e ELSPETH_FINGERPRINT_KEY \
   -v "$(pwd)/config:/app/config:ro" \
   -v "$(pwd)/input:/app/input:ro" \
   -v "$(pwd)/output:/app/output" \
@@ -686,10 +706,10 @@ docker run --rm \
 - [Deployment Platforms](../reference/deployment-platforms.md) - Maintained and BYO support boundaries
 - [AWS ECS Cold Install](../runbooks/aws-ecs-cold-install.md) - Complete disposable stack with Aurora, monitoring, and Bedrock
 - [AWS ECS Existing-Service Redeploy](../runbooks/aws-ecs-existing-service-redeploy.md) - Everyday immutable image redeploy
-- [AWS ECS Full Acceptance Runbook](../runbooks/aws-ecs-deployment.md) - Disposable Scenario A provisioning and acceptance
+- [AWS ECS Full Acceptance Runbook](../runbooks/aws-ecs-deployment.md) - On hold in 0.8.22. Read the stop notice first
 - [Azure Container Apps Cold Install](../runbooks/azure-container-apps-cold-install.md) - Bicep environment with external PostgreSQL and NFS Azure Files
-- [Azure Container Apps Existing-Service Redeploy](../runbooks/azure-container-apps-existing-service-redeploy.md) - Digest-pinned revision rollout
-- [Azure Container Apps Full Acceptance Runbook](../runbooks/azure-container-apps-deployment.md) - Disposable 0.8.22 test and fix-on-fail procedure
+- [Azure Container Apps Existing-Service Redeploy](../runbooks/azure-container-apps-existing-service-redeploy.md) - On hold in 0.8.22. Read the notice first
+- [Azure Container Apps Full Acceptance Runbook](../runbooks/azure-container-apps-deployment.md) - Live acceptance is on hold in 0.8.22
 - [Your First Pipeline](your-first-pipeline.md) - Getting started guide
 - [Configuration Reference](../reference/configuration.md) - Complete config options
 - [Runbooks](../runbooks/) - Operational procedures

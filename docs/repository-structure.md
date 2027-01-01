@@ -49,7 +49,7 @@ source tree.
 ## One level down (where it aids placement)
 
 - **`config/`** → `cicd/` (one folder per CI policy: cells, allowlists, defaults), `mcp/` (MCP server configuration).
-- **`scripts/`** → `cicd/`, `codex_lenses/`, `eval/`, `git-hooks/`, `red_team/`, `scan-groups/`, `skill_rgr/`, `state_engine_assessment_lib/`, `archive/` (superseded one-offs), plus top-level utility scripts (`generate_test_data.py`, `run_mutation_testing.py`, `validate_deployment.py`, `deploy-vm.sh`, `smoke-test.sh`).
+- **`scripts/`** → `cicd/`, `codex_lenses/`, `git-hooks/`, `red_team/`, `skill_rgr/`, `state_engine_assessment_lib/`, plus top-level utility scripts (`generate_test_data.py`, `run_mutation_testing.py`, `validate_deployment.py`, `deploy-vm.sh`, `smoke-test.sh`).
 - **`tools/`** → `pdf/` (Typst/Pandoc artifact builds).
 - **`evals/`** → dated run folders (`2026-05-03-composer/`, `2026-05-06-endpoint-validation/`), `composer-harness/`, `composer-rgr/`, the tracked scenario corpora `composer-battery/`, `composer-parity/` and `composer-standard-battery/`, and `lib/` (shared eval code).
 - **`data/`** → `skills/` (deployment examples of the live composer skill prompt); runtime DBs live here at deploy time (gitignored).
@@ -66,12 +66,13 @@ source tree.
 | You are adding… | Put it in… |
 | --- | --- |
 | A new CI policy / allowlist / rule config | `config/cicd/<policy>/` |
-| The runnable logic for a CI check | `scripts/cicd/` |
+| A static analysis rule | `elspeth-lints/src/elspeth_lints/rules/` ([author guide](elspeth-lints/rule-author-guide.md)) |
+| Other CI support code | `scripts/cicd/` |
 | A GitHub Actions workflow | `.github/workflows/` |
 | A general dev/repo automation script | `scripts/` (or the matching `scripts/<area>/`) |
 | A build that renders a distributable PDF/artifact | `tools/<artifact>/` |
 | A new example pipeline | `examples/<scenario>/` |
-| A design/plan/spec doc | `docs/` while active → remove from tracked active docs once implemented; maintainers may preserve it in ignored `docs-archive/` |
+| A plan, a review or a working note | Not tracked: an ignored folder such as `notes/`. What lasts from it goes into an ADR, a contract or a guide |
 | An evaluation scenario or harness change | `evals/` |
 | A deployable artifact (service unit, env template) | `deploy/` |
 | A throwaway working file | `scratch/` (gitignored) — **never** commit it |
@@ -93,7 +94,8 @@ either has a stated boundary (✓) or a flagged problem (⚠, see
 
 - `.github/workflows/` — **when** CI runs (triggers, job orchestration).
 - `config/cicd/` — **what** is enforced (declarative policy cells, allowlists, defaults).
-- `scripts/cicd/` — **how** a check executes (the runnable analysis logic).
+- `elspeth-lints/` — source analysis rules and their runner.
+- `scripts/cicd/` — other CI support code.
 
 ### scripts/ vs tools/
 

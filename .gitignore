@@ -53,6 +53,13 @@ docs/bugs/generated/
 /docs/quality-audit/findings-panel-raw/
 docs/audit/triage/
 docs-archive/
+# One-off scripts, trial prompts, worklists and reviews: keep them local.
+/docs/architecture/reviews/
+/scripts/archive/
+/scripts/eval/
+/scripts/scan-groups/
+/scripts/skill_rgr/candidates/
+/scripts/skill_rgr/findings/
 # Local review notes and reports.
 /docs/reviews/
 /docs/agents/

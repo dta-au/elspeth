@@ -1,6 +1,6 @@
 # Upload a PDF and summarize its text
 
-This example uses the current ELSPETH public HTTPS API. It creates a session, uploads a one-page PDF, asks Composer to add an LLM step, obtains approval, runs the workflow and checks the resulting JSONL record. Each invocation creates a new session and can incur provider charges.
+This example requires the [0.8.22 API](../../0.8.22.md). It creates a session, uploads a one-page PDF, asks Composer to add an LLM step, obtains approval, runs the workflow and checks the resulting JSONL record. Each invocation retains a new session and sends document content to the configured model provider at the account’s expense.
 
 ## Run
 
@@ -9,6 +9,7 @@ Use Python 3 and curl 7.82 or later. The deployment needs local sign-in, an acco
 From this directory, set `ELSPETH_ORIGIN` to the deployment’s HTTPS origin and run:
 
 ```sh
+umask 077
 python3 replay.py "$ELSPETH_ORIGIN"
 ```
 

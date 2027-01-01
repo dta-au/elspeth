@@ -56,7 +56,7 @@ def test_readme_upgrading_section_states_the_standing_policy() -> None:
 
 def test_readme_operational_cutover_states_the_live_schema_epochs() -> None:
     text = _upgrade_notes(_readme_text(), "0.8.22")
-    assert "](CHANGELOG.md#0822---2027-01-01)" in text
+    assert "](CHANGELOG.md#0822---2027-01-02)" in text
     assert "Finish or abandon interrupted runs" in text
     assert "Export pipelines and save uploaded files with the old application before upgrading" in text
     assert "Preserve that installation with its databases and files." in text

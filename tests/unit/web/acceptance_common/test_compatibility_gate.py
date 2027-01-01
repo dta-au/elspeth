@@ -1,12 +1,7 @@
-"""The rollback-refusal gate: jq parity over one corpus, fail-closed on shape, the CLI's exit codes.
+"""Check the shared gate against its original jq predicate and the CLI exit codes.
 
-``test_gate_verdicts_match_the_ecs_runbook_jq_filter`` is the parity test plan
-§6.1 item 5 demands: one corpus (the two pre-extraction compatibility records,
-mutated field by field) through the runbook's own ``jq -e`` filter and through
-:func:`compatibility_record_gate`, identical verdicts. The jq filter is read
-from the runbook exactly as ``tests/unit/docs/test_release_version_surfaces.py``
-reads it, so the runbook stays the ECS authority and this predicate is proven
-against it rather than beside it.
+The deployment runbook now covers fresh stores only. Keep the four-clause
+reference here for as long as the shared gate supports both record shapes.
 """
 
 from __future__ import annotations
@@ -30,7 +25,7 @@ from elspeth.web._acceptance_common.compatibility_gate import (
 )
 from elspeth.web._acceptance_common.errors import AcceptanceInputError
 from elspeth.web._acceptance_common.schema_facts import _ROLLBACK_BASELINE_LANDSCAPE_EPOCH, _expected_schema_facts
-from tests.unit.docs.test_release_version_surfaces import _rollback_refusal_jq_filter, _run_jq
+from tests.unit.docs.test_release_version_surfaces import _run_jq
 
 CORPUS = json.loads((Path(__file__).parent / "corpus" / "ecs_receipts.json").read_text(encoding="utf-8"))
 JQ_PRESENT = shutil.which("jq") is not None
@@ -83,25 +78,32 @@ def _mutations(scenario_id: str) -> list[tuple[str, dict[str, object]]]:
     return cases
 
 
-@pytest.mark.skipif(not JQ_PRESENT, reason="jq is the runbook's own gate executable; the parity claim cannot be made without it")
+def _rollback_refusal_jq_filter() -> str:
+    return f"""
+    .backward_compatible == false
+    and .rollback_permitted == false
+    and .schema_facts.previous.landscape_epoch == {_ROLLBACK_BASELINE_LANDSCAPE_EPOCH}
+    and .schema_facts.candidate.landscape_epoch == {SQLITE_SCHEMA_EPOCH}
+    """
+
+
+@pytest.mark.skipif(not JQ_PRESENT, reason="The reference predicate requires jq")
 @pytest.mark.parametrize(("label", "record"), _mutations("B"), ids=[label for label, _ in _mutations("B")])
-def test_gate_verdicts_match_the_ecs_runbook_jq_filter(label: str, record: dict[str, object]) -> None:
+def test_gate_verdicts_match_the_reference_jq_filter(label: str, record: dict[str, object]) -> None:
     query = _rollback_refusal_jq_filter()
     jq_passed = _run_jq(query, record).returncode == 0
     verdict = compatibility_record_gate(record, scenario_id="B")
     assert verdict.passed == jq_passed, (label, verdict)
 
 
-def test_runbook_filter_still_tests_exactly_the_four_clauses() -> None:
-    """If the runbook's jq gate ever grows a clause, the parity corpus must grow with it."""
-    query = _rollback_refusal_jq_filter()
-    lines = [line.strip() for line in query.strip().splitlines()]
-    assert lines == [
-        ".backward_compatible == false",
-        "and .rollback_permitted == false",
-        f"and .schema_facts.previous.landscape_epoch == {_ROLLBACK_BASELINE_LANDSCAPE_EPOCH}",
-        f"and .schema_facts.candidate.landscape_epoch == {SQLITE_SCHEMA_EPOCH}",
-    ]
+def test_gate_reports_exactly_the_four_reference_clauses() -> None:
+    assert GATE_CLAUSES == (
+        "backward_compatible",
+        "rollback_permitted",
+        "previous_landscape_epoch",
+        "candidate_landscape_epoch",
+    )
+    assert compatibility_record_gate({}, scenario_id="B").failed_clauses == GATE_CLAUSES
 
 
 @pytest.mark.parametrize(("label", "record"), _mutations("A"), ids=[label for label, _ in _mutations("A")])

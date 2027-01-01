@@ -16,6 +16,10 @@ history.
 
 | You are... | Read this first |
 | ---------- | --------------- |
+| Assessing security or privacy | [Security assurance pack](security-assurance/README.md) (awaiting human review) |
+| Reviewing Composer changes | [MCP lifecycle](guides/composer-mcp-lifecycle.md), [Sharing pipelines](guides/sharing-pipelines.md) and [Redaction policy changes](guides/redaction-policy-changes.md) |
+| Sequencing model calls | [Ordered LLM queries](guides/ordered-llm-queries.md) |
+| Checking source rules | [ELSPETH lints](elspeth-lints/rationale.md) |
 | New to ELSPETH | [Your First Pipeline](guides/your-first-pipeline.md) then [User Manual](guides/user-manual.md) |
 | Writing pipelines as version-controlled text | [Authoring pipelines in YAML](guides/yaml-authoring.md) |
 | Deploying a new AWS stack | [AWS ECS Cold Install](runbooks/aws-ecs-cold-install.md), then the [Terraform package reference](../deploy/aws-ecs/terraform/README.md) |

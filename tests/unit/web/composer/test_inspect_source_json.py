@@ -170,7 +170,7 @@ async def test_bad_text_after_three_records(env: dict[str, Any], broken: bytes) 
     assert data["warnings"] == [_BEGINNING, "The text after record 3 could not be read. The JSON is malformed."]
 
 
-@pytest.mark.parametrize(("prefix", "suffix"), [(b'{"paid":tru', b"e}]"), (rb'{"name":"\u1234', b'"}]'), (b'{"price":1e-', b"3}]")])
+@pytest.mark.parametrize(("prefix", "suffix"), [(b'{"paid":tru', b"e}]"), (rb'{"name":"\u12', b'34"}]'), (b'{"price":1e-', b"3}]")])
 async def test_uncertain_tail_is_not_called_malformed(env: dict[str, Any], prefix: bytes, suffix: bytes) -> None:
     body = b'[{"id":1},' + prefix.rjust(8182) + suffix
     assert len(json.loads(body)) == 2

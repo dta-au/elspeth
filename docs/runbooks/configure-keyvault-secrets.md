@@ -132,11 +132,14 @@ Use a mode-0600 temporary file so secret values do not appear in command-line
 arguments. Load the provider key from an approved secret source first:
 
 ```bash
+set +x
 set -Eeuo pipefail
 : "${AZURE_OPENAI_API_KEY:?load the Azure OpenAI key from the secret store}"
 : "${AZURE_OPENAI_ENDPOINT:?set the Azure OpenAI endpoint}"
 
-SECRET_FILE=$(mktemp)
+umask 077
+: "${SECRET_DIR:?set an approved private directory for temporary secrets}"
+SECRET_FILE=$(mktemp "$SECRET_DIR/elspeth.XXXXXXXX")
 chmod 600 "$SECRET_FILE"
 trap 'rm -f -- "$SECRET_FILE"' EXIT HUP INT TERM
 
@@ -157,8 +160,10 @@ az keyvault secret set \
   --value "$AZURE_OPENAI_ENDPOINT" \
   --output none
 
-# ELSPETH fingerprint key (used for secret fingerprinting in audit trail)
-openssl rand -hex 32 >"$SECRET_FILE"
+# Generate the audit fingerprint key once for a new installation. Keep it for later runs.
+fingerprint_key=$(openssl rand -hex 32)
+printf '%s' "$fingerprint_key" >"$SECRET_FILE"
+unset fingerprint_key
 az keyvault secret set \
   --vault-name "$VAULT_NAME" \
   --name "elspeth-fingerprint-key" \
@@ -629,36 +634,23 @@ secrets:
 
 2. **Grant access to your user/service** (Step 2 above)
 
-3. **Store secrets one by one:**
-   ```bash
-   # Get the current value through your approved secret handoff path.
-   # Do not print it to the terminal or commit it to a file.
-   read -rsp "Current AZURE_OPENAI_KEY: " CURRENT_VALUE
-   echo
-
-   # Store in Key Vault
-   az keyvault secret set \
-     --vault-name "elspeth-prod-vault" \
-     --name "azure-openai-key" \
-     --value "$CURRENT_VALUE" --output none
-
-   # Verify it was stored without printing the value
-   az keyvault secret show \
-     --vault-name "elspeth-prod-vault" \
-     --name "azure-openai-key" \
-     --query id --output tsv
-   ```
+3. **Check for exposure before storing secrets.** If `.env` was ever committed,
+   treat every secret it contained as exposed. Follow your incident procedure,
+   issue replacements and revoke the exposed credentials at the provider.
+   Use Step 3.1 to store only unexposed values and Step 3.2 to verify them.
 
 4. **Update settings.yaml** to add `secrets:` section (Step 4 above)
 
 5. **Test with dry-run** (Step 5.2 above)
 
-6. **Remove .env file** from git (if not already done):
+6. **Stop tracking `.env`** if it is still tracked. This leaves earlier commits
+   and existing copies unchanged. Review the staged changes before committing.
    ```bash
-   git rm --cached .env
-   echo ".env" >> .gitignore
-   git add .gitignore
-   git commit -m "Configure Key Vault secret source"
+   umask 077
+   git rm --cached -- .env
+   printf '\n.env\n' >> .gitignore
+   git add -- .gitignore
+   git diff --cached --name-status
    ```
 
 7. **Record the vault authentication and access-grant steps in the deployment instructions.**

@@ -282,9 +282,10 @@ Use this path when you want to:
   place
 - start a background run and watch progress in the browser
 
-> **Note:** The Web Composer requires whatever LLM/provider configuration your
-> deployment uses for composition. If you want the fully offline path, use
-> [Option A](#option-a-running-locally-python).
+Before starting Web, [configure the Composer and advisor models, credentials
+and prompt guards](../reference/environment-variables.md#web-llm-configuration).
+Chat sends pipeline context to the providers at your account’s expense. Use
+[Option A](#option-a-running-locally-python) offline.
 
 ### Step 1: Install the Web UI Extra
 
@@ -309,13 +310,17 @@ The FastAPI app serves the built React bundle from
 
 ### Step 3: Create a Local Demo User
 
-Create the required local data roots and generate fresh development-only
-signing keys:
+For a new installation, generate each key once. Use `openssl rand -hex 32`
+for `ELSPETH_WEB__SECRET_KEY` and `openssl rand -base64 32` for
+`ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY`. Save both values privately and
+export them in the shell that will start Web. Reuse them on every restart.
+Run these commands from the repository root.
 
 ```bash
+umask 077
 mkdir -p data/blobs data/outputs
-export ELSPETH_WEB__SECRET_KEY="$(openssl rand -hex 32)"
-export ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY="$(openssl rand -base64 32)"
+: "${ELSPETH_WEB__SECRET_KEY:?load the session key}"
+: "${ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY:?load the base64 signing key}"
 export ELSPETH_WEB__COMPOSER_MAX_COMPOSITION_TURNS=15
 export ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS=200000  # set to your model gateway's prompt-token limit
 export ELSPETH_WEB__COMPOSER_MAX_DISCOVERY_TURNS=10
@@ -327,8 +332,14 @@ elspeth composer users add demo \
   --email demo@example.com
 ```
 
-When prompted, enter `demo12345` as the password. Do not reuse these credentials
-or signing keys outside local development.
+Choose a private password at the prompt. For the first administrator, create
+a separate local account with its own password and grant it the admin role.
+Keep these keys and accounts for this demo only.
+
+```bash
+elspeth composer users add admin1 --display-name "Administrator" --email admin1@example.com
+elspeth composer users bootstrap-admin local admin1 --note "First administrator" --data-dir data
+```
 
 ### Step 4: Start the Web App
 
@@ -336,7 +347,8 @@ or signing keys outside local development.
 elspeth web --host 127.0.0.1 --port 8451
 ```
 
-Open <http://127.0.0.1:8451> and sign in with `demo` / `demo12345`.
+Open <http://127.0.0.1:8451> and sign in as `admin1`. In **People & access**, admit
+`demo` with the `user` role. Sign out and sign in as `demo`.
 
 ### Step 5: Create a Browser-Authored Version
 
@@ -562,7 +574,7 @@ cat output/high_values.csv
 the second transaction in the latest run with SQLite in the container:
 
 ```bash
-ROW_ID=$(docker run --rm --entrypoint python -v "$(pwd)/data:/app/data:ro" \
+ROW_ID=$(docker run --rm --entrypoint python -v "$(pwd)/data:/app/data" \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG} -c '
 import sqlite3
 db = sqlite3.connect("file:/app/data/audit.db?mode=ro", uri=True)
@@ -757,6 +769,7 @@ gates:
     on_error: gate_errors
 ```
 
+Add the `premium` sink above and remove `high_values`, which this gate cannot reach.
 The `output` sink from the walkthrough declares `mode: fixed` with exactly four
 fields, so it rejects the new `tier` field and the pipeline fails to build with
 a schema contract violation on the `tier_router` -> `output` edge. Add
@@ -775,38 +788,17 @@ For comprehensive troubleshooting, see the [Troubleshooting Guide](troubleshooti
 - **"File not found"** - See [File Not Found Errors](troubleshooting.md#file-not-found-errors)
 - **"Permission denied"** - See [Permission Denied on Output](troubleshooting.md#permission-denied-on-output)
 
-### "Invalid schema" error
+### Rows missing from the output
 
-**Symptom:** `ValidationError: field 'amount' expected int, got str`
+Check the summary for rows discarded by the source. If `amount` cannot be
+converted to an integer, correct the input or route `on_validation_failure`
+to a named sink to inspect rejected rows.
 
-**Fix:** Add type coercion in schema:
-```yaml
-schema:
-  mode: fixed
-  fields:
-    - "amount: int"  # Will coerce "1500" to 1500
-```
+### All rows in gate_errors.csv
 
-### Nothing in high_values.csv
-
-**Symptom:** All rows go to normal.csv
-
-**Fix:** Ensure the source schema coerces numeric fields. The expression parser does NOT allow function calls like `int()`:
-```yaml
-# In source config - coerce to int at source
-sources:
-  primary:
-    plugin: csv
-    on_success: gate_in
-    options:
-      schema:
-        mode: fixed
-        fields:
-          - "amount: int"  # Coerces "1500" to 1500
-
-# Then in gate condition - amount is already an int
-condition: "row['amount'] > 1000"
-```
+If `amount` reaches the gate as text, comparing it with `1000` fails and the
+row goes to `gate_errors.csv`. Use the [full source schema and gate](#step-3-understand-the-configuration)
+with all four fields and `amount: int`. The condition cannot call `int()`.
 
 ---
 
@@ -838,23 +830,8 @@ elspeth plugins inspect source csv
 
 ### Web UI Commands
 
-```bash
-uv sync --frozen --extra webui --extra dev
-source .venv/bin/activate
-
-npm --prefix src/elspeth/web/frontend ci
-npm --prefix src/elspeth/web/frontend run build
-
-mkdir -p data/blobs data/outputs
-export ELSPETH_WEB__SECRET_KEY="$(openssl rand -hex 32)"
-export ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY="$(openssl rand -base64 32)"
-export ELSPETH_WEB__COMPOSER_MAX_COMPOSITION_TURNS=15
-export ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS=200000  # set to your model gateway's prompt-token limit
-export ELSPETH_WEB__COMPOSER_MAX_DISCOVERY_TURNS=10
-export ELSPETH_WEB__COMPOSER_TIMEOUT_SECONDS=180.0
-export ELSPETH_WEB__COMPOSER_RATE_LIMIT_PER_MINUTE=60
-elspeth web --host 127.0.0.1 --port 8451
-```
+Follow [Option B](#option-b-running-in-the-web-ui) for model configuration,
+account setup and startup. Reuse the original keys when restarting.
 
 | UI Control | Description |
 |------------|-------------|

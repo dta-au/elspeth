@@ -92,7 +92,7 @@ def test_changelog_preserves_historical_epochs_and_documents_current_compatibili
     current_text = " ".join(current_release.split())
     release_date = current_release.splitlines()[0].strip()
     assert date.fromisoformat(release_date).isoformat() == release_date
-    assert release_date == "2027-01-01"
+    assert release_date == "2027-01-02"
     assert "The last published version was 0.8.19" in current_text
     assert "[0.8.20](#0820---2026-12-01) and [0.8.21](#0821---2026-12-28)" in current_text
     assert "Runs cannot be continued across the upgrade" in current_text

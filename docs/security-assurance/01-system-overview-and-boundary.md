@@ -1,10 +1,10 @@
 # 01 — System overview and boundary
 
-**Status:** product baseline complete; Deployment record required ·
+**Status:** reviewed by AI, not by a person; Deployment record required ·
 **Product source compared with:** ELSPETH `0.8.21` @
 `bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
-selected statements checked again for `0.8.22` @
-`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) ·
+selected checks for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) and `b64331d190` ·
 **Owner:** DTA Cloud Engineering
 
 This document fixes the public product boundary inherited by the rest of the
@@ -20,7 +20,8 @@ other deployment facts to this public baseline.
 
 The target of this public baseline is the ELSPETH product/release surface:
 
-- the source tree at the baseline commit;
+- the source at `bf594c407`, with selected 0.8.22 checks of the registry,
+  classification settings and Composer controls at `b64331d190`;
 - official container and release artefacts built from that source; and
 - deployment bundles shipped in `deploy/`.
 
@@ -35,7 +36,7 @@ system [EV-003], [EV-626], [EV-627].
 
 | Item | Value |
 |---|---|
-| Product baseline release | `0.8.22` |
+| Product baseline release | `0.8.21` with selected `0.8.22` checks |
 | Assessed or deployed product release | DEPLOYMENT-TODO: record the assessed release and reconcile it with the product baseline above |
 | Deployed source commit | DEPLOYMENT-TODO: pin the deployed commit |
 | Container or release artefact | DEPLOYMENT-TODO: record the immutable digest or release identifier and verification result |
@@ -48,8 +49,8 @@ system [EV-003], [EV-626], [EV-627].
 
 ## 2. System purpose
 
-ELSPETH (Extensible Layered Secure Pipeline Engine for Transformation and
-Handling) builds, validates, runs and audits data and large language model
+ELSPETH (Extensible Layered System for Processing, Evaluation, Transformation
+and Handling) builds, validates, runs and audits data and large language model
 (LLM) workflows whose outputs must be reviewed, explained and reproduced. A
 pipeline is a directed graph of **sources → transforms, gates and barriers →
 sinks**. The Landscape records row lineage, routing, external calls, effects
@@ -74,7 +75,7 @@ and Landscape audit model
 | Pipeline engine | Builds and executes graphs; handles retries, checkpoints, resume and durable sink effects | In | Always present when pipelines run | [EV-002], [EV-003] |
 | Command-line tool (`elspeth`) | Validates, runs, resumes, explains and administers local/operator workflows | In | Host access is deployment-controlled | [EV-003] |
 | Web application and frontend | FastAPI API plus the React/TypeScript single-page application | In | Present when the web service is deployed | [EV-003], [EV-010] |
-| Web Composer | Planner/advisor tool loop, proposals, review and execution admission | In | Present with the web service | [EV-402], [EV-403], [EV-504] |
+| Web Composer | Planner and advisor requests, Azure prompt guard, proposals, review and execution admission | In | Present with the web service | [EV-402], [EV-403], [EV-504] |
 | Registered plugins | Source, transform and sink implementations | In | The deployment exposes only its enabled policy subset | [EV-009], [EV-013] |
 | Landscape audit store | Audit, lineage, external-call and durable-effect records | In | Required for execution; storage location is deployment-controlled | [EV-301]–[EV-321] |
 | Sessions store | Web identity, authoring, proposal, review, quota and run-coordination records | In | Required with the web service | [EV-306]–[EV-308] |
@@ -87,7 +88,7 @@ and Landscape audit model
 
 ### 3.1 Registered plugins
 
-The live product registry at the baseline commit contains 10 sources, 41
+The 0.8.22 registry at `b64331d190` contains 10 sources, 41
 transforms and 9 sinks. The web plugin policy further limits what web authors
 may select, so a deployment exposes a subset [EV-009], [EV-013].
 
@@ -97,17 +98,13 @@ may select, so a deployment exposes a subset [EV-009], [EV-013].
 | Transforms | 41 | `llm`, `blob_fetch`, `web_scrape`, `azure_ai_search`, `azure_content_safety`, `azure_prompt_shield`, `azure_document_intelligence`, `azure_content_understanding`, `aws_bedrock_content_safety`, `aws_bedrock_prompt_shield`, `aws_textract_document_analysis`, `aws_textract_inline_analysis` |
 | Sinks | 9 | `aws_s3`, `azure_blob`, `database`, `dataverse`, `power_automate` |
 
-The counts are those of the baseline commit. Two plugins registered there,
-the `rag_retrieval` transform and the `chroma_sink` sink, were removed in
-0.8.18 with the chromadb dependency and are omitted from the lists above.
-
 The exact enabled set and its operator profiles belong in the controlled
 deployment record. [02](02-data-flows-and-trust-boundaries.md) describes the
 corresponding boundary crossings.
 
 ### 3.2 Technology baseline
 
-| Layer | Product baseline at the baseline commit | Evidence |
+| Layer | Product baseline | Evidence |
 |---|---|---|
 | Language and runtime | Python 3.14 from source; CPython 3.14, shipped with the application, on the distroless `cc-debian13` container runtime | [EV-627] |
 | Web | FastAPI served by uvicorn; React and TypeScript frontend built with Vite | [EV-003] |
@@ -139,6 +136,7 @@ falls inside the system boundary.
 | External system | Purpose | Inside / outside boundary | Owner |
 |---|---|---|---|
 | Identity provider | User sign-in | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |
+| Azure AI Content Safety | Check planner and advisor requests with Prompt Shields | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |
 | LLM provider(s) | Composer planning/advice and LLM plugins | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |
 | PostgreSQL | Sessions and Landscape databases | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |
 | Object storage | Sources, sinks and retained payloads | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |
@@ -166,8 +164,8 @@ The product creates or writes the following stores [EV-010], [EV-103],
 
 ### 5.1 Classification ceiling and banner
 
-The operator may set `classification_banner` to `UNOFFICIAL`, `OFFICIAL`,
-`OFFICIAL: Sensitive`, `PROTECTED` or `PROTECTED//CABINET`. The web application
+Set `classification_banner` to `unofficial`, `official`, `official_sensitive`,
+`protected` or `protected_cabinet`. The web application
 returns the marking from `/api/system/status` and renders it in the signed-in
 application shell. With no configured marking, it shows no banner [EV-016].
 
@@ -233,30 +231,24 @@ unknown fields and hides input values in validation errors [EV-010].
 | `host`, `public_base_url` | `127.0.0.1`; none | Non-local email verification requires a public, non-loopback origin; links are not derived from the request `Host` header | DEPLOYMENT-TODO: |
 | `deployment_target`, `deployment_state_mode`, `instance_id`, region/membership inputs | `default`; `auto`; a fresh instance ID is minted when omitted | Selects fail-closed deployment checks, store topology and process identity | DEPLOYMENT-TODO: |
 | `data_dir`, `landscape_url`, `landscape_passphrase`, `payload_store_path`, `session_db_url` | `data`; URLs/paths derive from it when omitted | SQLite passphrase is refused for non-SQLite Landscape URLs; deployment checks enforce required store separation and transport [EV-010], [EV-320] | DEPLOYMENT-TODO: |
-| `auth_provider`, `registration_mode`, `auth_rate_limit_per_minute` | `local`; `open`; 20/minute | Selects one provider. Open local registration admits reachable users; governed readiness refuses that combination. Excess auth failures are rate-limited [EV-103], [EV-106] | DEPLOYMENT-TODO: |
+| `auth_provider`, `registration_mode`, `auth_rate_limit_per_minute` | `local`; `open`; 20/minute | Selects one provider. Open local registration admits reachable users; governed readiness refuses that combination. The server limits sign-in attempts and failed authentication by client address [EV-103], [EV-106] | DEPLOYMENT-TODO: |
 | SSO provider fields, endpoint origins, JWKS windows and `sso_admin_subjects` | Unset; profile-specific requirements | Startup/readiness refuses incomplete or contradictory profiles. Bootstrap subjects become inert after the first historical human-admin grant [EV-101], [EV-111] | DEPLOYMENT-TODO: |
-| `secret_key`, `sso_transaction_secret`, `shareable_link_signing_key`, `operator_metrics_bearer_token` | Placeholder; unset; required with no default; unset | Non-local deployments refuse weak session keys; SSO and share tokens use purpose-separated keys; `/metrics` is 404 while its dedicated token is unset [EV-201]–[EV-204], [EV-117], [EV-323] | DEPLOYMENT-TODO: confirm source, custody and rotation plan |
+| `secret_key`, `sso_transaction_secret`, `shareable_link_signing_key`, `operator_metrics_bearer_token` | Placeholder; unset; required with no default; unset | Outside explicit local tests, all deployments refuse weak session keys; SSO and share tokens use purpose-separated keys; `/metrics` is 404 while its dedicated token is unset [EV-201]–[EV-204], [EV-117], [EV-323] | DEPLOYMENT-TODO: confirm source, custody and rotation plan |
 | `compartment_id`, quota defaults, `identity_dormancy_days`, `identity_pending_retention_days`, `workflow_governance` | None; none; 90; 90; `off` | IdP and governed deployments require compartment/quota state; governance enables approval and separation-of-duty checks [EV-107]–[EV-113] | DEPLOYMENT-TODO: |
 | `plugin_allowlist`, plugin preferences/control modes, provider profiles and bindings | No optional allowlist entries; prompt-shield and content-safety modes `recommend`; profiles empty | Policy fails closed; operator-profiled plugins remain unavailable without a valid profile. Web authors cannot set private provider bindings [EV-013], [EV-502], [EV-503] | DEPLOYMENT-TODO: |
 | HTTP `allowed_origins`, `allowed_hosts`, headers and fetch limits | No exact-origin list; `public_only`; response 10 MiB; POST request 1 MiB; 30 s | Origin/address/DNS/redirect policy constrains public fetches; web-authored values cannot exceed 10 MiB request/response and 30 s [EV-011], [EV-020] | DEPLOYMENT-TODO: |
+| `composer_prompt_guard`, `composer_advisor_prompt_guard`, `composer_prompt_guard_mode` | Both guards unset, mode `required` | Configure Azure AI Content Safety Prompt Shields for each role. Protected requests require a successful check by default [EV-520] | DEPLOYMENT-TODO: |
 | Planner/advisor models, endpoints and same-model override | `gpt-5.5`; `anthropic/claude-sonnet-4-6`; endpoints unset; same model refused | Operator controls both destinations; endpoint and credential fields are paired; independent models are required unless explicitly overridden [EV-504] | DEPLOYMENT-TODO: |
 | Composer turn/time/rate settings | Composition turns, discovery turns, timeout and per-user rate are required; no implicit values | Bounds must fit the declared transport idle ceiling; provider errors are hidden by default [EV-504] | DEPLOYMENT-TODO: |
-| Planner/advisor resource budgets | Planner: 75 provider calls, request bytes set explicitly or derived as eight times the required context-token cap, 16,384 completion tokens, USD 5 cumulative cost, 2 repairs; advisor: 4 calls, 2 checkpoint passes, 4,000-unit input proxy / 16,384 completion tokens, 180 s | Limits resource consumption and review loops; checkpoint and ordinary advisor budgets are separate; see the 0.8.9 input-scope change below [EV-504] | DEPLOYMENT-TODO: |
+| Planner/advisor resource budgets | Planner: 75 provider calls, request bytes set explicitly or derived as eight times the required context-token cap, 16,384 completion tokens, USD 5 cumulative cost, 2 repairs; advisor: 4 calls, 2 checkpoint passes, 4,000-unit input proxy / 16,384 completion tokens, 180 s | Limits resource consumption and review loops; checkpoint and ordinary advisor budgets are separate; see the advisor input allowance below [EV-504] | DEPLOYMENT-TODO: |
 | `execution_rate_limit` | 200 calls/minute per unconfigured service | Operator-owned limit for external calls made by web-executed runs | DEPLOYMENT-TODO: |
 | Pipeline and operator telemetry | Pipeline telemetry disabled, `lifecycle`, blocking backpressure; web operator mode `prometheus`, pipeline granularity `lifecycle` | `full` pipeline telemetry can export prompts, completions and HTTP bodies; AWS web mode permits only `lifecycle` or `rows` [EV-322], [EV-324] | DEPLOYMENT-TODO: |
 | `classification_banner` | None | No banner is shown until the operator declares a supported ceiling; the banner does not classify content [EV-016] | DEPLOYMENT-TODO: |
 | [Payload storage](../runbooks/database-maintenance.md#payload-retention) | No age limit | No removal of stored files is available [EV-325], [EV-326] | DEPLOYMENT-TODO: record payload storage capacity and legal hold |
 
-**0.8.9 Advisor input-scope change.** The existing input setting multiplies its
-value by four to obtain a character allowance. Public hints count their full
-variable message; EARLY/END checkpoints count only optional rendered pipeline
-evidence, preserving mandatory request/candidate and review context. This
-relaxes the inherited complete checkpoint input-cost proxy for both default
-and explicitly configured values; cost and latency can increase. It is not a
-tokenizer, provider-context guarantee or reservation of the next call's cost.
-Required guards, actual quota admission and bound publication review remain
-in force. See [Advisor input allowance](../reference/environment-variables.md#advisor-input-allowance).
-This scoped change does not requalify the historical assessment pin above.
+The [advisor input allowance](../reference/environment-variables.md#advisor-input-allowance)
+counts the full variable message for hints and only optional pipeline evidence
+at checkpoints. Allow for mandatory context when assessing cost and capacity.
 
 ## 8. Maturity and assessment constraints
 
@@ -275,7 +267,7 @@ An assessor should account for these product constraints:
 - **Support window.** Security fixes target the current release branch and
   `main` ([SECURITY.md](../../SECURITY.md)) [EV-001].
 - **Assessment pinning.** A deployment assessment must name the exact source
-  commit and immutable artefact digest and evaluate changes from the reviewed
+  commit and immutable artefact digest and evaluate changes from the documented
   baseline [EV-625]–[EV-628].
 - **Development assurance.** Automated gates, review records, test evidence
   and independent deployment testing carry particular weight for this

@@ -176,7 +176,6 @@ require verified output artifacts.
 
 ## Deployment boundary
 
-The pre-1.0 schema policy requires store
-recreation; there is no automatic migration. Do not replace or delete a
-production store without the operator's explicit authorization. Local tests
-and mocked Azure responses do not establish live production acceptance.
+Keep existing stores unchanged with their application. For a new release,
+use [a fresh installation](azure-container-apps-cold-install.md) with empty stores.
+Local tests and mocked Azure responses do not establish live production acceptance.

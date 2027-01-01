@@ -1,6 +1,6 @@
 # ELSPETH Design System
 
-A design system for **ELSPETH** — *Extensible Layered Secure Pipeline Engine for Transformation and Handling* — reconstructed from the product's own frontend source so design agents can build on-brand interfaces, mocks, and assets.
+A design system for **ELSPETH** — *Extensible Layered System for Processing, Evaluation, Transformation and Handling* — reconstructed from the product's own frontend source so design agents can build on-brand interfaces, mocks, and assets.
 
 > **Sources used to build this system**
 > - GitHub: **https://github.com/dta-au/elspeth** (the `dta-au/elspeth` repository)
@@ -14,7 +14,7 @@ A design system for **ELSPETH** — *Extensible Layered Secure Pipeline Engine f
 
 ## What ELSPETH is
 
-ELSPETH is a **high-assurance pipeline substrate for consequential workflows** — systems where a wrong output can cause operational, legal, safety, financial, or security harm. It is positioned for sensitive, regulated, transactional, medical, security, or defence-adjacent work where every step must be reviewable and auditable.
+ELSPETH builds, validates, runs and audits data and LLM workflows whose outputs need review and explanation. It is pre-release software. Keep design claims within the limits stated in the [project README](../README.md).
 
 It offers **two authoring surfaces over one runtime assurance model**:
 

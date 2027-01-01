@@ -6,8 +6,8 @@ that agents have run by mistake with wide damage:
 - broad or pattern-based process kills. An agent that meant to stop its own
   run has more than once stopped every other session's processes instead.
   A kill of explicit numeric PIDs (``kill -TERM 12345``) is allowed: that is
-  the form the integration book's kill procedure uses once the lead
-  integrator has authorised it. Python fed to the interpreter (``python -c``
+  the form the integration book uses once the owner of the process or the
+  integration monitor has agreed. Python fed to the interpreter (``python -c``
   or a heredoc) is parsed: a real group or every-process kill is refused
   (directly, through an import or getattr, or as a command-running call's
   literal words), a string that only mentions one is not. Code that runs
@@ -62,15 +62,16 @@ import sys
 from collections.abc import Iterator
 from functools import cache
 
-BOOK = 'docs/maintainer/integration-book.md, section 8, "How to kill a process"'
+BOOK = 'docs/maintainer/integration-book.md, section 9, "How to stop a process"'
 
 KILL_MESSAGE = (
     "broad or pattern-based kill (pkill, killall, kill -1, kill 0, kill -- -PGID, "
-    "kill $(...), xargs kill, killpg). All process kills, CI cancels included, go "
-    "via the lead integrator: send it the exact PIDs with each one's command line, "
-    "cwd, parent and age, and after its explicit authority signal those PIDs by "
-    f"number (kill -TERM <pid>). Procedure: {BOOK}. If this refusal is wrong (the "
-    "command is not a kill), tell the lead integrator so the guard can be fixed."
+    "kill $(...), xargs kill, killpg). Stop only what you started, by its exact PID. "
+    "For anything else ask its owner; if nobody owns it, send the integration monitor "
+    "the exact PIDs with each one's command line, cwd, parent and age, and after its "
+    f"agreement signal those PIDs by number (kill -TERM <pid>). Procedure: {BOOK}. If "
+    "this refusal is wrong (the command is not a kill), tell your branch lead so the "
+    "guard can be fixed."
 )
 
 # A word in command position: line start, or after ; & | ( { or a backtick,
@@ -360,18 +361,18 @@ def _drop_quotes_and_comments(text: str) -> str:
 AMEND_MESSAGE = (
     "git commit --amend is refused: HEAD is on a remote-tracking ref (published), or "
     "that could not be established for this repository. Amending published history "
-    "rewrites what others have. Make a new commit instead, or ask the lead integrator."
+    "rewrites what others have. Make a new commit instead, or ask your branch lead."
 )
 CLEANUP_MESSAGE = (
     "git worktree remove and git branch -D (forced branch deletion) are refused in this repository. "
     "Use scripts/worktree-cleanup.sh for a dry run first, then run it with --execute. "
     "Use --branch with --delete-branches for a branch with no worktree and --superseded "
-    "for a verified superseded branch. If the script refuses, ask the lead integrator."
+    "for a verified superseded branch. If the script refuses, ask your branch lead."
 )
 DISCARD_MESSAGE = (
     "this git command discards uncommitted work, and its target is the MAIN checkout "
     "(or the target could not be read), which other sessions share. Work in your own "
-    "worktree under .claude/worktrees/, or ask the lead integrator. If the target is a "
+    "worktree under .claude/worktrees/, or ask your branch lead. If the target is a "
     "variable or a $(...) substitution, name it literally (git -C <absolute worktree path> "
     "...) or run the command from inside the worktree. Refused class: "
     "checkout -- <path> / checkout . / checkout -f, restore (except --staged alone), "

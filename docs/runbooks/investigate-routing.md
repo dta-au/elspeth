@@ -17,6 +17,8 @@ model: `token_outcomes.completed`, `token_outcomes.outcome`, and
 
 ## Inputs
 
+[Confirm the audit database](database-maintenance.md#assess-current-state) before using the example path `runs/audit.db`. The CLI default is `data/audit.db`.
+
 - Landscape database path, usually from `settings.yaml` or the run environment.
 - Run ID.
 - Row ID or token ID.
@@ -27,7 +29,7 @@ model: `token_outcomes.completed`, `token_outcomes.outcome`, and
 ### Step 1: Identify The Run
 
 ```bash
-sqlite3 runs/audit.db "
+sqlite3 -readonly runs/audit.db "
   SELECT run_id, status, started_at, completed_at, config_hash
   FROM runs
   ORDER BY started_at DESC
@@ -43,7 +45,7 @@ the Web run ID for the diagnostics endpoint.
 Find recent rows for a run:
 
 ```bash
-sqlite3 runs/audit.db "
+sqlite3 -readonly runs/audit.db "
   SELECT row_id, row_index, source_data_hash
   FROM rows
   WHERE run_id = '<RUN_ID>'
@@ -55,7 +57,7 @@ sqlite3 runs/audit.db "
 Find tokens for a row:
 
 ```bash
-sqlite3 runs/audit.db "
+sqlite3 -readonly runs/audit.db "
   SELECT t.token_id, t.row_id, f.depth, f.kind, f.member_key, t.created_at
   FROM tokens t
   LEFT JOIN token_lineage_frames f
@@ -95,7 +97,7 @@ Use direct SQL only when you need raw records for an incident note or audit
 packet.
 
 ```bash
-sqlite3 -header -column runs/audit.db "
+sqlite3 -readonly -header -column runs/audit.db "
   SELECT
     t.row_id,
     t.token_id,
@@ -133,7 +135,7 @@ Interpretation:
 ### Step 5: Inspect Routing Events
 
 ```bash
-sqlite3 -header -column runs/audit.db "
+sqlite3 -readonly -header -column runs/audit.db "
   SELECT
     ns.step_index,
     ns.node_id,
@@ -169,7 +171,7 @@ production expression parser path instead.
 Source validation errors:
 
 ```bash
-sqlite3 -header -column runs/audit.db "
+sqlite3 -readonly -header -column runs/audit.db "
   SELECT node_id, row_id, destination, schema_mode, error, created_at
   FROM validation_errors
   WHERE run_id = '<RUN_ID>'
@@ -180,7 +182,7 @@ sqlite3 -header -column runs/audit.db "
 Transform errors for the row:
 
 ```bash
-sqlite3 -header -column runs/audit.db "
+sqlite3 -readonly -header -column runs/audit.db "
   SELECT te.transform_id, te.token_id, te.destination, te.error_details_json, te.created_at
   FROM transform_errors te
   JOIN tokens t
@@ -201,8 +203,9 @@ A row discarded at source validation (`on_validation_failure: discard`) is
 never admitted into the pipeline: it has no `rows` entry, no token, and no
 terminal outcome, and the `source_load` operation completes normally. Token-
 and outcome-anchored queries return nothing for it. The recorded reason lives
-only in `validation_errors` with `destination = 'discard'` (Step 6 query),
-and on these web surfaces:
+in `validation_errors` with `destination = 'discard'`. These entries have no
+row ID. Replace both `<ROW_ID>` placeholders in the first Step 6 query with
+empty text, leaving the quotes. The reason also appears on these web surfaces:
 
 - `GET /api/runs/<id>/diagnostics` — the `discards` section carries the
   recorded, boundary-scrubbed rejection reasons (`summary.discard_count` is

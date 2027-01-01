@@ -934,6 +934,9 @@ against the operator's permitted origins when wiring `sas_token` or
 `client_secret`. You can wire the secret first and supply the permitted
 address before execution.
 
+The operator must [allow the destination](environment-variables.md#web-deployment-variables)
+in `ELSPETH_WEB__SECRET_WIRING_ALLOWLIST`. The default permits none.
+
 **When to use:** When a plugin needs a credential. Always use `list_secret_refs` first to check availability, then `validate_secret_ref` to confirm access, then `wire_secret_ref` to connect it.
 
 ---

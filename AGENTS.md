@@ -1,7 +1,7 @@
 # ELSPETH — Agent Guide
 
-ELSPETH (Extensible Layered Secure Pipeline Engine for Transformation and
-Handling) is a pipeline engine for building, validating, running, and auditing
+ELSPETH (Extensible Layered System for Processing, Evaluation, Transformation
+and Handling) is a pipeline engine for building, validating, running, and auditing
 LLM/data workflows whose outputs must be reviewed, explained, and reproduced.
 Two authoring surfaces — version-controlled YAML and the authenticated Web
 Composer (an LLM tool loop) — target one runtime model: the same plugin
@@ -19,9 +19,9 @@ none of it is required to contribute.
 Infer the task and its scope from the instructions and the conversation, and
 proceed without asking on reversible steps: creating a worktree, resolving a
 merge conflict, read-only checks. Ask before anything destructive or
-irreversible. A draft PR is fine for a contributor's own branch, but lanes in
-the maintainer's multi-lane workflow never open PRs: the integrator opens
-release PRs to `main`
+irreversible. A draft PR is fine for a contributor's own branch. In the
+maintainer's own workflow only the branch lead opens PRs: the release PR to
+`main`
 ([docs/maintainer/integration-book.md](docs/maintainer/integration-book.md)).
 
 Do all project work inside the project root or a worktree, never in `/tmp`.
@@ -116,9 +116,9 @@ rule is wrong rather than working around it.
   whole-tree gate in the table below whose inputs could change.
 - Run the full `pytest tests/` before merging a change those checks cannot
   bound: shared runtime behavior, contracts, schemas, plugin registration,
-  graph construction, or test/scan infrastructure. A lane does not run it: it
-  names the unbounded change in its HANDOFF and the integrator runs the full
-  gate once on the stacked release branch.
+  graph construction, or test/scan infrastructure. A builder in the
+  maintainer's workflow does not run it: it names the unbounded change in its
+  hand-off, and the branch lead runs the full gate once on the joined tree.
 - An isolated test, fixture, documentation or frontend change does not
   automatically need the Python full suite. If the full suite already passed
   on the same production tree, verify a later isolated test repair with its
@@ -329,14 +329,14 @@ search for its siblings and name the ones that stay.
 
 ## Working alongside other agents
 
-Several agent sessions share this repository and its machine. If you are a
-lane, an integrator or one of their subagents, read
-[docs/maintainer/lane-process.md](docs/maintainer/lane-process.md) before your
-first test run, HANDOFF or merge. These rules bind every session:
+Several agent sessions share this repository and its machine. If you are the
+integration monitor, a branch lead or one of their subagents, read the short
+version of the [integration book](docs/maintainer/integration-book.md) before
+your first test run, hand-off or merge. These rules bind every session:
 
 - Do not kill, delete or change a process, worktree, branch or shared state
-  you do not own, or cannot cheaply undo, without the justify-and-concur
-  exchange described there.
+  you do not own, or cannot cheaply undo, without the owner's agreement or the
+  independent check described there (section 9).
 - Never wrap a lane runner in `timeout`. Bound a wait with
   `scripts/wait-for --max-wait`, which leaves the run alone.
 - Never edit a running script in place: write the new version beside it and
@@ -469,7 +469,7 @@ in CI, and nobody hand-edits a `judge_metadata_signature`: agents stage
 key-free through the `elspeth-judge` MCP server and the operator signs with
 `elspeth-lints sign-bundle` / `rekey`. Stage a worklist only when the
 maintainer asks for one, then once, on the final tree; until then record
-tier-model signature churn in each HANDOFF as an operator obligation and stage
+tier-model signature churn in each hand-off as an operator obligation and stage
 nothing. An xfailed signature test is not a defect to fix; leave it as it is.
 The full workflow is the
 [judge-signature workflow](.agents/skills/judge-signature-workflow/SKILL.md).

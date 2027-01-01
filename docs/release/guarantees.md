@@ -35,6 +35,8 @@ If ELSPETH produced an output, you can ask "why?" and get a complete answer:
 
 This is not optional. This is not best-effort. This is the reason ELSPETH exists.
 
+**Not yet met in 0.8.22:** A single explanation can leave out earlier steps and calls. Sections 1.1 and 4.1 describe what the record contains.
+
 ---
 
 ## 1. AUDIT GUARANTEES
@@ -51,6 +53,10 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 | External calls | Full request/response for LLM/HTTP calls |
 | Routing decisions | Why data went where it went |
 | Terminal state | Final disposition (completed, routed, failed, etc.) |
+
+**Not yet met in 0.8.22:** The CSV source stores and hashes the row after conversion. In a numeric column, `5.0` and `007` can appear as `5` and `7`.
+
+**Not yet met in 0.8.22:** When a merge feeds an output directly, `explain()` shows the output step for the merged token. The merge step is on the parent tokens and earlier routing decisions stay with the tokens that took those routes.
 
 **Not yet met in 0.8.22:** for a token made by a fork, a merge or a split, `explain()` names the parent tokens but does not repeat their transforms and calls: ask for each parent. Calls are returned with the hashes and storage references of request and response, not with their text, and the calls of the source are not included.
 
@@ -95,6 +101,8 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 > above holds, and a reader can tell an abandoned row from a still-buffered one
 > rather than finding silence at both.
 
+**Not yet met in 0.8.22:** When a source discards a rejected row, the validation record gives the reason and the destination `discard`. That row has no token outcome.
+
 ### 1.3 Hash Integrity
 
 **Promise:** Hashes are stable and verifiable.
@@ -105,6 +113,8 @@ This is not optional. This is not best-effort. This is the reason ELSPETH exists
 - Integers beyond ±(2**53-1) strictly rejected; sources handle such rows under their validation failure policy
 - Stored canonical JSON reads back to the value that was hashed (a double printed in integer notation stays a double)
 - Payload store verifies hash on read
+
+**Not yet met in 0.8.22:** Within the safe integer range, a double such as `5.0` reads back as the integer `5`.
 
 ### 1.4 Payload Retention
 
@@ -159,6 +169,8 @@ When a row forks to parallel paths:
 | Timeout | Fires when timeout period elapses, including while the source is idle |
 | End-of-source | Always fires when source exhausted |
 
+With several sources, "end of source" means the end of the last one.
+
 ### 2.5 Retry Semantics
 
 **Promise:** Retries are explicit and recorded.
@@ -183,6 +195,8 @@ When a row forks to parallel paths:
 - Quarantine reason recorded
 - If parsing stops early, the run reports the source and reason
 
+**Not yet met in 0.8.22:** For a CSV row with the wrong number of fields, quarantine keeps the fields but not the original quotation marks. The line `4,"only two"` is stored as `4,only two`.
+
 ### 3.2 Schema Contracts
 
 **Promise:** Plugins declare their data requirements.
@@ -191,6 +205,8 @@ When a row forks to parallel paths:
 - Transforms declare required input fields
 - DAG construction validates compatibility
 - Mismatches rejected before execution
+
+**Not yet met in 0.8.22:** With an observed schema, some field requirements can be checked only when rows arrive.
 
 ### 3.3 Field Normalization
 
@@ -226,6 +242,8 @@ call record.
 | Provider | Service identifier |
 | Call type | Kind of external call |
 
+**Not yet met in 0.8.22:** An intermediate HTTP redirect records the status and headers without the response body. A successful model call can include the provider’s reply without the HTTP status code.
+
 ### 4.2 Rate Limiting
 
 **Promise:** Rate limits are respected (when configured).
@@ -235,6 +253,8 @@ LLM plugins include built-in rate limiting:
 - Optional wait cap in seconds, with no cap by default. A refusal occurs before dispatch and follows the configured error route for transforms.
 - Automatic backoff on 429 responses
 - No silent failures from rate exhaustion
+
+**Not yet met in 0.8.22:** Each worker counts requests separately unless the workers share a rate-limit database.
 
 ---
 
@@ -256,6 +276,8 @@ LLM plugins include built-in rate limiting:
 **Not yet met in 0.8.22.** If the web server freezes or its host sleeps,
 the session lease expires 30 seconds after its last renewal by default.
 If a source is still loading, recovery can then end the run.
+
+The web service ends a run that was handed over repeatedly without making progress.
 
 ### 5.2 Idempotent Sinks
 
@@ -282,6 +304,8 @@ If a source is still loading, recovery can then end the run.
 - Schema incompatibilities
 - Missing required fields
 
+**Not yet met in 0.8.22:** `elspeth validate` can check only the fields known before the run. Some mismatches with observed fields first appear during execution.
+
 ### 6.2 Environment Variables
 
 **Promise:** `${VAR}` syntax works.
@@ -297,6 +321,8 @@ If a source is still loading, recovery can then end the run.
 - `--execute` required to actually run
 - Dry-run is the safe default
 - No silent data modification
+
+**Not yet met in 0.8.22:** `elspeth join` starts a worker on a running pipeline without an `--execute` flag or a dry run.
 
 ---
 
@@ -480,12 +506,20 @@ optional group-claim assertion no longer exist.
 - Pipeline-execution attempts record the requesting principal
 - Preference mutations record the mutating principal
 
+**Not yet met in 0.8.22:** The operational log names the administrator who creates a local account, resets a password or deletes an account. When deletion retires a linked identity, the identity audit record names the actor as `operator`.
+
+**Not yet met in 0.8.22:** The session access log records who opens the audit view of a conversation. It does not record owners opening their own conversation.
+
 ### 11.3 Authentication Failure Is Recorded
 
 **Promise:** Failed authentication attempts produce an audit record, not a silent rejection.
 
 - The audit trail distinguishes "principal not recognised" from "principal recognised but credentials rejected"
 - Repeated failures against the same principal are recorded in sequence
+
+**Not yet met in 0.8.22:** For local sign-in, the record uses one failure category for an unknown user name and a wrong password.
+
+**Not yet met in 0.8.22:** Above the authentication rate limit, attempts are not recorded one by one. [Security assurance 08, section 1.3](../security-assurance/08-logging-audit-and-monitoring.md#13-authentication-and-administrative-events) describes what is counted.
 
 ### 11.4 Authentication Is Not Authorisation
 
@@ -554,6 +588,8 @@ here.
 | HMAC fingerprint | Optional keyed hash on success (NOT the value itself) |
 | Timing | Begin, settlement and resolution latency |
 
+The source is empty while a web lookup is pending or when it failed.
+
 An access without a writable Landscape produces one structured log record
 with the trusted secret name, occurrence kind and outcome. A command-line
 Key Vault access also produces a pending begin marker before its provider call.
@@ -575,6 +611,8 @@ checks the fingerprint key before asking Key Vault for the value.
 - Missing secret → run fails with clear error pointing at the unresolved reference
 - Vault-access failure → run fails; audit record captures the vault-source and failure mode
 - The run does not proceed with a fallback or empty value
+
+**Not yet met in 0.8.22:** The command-line record can show an unsuccessful environment lookup even when a configured default supplies the value.
 
 ---
 
@@ -602,6 +640,8 @@ checks the fingerprint key before asking Key Vault for the value.
 
 This is the audit-primacy rule from §7 applied to the session subsystem: a mutation that fails its audit write fails the operation.
 
+**Not yet met in 0.8.22:** Renaming a session does not record who renamed it or the earlier title.
+
 ---
 
 ## 14. COMPOSER AUTHORING (RC-5.2)
@@ -621,6 +661,8 @@ This is the audit-primacy rule from §7 applied to the session subsystem: a muta
 - An auditor reviewing a generated pipeline can read the conversation that produced it
 - Tool-call results are recorded with their inputs and outputs
 - Sensitive tool-call payloads are redacted per the redaction MANIFEST; the redaction is itself recorded so the auditor knows that redaction occurred and what category
+
+**Not yet met in 0.8.22:** Only the session owner can read the conversation here. The `auditor` role is reserved and not yet in use.
 
 ### 14.3 Composer Failures Do Not Silently Modify Pipelines
 
@@ -721,6 +763,8 @@ dimensions are restricted to bounded operator-controlled release, ECS
 cluster/service, task-definition family/revision, and closed
 operational enums; user, session, run, row, token, content, URL, exception,
 request, account, and task identities are excluded.
+
+The Prometheus endpoint is available once the operator has configured its access token.
 
 ### 16.3 Telemetry loss cannot rewrite audited work
 

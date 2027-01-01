@@ -127,6 +127,7 @@ A `can_drop_rows=False` transform that emits zero rows is a plugin declaration
 bug and must fail loudly, but it does not fabricate or corrupt Tier-1 framework
 state. The row still receives an auditable terminal outcome, and the evidence is
 preserved in the legal record.
+*Note (2027-01-01). “Legal record” here refers to the authoritative audit trail and makes no claim about its legal status.*
 
 ## Consequences
 

@@ -100,10 +100,10 @@ transforms:
 This ABN Lookup address is an example of a government search result page. The
 same options work with another page by changing its URL and query names. Use
 `query` for fixed parameters, such as `{page: '1'}`. A key, such as `api_key`,
-`jwt` or the `code` of an Azure function, is refused in both; it belongs in a fixed
-`url`, which the record holds with a fingerprint in the place of the key. A row-bound query value
-must be a string; missing, invalid, or oversized URLs fail before DNS. Query
-parameter names associated with credentials are rejected. Query values and the
+`jwt` or an Azure function `code`, is refused in both. In CLI settings supply
+the entire fixed `url` from your secret store as `url: "${SEARCH_URL}"`.
+The audit record holds a fingerprint in place of the key. A row-bound query value
+must be a string. Missing, invalid or oversized URLs fail before DNS. Query values and the
 resulting URL are audit evidence, so search terms should not contain secrets.
 
 ### Request headers

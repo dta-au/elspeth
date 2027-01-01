@@ -2,7 +2,7 @@
 
 ## Our Standard
 
-ELSPETH is built for high-assurance work where correctness, evidence, and clear
+ELSPETH is built for work where correctness, evidence, and clear
 communication matter. Participants are expected to:
 
 - be respectful and professional;

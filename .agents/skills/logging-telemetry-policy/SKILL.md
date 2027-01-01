@@ -13,7 +13,9 @@ description: >
 Telemetry provides **real-time operational visibility** alongside the Landscape audit trail.
 
 - **Landscape**: Legal record, complete lineage, persisted forever, source of truth
-- **Telemetry**: Operational visibility, real-time streaming, ephemeral, for dashboards/alerting
+- **Telemetry**: Operational visibility, real-time streaming, ephemeral, for dashboards/alerting. Delivery is not guaranteed
+
+**Nothing that must be audited or kept may go only to telemetry.** An event can be lost at any time, and that is no fault.
 
 **No Silent Failures:** Any telemetry emission point MUST either send what it has OR explicitly acknowledge "I have nothing" (with failure reason if applicable). Never silently swallow events or exceptions. This applies to `telemetry_emit` callbacks, `TelemetryManager.emit()`, exporter failures, and disabled states (log once at startup).
 
@@ -45,6 +47,11 @@ Full configuration guide (exporters, granularity levels, backpressure): `docs/gu
 
 ## The Superset Rule
 
+**The quick test:**
+
+- Does it tell us about the semantics, status or content of a pipeline's internals? Then it is **audit**.
+- Does it tell us about the status or state of ELSPETH as a system? Then it is **telemetry**. Memory pressure, for example, has no place in the audit trail.
+
 Everything that goes to telemetry should also go to audit, unless it lacks probative value — meaning an auditor subpoenaed to explain a past run's outcomes would never reference it. The key determinant is evidential value, not volume. A high-frequency event that carries probative value (e.g., per-row gate decisions) must be audited regardless of volume. A low-frequency event that lacks probative value (e.g., "cache evicted 3 keys") should not be audited regardless of how easy it would be to include.
 
 **Telemetry-only exemptions** (no audit required):
@@ -62,6 +69,16 @@ Everything that goes to telemetry should also go to audit, unless it lacks proba
 | **Run lifecycle** | Run started/finished, phase transitions | Establishes timeline and system state for the run |
 | **Stored payloads** | `payload_missing`, `payload_damaged` | Recorded in `run_coordination_events` once per run, file and kind |
 | **Infrastructure lifecycle** | Plugin initialised, config loaded, provider connected, model selected | Establishes what the system state was when decisions were made — "which model was active?" is a valid audit question |
+
+## Operating Without the Audit Record
+
+Design aim for 1.0.0: routine operation does not need access to the audit record. Design for that now:
+
+- An operator must be able to see that a run is healthy, stuck or failed, and what to do next, from telemetry and the operator commands alone.
+- Telemetry and logs carry identifiers, status and counts. They do not carry row content, prompts or replies to people who may not read the audit record.
+- A runbook for operators does not start with a query on the audit database.
+
+A status can go to both channels. The audit trail is the record, and telemetry is how the operator sees it.
 
 ## The Primacy Test
 

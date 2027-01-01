@@ -38,7 +38,8 @@ recovery point.
 
 - Root or sudo access to the VM. The shell running `cd /opt/elspeth` needs
   access to the checkout, which is mode 0750 and owned by `elspeth:elspeth`.
-- A dedicated `elspeth` system user and group.
+- A dedicated `elspeth` system user and group with a writable home for the `uv` and `npm` caches.
+- Python 3.14 from a reviewed source or permission for `uv` to download it.
 - `git`, `curl`, and `uv` installed from reviewed sources.
 - Node.js 24 with npm 11 installed from a reviewed source. If your organization
   approves NodeSource, use the NodeSource Node 24.x apt repository
@@ -82,6 +83,7 @@ against the new stores.
 The examples use `/opt/elspeth` for the checked-out release:
 
 ```bash
+set -e
 : "${ELSPETH_RELEASE_REF:?set the approved full 40-character Git commit SHA}"
 [[ "$ELSPETH_RELEASE_REF" =~ ^[0-9a-f]{40}$ ]]
 sudo install -d -o elspeth -g elspeth -m 0750 /opt/elspeth
@@ -93,9 +95,6 @@ sudo -u elspeth git -C /opt/elspeth fetch --tags --force
 sudo -u elspeth git -C /opt/elspeth checkout --detach "$ELSPETH_RELEASE_REF"
 test "$(sudo -u elspeth git -C /opt/elspeth rev-parse HEAD)" = "$ELSPETH_RELEASE_REF"
 cd /opt/elspeth
-sudo --preserve-env=ELSPETH_JUDGE_METADATA_HMAC_KEY -u elspeth \
-  uv run --frozen --extra dev elspeth-lints check --rules trust_tier.tier_model \
-  --root src/elspeth --allowlist-dir config/cicd/enforce_tier_model
 sudo -u elspeth uv sync --frozen --extra webui --extra azure --extra llm --extra aws --extra postgres
 node --version  # must report v24.x
 npm --version   # must report 11.x
@@ -103,17 +102,11 @@ sudo -u elspeth npm --prefix src/elspeth/web/frontend ci
 sudo -u elspeth npm --prefix src/elspeth/web/frontend run build
 ```
 
-The supported gate payload is
-`elspeth-lints check --rules trust_tier.tier_model --root src/elspeth --allowlist-dir config/cicd/enforce_tier_model`;
-invoke it through the `uv run --frozen --extra dev` command above so its
-declared dependency is present.
-
-Record `sudo -u elspeth git -C /opt/elspeth rev-parse HEAD` in the deployment log. Do not
-deploy a moving branch. Supply `ELSPETH_JUDGE_METADATA_HMAC_KEY` from the
-operator's protected secret store before the gate; never print or retain it in
-the deployment log. The final exact `uv sync` removes the development-only
-gate dependencies and leaves the production environment with only the five
-listed runtime extras. Stop if the gate or sync fails.
+Record the verified `ELSPETH_RELEASE_REF` in the deployment log. Do not deploy a moving branch.
+Stop if the checkout, commit check, dependency sync or frontend build fails.
+Verifying the signed trust-tier allowlist is the maintainer's task and not part
+of a deployment.
+Keep the signing key off the deployment host.
 
 Install the portable service and its environment file:
 
@@ -235,7 +228,7 @@ defined by [systemd.service](https://www.freedesktop.org/software/systemd/man/la
 Every upgrade has a deliberate availability interruption. Do not start the
 replacement until the old process is gone.
 
-1. [Finish work and export pipelines](../../CHANGELOG.md#before-stopping-0820).
+1. [Finish work and export pipelines](../../CHANGELOG.md#0822---2027-01-02).
    **Drain the public origin.** If Azure Front Door is present, remove or
    disable the VM origin in its route, wait for existing requests to drain,
    and confirm the public endpoint no longer reaches this VM. For a direct VM,
@@ -251,7 +244,8 @@ replacement until the old process is gone.
 3. **Back up state.** Stop all other clients. Back up both databases, change
    journals and the configured data and payload directories together. Record
    one recovery-point identifier. For local sign-in, take a self-contained
-   `auth.db` [backup](backup-and-recovery.md#sqlite-backup). If Sessions holds
+   `auth.db` backup with the [SQLite](backup-and-recovery.md#sqlite-backup) or
+   [PostgreSQL](backup-and-recovery.md#postgresql-backup-and-restore-boundary) recovery set. If Sessions holds
    admissions, [export them now](identity-workflow-cutover.md#export-the-people-from-the-stopped-old-store).
    For managed SQLite continue with the [managed installation](../../deploy/linux-systemd/README.md)
    on a fresh host instead of step 4.
@@ -288,7 +282,7 @@ Choose exactly one validation branch from the configured state mode.
 
 ### Upgrade validation: external PostgreSQL
 
-From 0.8.20, follow steps 1–4 of [SQLite validation](#upgrade-validation-sqlite)
+Follow steps 1–4 of [SQLite validation](#upgrade-validation-sqlite)
 for the new directories and point both database URLs at distinct, empty
 PostgreSQL databases. Follow [Initialize external schemas once](#initialize-external-schemas-once)
 through the switch back to runtime URLs. Run the read-only doctor below and
@@ -305,17 +299,9 @@ curl -fsS http://127.0.0.1:8451/api/ready
 
 ### Upgrade validation: SQLite
 
-First compare the store versions named in the upgrade notes with your
-databases. This needs the `sqlite3` command:
-
-```bash
-sudo -u elspeth sqlite3 -readonly /var/lib/elspeth/data/sessions.db 'PRAGMA user_version;'
-sudo -u elspeth sqlite3 -readonly /var/lib/elspeth/data/runs/audit.db 'PRAGMA user_version;'
-```
-
-If both match, continue with the checks below. If one differs, the new release
-refuses that store. Leave both databases and the payload folder in place and
-give the new release new folders:
+Keep the old databases (by default `/var/lib/elspeth/data/sessions.db` and
+`/var/lib/elspeth/data/runs/audit.db`), sidecars and files unchanged with
+their application. Give the new release empty stores.
 
 1. Keep a copy of `/etc/elspeth/elspeth-web.env` for a rollback.
 2. Create new data and payload folders below `/var/lib/elspeth`, where the
@@ -332,13 +318,21 @@ give the new release new folders:
 3. Set `ELSPETH_WEB__DATA_DIR` and `ELSPETH_WEB__PAYLOAD_STORE_PATH` to the new
    folders. If the file also sets `ELSPETH_WEB__SESSION_DB_URL` or
    `ELSPETH_WEB__LANDSCAPE_URL`, point each at a new database.
-4. For local sign-in, set `BACKUP_DIR` to the directory containing the
-   `auth.db` backup. The release refuses an unsupported credential schema.
+4. For local sign-in, you can carry the accounts over. ELSPETH 0.8.22 accepts
+   an `auth.db` written by 0.8.19 or 0.8.21. Set `BACKUP_DIR` to the directory
+   with the `auth.db` [backup](backup-and-recovery.md#sqlite-backup) and copy it
+   before the first start. Keep the original with its backup set.
 
    ```bash
    sudo install -o elspeth -g elspeth -m 0600 \
      "${BACKUP_DIR:?}/auth.db" /var/lib/elspeth/data-new/auth.db
    ```
+
+   ELSPETH refuses an unsupported file and leaves it unchanged. In that case
+   create the accounts again. Passwords carry over, approvals do not. Until an
+   administrator approves the person in the new installation, a correct password
+   gets HTTP 401 `Invalid credentials`. [Admit people again](identity-workflow-cutover.md#admit-people-again-in-the-new-store).
+   Do not open registration or remove token policies to get around this.
 
 5. Use the new paths in the checks below. `sessions.db` and `runs/audit.db`
    exist only after the first start, so check these two after it.
@@ -371,6 +365,9 @@ folder with `--data-dir` when you run `elspeth composer users bootstrap-admin`.
 Only after the selected validation branch and `/api/ready` succeed, re-enable
 the reverse-proxy route or Front Door origin. Verify the public `/api/ready`
 endpoint and one representative authenticated workflow.
+Keep `.venv.previous` and any `.venv.failed` until you have verified recovery
+and authorised disposal. Before another upgrade, archive them outside
+`/opt/elspeth` under distinct names with their matching release.
 
 If any validation fails, leave the origin drained. Do not restore public
 service merely because the process started.
@@ -381,12 +378,8 @@ Rollback is also stop-before-start:
 
 1. Drain the origin.
 2. Stop the service and prove zero ELSPETH web processes.
-3. If the upgrade moved to new stores, put the previous
-   `/etc/elspeth/elspeth-web.env` back too, so that the previous release opens
-   its own databases and payload folder. Work done in the new stores stays
-   there. Then check whether the previous release supports the schema of the
-   databases that the file names. If it does not, keep the service drained and
-   repair forward.
+3. Restore the previous `/etc/elspeth/elspeth-web.env` so the original
+   application opens only its own stores. Leave work in the new stores untouched.
 4. Restore the coordinated database and payload recovery point when required.
 5. Check out the recorded commit and restore its Python environment.
    Stop if `/opt/elspeth/.venv.failed` already exists.

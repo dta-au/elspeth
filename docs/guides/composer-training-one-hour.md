@@ -174,8 +174,8 @@ change and keeps the operator in control of what becomes the current pipeline.
 - A **ribbon**: `Looked up` with the tool name `list_transforms` — it read something; nothing changed
 - An **applied change** under **Auto-apply on**, or a **proposal card** with
   `Accept` / `Reject` when approval is required or auto-commit cannot proceed
-- A **decision card** such as `Classify step · prompt` — `Acknowledge` /
-  `Approve` / `Change…`
+- On a prompt card such as `Classify step · prompt`, choose `View prompt`, then `Approve`. For an interpretation,
+  choose `Acknowledge` or `Change…`. Acknowledge other decisions.
 
 *Notes.* New sessions auto-apply eligible changes, and the transcript labels
 each change Composer applies. A session is switched to **Approval required**
@@ -310,7 +310,7 @@ indicator and its `Show details` while they wait.
 
 **Slide 19 — "N decisions the LLM made — acknowledge each".**
 - `… step · prompt` — "The LLM wrote the instruction for this step." → `View prompt`, then `Approve`
-- `… step · model` — "The LLM picked `<model>`." → `Acknowledge` or `Change…`
+- `… step · model` — "The LLM picked `<model>`." → `Acknowledge`. Ask in chat to change the model.
 - `… step · decision` — a judgement call it made (e.g. how it operationalised "classify")
 - `Source data` / `Data contract` — what the pipeline *promises* about its input
 
@@ -414,7 +414,7 @@ time, not discovered afterwards. Open `Explain` and read two sentences of it.
 
 **Slide 29 — When validation fails.**
 - Load the broken session. `Checks` → `Validation failed`
-- Headline in plain English: "Two steps aren't connected correctly: the "X" step's output doesn't match what "Y" expects."
+- The headline reads `A step has incompatible data: "X".`
 - `Suggestion:` underneath; `Technical details` for the raw dump; click the error → jumps to the node in `Workflow`
 - Fix it by telling the planner — it can use `explain_validation_error` and propose a repair
 
@@ -426,7 +426,7 @@ never block Run.
 **Slide 30 — Trust tiers: what happens when data is wrong.**
 - **Tier 3 — anything from outside** (your CSV, an API, an LLM's reply): zero trust; source validation follows its configured quarantine/discard route so other rows can continue
 - **Tier 2 — your rows once a source has validated them**: types are trusted downstream and never coerced; a wrong type there is an upstream bug to fix, and meanwhile it fails that row (at a batch node, the whole batch) through `on_error` rather than stopping the run
-- **Tier 1 — ELSPETH's own audit records**: fully trusted, so any anomaly *crashes* — "silently coercing bad audit data would be evidence tampering"
+- **Tier 1 — ELSPETH's own audit records**: any anomaly stops processing. Silently changing damaged audit data would give an auditor the wrong answer.
 - A bad CSV row need not stop the pipeline. A corrupted audit record should stop it immediately. See `docs/guides/data-trust-and-error-handling.md`.
 
 *Notes.* One nuance worth saying: tiers follow the *data flow*, not the plugin.

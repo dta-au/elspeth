@@ -69,9 +69,10 @@ This ensures every classification can be traced back to the exact template and l
 ## Running the Example
 
 ```bash
-# Set your API key
-export OPENROUTER_API_KEY="your-key-here"
-export ELSPETH_ALLOW_RAW_SECRETS=true  # For development only
+set +x
+umask 077
+: "${OPENROUTER_API_KEY:?export the API key from your secret store}"
+: "${ELSPETH_FINGERPRINT_KEY:?load the saved key from your secret store}"
 
 # Run sequential mode
 uv run elspeth run -s examples/template_lookups/settings.yaml --execute --verbose

@@ -2,8 +2,7 @@
 
 Mirrors ``test_aws_ecs_runbook_contract.py`` for the ACA trio. The two rules
 that matter most here are the ECS lessons: every current epoch literal in prose
-or JSON is byte-bound to the live constants, declared history is pinned to its
-historical contract, and every platform call in the
+or JSON is byte-bound to the live constants, and every platform call in the
 acceptance runbook goes through the protected capture wrappers so raw output
 never reaches a receipt.
 """
@@ -40,7 +39,6 @@ FACTS_LINK = (
 )
 CURRENT_VERSION = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 RECEIPT_PATH = f"docs/operator/evidence/azure-container-apps/{CURRENT_VERSION}.json"
-HISTORICAL_REDEPLOY_SCHEMA_STATEMENT = "**Historical 0.8.6:** The 0.8.6 candidate expects session epoch 76 and Landscape epoch 49."
 HISTORICAL_0821_SCHEMA_STATEMENTS = (
     "> **LIVE:** for 0.8.21 acceptance, run the Jobs with the candidate digest and\n"
     "> require both schema checks to pass after initial creation at session epoch 85\n"
@@ -196,26 +194,30 @@ def test_protected_command_wrappers_are_bounded_and_redacted() -> None:
 
 
 @pytest.mark.parametrize("stream", ["stdout", "stderr"])
-def test_documented_capture_rejects_output_overflow_without_exposing_it(stream: str) -> None:
+def test_documented_capture_rejects_output_overflow_without_exposing_it(stream: str, tmp_path: Path) -> None:
     text = _text(ACCEPTANCE_RUNBOOK)
     capture = text[text.index("### Protected command capture") : text.index("### Inputs")]
     script = _fences(capture, "bash")[0]
     redirect = " >&2" if stream == "stderr" else ""
     script += "\nexport ELSPETH_COMMAND_OUTPUT_LIMIT_BYTES=16\n"
     script += f"protected_capture http expected_failure bash -c 'printf PRIVATE_OUTPUT_MUST_NOT_ESCAPE{redirect}'\n"
-    result = subprocess.run(["bash"], input=script, capture_output=True, text=True, check=False, timeout=10)
+    result = subprocess.run(
+        ["bash"], input=script, env={**os.environ, "TMPDIR": str(tmp_path)}, capture_output=True, text=True, check=False, timeout=10
+    )
     assert result.returncode == 1
     assert result.stdout == ""
     assert result.stderr == "command_output_limit_exceeded\n"
 
 
-def test_documented_capture_preserves_child_file_size_limit_and_failure_status() -> None:
+def test_documented_capture_preserves_child_file_size_limit_and_failure_status(tmp_path: Path) -> None:
     text = _text(ACCEPTANCE_RUNBOOK)
     capture = text[text.index("### Protected command capture") : text.index("### Inputs")]
     script = _fences(capture, "bash")[0]
     script += '\nbefore=$(ulimit -f)\nafter=$(protected_capture http expected_failure bash -c "ulimit -f")\n'
     script += 'test "$before" = "$after"\nprotected_capture http expected_failure bash -c "exit 7"\n'
-    result = subprocess.run(["bash"], input=script, capture_output=True, text=True, check=False, timeout=10)
+    result = subprocess.run(
+        ["bash"], input=script, env={**os.environ, "TMPDIR": str(tmp_path)}, capture_output=True, text=True, check=False, timeout=10
+    )
     assert result.returncode == 7
     assert result.stdout == ""
     assert result.stderr == "expected_failure\n"
@@ -249,10 +251,7 @@ def test_compatibility_record_is_byte_bound_to_the_live_derivation() -> None:
         assert stale_subject not in json.dumps(record), stale_subject
 
 
-def _assert_epoch_literals(text: str, *, historical_statement: str | None = None) -> tuple[int, int]:
-    if historical_statement is not None:
-        assert text.count(historical_statement) == 1, "historical schema statement must retain its exact contract"
-        text = text.replace(historical_statement, "")
+def _assert_epoch_literals(text: str) -> tuple[int, int]:
     session_hits = 0
     landscape_hits = 0
     for match in re.finditer(r"session epoch (\d+)", text, flags=re.IGNORECASE):
@@ -279,12 +278,11 @@ def test_live_acceptance_rejects_0821_schema_statements(statement: str) -> None:
         _assert_epoch_literals(changed)
 
 
-def test_every_current_epoch_literal_matches_live_constants_and_history_is_pinned() -> None:
+def test_every_current_epoch_literal_matches_live_constants() -> None:
     session_hits = 0
     landscape_hits = 0
     for runbook in RUNBOOKS:
-        historical_statement = HISTORICAL_REDEPLOY_SCHEMA_STATEMENT if runbook == REDEPLOY_RUNBOOK else None
-        sessions, landscape = _assert_epoch_literals(_text(runbook), historical_statement=historical_statement)
+        sessions, landscape = _assert_epoch_literals(_text(runbook))
         session_hits += sessions
         landscape_hits += landscape
     assert session_hits >= 3
@@ -292,47 +290,21 @@ def test_every_current_epoch_literal_matches_live_constants_and_history_is_pinne
 
 
 @pytest.mark.parametrize(
-    "mutation",
+    ("current", "expected"),
     [
-        "current-session",
-        "current-landscape",
-        "json-session",
-        "json-landscape",
-        "historical-epoch",
-        "historical-removed",
-        "historical-duplicated",
+        (f"session epoch {SESSION_SCHEMA_EPOCH}", "session epoch 79"),
+        (f"Landscape epoch {SQLITE_SCHEMA_EPOCH}", "Landscape epoch 48"),
+        (f'"session_epoch": {SESSION_SCHEMA_EPOCH}', '"session_epoch": 79'),
+        (f'"landscape_epoch": {SQLITE_SCHEMA_EPOCH}', '"landscape_epoch": 48'),
     ],
 )
-def test_epoch_gate_rejects_current_drift_and_historical_corruption(mutation: str) -> None:
-    if mutation.startswith("historical"):
-        original = _text(REDEPLOY_RUNBOOK)
-        historical_statement = HISTORICAL_REDEPLOY_SCHEMA_STATEMENT
-        if mutation == "historical-epoch":
-            changed = original.replace("session epoch 76", "session epoch 77", 1)
-        elif mutation == "historical-removed":
-            changed = original.replace(historical_statement, "", 1)
-        else:
-            changed = original.replace(historical_statement, historical_statement + "\n" + historical_statement, 1)
-        expected = "historical schema statement must retain its exact contract"
-    else:
-        original = _text(ACCEPTANCE_RUNBOOK)
-        historical_statement = None
-        if mutation == "current-session":
-            changed = original.replace(f"session epoch {SESSION_SCHEMA_EPOCH}", "session epoch 79", 1)
-            expected = "session epoch 79"
-        elif mutation == "current-landscape":
-            changed = original.replace(f"Landscape epoch {SQLITE_SCHEMA_EPOCH}", "Landscape epoch 48", 1)
-            expected = "Landscape epoch 48"
-        elif mutation == "json-session":
-            changed = original.replace(f'"session_epoch": {SESSION_SCHEMA_EPOCH}', '"session_epoch": 79', 1)
-            expected = '"session_epoch": 79'
-        else:
-            changed = original.replace(f'"landscape_epoch": {SQLITE_SCHEMA_EPOCH}', '"landscape_epoch": 48', 1)
-            expected = '"landscape_epoch": 48'
-    _assert_epoch_literals(original, historical_statement=historical_statement)
+def test_epoch_gate_rejects_current_drift(current: str, expected: str) -> None:
+    original = _text(ACCEPTANCE_RUNBOOK)
+    _assert_epoch_literals(original)
+    changed = original.replace(current, expected, 1)
     assert changed != original, "document mutation must activate"
     with pytest.raises(AssertionError, match=re.escape(expected)):
-        _assert_epoch_literals(changed, historical_statement=historical_statement)
+        _assert_epoch_literals(changed)
 
 
 def test_storage_contract_is_stated_identically_in_every_runbook() -> None:
@@ -362,10 +334,6 @@ def test_replica_probes_name_their_mechanism_and_run_in_order() -> None:
     for mechanism in MECHANISMS:
         assert f"`{mechanism}`" in probes, mechanism
     for phrase in (
-        "ALTER ROLE elspeth_runtime_a NOLOGIN;",
-        "pg_terminate_backend(pid)",
-        "usename = current_user AND pid <> pg_backend_pid()",
-        "ALTER ROLE elspeth_runtime_a LOGIN;",
         "terminationGracePeriodSeconds: 0",
         "downgrades to `graceful_stop`",
         "does not measure durable permit admission or handoff",
@@ -380,6 +348,15 @@ def test_replica_probes_name_their_mechanism_and_run_in_order() -> None:
         assert phrase in normalized or phrase in probes, phrase
     assert "cannot grant `pg_signal_backend`" in normalized
     assert "GRANT pg_signal_backend" not in probes
+    controller = _text(REPO_ROOT / "src/elspeth/web/_azure_container_apps_acceptance/controller.py")
+    for statement in (
+        'ALTER ROLE "{_runtime_role(role)}" NOLOGIN',
+        "pg_terminate_backend(pid)",
+        "usename = current_user AND pid <> pg_backend_pid()",
+        'ALTER ROLE "{_runtime_role(role)}" LOGIN',
+    ):
+        assert statement in controller
+    assert "acceptance.sh restore" in probes
 
 
 def test_transport_ceiling_is_bound_below_the_ingress_timeout() -> None:
@@ -439,6 +416,16 @@ def test_prospective_receipt_paths_match_the_current_release() -> None:
 def test_image_publication_is_a_digest_preserving_copy_in_every_runbook() -> None:
     for runbook in RUNBOOKS:
         text = _text(runbook)
+        if runbook == ACCEPTANCE_RUNBOOK:
+            driver = _text(REPO_ROOT / "deploy/azure-container-apps/scripts/acceptance.sh")
+            image = driver[driver.index("stage_image()") : driver.index("candidate_image()")]
+            assert 'test "$digest" = "$CANDIDATE_IMAGE_DIGEST" || fail' in image
+            assert "docker buildx imagetools create" in image
+            assert "acr manifest show-metadata" in image
+            assert "@${CANDIDATE_IMAGE_DIGEST}" in image
+            assert "docker build " not in image + text
+            assert "cosign verify" in text
+            continue
         assert "docker buildx imagetools create" in text, runbook.name
         assert "acr manifest show-metadata" in text, runbook.name
         assert 'test "$ACR_DIGEST" = "$' in text, runbook.name
@@ -460,15 +447,15 @@ def test_redeploy_pins_single_revision_rollout_and_conditional_rollback() -> Non
         "/api/ready",
         "/api/system/status",
         "X-Elspeth-Instance",
-        "rollback_permitted: true",
+        "rollback_permitted: false",
         "repair forward",
         "cosign verify",
     ):
         assert phrase in normalized or phrase in text, phrase
     rollback = text[text.index("## Rollback") :]
-    assert "revision activate" in rollback
-    assert "revision deactivate" in rollback
-    assert "--revision-weight" in rollback
+    for operation in ("revision activate", "revision deactivate", "--revision-weight"):
+        assert operation not in rollback
+    assert text.index("On hold") < text.index("```bash")
 
 
 def test_cold_install_orders_storage_schema_runtime_before_traffic() -> None:
@@ -631,7 +618,7 @@ elif args[:3] != ["deployment", "group", "what-if"]:
         vault = "aca-schema-vault" if secret_name.endswith("-schema-owner") else "aca-vault"
         (tmp_path / f"{secret_name}.version").write_text(f"https://{vault}.vault.azure.net/secrets/{secret_name}/" + "a" * 32)
     env = {
-        **os.environ,
+        "TMPDIR": str(tmp_path),
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "OPERATOR_DIR": str(tmp_path),
         "WORKLOAD_PARAMETERS": str(params),
@@ -644,7 +631,6 @@ elif args[:3] != ["deployment", "group", "what-if"]:
         "FAILED_JOB": failed_job,
     }
     ceiling_name = "ELSPETH_WEB__COMPOSER_TRANSPORT_IDLE_CEILING_SECONDS"
-    env.pop(ceiling_name, None)
     text = _text(COLD_INSTALL_RUNBOOK)
     setup = next(block for block in _fences(text, "bash") if f': "${{{ceiling_name}:?' in block)
     # Execute the documented check/export with an ordinary, unexported shell
@@ -869,7 +855,7 @@ else:
         )
     )
     env = {
-        **os.environ,
+        "TMPDIR": str(tmp_path),
         "PATH": f"{tmp_path}:{os.environ['PATH']}",
         "FAKE_STATE": str(tmp_path),
         "MAIN_PARAMETERS": str(main),
@@ -965,7 +951,8 @@ def test_receipt_vocabulary_is_closed_and_named() -> None:
     for kind in CHECK_KINDS:
         assert f"`{kind}`" in receipt, kind
     assert "only after the live procedure completes" in receipt
-    assert "Task `elspeth-5ec3befc1a` already closed through desktop acceptance" in receipt
+    assert "The desktop acceptance review closed on 2026-09-10 without a live receipt." in receipt
+    assert "documentation claim about live results must cite the validated receipt and its measured scope." in receipt
     assert "Never create a receipt from desktop analysis" in receipt
     assert "legacy v2 P4b" in text
     assert "does not measure the new runtime capabilities" in " ".join(text.split())
@@ -987,9 +974,14 @@ def test_testcontainer_run_is_recorded_with_the_ci_selection_and_gated() -> None
 
     text = _text(ACCEPTANCE_RUNBOOK)
     section = text[text.index("## Testcontainer run") : text.index("## Evidence")]
-    assert "uv run --frozen pytest " + " ".join(TESTCONTAINER_SELECTION) in section
-    assert "python -m elspeth.web._acceptance_common.testcontainer_run" in section
-    assert "--provider azure" in section
+    scripts = REPO_ROOT / "deploy/azure-container-apps/scripts"
+    driver = _text(scripts / "acceptance.sh")
+    stage = driver[driver.index("stage_testcontainer()") : driver.index("stage_workload()")]
+    selection = " ".join(TESTCONTAINER_SELECTION).replace("testcontainer-junit.xml", '"$junit"')
+    assert 'local junit="$EVIDENCE_DIR/testcontainer-junit.xml"' in stage
+    assert '"$PYTHON" -m pytest ' + selection in stage
+    assert '"$PYTHON" -m elspeth.web._acceptance_common.testcontainer_run' in stage
+    assert '--provider azure --junit "$junit" --exit-code "$status"' in stage
     assert "`testcontainer_run_gate`" in section
     for reason in sorted(TESTCONTAINER_RUN_GATE_REASONS - {"testcontainer_run_invalid"}):
         assert f"`{reason}`" in section, reason
@@ -997,14 +989,12 @@ def test_testcontainer_run_is_recorded_with_the_ci_selection_and_gated() -> None
     assert "no external-DSN seam" not in flat
     assert "`tests/helpers/postgres_target.py`" in flat and "`ELSPETH_TEST_POSTGRES_URL`" in flat
     assert "`database`, `database_identity_sha256`" in flat
-    assert (
-        'export ELSPETH_TEST_POSTGRES_URL="postgresql+psycopg://${PG_ADMIN_USER}:${PGPASSWORD}@${PGHOST}:5432/postgres?sslmode=verify-full&sslrootcert=${AZURE_PG_ROOTS_PEM}"'
-        in section
-    )
-    assert ': "${AZURE_PG_ROOTS_PEM:?' in section and "unset ELSPETH_TEST_POSTGRES_URL" in section
-    assert (
-        section.index("export ELSPETH_TEST_POSTGRES_URL=")
-        < section.index("uv run --frozen pytest ")
-        < section.index("unset ELSPETH_TEST_POSTGRES_URL")
-    )
+    bootstrap = _text(scripts / "bootstrap-acceptance.sh")
+    assert 'ELSPETH_TEST_POSTGRES_URL: ($admin + "postgres" + $tls)' in bootstrap
+    assert '"?sslmode=verify-full&sslrootcert=" + ($cert | @uri)' in bootstrap
+    assert '--arg cert "$PGSSLROOTCERT"' in bootstrap
+    assert "testcontainer) load_database_environment; stage_testcontainer" in driver
+    assert stage.index("ELSPETH_TEST_POSTGRES_URL:?") < stage.index("postgres_target_mismatch") < stage.index("-m pytest ")
+    assert 'export TESTCONTAINER_RECEIPT="$EVIDENCE_DIR/testcontainer-run.json"' in text
+    assert 'TESTCONTAINER_RECEIPT="$EVIDENCE_DIR/testcontainer-run.json"' in stage
     assert text.index("## Connection budget") < text.index("## Testcontainer run") < text.index("## Evidence")

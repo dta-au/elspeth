@@ -91,7 +91,7 @@ stays in the commit history.
 
 ---
 
-## 0.8.22 - 2027-01-01
+## 0.8.22 - 2027-01-02
 
 This release is about editing a pipeline by chat. Refusals name what fits, a
 failed turn leaves the pipeline as it was, and long chats keep the user's own
@@ -205,9 +205,10 @@ stores only once, for this release.
   dropped by a replacement included. Long lists end with the number of
   further changes. A refusal changes nothing and says what would be accepted.
 - **Composer reviews.** Approval of rows the assistant wrote applies to exactly
-  those rows and is checked when a run starts. Open decisions stay visible,
-  and automatic decisions are told apart from answers. Read the lookup tables
-  in your pipeline before a run, also those the assistant wrote.
+  those rows and is checked when a run starts; the known limits name one
+  exception. Open decisions stay visible, and automatic decisions are told
+  apart from answers. Read the lookup tables in your pipeline before a run,
+  also those the assistant wrote.
 - **Long texts and chats.** Azure and Bedrock checks read long text in
   overlapping parts and stop the whole row if one part is rejected. New
   prompts typed into a model step are limited to 100 words and 1,000
@@ -254,6 +255,9 @@ stores only once, for this release.
   row, as compact nested JSON does. The approval ends with a server error. For
   data, ask for the rows as a new file without nesting. For a decision, ask
   Composer to write the step again with a reason that has no braces.
+- In the Web, after you approve data that Composer made up, a later change to
+  how the source reads the file, for example skipped lines, does not ask for
+  approval again. Check the source settings before you run.
 - When a run is replayed, a number such as `1.0` in a column that the source
   schema does not declare comes back as `1`. If that changes an output, replay
   stops with exit code 4. Declare the column as `float`.

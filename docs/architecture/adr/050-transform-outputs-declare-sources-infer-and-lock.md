@@ -2,6 +2,9 @@
 
 **Date:** 2026-09-25
 **Status:** Accepted
+
+> 2027-01-01 — The panel notes are private. See Context for measured shapes and the [archived producer contract review](https://github.com/dta-au/elspeth/blob/1fb39f26b994e8052d1be61e9b133294b51515d5/docs/reviews/2026-09-25-composer-session-convergence.md) for the investigation cited below.
+
 **Deciders:** ELSPETH maintainer (operator rulings 2026-09-24 and 2026-09-25 on elspeth-5887fb7928 S1, after a seven-seat specialist panel)
 **Review evidence:** `.claude/lanes/5887-batch-row/PANEL-S1-S3-synthesis.md` §S1 (six of seven panelists objected to widening the node record as rows arrive; the measured shapes are listed under Context)
 **Tags:** schema-contract, transform, source, sink, coalesce, audit-integrity, tier-1, tier-2, declaration-contract

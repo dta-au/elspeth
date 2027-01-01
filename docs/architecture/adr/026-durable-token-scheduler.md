@@ -76,6 +76,8 @@ discharges that obligation.
 
 ### What the scheduler primitive looks like
 
+> 2027-01-01 — The locations and sizes below are historical. `TokenSchedulerRepository` delegates to the [scheduler package](../../../src/elspeth/core/landscape/scheduler/). See the [drain loop](../../../src/elspeth/engine/scheduler_drain.py) for worker execution.
+
 - **Table:** `token_work_items` (declared in
   `core/landscape/schema.py` as `token_work_items_table`).
 - **Repository:** `TokenSchedulerRepository` at
@@ -322,6 +324,7 @@ it.
   audit) is closed as of 2026-06: every scheduler transition writes
   an immutable `scheduler_events` row (schema epochs 16–17; see
   *Revision history*).
+  *Note (2027-01-01). “Legal record” here refers to the authoritative audit trail and makes no claim about its legal status.*
 - **Not an in-memory queue.** The `_drain_in_memory_work_queue`
   function on the present branch survives only for tests and is
   marked for deletion (G7 / elspeth-b680e81bce). The production
@@ -411,6 +414,7 @@ it.
   authoritative; future column additions or FK changes must
   advance the schema epoch (elspeth-af13a34ccd) so that
   operator-side *delete the old DB* discipline applies.
+  **Superseded (2027-01-01).** Keep the database, payload store and matching application unchanged. Start with a [new, empty database](../../reference/configuration.md#landscape-settings-audit-trail).
 
 ### Neutral Consequences
 
@@ -875,6 +879,9 @@ for the move.
   scrubbed payloads). A purge cadence aligned with the
   existing `elspeth purge --retention-days N` CLI
   command is a follow-up; ticket not yet filed.
+
+  > 2027-01-01 — The purge command above removes neither scheduler rows nor payload files.
+
 - **Coalesce cursor representation in `token_work_items`.**
   The branch carries `coalesce_node_id` and `coalesce_name`
   on every row; whether the coalesce *state* (which fork

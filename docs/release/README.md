@@ -1,6 +1,6 @@
 # `docs/release/` — Release Histories and Snapshots
 
-**Release:** 0.8.22 (2027-01-01)
+**Release:** 0.8.22 (2027-01-02)
 **Audience:** Anyone navigating to release-level documentation
 **Register:** Lightly technical / directory-index
 

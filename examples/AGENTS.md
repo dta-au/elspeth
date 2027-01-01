@@ -302,9 +302,8 @@ ELSPETH refuses a payload folder that belongs to another audit database. Every
 settings file here therefore names its own `payload_store.base_path`:
 usually `examples/<name>/runs/payloads` or a subdirectory per database.
 Some variants use `runs_<variant>/` or a separate folder such as `runs/abn_payloads`. Settings files share a folder only when
-they share a database. When you delete a database, delete its payload folder
-with it, and its change journal if it has one; `./examples/reset.sh` and the
-launchers do so. A new example follows
+they share a database. [Preserve the whole set](README.md#resetting-examples).
+A new example follows
 the same rule (`tests/unit/examples/test_payload_folders.py` checks it).
 
 Git ignores everything in the run and output folders except a tracked

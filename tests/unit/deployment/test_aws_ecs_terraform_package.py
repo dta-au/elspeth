@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -950,7 +951,7 @@ def test_scenario_backends_are_partial_locked_encrypted_and_isolated() -> None:
         "workspace show",
         "-backend-config",
         "scenario-a.s3.tfbackend",
-        "scenario-b.s3.tfbackend",
+        "scenario-c.s3.tfbackend",
     ):
         assert phrase in readme
 
@@ -1778,16 +1779,32 @@ def test_database_password_rotation_reexecutes_the_database_bootstrap() -> None:
     assert "aws_secretsmanager_secret_version.bootstrap.version_id" in triggers
 
 
-def test_upgrade_command_selects_the_newly_registered_task_definition() -> None:
-    readme = _text("README.md")
-    start = readme.index("### Upgrading an existing install")
-    upgrade = readme[start : readme.index("## Scenario B", start)]
+def test_upgrade_guidance_routes_to_new_stores_in_both_documents() -> None:
+    runbook = (REPO_ROOT / "docs/runbooks/aws-ecs-deployment.md").read_text(encoding="utf-8")
+    for text, prefix in ((_text("README.md"), "../../../docs/runbooks/"), (runbook, "")):
+        upgrade = text.split("### Upgrading an existing install\n", 1)[1].split("\n## ", 1)[0]
+        # An upgrade goes to a new installation. The section gives no command that changes the existing one.
+        links = re.findall(r"\]\(([^)]+)\)", upgrade)
+        assert links == [f"{prefix}aws-ecs-cold-install.md", f"{prefix}aws-ecs-existing-service-redeploy.md"]
+        assert "```" not in upgrade
 
-    assert "CANDIDATE_TASK_DEFINITION=" in upgrade
-    assert "terraform -chdir=scenario-a output" in upgrade
-    assert "aws ecs update-service \\\n" in upgrade
-    assert '--task-definition "$CANDIDATE_TASK_DEFINITION"' in upgrade
-    assert "--force-new-deployment" in upgrade
+
+def test_cold_install_and_same_release_redeploy_select_the_newly_registered_task_definition() -> None:
+    readme = _text("README.md")
+    install = readme.split("### Source-free post-enable acceptance", 1)[1].split("### Optional non-gating Composer soak", 1)[0]
+    assert "INVENTORY=$(terraform -chdir=scenario-a output -json resolved_inventory)" in install
+    assert "CANDIDATE_TASK_DEFINITION=$(printf '%s' \"$INVENTORY\" | jq -er '.values.CANDIDATE_TASK_DEFINITION')" in install
+
+    redeploy = (REPO_ROOT / "docs/runbooks/aws-ecs-existing-service-redeploy.md").read_text(encoding="utf-8")
+    assert "CANDIDATE_TASK_DEFINITION=$(aws ecs register-task-definition" in redeploy
+    deploy = redeploy.split("## 6. Deploy with zero overlap", 1)[1].split("## 7.", 1)[0]
+    for section in (install, deploy):
+        lines = section.replace("\\\n", " ").splitlines()
+        commands = [shlex.split(line) for line in lines if line.split()[:3] == ["aws", "ecs", "update-service"]]
+        assert commands
+        for command in commands:
+            assert command[command.index("--task-definition") + 1] == "$CANDIDATE_TASK_DEFINITION"
+            assert "--force-new-deployment" in command
 
 
 def test_source_free_cold_install_runs_the_full_post_enable_acceptance() -> None:
@@ -1897,7 +1914,26 @@ def test_service_rollout_proof_binds_primary_task_and_platform_digest() -> None:
         assert marker in source_free
     assert "containers[?name==`elspeth-web`].managedAgents[?name==`ExecuteCommandAgent`]" not in source_free
     assert source_free.count("verify_candidate_service ") >= 2
-    assert readme.count("verify_candidate_service ") >= 3
+    for rollout in source_free.split("aws ecs update-service ")[1:]:
+        assert 'verify_candidate_service "$ECS_CLUSTER" "$ECS_SERVICE"' in rollout
+        assert '"$CANDIDATE_TASK_DEFINITION" "$CANDIDATE_IMAGE" "$CANDIDATE_PLATFORM_DIGEST"' in rollout
+
+
+def test_same_release_rollout_verifies_the_primary_task_and_running_digest() -> None:
+    redeploy = (REPO_ROOT / "docs/runbooks/aws-ecs-existing-service-redeploy.md").read_text(encoding="utf-8")
+    rollout = redeploy.split("## 6. Deploy with zero overlap", 1)[1].split("## 7.", 1)[0]
+    proof = {line.strip() for line in rollout.split("aws ecs wait services-stable", 1)[1].splitlines()}
+    for check in (
+        'jq -e --arg task_definition "$CANDIDATE_TASK_DEFINITION" \'',
+        '.status == "PRIMARY"',
+        "and .taskDefinition == $task_definition",
+        'and .rolloutState == "COMPLETED"',
+        "and .failedTasks == 0",
+        'test "${#RUNNING_TASKS[@]}" = 1',
+        ".tasks[0].containers[] | select(.name == $name) | .imageDigest",
+        '[[ "$RUNNING_DIGEST" == "$SCAN_DIGEST" || "$RUNNING_DIGEST" == "$IMAGE_DIGEST" ]]',
+    ):
+        assert check in proof
 
 
 def test_teardown_drains_each_applied_service_before_destroy() -> None:
@@ -1906,17 +1942,33 @@ def test_teardown_drains_each_applied_service_before_destroy() -> None:
     section = readme[start : readme.index("### Container Insights", start)]
 
     for marker in (
-        "drain_scenario_service()",
+        "aws-ecs-cold-install.md#teardown",
+        "aws-ecs-cold-install.md#empty-the-disposable-state-bucket",
+        "scenario-c.s3.tfbackend",
+        "scenario-c.tfvars",
+    ):
+        assert marker in section
+    assert "terraform -chdir=scenario-b destroy" not in section
+    assert "terraform -chdir=bootstrap destroy" not in section
+    runbook = (REPO_ROOT / "docs/runbooks/aws-ecs-cold-install.md").read_text(encoding="utf-8")
+    teardown = runbook[runbook.index("## Teardown") :]
+    ordered = (
         "--desired-count 0",
         "services-stable",
         "--desired-status RUNNING",
         ".taskArns | length == 0",
-        "drain_scenario_service scenario-b",
-        "drain_scenario_service scenario-a",
-    ):
-        assert marker in section
-    assert section.index("drain_scenario_service scenario-b") < section.index("terraform -chdir=scenario-b destroy")
-    assert section.index("drain_scenario_service scenario-a") < section.index("terraform -chdir=scenario-a destroy")
+        "terraform -chdir=scenario-a plan -destroy",
+        "terraform -chdir=scenario-a apply .terraform/scenario-a-destroy.tfplan",
+        'empty_state_bucket "$STATE_BUCKET"',
+        "terraform -chdir=bootstrap plan -destroy",
+    )
+    positions = [teardown.index(command) for command in ordered]
+    assert positions == sorted(positions)
+    for scenario in ("scenario-a", "scenario-b", "scenario-c"):
+        backend = _text(f"examples/{scenario}.s3.tfbackend.example")
+        assert f'"elspeth/{scenario}/terraform.tfstate"' in backend
+        for output in ("cluster_name", "service_name"):
+            assert f'output "{output}"' in _text(f"{scenario}/outputs.tf")
 
 
 def test_fresh_machine_pulls_the_candidate_before_local_inspection() -> None:
@@ -1950,7 +2002,7 @@ def test_private_candidate_pulls_use_isolated_ecr_credentials_for_registry_comma
 
     for section, work_variable, registry_commands in auth_blocks:
         registry = "CANDIDATE_ECR_REGISTRY=${CANDIDATE_IMAGE%%/*}"
-        work_create = f"{work_variable}=$(mktemp -d -p /tmp "
+        work_create = f'{work_variable}=$(mktemp -d -p "$TMPDIR" '
         docker_config = f'export DOCKER_CONFIG="${work_variable}/docker-config"'
         cleanup = (
             f"""trap 'docker logout "$CANDIDATE_ECR_REGISTRY" >/dev/null 2>&1 || true; """

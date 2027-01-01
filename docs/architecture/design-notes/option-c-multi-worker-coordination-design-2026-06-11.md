@@ -1,6 +1,6 @@
 # Cross-process multi-worker run coordination (option c) — FINAL design
 
-**Ticket:** elspeth-1396d3f790 (P1 feature) · **Target:** 0.6.0, branch `feat/multi-source-token-scheduler` · **Schema:** epoch 20 → 21 (delete-the-DB)
+**Ticket:** elspeth-1396d3f790 (P1 feature) · **Target:** 0.6.0, branch `feat/multi-source-token-scheduler` · **Schema:** epoch 20 → 21 (new database)
 **Prerequisite:** F1 durability unification (ADR-029 journal-as-truth) — LANDED at epoch 20; a buffered barrier token IS a durable BLOCKED `token_work_items` row; checkpoints carry only barrier scalars at format_version 5.
 **Provenance:** judge-panel winner "One-Host WAL Pack" (deployment-shape-first leader/follower with epoch fencing), merged with the panel's graft list, then repaired against a 21-finding adversarial review (dispositions in §K). Every load-bearing code citation below was re-verified against the worktree at final-synthesis time.
 
@@ -57,7 +57,7 @@ Followers parallelize exactly the expensive thing (LLM-dominated transform work)
 ## A. Worker identity, registry, and run-level heartbeat
 
 ### A.1 Identity
-`worker_id = f"worker:{run_id}:{uuid4().hex}"`, minted at registration and used **as the scheduler `lease_owner` string** (injected via the existing `scheduler_lease_owner` constructor parameter — verified injectable, `processor.py:525`, which today defaults to `row-processor:{run_id}:{uuid4().hex}`). This *extends* the opaque-owner-string semantics exactly as ADR-026 requires — `scheduler_events` columns are untouched. Role is a registry attribute, never parsed from the string. Pre-epoch-21 `row-processor:` owners cannot appear (epoch bump ⇒ DB deleted).
+`worker_id = f"worker:{run_id}:{uuid4().hex}"`, minted at registration and used **as the scheduler `lease_owner` string** (injected via the existing `scheduler_lease_owner` constructor parameter — verified injectable, `processor.py:525`, which today defaults to `row-processor:{run_id}:{uuid4().hex}`). This *extends* the opaque-owner-string semantics exactly as ADR-026 requires — `scheduler_events` columns are untouched. Role is a registry attribute, never parsed from the string.
 
 ### A.2 Schema (epoch 21 — DDL sketch)
 
@@ -123,6 +123,9 @@ CREATE TABLE coalesce_branch_losses (        -- §E.5: durable cross-worker bran
 Run-level events get their **own table** rather than widening `scheduler_events`: that table's CHECK pins exactly 11 item-centric event types (verified, `schema.py:544-551`) and its `token_id`/`work_item_id` are NOT NULL — run-scoped events do not fit, and item-event consumers should not have to skip them. Every coordination state transition writes its event row **in the same transaction** as the state change (the scheduler_events discipline). Successful heartbeats do NOT write events — matching `heartbeat_lease`, which only ledgers the LEASE_LOST miss (verified, `scheduler_repository.py:1040-1090`). The one exception to same-transaction eventing is `fence_refusal`: the payload transaction that tripped the fence rolls back, so the refusal event is written **on a fresh connection** immediately after rollback. This is **best-effort attribution, not a durability guarantee** — a crash between the rollback and the fresh-connection write loses the event, which is benign precisely because the refused transaction left no durable state needing explanation; the design originally overclaimed this and the claim is hereby corrected. The run's coordination history (seat custody, membership, refusals, finalization) is reconstructable from this ledger, ordered by `seq`; `recorded_at` is forensic color only, and the same caveat applies to the cross-file JSONL merge (§C.4 row 13).
 
 ### A.3 Who writes, cadence — the dedicated heartbeat thread
+
+> 2027-01-01 — The [run defaults](../../../src/elspeth/contracts/coordination.py) are a heartbeat every 15 seconds and an 80-second liveness window throughout this design.
+
 The per-item heartbeat fires only *between* plugin calls, so a single long LLM call makes an alive worker look dead (documented limitation, verified `processor.py:3680-3689`; the constructor enforces heartbeat < lease, verified `processor.py:527-535`). The run-level heartbeat therefore must NOT ride the drain loop. **Every worker runs a small daemon heartbeat thread** that owns its own DB connection and touches *only* its own `run_workers` row (and, for the leader, the `run_coordination` row — **both in ONE transaction**, so the two liveness clocks can never skew in the dangerous worker-fresher-than-seat direction) via single-row CAS UPDATEs. It shares zero Python state with the processor — it communicates through one atomic "coordination_lost" flag — so the single-threaded `RowProcessor` contract is preserved.
 
 - `worker_heartbeat`: `UPDATE run_workers SET heartbeat_expires_at = :now + :window WHERE worker_id = :wid AND status = 'active'`. rowcount 0 ⇒ this worker is no longer active ⇒ read run status: run terminal + own row `departed` ⇒ clean exit path; otherwise set the flag; the drain loop raises `RunWorkerEvictedError` (Tier-2) at the next claim/node boundary.
@@ -402,7 +405,9 @@ Coalesce trigger evaluation depends on TWO inputs, and the earlier draft handed 
 
 ## G. Schema changes (epoch 20 → 21) and verb-signature changes
 
-Epoch bump `SQLITE_SCHEMA_EPOCH = 21` (verified currently 20 at `schema.py:104`); operators delete old DBs per standing policy — no migration. The `_REQUIRED_COLUMNS`/`_REQUIRED_*_KEYS`/`_REQUIRED_CHECK_CONSTRAINTS`/`_REQUIRED_INDEXES` compatibility maps in `database.py` are extended for the new tables and column. **Unchanged tables:** `scheduler_events` (item identity untouched; owner strings extend), `checkpoints` (format_version stays 5), `runs` (coordination state deliberately kept OUT of the audit-bearing legal record), `node_states`, `batches`, `batch_members`.
+The design advances `SQLITE_SCHEMA_EPOCH` to 21. **Note (2027-01-01).** Preserve the database, payload store and matching application. Start with a [new database](../../reference/configuration.md#landscape-settings-audit-trail).
+
+The `_REQUIRED_COLUMNS`/`_REQUIRED_*_KEYS`/`_REQUIRED_CHECK_CONSTRAINTS`/`_REQUIRED_INDEXES` compatibility maps in `database.py` are extended for the new tables and column. **Unchanged tables:** `scheduler_events` (item identity untouched; owner strings extend), `checkpoints` (format_version stays 5), `runs` (coordination state deliberately kept OUT of the audit record), `node_states`, `batches`, `batch_members`.
 
 **Changed table:** `token_work_items` gains one nullable column, `barrier_adopted_epoch INTEGER` (the adoption CAS marker, §C.4 row 6a — written only by the fenced adoption verb; NULL means intake-pending). Item identity, lease columns, and event semantics untouched.
 

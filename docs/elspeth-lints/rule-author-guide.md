@@ -29,6 +29,10 @@ taxonomy, severity policy, allowlist discipline, and lifecycle expectations.
 8. If the rule ports an existing `scripts/cicd/enforce_*.py` check, add or
    update the entry in `config/cicd/lint_migration_status.yaml`.
 
+9. Select the rule in `.github/workflows/ci.yaml` and `.pre-commit-config.yaml`
+   with the same scan root. Check whether `composer/*` or `contract_invariants/*`
+   already selects it in each job and hook.
+
 Set `RuleMetadata.path_filter` to the rule's real ownership boundary. The CLI
 uses that filter for incremental rules: full-root scans skip out-of-scope files,
 and explicit `--files` input outside the selected rules' filters fails with
@@ -60,6 +64,7 @@ finding-set difference fails the run.
 from __future__ import annotations
 
 import ast
+import hashlib
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -95,16 +100,25 @@ class NoPrintRule:
         file_path: Path,
         context: RuleContext,
     ) -> Iterable[Finding]:
-        del context
+        display = file_path.resolve().relative_to(context.root.resolve()).as_posix()
+        scopes = (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)
+        parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "print":
+                scope = []
+                parent = node
+                while parent in parents:
+                    parent = parents[parent]
+                    if isinstance(parent, scopes):
+                        scope.append(parent.name)
+                facts = (display, *reversed(scope), ast.dump(node))
                 yield Finding(
                     rule_id=self.id,
-                    file_path=str(file_path),
+                    file_path=display,
                     line=node.lineno,
                     column=node.col_offset,
                     message="print() is not allowed here",
-                    fingerprint=f"print:{node.lineno}:{node.col_offset}",
+                    fingerprint=hashlib.sha256("\0".join(facts).encode()).hexdigest()[:16],
                     severity=self.metadata.severity,
                 )
 
