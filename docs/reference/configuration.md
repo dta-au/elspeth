@@ -3774,13 +3774,26 @@ ELSPETH's built-in plugins use these service names for rate limiting:
 
 | Service Name | Used By | Description |
 |--------------|---------|-------------|
-| `azure_openai` | `llm` (provider: azure) | Azure OpenAI API calls |
-| `openrouter` | `llm` (provider: openrouter) | OpenRouter API calls |
-| `bedrock` | `llm` (provider: bedrock) | Amazon Bedrock model calls |
-| `gateway` | `llm` (provider: gateway) | Model gateway calls |
+| `azure_openai` | `llm` source and transform (provider: azure) | Azure OpenAI API calls |
+| `openrouter` | `llm` source and transform (provider: openrouter) | OpenRouter API calls |
+| `bedrock` | `llm` source and transform (provider: bedrock) | Amazon Bedrock model calls |
+| `gateway` | `llm` source and transform (provider: gateway) | Model gateway calls |
+| `aws_bedrock_prompt_shield` | `aws_bedrock_prompt_shield` | Bedrock prompt checks |
+| `aws_bedrock_content_safety` | `aws_bedrock_content_safety` | Bedrock content checks |
+| `aws_textract_document_analysis` | `aws_textract_document_analysis` | Textract document analysis and polling |
+| `aws_textract_inline_analysis` | `aws_textract_inline_analysis` | Textract inline analysis |
+| `azure_ai_search:<hostname>` | `azure_ai_search` | One rate per endpoint host, for example `azure_ai_search:reports.search.windows.net` |
 | `azure_content_safety` | `azure_content_safety` | Azure Content Safety API |
+| `azure_content_understanding` | `azure_content_understanding` | Azure Content Understanding analysis and polling |
+| `azure_document_intelligence` | `azure_document_intelligence` | Azure Document Intelligence analysis and polling |
 | `azure_prompt_shield` | `azure_prompt_shield` | Azure Prompt Shield API |
+| `blob_fetch` | `blob_fetch` | Requests for files over HTTP |
+| `dataverse_source` | `dataverse` source | Dataverse reads |
+| `dataverse_sink` | `dataverse` output | Dataverse writes |
+| `power_automate` | `power_automate` source and output | Flow requests share one rate |
 | `web_scrape` | `web_scrape` | Page requests to all sites together |
+
+Not yet met: the S3, Azure Blob and database outputs and the S3 and Azure Blob sources don't ask the limiter.
 
 Match the plugin's service name exactly. For example, an entry named
 `azure-openai` leaves `azure_openai` on the defaults.

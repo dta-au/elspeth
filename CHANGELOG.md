@@ -27,6 +27,19 @@ stays in the commit history.
    aggregation. A plugin that filters rows declares
    `passes_through_input` and `can_drop_rows`; a plugin that summarises returns
    an error when it has nothing to give out.
+4. Bedrock Prompt Shield and Content Safety each default to 200 calls a
+   minute. At that steady rate, allow about 5 hours 20 minutes for 64,000
+   checks through one step. Long texts can take several calls. If your quota
+   allows it, raise each rate separately; this example doubles both. In the
+   Web, the operator sets the same rates under `execution_rate_limit`.
+   Pipeline authors cannot change them.
+
+   ```yaml
+   rate_limit:
+     services:
+       aws_bedrock_prompt_shield: {requests_per_minute: 400}
+       aws_bedrock_content_safety: {requests_per_minute: 400}
+   ```
 
 ### Fixed
 
@@ -63,6 +76,9 @@ stays in the commit history.
   and again, the senior model is asked.
 - **A NUL character in a message or a session title is refused with a sentence**
   that says what to remove.
+- **Bedrock Prompt Shield and Content Safety each keep to their configured call rate.**
+  The rate counts the calls ELSPETH makes. The AWS SDK can repeat each of them
+  up to twice.
 - **Downloaded files keep their names.**
 - **A proxy's sign-in page is no longer saved as a result.**
 

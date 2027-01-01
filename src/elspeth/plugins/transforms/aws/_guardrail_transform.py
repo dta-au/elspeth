@@ -14,9 +14,10 @@ from pydantic import Field, field_validator, model_validator
 from elspeth.contracts import CallType, Determinism, RunMode
 from elspeth.contracts.audit_protocols import PluginAuditWriter
 from elspeth.contracts.batch_runtime import TimeBoundedCall
-from elspeth.contracts.contexts import LifecycleContext, TransformContext
+from elspeth.contracts.contexts import LifecycleContext, LimiterProtocol, TransformContext
 from elspeth.contracts.errors import FrameworkBugError, PluginRetryableError, TransformErrorCategory
 from elspeth.contracts.events import TelemetryEvent
+from elspeth.contracts.limiter_wait import LimiterWaitClock, exclude_limiter_waits
 from elspeth.contracts.open_mappings import PluginOptions
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.plugins.infrastructure.base import BaseTransform
@@ -160,6 +161,7 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
         self._run_id = ""
         self._telemetry_emit: Callable[[TelemetryEvent], None] = lambda _event: None
         self._sdk_client: Any | None = None
+        self._limiter: LimiterProtocol | None = None
         self._row_deadline_seconds = cfg.row_deadline_seconds
         self._monotonic: Callable[[], float] = time.monotonic
         self._shutdown = threading.Event()
@@ -175,6 +177,8 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
         self._recorder = ctx.landscape
         self._run_id = ctx.run_id
         self._telemetry_emit = ctx.telemetry_emit
+        registry = None if ctx.run_mode is RunMode.REPLAY else ctx.rate_limit_registry
+        self._limiter = registry.get_limiter(self.name) if registry is not None else None
         if self._sdk_client is None and ctx.run_mode is RunMode.REPLAY:
             self._sdk_client = ReplayOnlySDK()
         elif self._sdk_client is None and ctx.run_mode is RunMode.VERIFY:
@@ -235,7 +239,9 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
         prior_run_id = self._run_id
         prior_telemetry = self._telemetry_emit
         prior_sdk = self._sdk_client
+        prior_limiter = self._limiter
         try:
+            self._limiter = None
             self._recorder = ctx.landscape
             self._run_id = ctx.run_id
             self._telemetry_emit = ctx.telemetry_emit
@@ -246,6 +252,7 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
             self._run_id = prior_run_id
             self._telemetry_emit = prior_telemetry
             self._sdk_client = prior_sdk
+            self._limiter = prior_limiter
 
     @property
     def longest_call_seconds(self) -> float:
@@ -286,6 +293,10 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
         return decision, None
 
     def process(self, row: PipelineRow, ctx: TransformContext) -> TransformResult:
+        with exclude_limiter_waits() as waits:
+            return self._scan_row(row, ctx, waits)
+
+    def _scan_row(self, row: PipelineRow, ctx: TransformContext, waits: LimiterWaitClock) -> TransformResult:
         if self._recorder is None or self._sdk_client is None or not self._run_id:
             raise FrameworkBugError("Bedrock Guardrail transform used before on_start")
         if ctx.state_id is None:
@@ -308,13 +319,17 @@ class BedrockGuardrailTransformBase(BaseTransform, TimeBoundedCall, ABC):
                 else None
             ),
             sdk_client=self._sdk_client,
+            limiter=self._limiter,
             token_id=token_id,
             call_mode_session=ctx.call_mode_session,
         )
 
         row_started_at = self._monotonic()
         limit = RowTimeLimit(
-            lambda: self._monotonic() - row_started_at, session=ctx.call_mode_session, state_id=ctx.state_id, call_type=CallType.HTTP
+            lambda: self._monotonic() - row_started_at - waits.waited_seconds(),
+            session=ctx.call_mode_session,
+            state_id=ctx.state_id,
+            call_type=CallType.HTTP,
         )
         # Validate every configured field before the first Bedrock call, as
         # azure/base.py does: an invalid later field must not let an earlier

@@ -15,11 +15,11 @@ import structlog
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.contracts import CallStatus, CallType, RunMode
-from elspeth.contracts.call_data import RawCallPayload
+from elspeth.contracts.call_data import HTTPCallError, RawCallPayload
 from elspeth.contracts.call_mode import CallModeSession, ReplayCallEvidence
 from elspeth.contracts.coordination import WorkerMembershipToken
 from elspeth.contracts.enums import CallEffect
-from elspeth.contracts.errors import AuditIntegrityError
+from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitExceeded
 from elspeth.contracts.events import ExternalCallCompleted
 from elspeth.contracts.scheduler import TokenWorkItem
 from elspeth.contracts.trust_boundary import trust_boundary
@@ -31,6 +31,7 @@ from elspeth.plugins.transforms.safety_utils import MAX_SAFETY_TEXT_PART_CHARS
 if TYPE_CHECKING:
     from elspeth.contracts.audit_protocols import CallRecorder
     from elspeth.contracts.call_dispatch import PendingCall
+    from elspeth.contracts.contexts import LimiterProtocol
 
 logger = structlog.get_logger(__name__)
 
@@ -495,12 +496,15 @@ class BedrockGuardrailsClient(AuditedClientBase):
         audit_salt: bytes,
         source_audit_salt: bytes | None = None,
         sdk_client: BedrockRuntimeClient | None = None,
+        limiter: LimiterProtocol | None = None,
         token_id: str | None = None,
         member_token: WorkerMembershipToken,
         work_item: TokenWorkItem,
         call_mode_session: CallModeSession | None = None,
     ) -> None:
-        super().__init__(execution, state_id, run_id, telemetry_emit, token_id=token_id, member_token=member_token, work_item=work_item)
+        super().__init__(
+            execution, state_id, run_id, telemetry_emit, limiter=limiter, token_id=token_id, member_token=member_token, work_item=work_item
+        )
         if len(audit_salt) < 16:
             raise ValueError("audit_salt must contain at least 16 bytes")
         self._guardrail_identifier = guardrail_identifier
@@ -539,7 +543,7 @@ class BedrockGuardrailsClient(AuditedClientBase):
         request_payload: RawCallPayload,
         lookup_request: RawCallPayload,
         response_payload: RawCallPayload,
-        error_payload: RawCallPayload | None,
+        error_payload: RawCallPayload | HTTPCallError | None,
         status: CallStatus,
         timing: CallTiming,
         pending: PendingCall | None = None,
@@ -651,6 +655,7 @@ class BedrockGuardrailsClient(AuditedClientBase):
         if self._source_target_fingerprint is not None:
             source_request["target_fingerprint"] = self._source_target_fingerprint
         lookup_request = RawCallPayload(source_request)
+        error_payload: RawCallPayload | HTTPCallError | None
         session = self._call_mode_session
         if session is not None and session.mode is RunMode.REPLAY:
             evidence = session.replay_call(
@@ -668,11 +673,23 @@ class BedrockGuardrailsClient(AuditedClientBase):
             if payload["operation"] != "apply_guardrail":
                 raise AuditIntegrityError(f"Guardrail replay call {evidence.source_call_id} has no complete response")
             attempts = payload["attempts"]
-            if type(attempts) is not int or not 1 <= attempts <= 11:
+            refusal = payload["status"] == "rate_limiter_refusal"
+            if type(attempts) is not int or not 0 <= attempts <= 11 or (attempts == 0) != refusal:
                 raise AuditIntegrityError(f"Guardrail replay call {evidence.source_call_id} has invalid attempts")
             replay_error: Exception | None = None
             decision: GuardrailDecision | None = None
-            if evidence.status is CallStatus.SUCCESS:
+            if refusal:
+                if (
+                    set(payload) != {"operation", "attempts", "status"}
+                    or evidence.status is not CallStatus.ERROR
+                    or evidence.latency_ms is not None
+                    or evidence.limiter_wait_ms is None
+                    or evidence.error_data is None
+                    or "retryable" in evidence.error_data
+                ):
+                    raise AuditIntegrityError(f"Guardrail replay call {evidence.source_call_id} has contradictory no-send evidence")
+                replay_error = LimiterWaitExceeded.from_audit_dict(evidence.error_data)
+            elif evidence.status is CallStatus.SUCCESS:
                 payload = require_replay_fields(
                     payload,
                     fields=("detected", "intervened", "matched_filters", "request_id", "request_id_present", "usage"),
@@ -773,6 +790,7 @@ class BedrockGuardrailsClient(AuditedClientBase):
         attempts = 1
         pending = None
         try:
+            self._acquire_rate_limit(timing=timing)
             _reset_send_attempts()
             send = self._sdk_client.apply_guardrail
             pending = self._begin_call(
@@ -809,6 +827,12 @@ class BedrockGuardrailsClient(AuditedClientBase):
             )
             call_status = CallStatus.SUCCESS
             error_payload = None
+        except LimiterWaitExceeded as error:
+            terminal_error = error
+            response_payload = RawCallPayload({"operation": "apply_guardrail", "status": "rate_limiter_refusal", "attempts": 0})
+            call_status = CallStatus.ERROR
+            error_payload = HTTPCallError.from_limiter_refusal(error)
+            decision = None
         except GuardrailPartialCoverageError as error:
             terminal_error = error
             response_payload = RawCallPayload(
