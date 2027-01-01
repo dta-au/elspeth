@@ -10,6 +10,7 @@ from elspeth.contracts.composer_state import NodeType
 from elspeth.contracts.plugin_capabilities import PluginCapability
 from elspeth.contracts.schema_contract import FieldContract, PipelineRow, SchemaContract
 from elspeth.plugins.infrastructure.templates import DeclaredFields, TemplateRow
+from elspeth.plugins.transforms.llm import query_input_fields
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.interpretation_state import prompt_shield_recommendation_warning_groups
 from elspeth.web.plugin_policy.coverage import (
@@ -239,7 +240,8 @@ def test_ordered_query_internal_outputs_are_not_external_model_inputs() -> None:
         source_target="raw",
     )
 
-    assert control_coverage_findings(state, PluginCapability.PROMPT_SHIELD) == ()
+    assert query_input_fields(model.options).external == frozenset({"text"})
+    assert _findings(state, PluginCapability.PROMPT_SHIELD) == (("judge", "inter_query_control_required"),)
 
 
 @pytest.mark.parametrize("declared", [None, (), ("", "prompt")])

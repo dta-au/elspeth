@@ -38,6 +38,7 @@ and may change between versions without notice.
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from elspeth.contracts.identifiers import validate_field_name
@@ -133,6 +134,7 @@ def _query_definitions(options: PluginOptions) -> tuple[QueryDefinition, ...] | 
         authored = dict(entry)
         if isinstance(queries, Mapping):
             authored["name"] = name
+        authored.pop("template", None)
         try:
             definition = QueryDefinition.model_validate(authored)
         except ValueError:
@@ -143,19 +145,27 @@ def _query_definitions(options: PluginOptions) -> tuple[QueryDefinition, ...] | 
     return tuple(definitions)
 
 
-def external_query_input_fields(options: PluginOptions) -> frozenset[str] | None:
-    """Return query-bound fields present when this model step begins."""
+@dataclass(frozen=True, slots=True)
+class QueryInputFields:
+    """What the queries of one step read: row fields, and answers of earlier queries of the same step."""
+
+    external: frozenset[str] = frozenset()
+    earlier_answers: frozenset[str] = frozenset()
+
+
+def query_input_fields(options: PluginOptions) -> QueryInputFields | None:
+    """Return the bound fields of every query; ``None`` if the options leave it open."""
     from elspeth.plugins.transforms.llm.multi_query import compile_ordered_query_plan, resolve_queries
 
     queries = options.get("queries")
+    mode = options.get("query_input_mode", "upstream")
     if queries is None:
-        return frozenset()
+        return QueryInputFields() if mode == "upstream" else None
     definitions = _query_definitions(options)
     if definitions is None or not definitions:
         return None
-    mode = options.get("query_input_mode", "upstream")
     if mode == "upstream":
-        return frozenset(field for definition in definitions for field in definition.input_fields.values())
+        return QueryInputFields(frozenset(field for definition in definitions for field in definition.input_fields.values()))
     response_field = options.get("response_field", "llm_response")
     pool_size = options.get("pool_size", 1)
     if mode != "ordered" or type(response_field) is not str or type(pool_size) is not int or not isinstance(queries, Sequence):
@@ -165,7 +175,13 @@ def external_query_input_fields(options: PluginOptions) -> frozenset[str] | None
         plan = compile_ordered_query_plan(specs, response_field, list_form=True, pool_size=pool_size)
     except (TypeError, ValueError):
         return None
-    return frozenset().union(*plan.external_by_query)
+    prior_answers: set[str] = set()
+    earlier_answers: set[str] = set()
+    for spec, generated in zip(plan.specs, plan.generated_by_query, strict=True):
+        earlier_answers.update(prior_answers.intersection(spec.input_fields.values()))
+        prefix = f"{spec.name}_{response_field}"
+        prior_answers.update(generated - {f"{prefix}_usage", f"{prefix}_model"})
+    return QueryInputFields(frozenset().union(*plan.external_by_query), frozenset(earlier_answers))
 
 
 def generated_text_output_fields(options: PluginOptions) -> frozenset[str] | None:

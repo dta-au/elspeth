@@ -12,9 +12,15 @@ from elspeth.contracts.trust_boundary import observation_boundary
 from elspeth.core.dynaconf_normalization import output_name_in_a_run
 from elspeth.plugins.infrastructure.base import BaseTransform
 from elspeth.plugins.infrastructure.manager import PluginNotFoundError, get_shared_plugin_manager
-from elspeth.plugins.transforms.llm import external_query_input_fields, generated_text_output_fields
+from elspeth.plugins.transforms.llm import generated_text_output_fields, query_input_fields
 from elspeth.web.composer._producer_resolver import published_success_connection, source_producer_id
-from elspeth.web.composer.state import CompositionState, NodeSpec, SourceSpec, _coalesce_branch_connections
+from elspeth.web.composer.state import (
+    CompositionState,
+    NodeSpec,
+    SourceSpec,
+    _coalesce_branch_connections,
+    _coalesce_branch_names,
+)
 
 _DISCARD = "discard"
 _FORK = "fork"
@@ -58,11 +64,19 @@ class ControlCoverageFinding:
         "output_not_post_dominated",
         "output_error_route_not_post_dominated",
         "output_validation_failure_route_not_post_dominated",
+        "partial_group_required_control",
+        "inter_query_control_required",
     ]
     uncovered_stream: str | None = None
     protected_fields: tuple[str, ...] = ()
     neighbor_steps: tuple[str, ...] = ()
     neighbor_streams: tuple[str, ...] = ()
+    group_id: str | None = None
+    branch_id: str | None = None
+    group_kind: Literal["join", "collector"] | None = None
+    group_opener_id: str | None = None
+    affected_model_steps: tuple[str, ...] = ()
+    branch_model_fields: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,11 +211,19 @@ def _llm_input_fields(node: NodeSpec) -> _ProtectedFields:
     if any(not isinstance(field, str) or not field.strip() for field in declared):
         return _ProtectedFields(frozenset(), False)
     fields = set(cast("Sequence[str]", declared))
-    query_fields = external_query_input_fields(node.options)
+    query_fields = query_input_fields(node.options)
     if query_fields is None:
         return _ProtectedFields(frozenset(fields), False)
-    fields.update(query_fields)
+    fields.update(query_fields.external)
     return _ProtectedFields(frozenset(fields), True)
+
+
+def _may_read_earlier_answers(node: NodeSpec) -> bool:
+    """Options that leave it open count as yes."""
+    if node.options.get("query_input_mode", "upstream") == "upstream":
+        return False
+    fields = query_input_fields(node.options)
+    return fields is None or bool(fields.earlier_answers)
 
 
 def llm_sends_images(node: NodeSpec) -> bool:
@@ -284,14 +306,127 @@ def _is_input_adjacent_passthrough(node: NodeSpec) -> bool:
     return unchanged or _is_adjacent_passthrough(node)
 
 
+def _upstream_nodes_until(stream: str, opener_id: str, graph: OutputStreamGraph) -> tuple[NodeSpec, ...]:
+    """Return every node on a closer arm, stopping at its group opener."""
+    stack = list(graph.producers_by_stream[stream] if stream in graph.producers_by_stream else ())
+    seen: set[str] = set()
+    found: list[NodeSpec] = []
+    while stack:
+        node = stack.pop()
+        if node.id == opener_id or node.id in seen:
+            continue
+        seen.add(node.id)
+        found.append(node)
+        stack.extend(producer for producer in producers_into(node, graph) if producer is not None)
+    return tuple(sorted(found, key=lambda node: node.id))
+
+
+def _field_is_branch_model_output(control: NodeSpec, field: str, opener_id: str, graph: OutputStreamGraph) -> bool:
+    """Prove every path to one checked field ends at an in-group model writer."""
+    stack: list[tuple[NodeSpec | None, bool]] = [(producer, False) for producer in producers_into(control, graph)]
+    active: set[str] = set()
+    proven: set[str] = set()
+    while stack:
+        producer, leaving = stack.pop()
+        if producer is None or producer.id == opener_id:
+            return False
+        if leaving:
+            active.remove(producer.id)
+            proven.add(producer.id)
+            continue
+        if producer.id in active:
+            return False
+        if producer.id in proven:
+            continue
+        if node_has_capability(producer, PluginCapability.LLM):
+            fields = _llm_output_fields(producer)
+            if fields is None or field not in fields:
+                return False
+            proven.add(producer.id)
+            continue
+        if not _is_input_adjacent_passthrough(producer):
+            return False
+        active.add(producer.id)
+        stack.append((producer, True))
+        stack.extend((way, False) for way in producers_into(producer, graph))
+    return bool(proven)
+
+
+def _partial_group_findings(
+    state: CompositionState,
+    capability: PluginCapability,
+    graph: OutputStreamGraph,
+) -> tuple[ControlCoverageFinding, ...]:
+    """Find required checks inside groups whose policy can release without them.
+
+    The model that a check serves may be in the branch, before the split or
+    after the join. Only a pipeline without a model needs no check.
+    """
+    if not any(source_has_capability(source, PluginCapability.LLM) for source in state.sources.values()) and not any(
+        node_has_capability(node, PluginCapability.LLM) for node in state.nodes
+    ):
+        return ()
+    groups: list[tuple[NodeSpec, NodeSpec, tuple[tuple[str, str], ...], Literal["join", "collector"]]] = []
+    node_by_id = {node.id: node for node in state.nodes}
+    for closer in state.nodes:
+        if closer.node_type == "coalesce" and closer.policy != "require_all" and closer.branches:
+            branches = tuple(zip(_coalesce_branch_names(closer.branches), _coalesce_branch_connections(closer.branches), strict=True))
+            roster = frozenset(name for name, _connection in branches)
+            openers = [node for node in state.nodes if node.node_type == "gate" and frozenset(node.fork_to or ()) == roster]
+            if len(openers) == 1:
+                groups.append((closer, openers[0], branches, "join"))
+        elif closer.node_type == "collector" and closer.scope_policy == "best_effort" and closer.scope_opener:
+            opener = node_by_id[closer.scope_opener] if closer.scope_opener in node_by_id else None
+            if opener is not None:
+                groups.append((closer, opener, ((closer.scope_name or closer.id, closer.input),), "collector"))
+
+    role = ControlRole.INPUT if capability is PluginCapability.PROMPT_SHIELD else ControlRole.OUTPUT
+    findings: list[ControlCoverageFinding] = []
+    for closer, opener, branches, group_kind in groups:
+        for branch_id, connection in branches:
+            branch_nodes = _upstream_nodes_until(connection, opener.id, graph)
+            model_nodes = tuple(node for node in branch_nodes if node_has_capability(node, PluginCapability.LLM))
+            model_fields: frozenset[str] = frozenset().union(*(_llm_output_fields(node) or frozenset() for node in model_nodes))
+            for control in branch_nodes:
+                if not node_has_blocking_control(control, capability, role):
+                    continue
+                scope = _control_scan_scope(control)
+                proven = frozenset(field for field in model_fields if _field_is_branch_model_output(control, field, opener.id, graph))
+                if isinstance(scope, frozenset) and bool(scope) and scope.issubset(proven):
+                    continue
+                findings.append(
+                    ControlCoverageFinding(
+                        component_id=control.id,
+                        component_type="transform",
+                        capability=capability,
+                        role=role,
+                        reason="partial_group_required_control",
+                        protected_fields=tuple(sorted(scope)) if isinstance(scope, frozenset) else (),
+                        group_id=closer.id,
+                        branch_id=branch_id,
+                        group_kind=group_kind,
+                        group_opener_id=opener.id,
+                        affected_model_steps=tuple(node.id for node in model_nodes),
+                        branch_model_fields=tuple(sorted(proven)),
+                    )
+                )
+    return tuple(findings)
+
+
 def control_coverage_findings(state: CompositionState, capability: PluginCapability) -> tuple[ControlCoverageFinding, ...]:
     """Return one stable finding for each model site lacking adjacent coverage."""
     if capability not in (PluginCapability.PROMPT_SHIELD, PluginCapability.CONTENT_SAFETY):
         return ()
     graph = build_output_stream_graph(state.nodes, state.sources)
     sink_streams = frozenset(name for output in state.outputs for name in (output.name, output_name_in_a_run(output.name)))
+    role = ControlRole.INPUT if capability is PluginCapability.PROMPT_SHIELD else ControlRole.OUTPUT
+    inter_query_findings = [
+        ControlCoverageFinding(node.id, "transform", capability, role, "inter_query_control_required")
+        for node in state.nodes
+        if node_has_capability(node, PluginCapability.LLM) and _may_read_earlier_answers(node)
+    ]
     if capability is PluginCapability.PROMPT_SHIELD:
-        findings: list[ControlCoverageFinding] = []
+        findings = inter_query_findings
         for node in state.nodes:
             if not node_has_capability(node, PluginCapability.LLM):
                 continue
@@ -322,6 +457,7 @@ def control_coverage_findings(state: CompositionState, capability: PluginCapabil
                     neighbor_streams=gap.neighbor_streams,
                 )
             )
+        findings.extend(_partial_group_findings(state, capability, graph))
         return tuple(findings)
 
     sites: list[_OutputSite] = []
@@ -363,7 +499,7 @@ def control_coverage_findings(state: CompositionState, capability: PluginCapabil
         if len(field_sets) > 1 and control is not None and _control_scan_scope(control) != "all":
             shared_conflicts.update((site.component_type, site.component_id) for site in control_sites)
 
-    findings = []
+    findings = inter_query_findings
     for site in sites:
         shared = (site.component_type, site.component_id) in shared_conflicts
         success_covered = site.coverage.covered and not shared
@@ -398,11 +534,31 @@ def control_coverage_findings(state: CompositionState, capability: PluginCapabil
                     neighbor_streams=tuple(sorted(site.coverage.neighbor_streams)),
                 )
             )
+    findings.extend(_partial_group_findings(state, capability, graph))
     return tuple(findings)
 
 
 def control_coverage_repair(finding: ControlCoverageFinding) -> str:
     """Render the one adjacent placement that closes this finding."""
+    if finding.reason == "partial_group_required_control":
+        if finding.group_kind == "collector":
+            return (
+                f"Required check {finding.component_id!r} is inside partial collector {finding.group_id!r}. "
+                f"Use require_all, or move the model and its required check before {finding.group_opener_id!r}, "
+                "the step that opens the group."
+            )
+        if finding.branch_model_fields:
+            fields = ", ".join(finding.branch_model_fields)
+            return (
+                f"Required check {finding.component_id!r} is inside branch {finding.branch_id!r} of partial group "
+                f"{finding.group_id!r}. Use require_all, or let the check read only the model's answers (fields [{fields}])."
+            )
+        return (
+            f"Required check {finding.component_id!r} is inside branch {finding.branch_id!r} of partial group "
+            f"{finding.group_id!r}. Use require_all or, when the text exists before the split and isn't checked there yet, put the check there."
+        )
+    if finding.reason == "inter_query_control_required":
+        return "Make two model steps and put the required control between them."
     if finding.reason == "input_media_unsupported":
         return f'The step "{finding.component_id}" sends images to the model, and no prompt shield can read images. {IMAGE_INPUT_REPAIR}'
     if finding.reason == "output_error_route_not_post_dominated":

@@ -33,6 +33,8 @@ GAP_REASON_RANK: Final[Mapping[str, int]] = MappingProxyType(
         "input_not_dominated": 1,
         "input_fields_unprovable": 2,
         "input_media_unsupported": 3,
+        "partial_group_required_control": 3,
+        "inter_query_control_required": 3,
     }
 )
 
@@ -149,7 +151,10 @@ def required_control_refusal(
     for gap in gaps:
         capability = gap.finding.capability
         roles[capability] = gap.finding.role
-        sites.setdefault(capability, set()).add((gap.finding.component_type, gap.finding.component_id))
+        if gap.finding.affected_model_steps:
+            sites.setdefault(capability, set()).update(("transform", step_id) for step_id in gap.finding.affected_model_steps)
+        else:
+            sites.setdefault(capability, set()).add((gap.finding.component_type, gap.finding.component_id))
     selected = dict(snapshot.selected)
     missing: list[MissingRequiredControl] = []
     # Capability order, so every surface carries the same list for the same gaps.
@@ -173,12 +178,17 @@ def required_control_refusal(
     instructions = []
     for (capability, reason), reason_gaps in sorted(gaps_by_reason.items(), key=lambda item: (item[0][0].value, item[0][1])):
         first = reason_gaps[0].finding
-        count = len(reason_gaps)
-        subject = "model step has" if count == 1 else "model steps have"
+        affected_models = sorted({step for gap in reason_gaps for step in gap.finding.affected_model_steps})
+        count = len(affected_models) if affected_models else len(reason_gaps)
+        if reason == "partial_group_required_control" and not affected_models:
+            subject = "required check is" if count == 1 else "required checks are"
+        else:
+            subject = "model step has" if count == 1 else "model steps have"
+        first_site = affected_models[0] if affected_models else first.component_id
         repair = control_coverage_repair(first)
         repeated = f" Apply this repair to all {count} steps with this reason." if count > 1 else ""
         instructions.append(
-            f"Follow authoring_aids.{capability.value}. {count} {subject} {reason}; first {first.component_id!r}: {repair}{repeated}"
+            f"Follow authoring_aids.{capability.value}. {count} {subject} {reason}; first {first_site!r}: {repair}{repeated}"
         )
     message = "Nothing changed; missing_controls counts every new or widened model step. " + " ".join(instructions)
     return RequiredControlRefusal(message, tuple(missing))

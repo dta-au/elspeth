@@ -1413,7 +1413,7 @@ Options common to all providers:
 | `max_tokens` | int | No | (provider default) | Maximum response tokens, from 1 to 9007199254740991 (up to 131072 for `gateway`). The `azure` provider sends it as `max_completion_tokens`, which also counts reasoning tokens |
 | `response_field` | string | No | `llm_response` | Row field for the model response; must be a valid Python identifier |
 | `queries` | list or mapping | No | (none) | Multi-query specs; omit for single-query mode |
-| `query_input_mode` | `upstream` \| `ordered` | No | `upstream` | Query input binding mode; `ordered` requires uniquely named list-form queries and `pool_size: 1`, and permits explicit bindings to earlier validated outputs |
+| `query_input_mode` | `upstream` \| `ordered` | No | `upstream` | Query input binding mode; `ordered` requires uniquely named list-form queries and `pool_size: 1`, and permits explicit bindings to earlier outputs after declared shape and type validation. This is not prompt-shield or content-safety validation; when those checks are operator-required, dependent queries belong in separate LLM steps with the required checks between them |
 | `lookup` | mapping | No | (none) | Lookup data made available to the template |
 | `prompt_template_source` | string | No | (none) | Prompt-template file path recorded for audit; `null` when the template is inline |
 | `system_prompt_source` | string | No | (none) | System-prompt file path recorded for audit |
@@ -2379,7 +2379,9 @@ transforms:
         mode: observed
 ```
 
-Each configured field must receive an explicit safe result. A detect-only
+All text in each configured field, including text inside a list or object,
+must receive an explicit safe result; a field with an unreadable part fails
+its row. A field with no text is recorded without a service call. A detect-only
 positive is blocked even when the top-level Guardrail action is `NONE`, and an
 intervention, service failure, or malformed response also fails closed without
 including provider-generated text in row data or error details.
@@ -2653,6 +2655,12 @@ uses `on_error: discard`, except that a content-safety check may route its own
 rejected rows separately. On a branch, a gate may also end failed rows at
 the row union that closes the branch.
 
+Inside a partial join, a required check may stay in one branch only when every
+field it reads is a model answer written in that branch; otherwise use
+`require_all` or, when the text exists before the split and isn't checked there
+yet, put the check there. For a partial collector, move the model and its check before the step that
+opens the group, or use `require_all`.
+
 The prompt shield scans every declared model input. If the model has no
 provably complete declaration, only `fields: all` covers it. The shield reads
 the text immediately before the model receives it. Earlier steps may have
@@ -2663,6 +2671,9 @@ field the model says it writes. The control reads the text as the model wrote
 it. Later steps may change it, and it is not scanned again. Consecutive
 controls may divide the same field set when one control has a field-count
 limit.
+
+When one query depends on an earlier query's answer and a required check must
+stand between them, use separate model steps with the check between them.
 
 A step whose class declares a blocking content-protection capability is
 refused when its `on_error` names an output that its own success route can

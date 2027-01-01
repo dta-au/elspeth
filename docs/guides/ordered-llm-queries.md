@@ -1,8 +1,10 @@
 # Ordered LLM queries
 
 Use `query_input_mode: ordered` when one LLM node needs a later query to read
-an earlier query's validated result. The default `upstream` mode continues to
-give every query the original input row.
+an earlier query's result after its declared shape and types have been
+validated. This is form validation, not a prompt-shield or content-safety
+check. The default `upstream` mode continues to give every query the original
+input row.
 
 Ordered mode requires list-form queries with unique names and `pool_size: 1`.
 For example, these LLM options extract a score and then explain it:
@@ -31,6 +33,11 @@ query still makes a provider call. Earlier outputs are available only through
 explicit `input_fields` bindings to their exact generated names. Self/forward
 references and generated-field collisions are rejected before execution.
 Generated fields must not be declared as upstream inputs.
+
+When prompt shields or content-safety checks are operator-required, put
+dependent queries in separate LLM steps with the required checks between them.
+The Web Composer refuses a combined step whose later query reads an earlier
+answer because no graph control can run between those calls.
 
 To preserve an exact structured output name, set a query's
 `structured_output_prefix: ""`: `{suffix: answer, type: string}` then publishes
