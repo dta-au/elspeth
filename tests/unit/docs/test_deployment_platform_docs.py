@@ -201,8 +201,8 @@ def test_native_linux_completion_checks_are_state_mode_specific() -> None:
     assert "/api/ready" in sqlite
 
 
-def test_maintainer_verifies_signed_allowlist_before_release_with_dev_dependency() -> None:
-    assert "The maintainer verifies the signed trust-tier allowlist before release." in _normalized(UBUNTU_RUNBOOK)
+def test_verifying_the_signed_allowlist_is_the_maintainers_task_with_dev_dependency() -> None:
+    assert "Verifying the signed trust-tier allowlist is the maintainer's task and not part of a deployment." in _normalized(UBUNTU_RUNBOOK)
     assert "check --rules trust_tier.tier_model --root src/elspeth" in _normalized(REPO_ROOT / "CONTRIBUTING.md")
     pyproject = tomllib.loads(_read(REPO_ROOT / "pyproject.toml"))
     assert "elspeth-lints" in pyproject["project"]["optional-dependencies"]["dev"]

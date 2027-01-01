@@ -103,7 +103,8 @@ sudo -u elspeth npm --prefix src/elspeth/web/frontend run build
 
 Record the verified `ELSPETH_RELEASE_REF` in the deployment log. Do not deploy a moving branch.
 Stop if the checkout, commit check, dependency sync or frontend build fails.
-The maintainer verifies the signed trust-tier allowlist before release.
+Verifying the signed trust-tier allowlist is the maintainer's task and not part
+of a deployment.
 Keep the signing key off the deployment host.
 
 Install the portable service and its environment file:
