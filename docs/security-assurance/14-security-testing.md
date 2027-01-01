@@ -1,11 +1,11 @@
 # 14 — Security testing
 
-**Status:** product testing baseline and findings follow-up method complete;
+**Status:** reviewed by AI, not by a person;
 independent penetration testing record open · **Product source compared
 with:** ELSPETH `0.8.21` @
 `bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
-selected statements checked again for `0.8.22` @
-`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) · **Owner:** DTA Cloud
+selected checks for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) and `b64331d190` · **Owner:** DTA Cloud
 Engineering
 
 Records the security testing carried out, who did it, what was in scope and
@@ -21,7 +21,7 @@ assessor weighs them differently.
 
 | Date | Type | Performed by | Independent? | Scope | Release tested | Outcome summary | Report location |
 |---|---|---|---|---|---|---|---|
-| 2026-09-23 | Scoped internal plan and implementation security review | DTA Cloud Engineering with four independent AI review lanes | No — separate agent contexts, not organisational independence | Judge-metadata secret custody and signature verification; sentinel identity binding; affected export, persistence and historical projections; related regression and policy gates | `release/0.8.1`; baseline `ee04378f8`, with repaired line reviewed through `a6803f2e4` | Required changes were implemented and independently re-read. Focused and PostgreSQL checks passed and the controlled lint comparison added no findings. The frozen broad gate remained a failed run reconciled by bounded repairs, and authoritative operator signature verification was not performed; the record makes both limits explicit | [Pre-publication security plan review](https://github.com/dta-au/elspeth/blob/487ac85a377f135e012bb206e3769cd65f6fadb8/docs/reviews/2026-09-23-pre-publication-security-review.md) [EV-623] |
+| 2026-09-23 | Scoped internal plan and implementation security review | AI review only | No | Judge-metadata secret custody and signature verification; sentinel identity binding; affected export, persistence and historical projections; related regression and policy gates | `release/0.8.1`; baseline `ee04378f8`, through `a6803f2e4` | AI checked the changes. Focused and PostgreSQL checks passed and the controlled lint comparison added no findings. The frozen broad gate remained a failed run reconciled by bounded repairs, and authoritative operator signature verification was not performed; the record makes both limits explicit | [Pre-publication security plan review](https://github.com/dta-au/elspeth/blob/487ac85a377f135e012bb206e3769cd65f6fadb8/docs/reviews/2026-09-23-pre-publication-security-review.md) [EV-623] |
 
 ## 2. Continuous testing
 
@@ -33,23 +33,21 @@ The security-relevant layers are:
 |---|---|---|
 | Static source analysis | CodeQL scans Python with the `security-extended` query suite on protected-branch pushes, same-repository pull requests and a weekly schedule; fork pull requests skip the job. Ruff, strict mypy, contract checks and the 26-rule `elspeth-lints` registry add project-specific integrity checks [EV-608] [EV-612] | The `CI Success` aggregate and the named required jobs block merge to `main` under the measured ruleset; CodeQL runs but is not a required status check |
 | Dependency and licence analysis | `pip-audit --strict` separately checks the frozen root and gateway Python graphs; `npm audit` checks both npm lockfiles at every severity; installed metadata in both Python environments must match the configured SPDX policy and recorded evidence [EV-707] [EV-720] [EV-722] | The dependency-and-licence job feeds required `CI Success`; documented exceptions follow [10 § 2](10-vulnerability-and-supply-chain.md#2-triage-and-remediation-targets). A separate required gateway lane scans the assembled image and runs it read-only through external conformance |
-| Python behaviour | The default selection exercises unit, integration, property, invariant and end-to-end behaviour on Python 3.14. Separate required serial suites cover `timing_sensitive` tests and schema, SQL and contention against PostgreSQL [EV-618] [EV-619] | The retained 0.8.21 collection at `bf594c407` counted 111,296 default items, 302 timing-sensitive items and 2,625 PostgreSQL-marked items; the sharded default lanes, timing-sensitive lane, combined coverage lane and serial PostgreSQL lane feed `CI Success` |
+| Python behaviour | The default selection exercises unit, integration, property, invariant and end-to-end behaviour on Python 3.14. Separate required serial suites cover `timing_sensitive` tests and schema, SQL and contention against PostgreSQL [EV-618] [EV-619] | The the sharded default lanes, timing-sensitive lane, combined coverage lane and serial PostgreSQL lane feed `CI Success` |
 | Browser and frontend behaviour | Vitest plus TypeScript type checking cover frontend components; Playwright runs browser journeys against a real backend and Chromium [EV-620] | Both frontend jobs feed `CI Success` |
-| Security policy and release integrity | Trust-tier analysis, the staged-index secret scanner, additional advisory judge lint and quality signals, required-check verification, image smoke tests, keyless image signing, provenance and SBOM generation cover policy and release seams. The main and gateway workflow-source contracts require exact-digest amd64/arm64 scans before signing; the gateway also retrieves attestations, verifies its signature and runs read-only smoke testing [EV-724] | [09 § 2.2](09-secure-development-lifecycle.md#22-gate-table) states which signals block a local commit, merge or publication and which remain advisory |
+| Security policy and release integrity | Local trust checks and staged secret scanning complement required release checks. The workflow scans both platforms before signing and runs image smoke tests. It produces provenance and a software bill of materials [EV-724] | [09 § 2.2](09-secure-development-lifecycle.md#22-gate-table) states which signals block a local commit, merge or publication and which remain advisory |
 
 A green `pytest tests/` does NOT cover `timing_sensitive` tests. Run them
 serially with `pytest tests/ -m timing_sensitive -n 0`.
 
 Continuous testing has defined limits. CodeQL currently scans Python rather
-than every language and artifact. Live-provider tests run only in the protected
+than every language and artefact. Live-provider tests run only in the protected
 manual workflow, and mutation testing is advisory. The gateway
-dependency and built-image controls are present in source and passed their
-reviewed local qualification. Source inspection does not prove that a
+dependency and built-image controls are present in source. Source inspection does not prove that a
 particular commit passed those gates or supply registry, scan, attestation,
 signature and smoke evidence for a published digest. Those claims require the
 relevant successful GitHub and publication runs. A fork or local build needs
-its own runner controls. Automated and AI-assisted review are not substitutes
-for an independent penetration test.
+its own runner controls. The deployment still needs an independent penetration test.
 
 ## 3. Deployment record — independent penetration testing
 
@@ -79,8 +77,8 @@ from the assessor's report. Final finding dispositions are `Open`,
 | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: | DEPLOYMENT-TODO: |
 
 Record the authoritative report-finding count, the reconciled-row count and
-unresolved omissions with the query or instrument used. The gate requires
-report count = reconciled count and unresolved omissions = 0. `Closed`
+unresolved omissions and how they were counted. The report and reconciled
+counts must match, with no unresolved omissions. `Closed`
 requires an independent successful retest against stated closure criteria;
 `Accepted risk` requires a live `R-nnn` acceptance and remains unresolved for
 finding-closure purposes.
@@ -93,7 +91,7 @@ finding-closure purposes.
 2. **Triage and contain.** DTA Cloud Engineering assigns the highest credible
    impact and applies the release-blocking and remediation policy in
    [10 § 2](10-vulnerability-and-supply-chain.md#2-triage-and-remediation-targets).
-   Preserve affected evidence and withdraw or disable an unsafe artifact when
+   Preserve affected evidence and withdraw or disable an unsafe artefact when
    containment requires it.
 3. **Choose the tracking record.** Track publishable product work in the
    repository issue tracker and link the implementing change. Keep sensitive,

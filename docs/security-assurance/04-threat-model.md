@@ -1,10 +1,10 @@
 # 04 — Threat model
 
-**Status:** product threat model and method complete; deployment decisions and
+**Status:** reviewed by AI, not by a person; deployment decisions and
 risk acceptance open · **Product source compared with:** ELSPETH `0.8.21` @
 `bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
-selected statements checked again for `0.8.22` @
-`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) · **Owner:**
+selected checks for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) and `b64331d190` · **Owner:**
 DTA Cloud Engineering
 
 Identifies what is worth protecting, who controls each input, where an
@@ -16,11 +16,8 @@ It builds on [02](02-data-flows-and-trust-boundaries.md) (flows and trust
 tiers) and describes controls detailed in
 [06](06-identity-and-access.md) (identity),
 [07](07-secrets-and-key-management.md) (secrets) and
-[08](08-logging-audit-and-monitoring.md) (audit). Each supporting document
-records its own review commit. For this review, the implementation claims and
-the source delta since their latest evidence were checked at the commit in the
-header; § 4.6 reflects the current web-fetch address policy and § 4.11 the
-current supply-chain gates.
+[08](08-logging-audit-and-monitoring.md) (audit). The headers identify the source comparisons.
+
 
 **Method.** The model is produced and maintained as follows:
 
@@ -95,10 +92,10 @@ C, I and A are confidentiality, integrity and availability.
 
 - Unauthenticated HTTP requests to public routes (sign-in, registration,
   SSO callback, `/api/auth/config`, `/api/health`, `/api/ready`,
-  `/api/system/status`, share-link resolution).
+  `/api/system/status`).
 - Sign-in and registration bodies; SSO callback parameters; bearer tokens
   presented to the API; WebSocket tickets.
-- Authenticated REST bodies, uploaded files, chat messages to the Composer,
+- Authenticated share-link requests, REST bodies, uploaded files, chat messages to the Composer,
   and references a user can supply (session, state, blob, run and secret
   identifiers).
 - Content that reaches the model or the engine from outside: source rows,
@@ -129,7 +126,7 @@ networks, use credentials and send data to sinks.
 Plugin code shipped in the package, frontend build output, tests, fixtures,
 CI workflows and scripts, examples and generated documentation. A weakness
 that needs developer control is of low production severity unless a
-deployment loads third-party plugins or untrusted build artefacts; the
+deployment loads untrusted build artefacts; the
 controls on this channel are in [09](09-secure-development-lifecycle.md) and
 [10](10-vulnerability-and-supply-chain.md).
 
@@ -154,10 +151,7 @@ controls on this channel are in [09](09-secure-development-lifecycle.md) and
 
 ## 4. Attack surfaces and controls
 
-Each subsection lists the attacker's goal, the controls in place at
-`eee4bb9419265e69ac13012a1c5fe421d6ba7240`, and where residual risk is
-recorded. Evidence IDs refer to
-[16](16-evidence-index.md).
+Each entry identifies the goal, controls and residual risk. See [16](16-evidence-index.md) for source references.
 
 ### 4.1 Authentication and sessions
 
@@ -176,7 +170,8 @@ Controls:
 - Session tokens are HS256 under a key derived from `secret_key`; weak keys
   are refused at start-up; tokens are bound to provider and audience; the
   identity's `active` state is re-checked on every request, so disabling a
-  user takes effect on their next request
+  user takes effect on their next request. Sign-out revokes the session and
+  its refreshed tokens. Local password resets invalidate earlier tokens
   ([06 § 1.4](06-identity-and-access.md#14-session-tokens)) [EV-102].
 - The run-progress WebSocket accepts only a single-use, short-lived ticket
   bound to the run and user. Ticket issue and consumption re-check an active
@@ -188,8 +183,7 @@ Controls:
   ([06 § 1.5](06-identity-and-access.md#15-sign-in-rate-limiting)) [EV-106].
 - The API uses bearer tokens, not cookies, so it has no cross-site request
   forgery surface. Session tokens have a bounded lifetime and refresh-chain
-  lifetime; the identity's active state remains authoritative on every
-  request [EV-102].
+  lifetime; each request checks the identity and session [EV-102].
 
 Risk references: see controlled risk register `R-001` and `R-002`; activate
 `R-003` when the deployment decision makes it applicable.
@@ -242,6 +236,8 @@ parsing of model output.
 
 Model output is Tier 3. Controls:
 
+- The Azure AI Content Safety Prompt Shields service checks untrusted input before planner
+  and advisor calls. The default requires a successful check [EV-520].
 - **Strict tool contracts.** Every tool call's arguments are validated on
   the server against a closed schema (no unknown keys) before any handler
   runs. This holds for every provider and regardless of the
@@ -266,7 +262,8 @@ Model output is Tier 3. Controls:
 - **Trust mode.** By default (`trust_mode = auto_commit`, a per-session
   preference) planner changes are applied to the working composition without
   a separate approval of each change; `explicit_approve` requires the user to
-  approve every change. In both modes a pipeline runs only when a user starts
+  approve composition changes and destructive file edits. Tools that only add
+  session files act immediately [EV-510]. In both modes a pipeline runs only when a user starts
   it, after full validation, and — with governance on — after an approver's
   approval.
 - **No server-authored structure.** The server validates, rejects or redacts
@@ -283,16 +280,8 @@ Model output is Tier 3. Controls:
   [EV-013] [EV-503].
 - **Data minimisation.** A prompt or query template can read only the
   fields its node declares; the redaction manifest strips internal paths and
-  sensitive arguments before state reaches the model. A separate bounded
-  credential detector scans control-plane state before provider
-  serialisation, and scans provider response text, tool identifiers and
-  arguments and retained provider metadata before audit or state effects.
-  Credential-shaped plain reasoning is withheld with value-free audit evidence
-  while the turn continues. Final replies with credential-shaped native thinking
-  withhold the complete block list with a value-free stored event. A readable hit in native thinking required by the
-  current tool loop refuses that request; blocks are never edited. Encrypted
-  reasoning data, native signatures and redacted-thinking data are opaque and
-  are not pattern-scanned [EV-014] [EV-220] [EV-227] [EV-508].
+  sensitive arguments before state reaches the model. Section 4.5 describes credential checks on provider
+  requests and replies, including their limits [EV-014] [EV-220] [EV-227] [EV-508].
 - **Required controls.** The operator's policy can require prompt-shield or
   content-safety plugins in every web-authored pipeline [EV-502] [EV-507].
 - **Bounded cost.** Per-composition limits on provider calls, request size,
@@ -320,7 +309,7 @@ Controls:
 - Templates render in a sandboxed Jinja environment inside separate worker
   processes with per-render limits (2 s CPU, 5 s wall time, 256 MiB extra
   memory, 4 MiB output) and limits on template size and structure
-  (`src/elspeth/core/templates.py`) [EV-404].
+  (`src/elspeth/plugins/infrastructure/templates.py` and `src/elspeth/core/templates.py`) [EV-404].
 - Uploads: closed MIME allowlist with content sniffing, filename
   sanitisation, per-session quota, content hashing; downloads are served as
   attachments; internal storage paths never appear in responses
@@ -448,7 +437,7 @@ Controls: audit-first writes, closed vocabularies and hash checks, write
 fencing between replicas, append-only transcripts and sealed exports;
 enabled exports require an explicit signing decision, deployments can require
 HMAC at configuration admission, and the delivered JSON or portable CSV
-artifact can be independently verified with exact historical signer-key
+artefact can be independently verified with exact historical signer-key
 selection
 ([08 § 2](08-logging-audit-and-monitoring.md#2-integrity)) [EV-315] [EV-316]. The Landscape
 MCP server runs locally over stdio, opens the database read-only, accepts a
@@ -467,8 +456,9 @@ the deployment decision makes it applicable.
 `/api/auth/config`, `/api/health`, `/api/ready` and `/api/system/status` are
 unauthenticated by design
 ([02 F17](02-data-flows-and-trust-boundaries.md#3-product-flows)) [EV-105].
-`/api/system/status` returns the deployment identity, model names, frontend
-build and classification banner; readiness returns redacted check results.
+`/api/system/status` reports deployment, revision and replica identifiers,
+model names, Composer and plugin readiness, missing setting names, upload and
+time limits, user secret availability, frontend build and classification banner. Readiness returns redacted results.
 `/metrics` needs an operator bearer token and refuses per-user labels
 [EV-323] [EV-328].
 Failure reasons recorded in the audit trail and shown to users are
@@ -485,7 +475,10 @@ Controls: template CPU, memory, time and output limits in bounded workers
 (§ 4.6); graph nesting limits (`src/elspeth/core/config.py`,
 `src/elspeth/core/dag/bound_regions.py`); per-composition planner and advisor
 limits, bounded retries and a required per-user Composer rate limit [EV-504];
-and a declared 10 MiB API request-body ceiling
+and a 10 MiB limit on received API bodies. Blob uploads allow up to the greater
+of 10 MiB and the file limit (default 50 MiB) plus 1 MiB for packaging.
+The read deadline scales from 30 seconds per 10 MiB. Each server process
+holds at most four bodies over 10 MiB at once
 (`src/elspeth/web/app.py`) [EV-408].
 
 Risk references: see controlled risk register `R-007` and `R-014`.
@@ -503,8 +496,8 @@ Risk reference: see controlled risk register `R-015`.
 
 ### 4.12 Deployment hardening
 
-Controls: non-root, distroless runtime image; a non-local bind without a
-configured secret key fails at start-up; the `elspeth web` command uses the
+The non-root runtime uses a distroless base with BusyBox ([10 § 5.1](10-vulnerability-and-supply-chain.md)).
+Outside explicit local tests, startup requires a strong session key. The `elspeth web` command uses the
 environment's configured provider unless one is given explicitly; deployment
 profiles fail closed on missing or unsafe settings (database TLS pinning on
 AWS, private directories, distinct databases); readiness reports unsafe
@@ -632,7 +625,7 @@ controlled register.
 | T-007 | I, E | Reading another user's session, run, blob or secret | 4.2 | User data and secrets (C) | Ownership checks, uniform 404 and scoped identifiers | Controlled | Critical — the path crosses a user confidentiality boundary | — |
 | T-008 | S, E | Acting with a role not held | 4.2 | Authorisation and configuration (I) | Live role checks at request entry and at durable chargeable, ticket and mutation boundaries; reserved roles confer no implicit authority | Controlled | Critical — privileged actions may affect system-wide controls | — |
 | T-009 | T, R, E | Author approving their own run | 4.2 | Composition and approval records (I) | Governance separation of duties | Deployment | High — approval provenance and workflow integrity fail | `R-004` if applicable |
-| T-010 | T, I, E | Prompt injection causing unsafe but authorised egress | 4.3 | Pipeline data and composition (C, I) | Operator profiles, plugin policy, required controls and declared-field templates | Residual | Medium — authorised connectors can disclose data to an unintended public destination | `R-005` |
+| T-010 | T, I, E | Prompt injection causing unsafe but authorised egress | 4.3 | Pipeline data and composition (C, I) | Composer prompt guard, operator profiles, plugin policy, required controls and declared-field templates | Residual | Medium — authorised connectors can disclose data to an unintended public destination | `R-005` |
 | T-011 | T, E | Malformed or invented tool arguments reaching handlers | 4.3 | Composition and configuration (I) | Server-side closed-schema validation | Controlled | High — unvalidated arguments could cross the planner/server authority boundary | — |
 | T-012 | T | Stale or duplicate proposal applied | 4.3 | Composition state (I) | Proposal authority, head check and operation fence | Controlled | High — the committed composition differs from the user's current state | — |
 | T-013 | T, R | Change after review taking effect | 4.3 | Composition and approval records (I) | Draft-hash, prompt and branch-order binding | Controlled | High — execution would no longer match the reviewed object | — |
@@ -645,13 +638,13 @@ controlled register.
 | T-020 | I, E | Request forgery to internal services or metadata endpoints | 4.6 | Network trust boundary and credentials (C, I) | Address policy, DNS pinning and always-blocked ranges | Residual | Critical — internal control-plane access can expose credentials or privileged services | `R-009` |
 | T-021 | I | Data sent to an unintended public host | 4.6 | Pipeline data (C) | Exact-origin allowlist and header origin binding | Residual | Medium — data leaves the intended destination boundary | `R-010` |
 | T-022 | T, I, E | Script injection in the frontend | 4.7 | Session tokens and user-visible state (C, I) | Escaping, sanitiser and CSP | Residual | High — script execution can act with the user's browser authority | `R-001` |
-| T-023 | T, R | Tampering with audit evidence | 4.8 | Audit trail (I) | Schema checks, mutation fencing, append-only transcripts, sealed exports, configurable required signing, delivered-artifact verification and database access control | Residual | Critical — evidence may no longer prove what ran or occurred | `R-011` |
+| T-023 | T, R | Tampering with audit evidence | 4.8 | Audit trail (I) | Schema checks, mutation fencing, append-only transcripts, sealed exports, configurable required signing, delivered-artefact verification and database access control | Residual | Critical — evidence may no longer prove what ran or occurred | `R-011` |
 | T-024 | I, E | Bulk audit disclosure through an exposed MCP server | 4.8 | Audit trail and pipeline data (C) | Local stdio, read-only transactions and row caps; exposure is a deployment decision | Deployment | High — audit records may contain personal or sensitive operational data | `R-012` if applicable |
 | T-025 | I | Reconnaissance through unauthenticated endpoints | 4.9 | Deployment metadata (C) | Redacted readiness and bearer-protected metrics | Residual | Medium — disclosed metadata can assist later targeting | `R-013` |
 | T-026 | D | Resource exhaustion affects all users | 4.10 | Web and execution service (A) | Bounded workers, body/time ceilings, graph limits and rate limits | Residual | High — shared service availability can be lost | `R-014` |
 | T-027 | S, T, R, D, E | Compromised dependency, action or image | 4.11 | Release artefacts and runtime (I, A) | SHA and digest pinning, scanning, provenance and signing | Residual | Critical — a compromised artefact executes with product authority | `R-015` |
 | T-028 | S, T, I, D, E | Unsafe deployment configuration undermines a product control | 4.12 | All deployment assets (C, I, A) | Fail-closed profiles, start-up checks and readiness | Deployment | Critical — the affected control may be a primary trust boundary | `R-016` if applicable |
-| T-029 | S, E | Reuse of a valid stolen session token | 4.1 | Identities and session tokens (C, I) | Bounded token/refresh lifetime and per-request identity-state check | Residual | High — the bearer can impersonate the identity until the credential loses authority | `R-001` |
+| T-029 | S, E | Reuse of a valid stolen session token | 4.1 | Identities and session tokens (C, I) | Token and refresh limits, live identity and session checks, sign-out revocation and local password generation checks | Residual | High — the bearer can impersonate the identity until the credential loses authority | `R-001` |
 | T-030 | S, I | Stolen share capability replayed by another active identity | 4.14 | Frozen review content and participant privacy (C) | HMAC, sign-in/active check, expiry, rate limit, digest-bound read-only view, grant checks and global key rotation | Residual | High — a bearer can repeatedly disclose sensitive review content during the capability lifetime | `R-017` |
 | T-031 | S, I | Email-verification token theft or substitution wins the one valid claim | 4.14 | Verification attribution (I) | 24-hour expiry, transactional single-use claim, rate limit, owner-only outbox; a claim issues no session token, and sign-in needs the password and admission | Residual | Medium — the wrong actor can mark an address as verified | `R-018` |
 | T-032 | T, I, D, E | Untrusted MCP host/model abuses trained-operator mutation authority | 4.15 | Composition state and generated pipeline (C, I, A) | Local stdio, closed schemas, path guards, no blob/secret tools; dedicated host/scratch is deployment-controlled | Deployment | High — no app identity separates the host from all sessions in its scratch directory | `R-019` if applicable |

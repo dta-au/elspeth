@@ -1,10 +1,10 @@
 # 11 — AI / LLM risk assessment
 
-**Status:** reusable product assessment complete; deployment record open ·
+**Status:** reviewed by AI, not by a person; deployment record open ·
 **Product source compared with:** ELSPETH `0.8.21` @
 `bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
-selected statements checked again for `0.8.22` @
-`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) ·
+selected checks for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) and `b64331d190` ·
 **Owner:** DTA Cloud Engineering
 
 ELSPETH uses language models in the Web Composer and in pipeline plugins. It
@@ -39,7 +39,7 @@ For each deployment:
    [15 — Risk register](15-risk-register.md); and
 7. re-assess after any material change listed in § 9.3.
 
-This method covers the Composer planner, Composer advisor, session-title call,
+This method covers the Composer planner, advisor, prompt guard and title call,
 LLM source and transform, prompt shields, content-safety services, retrieval
 services and LLM tracing. Document-analysis services are machine-learning
 services but are outside the LLM-specific inventory; their outbound flows are
@@ -52,12 +52,13 @@ Composer tool registry [EV-501] [EV-504] [EV-511].
 
 | Use | Execution surface and authority | Data sent | Output and effect | Product-level human gate |
 |---|---|---|---|---|
-| Composer planner | Web only. The operator sets the model and endpoint; the signed-in author supplies requests and invokes discovery | User messages, redacted pipeline state, plugin catalogue, authoring aids, discovery results and uploaded-file tool results. A `get_blob_content` continuation page has a complete serialized response of at most 4,096 UTF-8 bytes. A successful `read_attachment` has one complete serialized response of at most 262,144 UTF-8 bytes [EV-015] | Tool calls and prose used to author the working composition | `auto_commit` applies eligible mutations immediately. `explicit_approve` holds composition mutations and destructive blob update/delete operations; `create_blob` remains immediate so later proposals can reference its allocated blob ID [EV-510] |
-| Composer advisor | Web only. The operator sets a separate model and endpoint; the same model is refused unless explicitly allowed | Bounded, redacted and fenced request and pipeline summary, plus current-turn tool records. Its `get_blob_content` records have complete serialized responses of at most 4,096 UTF-8 bytes. A successful `read_attachment` record has one complete serialized response of at most 262,144 UTF-8 bytes. Earlier-turn tool calls and results are omitted [EV-015] | Advice and a sign-off verdict; it does not mutate the pipeline | A withheld sign-off prevents the composition being marked ready; the person still decides whether to proceed [EV-504] [EV-506] |
+| Composer planner | Web only. The operator sets the model and endpoint; the signed-in author supplies requests and invokes discovery | User messages, redacted pipeline state, plugin catalogue, authoring aids, discovery results and uploaded-file tool results. A `get_blob_content` continuation page has a complete serialised response of at most 4,096 UTF-8 bytes. A successful `read_attachment` has one complete serialised response of at most 262,144 UTF-8 bytes [EV-015] | Tool calls and prose used to author the working composition | `auto_commit` applies eligible mutations immediately. `explicit_approve` holds composition mutations and destructive blob update/delete operations; `create_blob` and `report_composer_bug` add session files immediately [EV-510] |
+| Composer advisor | Web only. The operator sets a separate model and endpoint; the same model is refused unless explicitly allowed | Bounded, redacted and fenced request and pipeline summary, plus current-turn tool records. Its `get_blob_content` records have complete serialised responses of at most 4,096 UTF-8 bytes. A successful `read_attachment` record has one complete serialised response of at most 262,144 UTF-8 bytes. Earlier-turn tool calls and results are omitted [EV-015] | Advice and a sign-off verdict; it does not mutate the pipeline | A withheld sign-off prevents the composition being marked ready; the person still decides whether to proceed [EV-504] [EV-506] |
+| Composer prompt guard | Web only. The operator configures Azure AI Content Safety Prompt Shields separately for planner and advisor | Latest user text and untrusted content from messages, pipeline state and tools | A block or failed check stops the model request | Keep the default `required` mode for assessment and approve both destinations [EV-520] |
 | Session title | Web only. Uses the planner destination | Redacted, fenced excerpt of at most 800 characters from the first user message | Display metadata admitted through a character allowlist | No approval; the title is not pipeline state or audit evidence [EV-512] |
 | LLM transform and source | Web-authored run: operator profile fixes provider, model, endpoint, region and credential. CLI/YAML run: the operator supplies configuration | Declared prompt fields, authored prompt and optional images | New row data; structured output can be parsed into named fields | Web: authenticated user start, validation and any configured governance. CLI/YAML: explicit `--execute` gate under the invoking operator or automation identity; no Web identity or Web secret-acknowledgement token is required [EV-518] |
 | Prompt shield and content safety | Web or CLI/YAML, according to plugin configuration and policy | Configured row fields | Automatic classification can block a row | Policy can make coverage required for Web-authored pipelines; any override or exception is a deployment governance decision [EV-502] [EV-507] |
-| Retrieval | Web or CLI/YAML. Azure AI Search (`azure_ai_search`, the only retrieval transform since 0.8.18 removed Chroma) uses operator profiles | Query rendered only from declared fields | Retrieved passages become untrusted row content, often used by a later LLM | No product approval per retrieval; source authority and result review are deployment responsibilities [EV-503] [EV-508] [EV-509] |
+| Retrieval | Web or CLI/YAML. Azure AI Search (`azure_ai_search`) uses operator profiles | Query rendered only from declared fields | Retrieved passages become untrusted row content, often used by a later LLM | No product approval per retrieval; source authority and result review are deployment responsibilities [EV-503] [EV-508] [EV-509] |
 | LLM tracing | Operator YAML only; refused in web-authored LLM nodes | Depending on configured granularity, prompts and responses | Observability copy at Langfuse or Azure AI | Operator enables it outside the Composer [EV-516] |
 
 ### 2.1 Supported and unsupported uses
@@ -81,7 +82,7 @@ documented controls outside ELSPETH:
   of duties;
 - sending data to an unapproved provider, region, tracing destination,
   retrieval index or sink;
-- using ELSPETH to train or fine-tune a model; the reviewed product has no such
+- using ELSPETH to train or fine-tune a model; the product has no such
   path; or
 - claiming fairness, accuracy, accessibility or suitability from product
   controls alone. Those properties depend on the actual purpose, data,
@@ -137,7 +138,7 @@ register in [12 § 8](12-privacy-impact-assessment.md#8-disclosure-and-cross-bor
 
 | Risk | Applies to | Product controls | Evidence | Deployment decision |
 |---|---|---|---|---|
-| Direct or indirect prompt injection and unsafe authorised egress | Chat, uploads, pipeline state, rows, fetched pages, retrieved passages and destinations that policy permits | Untrusted framing; closed-schema tool validation; proposal binding; operator profiles; declared-field templates; optional required prompt-shield and content-safety coverage | EV-402, EV-403, EV-502, EV-506–EV-508 | Record deployment exposure, treatment and acceptance under [R-005](15-risk-register.md) |
+| Direct or indirect prompt injection and unsafe authorised egress | Chat, uploads, pipeline state, rows, fetched pages, retrieved passages and destinations that policy permits | Composer prompt guard [EV-520], untrusted framing, closed-schema tool validation; proposal binding; operator profiles; declared-field templates; optional required prompt-shield and content-safety coverage | EV-402, EV-403, EV-502, EV-506–EV-508 | Record deployment exposure, treatment and acceptance under [R-005](15-risk-register.md) |
 | Sensitive information disclosure | All provider calls, tracing, telemetry, retrieval and model output | Operator-chosen destinations; redaction manifest; secret names rather than values; declared-field projection; value-free public failures | EV-014, EV-503, EV-508, EV-516 | Approve the exact data, destination, terms and readers in §§ 3.1 and 11 |
 | Unvalidated output taking effect | Planner tools and pipeline output | Server-side closed-schema tool validation; graph validation; proposal authority; output treated as Tier 3; pipeline LLM plugins accept explicit `stop` or an absent finish reason and fail a row for every other present value; sanitised Web rendering | EV-402, EV-403, EV-406, EV-513 | Define human review and downstream validation for the use case |
 | Excessive agency or model-authored change without review | Composer tool loop | Fixed tool registry; no run tool; operator policy bounds plugins, paths, connectors and secret wiring; trust mode; separate run gate | EV-510, EV-511 | Choose trust mode, governance and reviewer competence; record residual exposure under [R-006](15-risk-register.md) |
@@ -148,6 +149,8 @@ register in [12 § 8](12-privacy-impact-assessment.md#8-disclosure-and-cross-bor
 
 ### 4.1 Composer controls
 
+- The [Composer prompt guard](../reference/composer-prompt-guard.md) checks
+  input before protected model calls. Pipeline safety plugins check rows [EV-520].
 - Every provider tool call is validated against a closed schema before its
   handler runs. Provider strict-schema support is an additional reliability
   measure, not the security boundary [EV-402].
@@ -198,20 +201,11 @@ Defaults measured from the Web settings model at the review baseline
 | Identical rejected planner calls | fixed | 6 |
 | Daily tokens | user/container quota settings | Off unless configured |
 | External calls from Web runs | `execution_rate_limit` | 200 per minute per service |
-| LLM profile timeout and output tokens | profile settings | 60 seconds; provider default unless set |
+| LLM profile timeout and output tokens | profile settings | 60 seconds for OpenRouter and gateway profiles, the only ones with a configurable timeout. Output tokens follow provider defaults unless set |
 
-**0.8.9 Advisor input-scope change.** Four rendered characters per configured
-input unit is a rough cost proxy, not measured provider tokens. Public hints
-count the complete variable message; backend checkpoints count only optional
-pipeline-summary evidence, retaining mandatory request/candidate, critical
-instructions and review context. Removing the inherited complete checkpoint
-input-cost proxy applies to both default and explicitly configured values and
-can increase input cost and latency. Required guards, quota admission and
-current publication binding remain unchanged. Actual daily usage checks do
-not reserve the next call's tokens, and this proxy does not establish provider
-context fit. The selected model/gateway capacity remains a deployment fact.
-See [Advisor input allowance](../reference/environment-variables.md#advisor-input-allowance).
-This scoped change does not requalify the historical assessment pin above.
+The [advisor input allowance](../reference/environment-variables.md#advisor-input-allowance)
+counts the full variable message for hints and only optional pipeline evidence
+at checkpoints. Allow for mandatory context when assessing cost and capacity.
 
 Web runs admit a chargeable LLM attempt before sending it and settle usage from
 the Landscape record afterwards. Configured token quotas can refuse a later
@@ -225,7 +219,7 @@ The reusable baseline is the [OWASP Top 10 for Large Language Model Applications
 
 | Item | ELSPETH exposure | Product treatment | Remaining deployment work |
 |---|---|---|---|
-| LLM01 Prompt injection | Direct chat and indirect uploads, rows, pages and retrieved passages | § 4 framing, schema validation, proposal binding, profiles, field projection and optional required safety controls | Test the actual prompts, data sources, models and consequence paths; link residual risk to R-005 |
+| LLM01 Prompt injection | Direct chat and indirect uploads, rows, pages and retrieved passages | § 4 prompt guard, framing, schema validation, proposal binding, profiles, field projection and optional required safety controls | Test the actual prompts, data sources, models and consequence paths; link residual risk to R-005 |
 | LLM02 Sensitive information disclosure | Provider, retrieval, tracing, telemetry, sink and user-visible output | Redaction, secret-value exclusion, field projection, destination authority and value-free errors | Complete provider and privacy disclosure review |
 | LLM03 Supply chain | Models, providers, gateway and inference dependencies | Operator selection; requested/returned model and catalogue evidence; dependency controls in [10](10-vulnerability-and-supply-chain.md) | Approve model provenance, provider and contract |
 | LLM04 Data and model poisoning | Retrieval indexes and reference data | No product training/fine-tuning path; retrieved content remains untrusted | Govern source writers, provenance, evaluation and response |
@@ -331,7 +325,7 @@ and [execution service](../../src/elspeth/web/execution/service.py) [EV-518].
 
 | Decision point | Product gate | Default or limitation |
 |---|---|---|
-| Planner mutation | `explicit_approve` holds composition mutations and destructive blob updates/deletions. `create_blob` is immediate because a later proposal needs its ID | `auto_commit` is the session default [EV-510] |
+| Planner mutation | `explicit_approve` holds composition mutations and destructive blob updates/deletions. `create_blob` and `report_composer_bug` add files immediately | `auto_commit` is the session default [EV-510] |
 | Model-made interpretation | A staged pending interpretation blocks execution until resolved | Applies when an interpretation is staged; server stages required-control and invented-source cases [EV-517] |
 | Advisor verdict | A withheld sign-off withholds ready status | Advisory; the user remains responsible for the decision |
 | Start run | Authenticated user starts the run after execution validation | Always on the Web path |
@@ -339,8 +333,7 @@ and [execution service](../../src/elspeth/web/execution/service.py) [EV-518].
 | Second-person governance | An approver other than the author approves the exact state | Off unless `workflow_governance` is enabled |
 | LLM row output | No product approval before it reaches a downstream step or sink | Deployment must add review or sink controls where consequence requires it |
 
-The immediate `create_blob` path creates custody and storage before a later
-composition proposal is approved. Deployments using `explicit_approve` must
+`create_blob` and `report_composer_bug` store files before a later proposal is approved. Deployments using `explicit_approve` must
 include that fact in data-minimisation, retention and author training.
 
 ### 8.2 CLI/YAML execution
@@ -403,7 +396,7 @@ Re-run the affected parts of this assessment before or promptly after:
 |---|---|
 | Evaluation datasets and provenance | DEPLOYMENT-TODO: identify controlled datasets, representativeness and lawful access |
 | Metrics and acceptance thresholds | DEPLOYMENT-TODO: define metrics and thresholds without copying ratings into this baseline |
-| Baseline result and independent review | DEPLOYMENT-TODO: link the result, reviewer and date |
+| Baseline result and required independent assessment | DEPLOYMENT-TODO: link the result, reviewer and date |
 | Runtime signals, sampling and alerts | DEPLOYMENT-TODO: define signals, thresholds and response |
 | Drift and regression cadence | DEPLOYMENT-TODO: define cadence and comparison baseline |
 | Stop, rollback and provider-withdrawal criteria | DEPLOYMENT-TODO: define authority and procedure |
@@ -426,7 +419,7 @@ The reusable reference baseline is:
 The Composer planner is an LLM tool loop: it maintains session state, selects
 and invokes bounded authoring tools, and uses their results in later turns.
 Government deployments that enable Composer must therefore assess it against
-the Agentic AI Addendum as well as the underlying AI Technical Standard.
+the Agentic AI addendum as well as the underlying AI Technical Standard.
 
 | Policy theme | Reusable coverage | Deployment completion |
 |---|---|---|
@@ -437,7 +430,7 @@ the Agentic AI Addendum as well as the underlying AI Technical Standard.
 | Fairness and accessibility | §§ 6.1–6.2 | Evaluate actual groups, data and service channel |
 | Testing, monitoring and change control | § 9 | Approve metrics, thresholds, cadence and withdrawal criteria |
 | Privacy, security and records | §§ 3–5, 7 and [12](12-privacy-impact-assessment.md) | Determine legal applicability, disclosure, retention and records obligations |
-| Agentic governance, workflow, tools and lifecycle | Composer inventory in § 2; authority and tool controls in §§ 4.1, 4.3 and 8; session memory and retention in § 7; evaluation, monitoring and withdrawal in § 9 | Record applicability of Agentic AI Addendum statements AGT.1–AGT.8; define human oversight and intervention, memory controls, tool permissions, agent-level evaluation and monitoring, fallback, rollback and secure decommissioning |
+| Agentic governance, workflow, tools and lifecycle | Composer inventory in § 2; authority and tool controls in §§ 4.1, 4.3 and 8; session memory and retention in § 7; evaluation, monitoring and withdrawal in § 9 | Record applicability of Agentic AI addendum statements AGT.1–AGT.8; define human oversight and intervention, memory controls, tool permissions, agent-level evaluation and monitoring, fallback, rollback and secure decommissioning |
 
 Policy applicability, the relevant ISM release and any agency-specific AI
 requirements are deployment decisions; record them in the controlled copy and
@@ -448,7 +441,7 @@ requirements are deployment decisions; record them in the controlled copy and
 | Decision | Required value |
 |---|---|
 | Applicable policies, laws, standards and agency instructions | DEPLOYMENT-TODO: record applicability and versions |
-| Planner/advisor models and endpoints; same-model exception | DEPLOYMENT-TODO: record configuration and approved exception, if any |
+| Planner and advisor models, endpoints, prompt guard settings and same-model exception | DEPLOYMENT-TODO: record configuration and approved exception, if any |
 | LLM profiles, safety controls, retrieval and plugin allowlist | DEPLOYMENT-TODO: record enabled set and control modes |
 | Web trust mode and workflow governance | DEPLOYMENT-TODO: record required user posture |
 | CLI/YAML operator and automation authority | DEPLOYMENT-TODO: record who or what may invoke `--execute` |

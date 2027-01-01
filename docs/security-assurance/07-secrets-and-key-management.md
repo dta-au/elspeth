@@ -1,10 +1,10 @@
 # 07 — Secrets and key management
 
-**Status:** product control baseline complete; deployment storage, custody and
+**Status:** reviewed by AI, not by a person; deployment storage, custody and
 rotation records open · **Product source compared with:** ELSPETH `0.8.21` @
 `bf594c407f7bdb56cd67239b82f4af16639062e8` (2026-12-28);
-selected statements checked again for `0.8.22` @
-`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) ·
+selected checks for `0.8.22` @
+`dba8eb08cdb654b26b9420fbf0b5f4b88f2e045d` (2026-12-31) and `b64331d190` ·
 **Owner:** DTA Cloud Engineering
 
 Describes which secrets and keys ELSPETH uses, how they reach the
@@ -14,7 +14,7 @@ rotating each one does. It expands flow F13 in
 [02](02-data-flows-and-trust-boundaries.md#3-product-flows) and the
 `secret_key` row of [01 § 7](01-system-overview-and-boundary.md#7-security-relevant-settings--deployment-record).
 
-Facts in this document were checked against the tree at the commit above.
+The source comparisons above cover selected 0.8.22 claims only.
 Where a secret is stored and who holds it depends on the deployment; those
 items are marked **Deployment record** and completed in the controlled copy.
 
@@ -51,6 +51,7 @@ variables (`settings_from_env` in `src/elspeth/web/config.py`); an unknown
 | SSO client secret | Authenticates ELSPETH to the identity provider as a confidential client | `sso_client_secret` / `ELSPETH_WEB__SSO_CLIENT_SECRET` | `src/elspeth/web/auth/sso.py` | Required for every SSO provider, as above [EV-012] |
 | Shareable-link signing key | HMAC-SHA256 key for review-link tokens; deliberately independent of `secret_key` | `shareable_link_signing_key` / `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` (base64) | `src/elspeth/web/shareable_reviews/signer.py` | Yes (§ 3); required — the service will not start without it [EV-117] [EV-203] |
 | Operator metrics bearer token | Authorises scrapes of `/metrics`; tenant tokens are not accepted, and `/metrics` returns 404 when unset | `operator_metrics_bearer_token` / `ELSPETH_WEB__OPERATOR_METRICS_BEARER_TOKEN` | Web metrics route | Yes (§ 3) [EV-105] [EV-203] |
+| Composer prompt guard keys | Azure AI Content Safety subscription keys | `subscription_key` in `composer_prompt_guard` and `composer_advisor_prompt_guard` | Web Composer | Inject each role’s settings from the deployment secret store [EV-520] |
 | Composer endpoint API key | Bearer credential for an operator-set OpenAI-compatible planner endpoint | `composer_endpoint_api_key` | Composer LLM client | Must be set together with `composer_endpoint_base_url`, so the client cannot fall back to an ambient provider key [EV-010] |
 | Composer advisor endpoint API key | As above, for the advisor role | `composer_advisor_endpoint_api_key` | Composer advisor client | As above [EV-010] |
 
@@ -132,7 +133,7 @@ below. Repeat provider, cloud and CI rows once per distinct credential.
 | SSO client secret | DEPLOYMENT-TODO: |
 | Shareable-link signing key | DEPLOYMENT-TODO: |
 | Operator metrics bearer token | DEPLOYMENT-TODO: |
-| Composer endpoint API key | DEPLOYMENT-TODO: |
+| Composer prompt guard keys | DEPLOYMENT-TODO: record custody for the planner and advisor keys |
 | Composer advisor endpoint API key | DEPLOYMENT-TODO: |
 | Sessions database URL or credential | DEPLOYMENT-TODO: |
 | Landscape database URL or credential | DEPLOYMENT-TODO: |
@@ -209,7 +210,7 @@ secret store rather than from plain values [EV-224]:
 | Bundle | Mechanism | Secret-bearing variables bound (names) |
 |---|---|---|
 | AWS ECS (`deploy/aws-ecs/terraform/modules/scenario/ecs.tf`) | ECS task `secrets` with `valueFrom` (Secrets Manager) | `ELSPETH_WEB__SECRET_KEY`, `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY`, `ELSPETH_WEB__SSO_CLIENT_SECRET`, `ELSPETH_WEB__SSO_TRANSACTION_SECRET`, `ELSPETH_WEB__SESSION_DB_URL`, `ELSPETH_WEB__LANDSCAPE_URL`, `ELSPETH_WEB__COMPOSER_ENDPOINT_API_KEY`, `ELSPETH_WEB__COMPOSER_ADVISOR_ENDPOINT_API_KEY`, database bootstrap credentials and gateway credentials |
-| Azure Container Apps (`deploy/azure-container-apps/workload.bicep`) | Container Apps secrets referencing versioned Key Vault secrets through a managed identity | `ELSPETH_WEB__SECRET_KEY`, `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY`, `ELSPETH_FINGERPRINT_KEY`, `ELSPETH_WEB__OPERATOR_METRICS_BEARER_TOKEN`, `ELSPETH_WEB__SESSION_DB_URL`, `ELSPETH_WEB__LANDSCAPE_URL`, composer endpoint keys |
+| Azure Container Apps (`deploy/azure-container-apps/workload.bicep`) | Container Apps secrets referencing versioned Key Vault secrets through a managed identity | `ELSPETH_WEB__SECRET_KEY`, `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY`, `ELSPETH_FINGERPRINT_KEY`, `ELSPETH_WEB__OPERATOR_METRICS_BEARER_TOKEN`, `ELSPETH_WEB__SESSION_DB_URL`, `ELSPETH_WEB__LANDSCAPE_URL`, Composer endpoint keys, `ELSPETH_WEB__SSO_CLIENT_SECRET`, `ELSPETH_WEB__SSO_TRANSACTION_SECRET`, `ELSPETH_WEB__COMPOSER_PROMPT_GUARD` and `ELSPETH_WEB__COMPOSER_ADVISOR_PROMPT_GUARD` |
 | Docker Compose, Linux systemd | Environment file supplied by the operator | Example files: `deploy/compose/.env.example`, `deploy/linux-systemd/elspeth-web.env.example`. Real environment files under `deploy/` are ignored by git (`.gitignore`) |
 
 #### 2.2.1 Deployment record — environment-file delivery
@@ -267,32 +268,15 @@ Further controls on this path:
   create and return only the name and scope; response models forbid extra
   fields, so a value accidentally passed to one raises an error instead of
   being sent (`src/elspeth/web/secrets/schemas.py`) [EV-213].
-- **Control-plane credential material is refused atomically.** The shared
-  versioned detector recognises credential-named fields; maker-marked OpenAI,
-  Anthropic, OpenRouter, GitHub, Google, AWS, Slack, OAuth and Azure credential
-  formats; private-key headers; Authorization and Proxy-Authorization bearer
-  values; and credentials or sensitive parameters in parsed HTTP URLs. The
-  closed maker formats include Slack rotating and legacy bot tokens, URL-safe
-  Azure Functions keys, Azure AI Search keys and Azure AD client secrets. It
-  guards in-scope Web request fields, Composer state before provider serialisation, raw and
-  decoded tool calls, provider request/response metadata, publication,
-  approval and execution boundaries. Refusal evidence is value-free, and the
-  guarded operation cannot apply the rejected candidate's business mutation
-  or retain its content. Provider attempts may retain one fixed, value-free
-  failure audit record. Credential-shaped plain reasoning is withheld with a
-  value-free stored event while retaining the turn. Final replies with credential-shaped
-  native thinking withhold the complete block list with a stored event. Readable native thinking
-  required in the current tool loop still refuses the request, because those
-  blocks cannot be edited or omitted. Opaque encrypted reasoning data, native
-  signatures and redacted-thinking data are not pattern-scanned [EV-227].
+- **Recognised credentials are refused.** Web and Composer check untrusted
+  requests, tool calls and provider content for known formats [EV-227].
+  A refusal leaves the proposed change unapplied and records no candidate
+  value. A match in readable reasoning withholds the affected text or final
+  block list. If the next tool step needs the blocks, the request stops.
+  Encrypted reasoning is outside the check.
 
-These controls are not a general data-loss-prevention system. The detector
-looks for known credential formats, best effort. A word such as "password"
-beside a value, or a shape of personal data such as an e-mail address or a
-phone number, is not a finding. Recognised token
-shapes are detected even under ordinary control-field names, but arbitrary
-encoded, low-entropy or cross-field values under an unrecognised name may not
-be. Pipeline rows, inline blob bodies, runtime model data, telemetry content
+These checks are best effort. [04 § 4.5](04-threat-model.md#45-secrets-and-the-process-environment)
+lists the recognised formats. Pipeline rows, inline blob bodies, runtime model data, telemetry content
 and sink output are intentionally outside the detector. Operators must
 provision credentials through the managed secret path, authors must not paste
 values into ordinary data or prompts, and new credential-bearing plugin
@@ -305,6 +289,7 @@ Every value access named by a trusted ELSPETH secret declaration is recorded wit
 the value, its length or provider error text
 ([guarantees § 12.2](../release/guarantees.md#122-resolution-is-audited))
 [EV-207] [EV-208] [EV-209] [EV-210] [EV-216].
+**Not yet met in 0.8.22:** Complete secret-access recording remains outstanding (see [08 § 1.5](08-logging-audit-and-monitoring.md#15-secret-resolution)).
 
 | Where | What is recorded |
 |---|---|
@@ -350,11 +335,10 @@ Resolution fails closed
   failure or a missing Azure SDK raises `SecretLoadError` and the run does
   not start. Only a "not found" response is treated as absence; every other
   Key Vault error propagates.
-- **Web.** Every unresolved reference is collected and reported together
-  (`SecretResolutionError`) and the run does not start. A missing fingerprint
-  key returns HTTP 503 (`fingerprint_key_missing`); a stored user secret that
-  can no longer be decrypted returns 409 (`secret_decryption_failed`) with
-  advice to re-save it. Neither response contains a secret value.
+- **Web.** Unresolved references stop launch with one `SecretResolutionError`.
+  This includes missing fingerprint keys and secrets that cannot be decrypted.
+  Secret management routes report HTTP 503 (`fingerprint_key_missing`) or
+  409 (`secret_decryption_failed`) respectively, without returning the value.
 
 ## 3. Refusal of weak keys
 
@@ -368,6 +352,7 @@ service starts. A refusal stops start-up and does not echo the rejected value
 | `shareable_link_signing_key` | Missing (the field is required); a string that is not valid base64; fewer than 32 decoded bytes; a single repeated byte. String input is decoded as base64 explicitly, so a multi-byte character cannot pass the length floor with less entropy |
 | `operator_metrics_bearer_token` | Shorter than 32 or longer than 512 characters; any whitespace, non-ASCII or non-printable character |
 | `landscape_passphrase` | Blank; any value when the Landscape URL is not SQLite [EV-010] |
+| Composer prompt guard subscription keys | Outside 1 to 1,024 printable ASCII characters or containing whitespace [EV-520] |
 | Composer endpoint keys | A base URL without its key, or a key without its base URL [EV-010] |
 | Server secret allowlist | Any `ELSPETH_*` name [EV-211] |
 
@@ -393,7 +378,7 @@ its key-strength and generation controls in § 7.1.
 ### 4.1 Settings, logs and errors
 
 - **Masked types.** The SSO client and transaction secrets, the metrics
-  token and both composer endpoint keys are `SecretStr`, and the
+  token, Composer endpoint keys and both prompt guard subscription keys are `SecretStr`, and the
   shareable-link key is `SecretBytes`; their `repr()` shows a mask.
   The deployment records any residual exposure through non-masked settings
   or operator tooling in § 7.1 [EV-010].
@@ -416,7 +401,7 @@ its key-strength and generation controls in § 7.1.
   replaces the whole string on a match for maker-marked key formats (OpenAI,
   Anthropic, OpenRouter, GitHub, Google, AWS, Slack, OAuth and Azure),
   private-key headers, Authorization and Proxy-Authorization bearer values
-  and credential-bearing URLs. Mapping and legacy container subclasses are traversed with fixed
+  and credential-bearing URLs. Mappings and container subclasses are traversed with fixed
   resource bounds and fail to value-free sentinels on hostile traversal. It
   is a last line of defence behind typed payloads [EV-218] [EV-227].
 - The exporter serialises `secret_resolution` records with the resolution
@@ -470,7 +455,7 @@ its key-strength and generation controls in § 7.1.
   tracked.
 
 Server-side secret scanning and push protection are repository-hosting
-controls and cannot be established from this tree. Before each release, the
+controls and cannot be established from this tree. Before each release,
 DTA Cloud Engineering verifies their live state in the hosting service and
 records the date, repository, verifier, enabled features and any exception in
 the repository administration record. That record is product operations
@@ -492,7 +477,7 @@ by CI, never by an AI agent
 |---|---|---|
 | No workflow references the key | Test parses every workflow and fails on the key's name | `tests/unit/test_ci_workflow_xdist.py::test_no_workflow_references_the_operator_hmac_key` |
 | CI never signs | Test fails if a signing verb appears in a `run:` step of the judge-gate workflow | `tests/unit/elspeth_lints/test_meta_ci_never_signs.py` |
-| Agent tooling is key-free | The `elspeth-judge` MCP server refuses to start if the key is in its environment, and none of its tools signs; the judge's read-only tool server likewise refuses to start if the key, the judge override tokens or provider API keys are in its environment | `elspeth-lints/src/elspeth_lints/mcp/server.py`, `elspeth-lints/src/elspeth_lints/mcp/codex_judge_tools.py` |
+| Agent tooling is key-free | The `elspeth-judge` MCP server refuses to start if the key is in its environment, and none of its tools signs; the judge's read-only tool server likewise refuses to start if the key, the judge override tokens or provider API keys are in its environment. **Not yet met in 0.8.22:** Startup enforcement for the judge server remains outstanding. | `elspeth-lints/src/elspeth_lints/mcp/server.py`, `elspeth-lints/src/elspeth_lints/mcp/codex_judge_tools.py` |
 | Agents stage, the operator signs | Agents stage an unsigned worklist; the operator's keyed `sign-bundle` / `rekey` step re-derives every binding from the tree and aborts on any staleness before writing | [Judge-signature workflow](../../.agents/skills/judge-signature-workflow/SKILL.md) |
 
 CI does not verify these signatures, so a green CI run makes no claim about
@@ -509,17 +494,12 @@ Secret names for the workflows listed below were measured in the 0.8.22 source
 | `enforce-allowlist-judge-gates.yaml` | Push and pull request | None | Deterministic override-rate check (no model calls or signing) |
 | `build-push.yaml` | After CI on `main` (automatic publication now held), version tags, manual | `GITHUB_TOKEN`, `ACR_REGISTRY`, `AZURE_CLIENT_ID`, `AZURE_CLIENT_SECRET` | Push images to GHCR and Azure Container Registry; images are signed keyless with cosign through the workflow's OIDC token [EV-626] |
 | `state-engine-live-provider.yml` | Manual only | `OPENROUTER_API_KEY`, `AZURE_API_KEY`, `AZURE_CLIENT_SECRET`, `AZURE_CONTENT_SAFETY_KEY`, `AZURE_DOCUMENT_INTELLIGENCE_KEY`, `AZURE_CONTENT_UNDERSTANDING_KEY`, `AZURE_SEARCH_API_KEY`, `ELSPETH_STATE_ENGINE_AWS_POSTGRES_URL`, `GATEWAY_BEARER` | Live-provider tests; each job runs in a named GitHub environment |
-| `codeql.yaml`, `mutation-testing.yaml`, `pages.yaml` | — | None | — |
+| `landscape-long-run.yml` | Called by `ci.yaml` | None | Long-running audit tests |
+| `codeql.yaml`, `mutation-testing.yaml`, `pages.yaml` | CodeQL on push, pull request and weekly. Mutation tests on request. Pages on pushes to `main` and on request | None | Code analysis, mutation tests and site publication |
 
-The current [`build-push.yaml`](../../.github/workflows/build-push.yaml) observes
-main CI completion, but its automatic build job is held; dependent smoke/release
-jobs are skipped on that path. Version-tag and admitted manual publication
-retain their existing qualification and signing checks. Automatic judge-quality
-validation has since been removed: the current `enforce-allowlist-judge-gates.yaml`
-runs deterministic C3 without provider credentials. The corpus and CLI remain
-available only by [explicit operator opt-in](../../config/cicd/judge-quality-corpus/README.md).
-This change does not remove stored secrets or alter the separate live-provider
-integration workflow.
+Automatic publication after CI on `main` is on hold. Version tags and approved
+manual runs retain qualification and signing checks. Judge quality validation
+requires [operator action](../../config/cicd/judge-quality-corpus/README.md).
 
 No checked-in workflow references or injects the judge metadata HMAC key
 (§ 5.1), a production web secret key, a share-link key, a fingerprint key or
@@ -555,7 +535,9 @@ identity:
 
 ### 5.4 ELSPETH project-operations custody record
 
-The pre-publication custody review queried GitHub on 2026-09-23. After the
+**Not yet met in 0.8.22:** The operator must supply current custody evidence for all release environments.
+
+The project queried GitHub on 2026-09-23. After the
 operator removed the judge-metadata HMAC key from repository Actions secrets,
 the repository-scoped inventory contained `AWS_DEPLOY_ROLE_ARN`, `AWS_REGION`
 and `OPENROUTER_API_KEY`. The effective organisation-secret query returned
@@ -586,9 +568,9 @@ upstream GitHub administration.
 
 Complete this record for the deployment's own runtime secrets and for any
 fork, local build or release automation operated by the deploying
-organisation. When the deployment consumes official ELSPETH artifacts without
+organisation. When the deployment consumes official ELSPETH artefacts without
 running project CI, mark the downstream-CI rows not applicable and cite the
-verified artifact evidence from
+verified artefact evidence from
 [09 § 6](09-secure-development-lifecycle.md#6-build-and-release-integrity).
 
 | Item | Value |
@@ -622,6 +604,7 @@ The effect on existing state, measured from the code and pinned by
 | `sso_client_secret` | Rotate at the identity provider and in ELSPETH together; sign-in fails while they differ |
 | `shareable_link_signing_key` | Every outstanding review link stops working; there is no overlap window. Links can be re-issued ([sharing guide § A signing key has been leaked](../guides/sharing-pipelines.md#a-signing-key-has-been-leaked)) [EV-117] |
 | `operator_metrics_bearer_token` | Scrapers must be given the new token |
+| Composer prompt guard keys | Replace the subscription key in the affected role’s settings and restart Web. Confirm the guard accepts a check before retiring the old key. |
 | Composer endpoint keys, provider keys | New calls use the new key after restart. A long-running CLI process keeps a Key Vault value it has already read until it exits |
 | Fingerprint key | Fingerprints recorded before and after no longer match for the same value, so cross-run comparison of "same credential used" works only within one key period. Nothing already stored becomes unreadable. An interrupted run whose options hold a credential needs the old key to be resumed ([environment variables](../reference/environment-variables.md#elspeth_fingerprint_key)) |
 | Audit export signing key | A fresh export can use the replacement key with a new `signer_key_id` when the rotation policy permits it. `multi_version` (default) permits the new signer identity; `single_export` refuses a different signer identity within the same export lineage. Existing delivered bundles are unchanged [EV-226] [EV-316] |
@@ -698,9 +681,10 @@ once the authenticating key itself is compromised [EV-226] [EV-316].
 | SSO transaction secret | DEPLOYMENT-TODO: | Replace and restart; sign-ins already in progress fail and must restart | DEPLOYMENT-TODO: |
 | Shareable-link signing key | DEPLOYMENT-TODO: | Follow the [leaked-key procedure](../guides/sharing-pipelines.md#a-signing-key-has-been-leaked); re-issue required links | DEPLOYMENT-TODO: |
 | Fingerprint key | DEPLOYMENT-TODO: | Replace and restart; document the new comparison period and investigate the old period using its original key under incident controls | DEPLOYMENT-TODO: |
-| Audit export signing key | DEPLOYMENT-TODO: | Stop old-key signing; assess affected bundles with the delivered-bundle verifier; where source records and rotation policy permit, create a fresh export with the replacement key and `signer_key_id`; retain the old bundle, reported artifact digest, and key under the historical-evidence policy. ELSPETH has no re-sign command [EV-226] [EV-316] | DEPLOYMENT-TODO: |
+| Audit export signing key | DEPLOYMENT-TODO: | Stop old-key signing; assess affected bundles with the delivered-bundle verifier; where source records and rotation policy permit, create a fresh export with the replacement key and `signer_key_id`; retain the old bundle, reported artefact digest, and key under the historical-evidence policy. ELSPETH has no re-sign command [EV-226] [EV-316] | DEPLOYMENT-TODO: |
 | Landscape passphrase | DEPLOYMENT-TODO: | Follow the datastore recovery decision; there is no in-product re-key | DEPLOYMENT-TODO: |
 | Database credentials | DEPLOYMENT-TODO: | Revoke at the database, replace in the store, restart and verify both runtime and schema-owner paths separately | DEPLOYMENT-TODO: |
+| Composer prompt guard keys | DEPLOYMENT-TODO: record each role separately | Revoke at Azure, replace the affected key, restart Web and check service usage | DEPLOYMENT-TODO: |
 | Provider and cloud credentials | DEPLOYMENT-TODO: | Revoke at the provider, rotate, restart and review provider usage logs and Landscape call records | DEPLOYMENT-TODO: |
 | Signing key for a deployment-maintained fork, if any | DEPLOYMENT-TODO: or not applicable | Run `elspeth-lints rekey` by the fork's operator using the [handoff procedure](../../.agents/skills/judge-signature-workflow/SKILL.md) | DEPLOYMENT-TODO: or not applicable |
 | Each deployment-owned CI secret | DEPLOYMENT-TODO: or not applicable | Revoke at its issuer, replace at the narrowest environment/repository scope and inspect affected workflow runs | DEPLOYMENT-TODO: or not applicable |
