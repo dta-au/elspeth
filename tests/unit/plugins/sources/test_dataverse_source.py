@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import time
 import urllib.parse
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import Any
@@ -422,16 +423,17 @@ def test_source_records_limiter_refusal_before_failing_load(monkeypatch: pytest.
             now += 1.375
             raise LimiterWaitExceeded("dataverse_source", 1.25)
 
-    def metadata(*_args: Any, **_kwargs: Any) -> httpx.Response:
+    @contextmanager
+    def metadata(*_args: Any, **_kwargs: Any) -> Iterator[httpx.Response]:
         assert attempts == 1 and refused_attempt == 2
-        return httpx.Response(200, json={"LogicalName": "contact", "EntitySetName": "contacts"})
+        yield httpx.Response(200, json={"LogicalName": "contact", "EntitySetName": "contacts"})
 
     with patch("azure.identity.ClientSecretCredential", new=_client_secret_credential_factory):
         source.on_start(_mock_lifecycle_context())
     monkeypatch.setattr(time, "perf_counter", lambda: now)
     monkeypatch.setattr(source._client, "_limiter", SimpleNamespace(acquire=acquire))
     monkeypatch.setattr(source._client, "_validate_url_ssrf", _make_ssrf_safe)
-    monkeypatch.setattr(source._client._client, "get", metadata)
+    monkeypatch.setattr(source._client._client, "stream", metadata)
     try:
         with pytest.raises(LimiterWaitExceeded) as raised:
             list(source.load(ctx))

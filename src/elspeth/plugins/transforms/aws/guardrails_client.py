@@ -442,8 +442,8 @@ def parse_guardrail_response(
     source_param="error",
     suppresses=("R1", "R5"),
     invariant=(
-        "returns a (retryable, attempts) pair for every botocore exception; an unrecognised exception class or a "
-        "malformed error envelope classifies as non-retryable with the observed attempt count and never raises"
+        "returns (retryable, attempts) for every botocore exception. HTTP 429 is retryable even without a valid error code. "
+        "Unknown exception classes are non-retryable."
     ),
     non_raising=True,
 )
@@ -465,6 +465,9 @@ def _provider_error(error: Exception, *, observed_attempts: int) -> tuple[bool, 
         raw_retries = response_metadata.get("RetryAttempts", 0)
         if type(raw_retries) is int and 0 <= raw_retries <= 10:
             attempts = raw_retries + 1
+        status = response_metadata.get("HTTPStatusCode")
+        if type(status) is int and status == 429:
+            return True, attempts
     error_data = error.response.get("Error")
     if not isinstance(error_data, Mapping):
         return False, attempts

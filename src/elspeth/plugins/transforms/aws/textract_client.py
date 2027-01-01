@@ -526,8 +526,7 @@ def _query_request(queries: Sequence[Mapping[str, Any]]) -> list[Mapping[str, An
     suppresses=("R1", "R5"),
     invariant=(
         "returns a sanitized (code, retryable, attempts, idempotency_mismatch) tuple for every botocore exception; "
-        "an unrecognised exception class or a malformed error envelope classifies as a non-retryable unknown code and "
-        "never raises"
+        "HTTP 429 is retryable even without a valid error code. Unknown exception classes are non-retryable."
     ),
     non_raising=True,
 )
@@ -563,6 +562,9 @@ def _provider_error(error: Exception, *, observed_attempts: int) -> tuple[str, b
         raw_retries = response_metadata.get("RetryAttempts", 0)
         if type(raw_retries) is int and 0 <= raw_retries <= 10:
             attempts = raw_retries + 1
+        status = response_metadata.get("HTTPStatusCode")
+        if type(status) is int and status == 429:
+            return code, True, attempts, False
     return code, code in _RETRYABLE_CODES, attempts, code == _IDEMPOTENCY_MISMATCH_CODE
 
 

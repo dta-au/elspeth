@@ -22,7 +22,8 @@ import threading
 import time
 import urllib.parse
 import xml.etree.ElementTree as ET
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import patch
@@ -196,9 +197,9 @@ def test_verify_callback_refuses_before_token_dns_or_http() -> None:
     client = DataverseClient(environment_url=ENV_URL, credential=cast(Any, FakeCredential()), before_request=refuse)
     url = f"{ENV_URL}/api/data/v9.2/contacts"
     with (
-        patch.object(client, "get_auth_headers", side_effect=AssertionError("token acquired")),
+        patch.object(client, "_auth_headers", side_effect=AssertionError("token acquired")),
         patch.object(client, "_validate_url_ssrf", side_effect=AssertionError("DNS resolved")),
-        patch.object(client._client, "get", side_effect=AssertionError("HTTP dispatched")),
+        patch.object(client._client, "stream", side_effect=AssertionError("HTTP dispatched")),
         pytest.raises(AuditIntegrityError, match="archived source call missing"),
     ):
         client.get_page(url)
@@ -244,7 +245,7 @@ def test_refused_odata_continuation_stops_after_one_preflight_before_dns_or_auth
     monkeypatch.setattr(client, "_limiter", SimpleNamespace(acquire=refuse))
     with (
         patch.object(client, "_validate_url_ssrf", side_effect=AssertionError("DNS resolved")),
-        patch.object(client, "get_auth_headers", side_effect=AssertionError("token acquired")),
+        patch.object(client, "_auth_headers", side_effect=AssertionError("token acquired")),
         pytest.raises(DataverseLimiterRefusal) as raised,
     ):
         next(pages)
@@ -1599,14 +1600,15 @@ class TestRateLimiter:
                 raise TimeoutError("transport timeout leaked into limiter")
             now += 32.0
 
-        def get(*_args: Any, **_kwargs: Any) -> httpx.Response:
+        @contextmanager
+        def stream(*_args: Any, **_kwargs: Any) -> Iterator[httpx.Response]:
             nonlocal now
             now += 0.125
-            return _make_json_response({"value": []}, status_code=status)
+            yield _make_json_response({"value": []}, status_code=status)
 
         monkeypatch.setattr(time, "perf_counter", lambda: now)
         monkeypatch.setattr(client, "_limiter", SimpleNamespace(acquire=acquire))
-        monkeypatch.setattr(client._client, "get", get)
+        monkeypatch.setattr(client._client, "stream", stream)
         url = f"{ENV_URL}/api/data/v9.2/accounts"
         result: DataversePageResponse | DataverseClientError
         if status == 400:
@@ -1645,7 +1647,7 @@ class TestRateLimiter:
             raise LimiterWaitExceeded("dataverse_source", 1.25)
 
         monkeypatch.setattr(client, "_limiter", SimpleNamespace(acquire=refuse))
-        monkeypatch.setattr(client, "get_auth_headers", lambda: pytest.fail("unexpected credential acquisition"))
+        monkeypatch.setattr(client, "_auth_headers", lambda: pytest.fail("unexpected credential acquisition"))
         with pytest.raises(DataverseClientError) as raised:
             client.get_page(f"{ENV_URL}/api/data/v9.2/accounts")
         assert raised.value.error_category == "limiter_wait_exceeded"

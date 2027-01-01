@@ -168,7 +168,8 @@ request. The serialized body limit defaults to 1 MiB. `format: raw` returns a
 JSON response as text, ready for a downstream JSON transform; `markdown` and
 `text` accept HTML and other text responses, not `application/json`.
 
-POST does not follow redirects or retry failed requests automatically.
+POST does not follow redirects. A failed POST is repeated only after HTTP 429,
+which says that the service did not take the request.
 On resume an unfinished retrieval step sends its request again, including
 POST, even if the service answered. Use endpoints where repeated retrieval
 is safe. The HTTP audit trail retains request JSON, so
