@@ -115,9 +115,8 @@ def _composer_blob(blob_env: dict[str, Any], modality: CreationModality, *, cont
 def _not_uploaded_verbatim_blob(blob_env: dict[str, Any], kind: str) -> dict[str, str]:
     """A blob that records ``VERBATIM`` and is not a user upload.
 
-    ``copy_blobs_for_fork`` keeps the source's ``created_by`` and relabels the
-    copy ``VERBATIM`` with no provenance, so a fork copy of a planner-created
-    blob is the row written here for ``fork_copy_of_composer_blob``.
+    ``copy_blobs_for_fork`` keeps the source's ``created_by`` and modality, so
+    a fork copy of a planner-created blob is the row written here.
     """
     if kind == "composer_create_blob_verbatim":
         return _composer_blob(blob_env, CreationModality.VERBATIM)
@@ -126,7 +125,7 @@ def _not_uploaded_verbatim_blob(blob_env: dict[str, Any], kind: str) -> dict[str
             blob_env,
             created_by="assistant",
             content="Check the totals.\n",
-            source_description=f"copied from session fork (original: {uuid4()})",
+            source_description="composer created",
         )
     if kind == "pipeline_output":
         return _stored_blob(blob_env, created_by="pipeline", content="Check the totals.\n", source_description="pipeline output")
@@ -428,9 +427,7 @@ def test_wire_blob_inline_ref_refuses_verbatim_blob_the_user_did_not_upload(blob
 @pytest.mark.parametrize("tool", (*_NODE_OPTION_TOOLS, "wire_blob_inline_ref"))
 def test_session_fork_copy_of_a_user_upload_is_still_accepted(blob_env: dict[str, Any], tool: str) -> None:
     """A fork copy keeps its source's creator, so a copied upload is still an upload."""
-    marker = _stored_blob(
-        blob_env, created_by="user", content="Check the totals.\n", source_description=f"copied from session fork (original: {uuid4()})"
-    )
+    marker = _stored_blob(blob_env, created_by="user", content="Check the totals.\n", source_description="uploaded")
 
     if tool == "wire_blob_inline_ref":
         state = _state(_node("inject", _options(blob_env["earlier_upload"])))

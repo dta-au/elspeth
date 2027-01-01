@@ -67,7 +67,6 @@ _TOO_LONG = "unavailable:too_long_to_screen"
 
 # Every author whose text is sent, as the stored row records it.
 _SENT_AUTHORS: dict[str, dict[str, Any]] = {
-    "copied": {"created_by": "user", "modality": CreationModality.VERBATIM, "fork": True},
     "imported": {"created_by": "user", "modality": CreationModality.VERBATIM, "import": True},
     "pipeline": {"created_by": "pipeline", "modality": CreationModality.VERBATIM},
     "composer": {"created_by": "assistant", "modality": CreationModality.LLM_GENERATED},
@@ -81,10 +80,6 @@ def _body(characters: int) -> str:
 
 
 def _description(row: dict[str, Any]) -> str | None:
-    if "fork" in row:
-        from elspeth.web.blobs.service import session_fork_copy_description
-
-        return session_fork_copy_description(uuid4())
     if "import" in row:
         from elspeth.web.shareable_reviews.importer import shared_import_description
 
@@ -369,7 +364,7 @@ async def test_a_checkpoint_with_a_long_bound_file_passes_a_mounted_guard(
     request = "Review the configured graph."
     store = _PromptFileStore(root=tmp_path)
     text = _body(12_000)
-    record = _store_file(store, "copied", text)
+    record = _store_file(store, "composer", text)
     state = _state(_llm_node({"prompt_template": _marker(record)}))
 
     guard_settings = PromptGuardSettings(endpoint="https://advisor-shield.example.test", subscription_key="offline-advisor-shield")

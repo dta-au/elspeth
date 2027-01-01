@@ -77,20 +77,15 @@ def advisor_prompt_file_author(*, created_by: str, creation_modality: CreationMo
 
     Only ``user`` keeps the text back. It requires the user-upload predicate
     the file-inject gate uses (``is_user_uploaded_blob``: created by the user
-    and not LLM-authored) AND a description that is not an import's or a
-    session-fork copy's. Every other row is sent, so the decision fails
-    toward sending. The two description forms are read from the code that
-    writes them, never from a copied literal.
+    and not LLM-authored) AND a description that is not an import's. Every
+    other row is sent, so the decision fails toward sending.
     """
     # Local imports: both writer modules import composer code at load time.
-    from elspeth.web.blobs.service import SESSION_FORK_COPY_DESCRIPTION_PREFIX
     from elspeth.web.shareable_reviews.importer import SHARED_IMPORT_DESCRIPTION_PREFIX
 
     if is_user_uploaded_blob(created_by=created_by, creation_modality=creation_modality):
         if source_description is not None and source_description.startswith(SHARED_IMPORT_DESCRIPTION_PREFIX):
             return "imported"
-        if source_description is not None and source_description.startswith(SESSION_FORK_COPY_DESCRIPTION_PREFIX):
-            return "copied"
         return "user"
     if created_by == "pipeline":
         return "pipeline"

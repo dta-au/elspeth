@@ -291,7 +291,6 @@ def test_a_malformed_marker_or_non_text_template_is_still_reported_invalid() -> 
 
 def _author_cases() -> list[tuple[str, dict[str, Any], str, str]]:
     import_description = _seam("elspeth.web.shareable_reviews.importer", "shared_import_description")("digest-1")
-    fork_description = _seam("elspeth.web.blobs.service", "session_fork_copy_description")(uuid4())
     return [
         ("upload", {"created_by": "user", "modality": CreationModality.VERBATIM, "source_description": "uploaded"}, "user", "not_sent"),
         (
@@ -310,12 +309,6 @@ def _author_cases() -> list[tuple[str, dict[str, Any], str, str]]:
             "shared-link import",
             {"created_by": "user", "modality": CreationModality.VERBATIM, "source_description": import_description},
             "imported",
-            "sent",
-        ),
-        (
-            "session-fork copy",
-            {"created_by": "user", "modality": CreationModality.VERBATIM, "source_description": fork_description},
-            "copied",
             "sent",
         ),
         (
@@ -349,19 +342,13 @@ def test_authorship_is_decided_by_one_function_that_fails_toward_sending() -> No
     assert author_of(created_by="user", creation_modality=CreationModality.LLM_GENERATED, source_description="uploaded") == "composer"
 
 
-def test_import_and_fork_descriptions_are_written_only_through_their_named_helpers() -> None:
-    """The import and fork descriptions are written only through their named helpers."""
+def test_import_descriptions_are_written_only_through_their_named_helper() -> None:
+    """Import descriptions are written only through their named helper."""
     import_prefix = _seam("elspeth.web.shareable_reviews.importer", "SHARED_IMPORT_DESCRIPTION_PREFIX")
     import_helper = _seam("elspeth.web.shareable_reviews.importer", "shared_import_description")
-    fork_prefix = _seam("elspeth.web.blobs.service", "SESSION_FORK_COPY_DESCRIPTION_PREFIX")
-    fork_helper = _seam("elspeth.web.blobs.service", "session_fork_copy_description")
     assert import_helper("d").startswith(import_prefix)
-    assert fork_helper(uuid4()).startswith(fork_prefix)
 
-    for relative, helper_name in (
-        ("src/elspeth/web/shareable_reviews/importer.py", "shared_import_description"),
-        ("src/elspeth/web/blobs/service.py", "session_fork_copy_description"),
-    ):
+    for relative, helper_name in (("src/elspeth/web/shareable_reviews/importer.py", "shared_import_description"),):
         tree = ast.parse((_REPO / relative).read_text(encoding="utf-8"))
         helper_calls = 0
         for node in ast.walk(tree):
@@ -371,7 +358,7 @@ def test_import_and_fork_descriptions_are_written_only_through_their_named_helpe
             if isinstance(value, ast.Call) and isinstance(value.func, ast.Name) and value.func.id == helper_name:
                 helper_calls += 1
             literal = ast.unparse(value)
-            assert "shared link" not in literal and "session fork" not in literal, f"{relative}: inline description {literal}"
+            assert "shared link" not in literal, f"{relative}: inline description {literal}"
         assert helper_calls >= 1, f"{relative} no longer writes its description through {helper_name}"
 
 

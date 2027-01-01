@@ -128,7 +128,7 @@ def _record(modality: CreationModality, *, created_by: BlobCreator = "user", sou
 # copy of a blob the planner created from the user's words is an assistant row.
 _NOT_UPLOADED_VERBATIM_RECORDS = {
     "composer_create_blob_verbatim": ("assistant", None),
-    "fork_copy_of_composer_blob": ("assistant", "copied from session fork (original: 0b0f6f0e-0000-4000-8000-000000000001)"),
+    "fork_copy_of_composer_blob": ("assistant", "composer created"),
     "pipeline_output": ("pipeline", "pipeline output"),
 }
 
@@ -520,7 +520,7 @@ def test_validate_and_run_admission_both_accept_a_session_fork_copy_of_a_user_up
     tmp_path: Path, execution_fixture: ExecutionTestCustody
 ) -> None:
     """A fork copy keeps its source's creator, so a copied upload is still an upload."""
-    record = _record(CreationModality.VERBATIM, created_by="user", source_description="copied from session fork (original: x)")
+    record = _record(CreationModality.VERBATIM, created_by="user", source_description="uploaded")
 
     result = _validate(tmp_path / "validate", _options(_marker()), record=record)
     raised, blob_service, _session_service = _run_admission(tmp_path / "run", _options(_marker()), execution_fixture, record=record)

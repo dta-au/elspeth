@@ -1,10 +1,9 @@
 """Census of every production writer that can store a blob row as written by the user.
 
 The advisor keeps back the text of a prompt file only when the row says the
-user wrote it (``advisor_prompt_file_author`` returns ``user``). Two writers of
-such rows carry someone else's text, and the authorship decision recognises
-them by their stored description: the shared-link import and the session-fork
-copy. Every writer of user rows must be in the reviewed list below; this
+user wrote it (``advisor_prompt_file_author`` returns ``user``). The
+shared-link importer writes another person's text and records that trusted
+origin. Every writer of user rows must be in the reviewed list below; this
 census fails when a writer appears that is not, so each new writer is decided
 when it is written.
 
@@ -34,11 +33,11 @@ REVIEWED_USER_ROW_WRITERS: dict[tuple[str, str], str] = {
     ("web/blobs/routes.py", "create_blobs_router.create_blob_upload"): "the user's own upload",
     ("web/blobs/routes.py", "create_blobs_router.create_blob_inline"): "text the user typed",
     ("web/blobs/prompt_text_routes.py", "create_prompt_text_router.save_prompt_text"): (
-        "the user's editor save; it keeps the file's earlier description, so an import or fork copy stays recognised"
+        "the user's editor save; it keeps the file's earlier description, so an import stays recognised"
     ),
     ("web/shareable_reviews/importer.py", "_copy_files"): "another person's text: recognised by SHARED_IMPORT_DESCRIPTION_PREFIX",
     ("web/blobs/service.py", "BlobServiceImpl.copy_blobs_for_fork._persist_copy"): (
-        "copies the source row's authorship: recognised by SESSION_FORK_COPY_DESCRIPTION_PREFIX"
+        "copies the source row's creator, modality and trusted origin"
     ),
     ("web/blobs/service.py", "_insert_pending_blob_row"): "persists a record the service already built",
     (
@@ -101,7 +100,7 @@ def test_every_user_row_writer_is_reviewed() -> None:
     unreviewed = sorted(found - REVIEWED_USER_ROW_WRITERS.keys())
     assert not unreviewed, (
         "A new production writer can store blob rows as written by the user. If it stores another person's text, "
-        "give it a recognisable description and teach advisor_prompt_file_author, or the advisor will not review "
+        "record its trusted origin and teach advisor_prompt_file_author, or the advisor will not review "
         f"that text. Then add it to REVIEWED_USER_ROW_WRITERS with the reason: {unreviewed}"
     )
 
