@@ -1918,15 +1918,10 @@ class _InlineBlobModel(BaseModel):
 
 
 class _SetPipelineNamedSourceModel(BaseModel):
-    """Typed fields shared by every named ``set_pipeline.sources`` root.
-
-    Named sources deliberately exclude ``blob_id`` and ``inline_blob``:
-    those custody-bearing fields are supported only by the legacy singular
-    ``source`` branch. Keeping a distinct runtime model makes that semantic
-    boundary visible to the advertised-schema compatibility guard.
-    """
+    """Every source may select an existing session file."""
 
     plugin: str
+    blob_id: str | None = None
     on_success: str
     options: _LlmJsonObject = Field(default_factory=dict)
     on_validation_failure: str
@@ -1977,7 +1972,6 @@ class _SetPipelineSourceModel(_SetPipelineNamedSourceModel):
     lets the LLM receive a repair hint instead of a bare ARG_ERROR.
     """
 
-    blob_id: str | None = None
     inline_blob: _InlineBlobModel | None = None
 
 

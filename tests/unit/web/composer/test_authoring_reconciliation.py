@@ -239,13 +239,14 @@ def test_default_blob_source_round_trips_as_blob_id_without_storage_metadata() -
     assert not {"path", "blob_ref", "mode", SOURCE_AUTHORING_KEY} & set(result.data["source"]["options"])
 
 
-def test_named_blob_source_reports_round_trip_unavailable() -> None:
+@pytest.mark.parametrize("carrier", ["path", "file"])
+def test_named_blob_source_round_trips_as_blob_id_without_storage_metadata(carrier: str) -> None:
     state = CompositionState(
         sources={
             "left": SourceSpec(
                 plugin="csv",
                 on_success="in",
-                options={"blob_ref": "2e9e41eb-e34d-4918-b334-3c1e9ee0f8ff", "path": "/data/blobs/left.csv"},
+                options={"blob_ref": "2e9e41eb-e34d-4918-b334-3c1e9ee0f8ff", carrier: "/data/blobs/left.csv"},
                 on_validation_failure="discard",
             )
         },
@@ -258,11 +259,14 @@ def test_named_blob_source_reports_round_trip_unavailable() -> None:
 
     result = _exact_arguments(state)
 
-    assert not result.success
-    assert result.validation.errors[0].error_code == "round_trip_unavailable"
+    assert result.success
+    assert "source" not in result.data
+    assert result.data["sources"]["left"]["blob_id"] == state.sources["left"].options["blob_ref"]
+    assert not {"path", "file", "blob_ref", "mode", SOURCE_AUTHORING_KEY} & set(result.data["sources"]["left"]["options"])
     assert result.updated_state is state
 
 
+@pytest.mark.parametrize("named", [False, True])
 @pytest.mark.parametrize(
     "source_options",
     [
@@ -280,8 +284,10 @@ def test_named_blob_source_reports_round_trip_unavailable() -> None:
     ],
     ids=("missing-identity", "widened-identity"),
 )
-def test_unsafe_blob_identity_reports_round_trip_unavailable(source_options: dict[str, object]) -> None:
+def test_unsafe_blob_identity_reports_round_trip_unavailable(source_options: dict[str, object], named: bool) -> None:
     state = _state(nodes=(_node(plugin="passthrough"),), source_options=source_options)
+    if named:
+        state = replace(state, sources={"left": state.sources["source"]})
 
     result = _exact_arguments(state)
 

@@ -313,7 +313,8 @@ def check_offer(tool: str, tools: list[Row]) -> Row:
     assert set(pipeline["properties"]) == {"source", "sources", "nodes", "edges", "outputs", "metadata"}
     parts = pipeline["properties"]
     named = parts["sources"]["additionalProperties"]
-    assert not named["properties"].keys() & {"inline_blob", "blob_id"}
+    assert named["additionalProperties"] is False and "inline_blob" not in named["properties"]
+    assert named["properties"]["blob_id"] == parts["source"]["properties"]["blob_id"]
     assert named["required"] == parts["source"]["required"] == ["plugin", "on_success", "on_validation_failure"]
     assert parts["nodes"]["items"]["required"] == ["id", "node_type", "input"]
     assert parts["outputs"]["items"]["required"] == ["sink_name", "plugin", "on_write_failure"]

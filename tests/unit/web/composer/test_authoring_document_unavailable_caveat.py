@@ -1,11 +1,4 @@
-"""The authoring document's refusal case is stated where the model reads about it.
-
-``get_pipeline_state(component='set_pipeline_arguments')`` is refused when a
-source bound with ``set_source_from_blob`` is not the pipeline's only source
-named ``source``. The ``component`` description advertised the document without
-that caveat, and the refusal did not say what to read instead, so the model
-spent a round on a read that could not succeed.
-"""
+"""An incomplete file binding prevents exact replay but permits component inspection."""
 
 from __future__ import annotations
 
@@ -30,14 +23,14 @@ def _component_description() -> str:
     return definition["parameters"]["properties"]["component"]["description"]
 
 
-def _named_upload_state() -> CompositionState:
-    """One uploaded-file source named ``submissions``: the recorded graph shape."""
+def _named_upload_state(*, missing_id: bool = False) -> CompositionState:
+    """Use a missing identity to exercise the refusal independently of the name."""
     return CompositionState(
         sources={
             "submissions": SourceSpec(
                 plugin="csv",
                 on_success="rows",
-                options={"blob_ref": "2e9e41eb-e34d-4918-b334-3c1e9ee0f8ff", "path": "/data/blobs/submissions.csv"},
+                options={"blob_ref": None if missing_id else "2e9e41eb-e34d-4918-b334-3c1e9ee0f8ff", "path": "/data/blobs/submissions.csv"},
                 on_validation_failure="discard",
             )
         },
@@ -71,12 +64,14 @@ def _named_upload_state() -> CompositionState:
 
 def test_component_description_states_when_the_authoring_document_is_refused() -> None:
     text = _component_description()
-    assert "a source bound with set_source_from_blob is named other than 'source' or sits beside other sources" in text
+    assert "round_trip_unavailable" in text
     assert "read the node or output by its id instead" in text
 
 
 def test_refusal_says_what_to_read_instead() -> None:
-    result = call_declared_tool("get_pipeline_state", {"component": "set_pipeline_arguments"}, _named_upload_state(), _trained_context())
+    result = call_declared_tool(
+        "get_pipeline_state", {"component": "set_pipeline_arguments"}, _named_upload_state(missing_id=True), _trained_context()
+    )
 
     assert result.success is False
     [error] = [entry for entry in result.validation.errors if entry.error_code == "round_trip_unavailable"]
@@ -85,7 +80,7 @@ def test_refusal_says_what_to_read_instead() -> None:
 
 def test_the_suggested_read_works_on_the_same_graph() -> None:
     """Control: the read the refusal points to succeeds where the document is refused."""
-    state = _named_upload_state()
+    state = _named_upload_state(missing_id=True)
 
     node = call_declared_tool("get_pipeline_state", {"component": "classify"}, state, _trained_context())
     output = call_declared_tool("get_pipeline_state", {"component": "results"}, state, _trained_context())
@@ -109,8 +104,9 @@ def test_full_state_selector_preserves_the_requested_component(path: ParitySurfa
 
 
 @pytest.mark.parametrize("path", SURFACES, ids=("direct", "audited", "approval_replay", "discovery"))
-def test_exact_selectors_and_component_ids_take_precedence_over_aliases(path: ParitySurface) -> None:
-    base = _named_upload_state()
+@pytest.mark.parametrize("missing_id", [False, True])
+def test_exact_selectors_and_component_ids_take_precedence_over_aliases(path: ParitySurface, missing_id: bool) -> None:
+    base = _named_upload_state(missing_id=missing_id)
     state = replace(
         base,
         nodes=tuple(replace(base.nodes[0], id=name) for name in ("source", "set_pipeline_arguments", "full")),
@@ -122,7 +118,12 @@ def test_exact_selectors_and_component_ids_take_precedence_over_aliases(path: Pa
         return _execute("get_pipeline_state", {"component": component}, path, state, context)
 
     assert set(pick("source").data["sources"]) == {"submissions"}
-    assert pick("set_pipeline_arguments").validation.errors[0].error_code == "round_trip_unavailable"
+    document = pick("set_pipeline_arguments")
+    if missing_id:
+        assert document.validation.errors[0].error_code == "round_trip_unavailable"
+    else:
+        assert document.success
+        assert document.data["sources"]["submissions"]["blob_id"] == base.sources["submissions"].options["blob_ref"]
     assert pick("full").data["node"]["id"] == "full"
     assert pick("all").data["output"]["sink_name"] == "all"
     assert pick(" FULL ").data["inspection"]["resolved_component"] == "full"

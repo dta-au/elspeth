@@ -350,7 +350,7 @@ function ProposalItem({ proposal, isBusy, isStale, acceptDisabled, onAccept, onR
   return (
     <>
       <div className="decision-panel-item-text">
-        <ProposalSummaryText summary={proposal.summary} />
+        <ProposalSummaryText proposal={proposal} />
         {isStale && <p>Ask the composer to rebase or revise this proposal before accepting it. You can still reject it.</p>}
         {proposal.affects.length > 0 && <p>Affects: {proposal.affects.map(proposalEffectLabel).join(", ")}</p>}
       </div>

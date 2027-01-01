@@ -2797,11 +2797,12 @@ class TestRun2PackEdits:
         assert "prompt_template" in rendered  # G2: top-level still required
         assert "pool_size and max_capacity_retry_seconds are operator-private" in rendered
 
-    def test_custody_rules_name_the_discovered_path_binding_slot(self) -> None:
+    def test_custody_rules_distinguish_file_ids_from_paths(self) -> None:
         view, _snapshot = _trained_view()
         rendered = "\n".join(build_planner_authoring_aids(view)["source_custody"]["rules"])
-        assert "options.path" in rendered  # G4: where a discovered blobs/ path goes
-        assert "blob_id" in rendered
+        assert "options.path" in rendered
+        assert "sources.<name>.blob_id" in rendered
+        assert "source.blob_id" in rendered
 
     def test_raw_html_cleanup_rules_require_structured_identity_but_allow_draft_paraphrases(self) -> None:
         from elspeth.web.interpretation_state import (

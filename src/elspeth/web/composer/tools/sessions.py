@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from functools import partial
 from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal, TypedDict, cast
 from uuid import UUID
@@ -96,7 +97,7 @@ from elspeth.web.composer.tools._common import (
     _OUTPUT_OPTIONS_OWNERSHIP_SCHEMA_NOTE,
     _STEP_DESCRIPTION_DESCRIPTION,
     _TRIGGER_CONDITION_DESCRIPTION,
-    _WEB_SOURCE_FILE_BINDING_MESSAGE,
+    _WEB_PIPELINE_FILE_BINDING_MESSAGE,
     FailureRouteChoiceError,
     FailureRouteField,
     FailureRouteIntent,
@@ -629,6 +630,8 @@ def _no_source_configured_repair(state: CompositionState) -> str:
 
     guidance = f"{prefix} Re-supply the complete existing {container} from get_pipeline_state(component='set_pipeline_arguments')."
     if not singular_default:
+        if any("blob_id" in source for source in serialized["sources"].values()):
+            return f"{guidance} Retain each sources.<name>.blob_id with its input."
         return guidance
 
     if "source" not in serialized:
@@ -869,13 +872,15 @@ def _build_set_pipeline_candidate(
     def _reviewed_source_options(
         *,
         source_name: str,
+        blob_id: str | None,
         plugin: str,
         options: Mapping[str, Any],
         on_validation_failure: str,
     ) -> Mapping[str, Any] | None:
         authority = context.reviewed_source_authority
         if (
-            type(authority) is not ReviewedSourceAuthority
+            blob_id is not None
+            or type(authority) is not ReviewedSourceAuthority
             or type(context.session_id) is not str
             or authority.session_id != context.session_id
         ):
@@ -1032,6 +1037,16 @@ def _build_set_pipeline_candidate(
     source_specs: dict[str, SourceSpec] = {}
     resolved_source_blob: _ResolvedSourceBlob | None = None
 
+    bind_file = partial(
+        _resolve_source_blob,
+        rejection_operation=_RejectionOperation.CANDIDATE,
+        state=state,
+        context=context,
+        session_engine=session_engine,
+        session_id=session_id,
+        tool_name="set_pipeline",
+    )
+
     def _legacy_source_rejection() -> SetPipelineCandidate | None:
         """Validate the single legacy ``source`` block; return its rejection.
 
@@ -1136,17 +1151,11 @@ def _build_set_pipeline_candidate(
                     state, guarantee_stamp_error, error_code="source_data_contract_required", rejected_component="source"
                 )
         if source_blob_id is not None:
-            resolved = _resolve_source_blob(
+            resolved = bind_file(
                 blob_id=source_blob_id,
                 explicit_plugin=src_plugin,
                 caller_options=legacy_src_options,
-                rejection_operation=_RejectionOperation.CANDIDATE,
                 on_validation_failure=src_on_vf,
-                state=state,
-                context=context,
-                session_engine=session_engine,
-                session_id=session_id,
-                tool_name="set_pipeline",
                 source_name="source",
                 existing_options=state.sources["source"].options if "source" in state.sources else None,
             )
@@ -1285,7 +1294,7 @@ def _build_set_pipeline_candidate(
                 state,
                 _path_policy_refusal_message(
                     context,
-                    _WEB_SOURCE_FILE_BINDING_MESSAGE,
+                    _WEB_PIPELINE_FILE_BINDING_MESSAGE,
                 ),
                 error_code="source_path_policy_invalid",
                 rejected_component="source",
@@ -1362,6 +1371,7 @@ def _build_set_pipeline_candidate(
             src_on_vf = source_failure_routes[source_name].value
             reviewed_options = _reviewed_source_options(
                 source_name=source_name,
+                blob_id=source_model.blob_id,
                 plugin=src_plugin,
                 options=src_options,
                 on_validation_failure=src_on_vf,
@@ -1470,7 +1480,7 @@ def _build_set_pipeline_candidate(
                 continue
             guarantee_stamp_error = (
                 None
-                if reviewed_source
+                if reviewed_source or source_model.blob_id is not None
                 else _planner_guarantee_stamp_error(
                     src_options,
                     stored_options=stored_source_options,
@@ -1490,6 +1500,20 @@ def _build_set_pipeline_candidate(
                     _failure_result(state, manual_blobs_error, error_code="plugin_options_invalid", rejected_component=source_ref)
                 )
                 continue
+            if source_model.blob_id is not None:
+                resolved = bind_file(
+                    blob_id=source_model.blob_id,
+                    explicit_plugin=src_plugin,
+                    caller_options=src_options,
+                    on_validation_failure=src_on_vf,
+                    source_name=source_name,
+                    existing_options=state.sources[source_name].options if source_name in state.sources else None,
+                )
+                if isinstance(resolved, ToolResult):
+                    _record_component_rejection(_candidate(resolved))
+                    continue
+                src_plugin = resolved.plugin
+                src_options = dict(resolved.options)
             credential_error = _candidate_credential_wiring_contract_failure(
                 state,
                 component_id=_source_component_id(source_name),
@@ -1514,7 +1538,7 @@ def _build_set_pipeline_candidate(
                         state,
                         _path_policy_refusal_message(
                             context,
-                            _WEB_SOURCE_FILE_BINDING_MESSAGE,
+                            _WEB_PIPELINE_FILE_BINDING_MESSAGE,
                         ),
                         error_code="source_path_policy_invalid",
                         rejected_component=source_ref,
@@ -2555,6 +2579,11 @@ def _set_pipeline_effects(validated: SetPipelineArgumentsModel) -> ToolEffects:
     return GRAPH_EFFECTS
 
 
+_SOURCE_BLOB_ID_SCHEMA = {
+    "type": ["string", "null"],
+    "description": "Ready session blob ID as in set_source_from_blob. Here, null means absent.",
+}
+
 _SET_PIPELINE_DECLARATION = ToolDeclaration(
     name="set_pipeline",
     response_contract=SET_PIPELINE_RESPONSE,
@@ -2570,7 +2599,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
         "On structured prompts, changed prompt_template with prompt_template_parts: null "
         "replaces the whole prompt. Identical rendered text keeps its parts. Applied results list removed vague-term reviews in `superseded_review_ids`. "
         "Resend unchanged nodes from get_pipeline_state(component='set_pipeline_arguments') "
-        "if available. Blob bindings need a sole 'source' for this read. Changed prompt_template needs prompt_template_parts (prompt_template_parts_required)."
+        "if available. Keep each input's blob_id. Changed prompt_template needs prompt_template_parts (prompt_template_parts_required)."
     ),
     json_schema={
         "type": "object",
@@ -2586,10 +2615,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                 ),
                 "properties": {
                     "plugin": {"type": "string"},
-                    "blob_id": {
-                        "type": ["string", "null"],
-                        "description": "Ready session blob ID as in set_source_from_blob. Here, null means absent.",
-                    },
+                    "blob_id": _SOURCE_BLOB_ID_SCHEMA,
                     "options": {
                         "type": "object",
                         "description": "Plugin-specific source config. Required by most file/data sources."
@@ -2633,7 +2659,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                 "type": "object",
                 "description": (
                     "Named source roots keyed by stable source name; use instead of source for multi-source "
-                    "pipelines. Values share source's shape minus blob_id/inline_blob. null carries NO "
+                    "pipelines. Each may bind its own blob_id. Only source accepts inline_blob. A null map carries NO "
                     "meaning; every call must supply source or sources as a real object."
                 ),
                 "additionalProperties": {
@@ -2641,6 +2667,7 @@ _SET_PIPELINE_DECLARATION = ToolDeclaration(
                     "additionalProperties": False,
                     "properties": {
                         "plugin": {"type": "string"},
+                        "blob_id": _SOURCE_BLOB_ID_SCHEMA,
                         "options": {
                             "type": "object",
                             "description": "Plugin-specific source config." + _PIPELINE_SOURCE_OPTIONS_SCHEMA_NOTE,
@@ -3026,8 +3053,8 @@ _GET_PIPELINE_STATE_DECLARATION = ToolDeclaration(
                     "For full state omit component, or pass 'full', 'all', 'pipeline', "
                     "or pass the empty string. Use 'set_pipeline_arguments' for the flat authoring document; "
                     'the web set_pipeline call requires {"pipeline": <document>}. '
-                    "That document is refused when a source bound with set_source_from_blob is named other than 'source' "
-                    "or sits beside other sources; then read the node or output by its id instead. "
+                    "It includes each input's blob_id when bound to one file. If exact replay is unavailable "
+                    "(round_trip_unavailable), read the node or output by its id instead. "
                     "Ordinary inspection output is diagnostic only."
                 ),
             },

@@ -86,6 +86,12 @@ def project_admitted_arguments(model: BaseModel) -> AdmittedArguments:
     if isinstance(model, SetPipelineArgumentsModel):
         if model.source is not None and model.source.blob_id is not None:
             values["source"]["blob_id"] = _selector(model.source.blob_id)
+        if model.sources is not None:
+            for name, source in model.sources.items():
+                if source.blob_id is not None:
+                    values["sources"][name]["blob_id"] = _selector(source.blob_id)
+                elif "blob_id" not in source.model_fields_set:
+                    del values["sources"][name]["blob_id"]
         values = project_composer_authority_payload(values)
     elif isinstance(model, _UpsertNodeArgumentsModel) and type(model.branches) is dict:
         # Apply exactly the pipeline's structural branch ordering to one node.

@@ -1428,7 +1428,7 @@ def no_mutation_empty_state_validation(blocker: str) -> ValidationResult:
     """Build the synthetic final-gate result for empty-state no-mutation replies."""
     detail = f"No composition-state mutation completed successfully; state_exists=false. Blocking result: {blocker}"
     suggestion = (
-        "Call set_pipeline with source.blob_id or source.inline_blob, call "
+        "Call set_pipeline with source.blob_id, sources.<name>.blob_id or source.inline_blob, call "
         "set_source_from_blob/set_source plus set_output, or ask for the specific "
         "missing file/configuration."
     )

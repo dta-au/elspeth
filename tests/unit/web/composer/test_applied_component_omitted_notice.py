@@ -1,10 +1,6 @@
 """A successful mutation that cannot echo ``applied_component`` says so in one line.
 
-The echo is built from the exact ``set_pipeline`` arguments, which do not
-exist for a graph whose ``set_source_from_blob`` source is named (or sits
-beside other sources). Every mutation on such a graph then came back without
-the echo and without saying why. Mitigation only: one short factual
-``post_call_hints`` line; the per-component echo is later work.
+The echo requires exact authoring arguments, including each bound file's identity.
 """
 
 from __future__ import annotations
@@ -46,14 +42,14 @@ def _node(description: str | None = None) -> NodeSpec:
     )
 
 
-def _state(*, named_upload: bool) -> CompositionState:
+def _state(*, named_upload: bool, missing_id: bool = False) -> CompositionState:
     if named_upload:
         sources = {
             "submissions": SourceSpec(
                 plugin="csv",
                 on_success="rows",
                 options={
-                    "blob_ref": "2e9e41eb-e34d-4918-b334-3c1e9ee0f8ff",
+                    "blob_ref": None if missing_id else "2e9e41eb-e34d-4918-b334-3c1e9ee0f8ff",
                     "path": "/data/blobs/submissions.csv",
                     "schema": {"mode": "observed"},
                 },
@@ -101,7 +97,7 @@ def _notices(result: ToolResult) -> list[str]:
 
 
 def test_mutation_on_a_graph_without_an_exact_form_says_the_echo_is_omitted() -> None:
-    result = _run("upsert_node", _resend_node(), _state(named_upload=True))
+    result = _run("upsert_node", _resend_node(), _state(named_upload=True, missing_id=True))
 
     assert result.success is True, [entry.message for entry in result.validation.errors]
     assert result.applied_component is None
@@ -114,7 +110,7 @@ def test_mutation_on_a_graph_without_an_exact_form_says_the_echo_is_omitted() ->
 
 def test_output_patch_keeps_the_echo_notice_alongside_plugin_advice() -> None:
     tool = "patch_output_options"
-    result = _run(tool, {"sink_name": "results", "patch": {"format": "json"}}, _state(named_upload=True))
+    result = _run(tool, {"sink_name": "results", "patch": {"format": "json"}}, _state(named_upload=True, missing_id=True))
     assert result.success, [entry.message for entry in result.validation.errors]
     assert result.applied_component is None
     [advice] = JSONSink.get_post_call_hints(tool_name=tool, config_snapshot={"format": "json", "on_write_failure": "discard"})
@@ -127,9 +123,10 @@ def test_output_patch_keeps_the_echo_notice_alongside_plugin_advice() -> None:
     assert without["post_call_hints"] == [advice.text]
 
 
-def test_mutation_on_a_single_source_graph_echoes_and_adds_no_line() -> None:
+@pytest.mark.parametrize("named_upload", [False, True])
+def test_mutation_on_a_single_source_graph_echoes_and_adds_no_line(named_upload: bool) -> None:
     """Control: where the echo exists, nothing changes."""
-    result = _run("upsert_node", _resend_node(), _state(named_upload=False))
+    result = _run("upsert_node", _resend_node(), _state(named_upload=named_upload))
 
     assert result.success is True, [entry.message for entry in result.validation.errors]
     assert result.applied_component is not None
@@ -162,8 +159,9 @@ def test_skill_no_longer_promises_the_echo_unconditionally() -> None:
     assert "says the echo is omitted for this graph" in text
 
 
-def test_described_node_state_is_untouched_by_the_notice() -> None:
+@pytest.mark.parametrize("missing_id", [False, True])
+def test_described_node_state_is_untouched_by_the_notice(missing_id: bool) -> None:
     """The line is a result fact only; the stored graph is what the mutation wrote."""
-    result = _run("upsert_node", _resend_node(), _state(named_upload=True))
+    result = _run("upsert_node", _resend_node(), _state(named_upload=True, missing_id=missing_id))
 
     assert result.updated_state.nodes == (replace(_node(), description="Pass each row through unchanged."),)

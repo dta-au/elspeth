@@ -312,7 +312,7 @@ def test_skill_texts_state_the_tool_limits() -> None:
     for text, taught in (
         # test_interpretation_events_service.py: opted-out reviews resolve without a card.
         (composer, "Opt-out can resolve inline reviews automatically. Prompt files always need user approval."),
-        # test_authoring_reconciliation.py::test_named_blob_source_reports_round_trip_unavailable
+        # test_authoring_reconciliation.py::test_unsafe_blob_identity_reports_round_trip_unavailable
         (composer, "(`round_trip_unavailable`): read the step by its id instead"),
         # test_explicit_approval_containment.py: "can no longer be accepted"
         (composer, "accepting is refused: ask the user to reject it, then propose again."),

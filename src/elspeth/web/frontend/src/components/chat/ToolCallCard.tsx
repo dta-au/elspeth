@@ -183,7 +183,7 @@ export function ToolCallCard({
         )}
       </header>
       {toolCall.result_unavailable && <ToolResultUnavailableNote />}
-      <ProposalSummaryText summary={proposal.summary} className="tool-call-summary" />
+      <ProposalSummaryText proposal={proposal} className="tool-call-summary" />
       <p className="tool-call-rationale">
         <strong>Why:</strong> {proposal.rationale}
       </p>

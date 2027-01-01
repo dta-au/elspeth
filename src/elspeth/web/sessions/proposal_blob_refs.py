@@ -124,12 +124,23 @@ def _collect_component_options_references(
     _collect_option_blob_references(options, position=f"{position}.options", into=into)
 
 
+def _collect_source_references(source: Any, *, position: str, into: list[str]) -> None:
+    if type(source) is not dict:
+        raise ValueError(f"set_pipeline {position} must be a mapping when present")
+    blob_id = source["blob_id"] if "blob_id" in source else None
+    if blob_id is not None:
+        if type(blob_id) is not str or not blob_id:
+            raise ValueError(f"set_pipeline {position}.blob_id must be a non-empty string when present")
+        into.append(blob_id)
+    _collect_component_options_references(source, position=position, into=into)
+
+
 def proposal_blob_reference_ids(tool_name: str, arguments: Mapping[str, Any]) -> tuple[str, ...]:
     """Extract authoritative blob references from the closed tool allowlist.
 
     This deliberately does not scan arbitrary proposal JSON: only tool-owned
     schema positions can create a custody/retention edge.  Within
-    ``set_pipeline`` those positions are the source/node/output ``options``
+    ``set_pipeline`` those positions are source selectors and source/node/output ``options``
     mappings, whose blob vocabulary (``blob_ref`` markers and ``blob:<uuid>``
     path/file sentinels) is walked recursively. Missing these positions could
     let a blob be deleted while a proposal depending on it is pending.
@@ -161,21 +172,9 @@ def proposal_blob_reference_ids(tool_name: str, arguments: Mapping[str, Any]) ->
             if type(sources) is not dict:
                 raise ValueError("set_pipeline sources must be a mapping when present")
             for source_name, source in sources.items():
-                _collect_component_options_references(source, position=f"sources[{source_name!r}]", into=collected)
+                _collect_source_references(source, position=f"sources[{source_name!r}]", into=collected)
         elif "source" in arguments and arguments["source"] is not None:
-            source = arguments["source"]
-            if type(source) is not dict:
-                raise ValueError("set_pipeline source must be a mapping when present")
-            blob_id = source["blob_id"] if "blob_id" in source else None
-            if blob_id is not None:
-                if type(blob_id) is not str or not blob_id:
-                    raise ValueError("set_pipeline source.blob_id must be a non-empty string when present")
-                collected.append(blob_id)
-            options = source["options"] if "options" in source else None
-            if options is not None:
-                if type(options) is not dict:
-                    raise ValueError("set_pipeline source.options must be a mapping when present")
-                _collect_option_blob_references(options, position="source.options", into=collected)
+            _collect_source_references(arguments["source"], position="source", into=collected)
 
         for collection_name in ("nodes", "outputs"):
             collection = arguments[collection_name] if collection_name in arguments else None

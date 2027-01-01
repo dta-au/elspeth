@@ -219,8 +219,8 @@ step the pipeline already holds and its prompt is inline or structured, send
 that step whole and unedited as `get_pipeline_state` with
 `component="set_pipeline_arguments"` returns it. Its text reads
 `pending interpretation` where the user's definitions go; the saved definitions
-are kept. A blob binding on a named source other than `source` or alongside
-other sources prevents that read (`round_trip_unavailable`): read the step by its id instead.
+are kept. Keep each file's `blob_id` with its input. An incomplete binding
+prevents exact replay (`round_trip_unavailable`): read the step by its id instead.
 
 ### Complex New Pipeline Batching
 
@@ -816,13 +816,14 @@ exceed the review limit, declare explicit schemas for the sources.
 
 Treat `create_blob` plus source binding as one operation. If you call
 `create_blob` for source data, your immediate next build/edit action in the same turn is
-`set_source_from_blob` or `set_pipeline` with `source.blob_id`. `create_blob` alone is not progress on pipeline state.
+`set_source_from_blob` or `set_pipeline` with `source.blob_id` or `sources.<name>.blob_id`. `create_blob` alone is not progress on pipeline state.
 
 If a generated-source mutation is rejected because `source.options.path` is
-outside the allowed blob directory, keep the same source artifact and workflow:
-resubmit it as `source.inline_blob` with no authored `path`, or, if offered,
-call `create_blob` with the generated artifact, then retry the full requested
-topology using `source.blob_id` or `set_source_from_blob`. Do not stop in prose,
+outside the allowed blob directory, keep the same data and workflow.
+Use the existing file ID or, if offered for new data, call `create_blob`
+with the generated artifact, then retry the full requested topology using `source.blob_id`,
+`sources.<name>.blob_id` or `set_source_from_blob`. For a sole default input
+you may instead send `source.inline_blob` without a path. Do not stop in prose,
 ask for a file upload, or shrink the workflow after this repairable path error.
 
 To point an existing source at another file, look at the new file first. If its

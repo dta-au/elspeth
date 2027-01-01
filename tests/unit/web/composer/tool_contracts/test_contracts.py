@@ -972,7 +972,9 @@ def check_read(n: str, live: Any, doc: Row, fixtures: dict[str, Start], calls: l
         singular = families["source"]["properties"]
         assert set(singular) == {"plugin", "blob_id", "options", "on_success", "on_validation_failure", "description", "inline_blob"}
         assert set(singular["inline_blob"]["properties"]) == {"filename", "mime_type", "content", "description"}
-        assert set(families["sources"]["additionalProperties"]["properties"]) == set(singular) - {"inline_blob", "blob_id"}
+        named = families["sources"]["additionalProperties"]["properties"]
+        assert set(named) == set(singular) - {"inline_blob"}
+        assert named["blob_id"] == singular["blob_id"]
         assert "pending interpretation" in flat["nodes"][0]["options"]["prompt_template"]
         decode = vars(tool_batch)["decode_wire_arguments"]
         assert deep_thaw(decode("set_pipeline", ToolContractDialect.NONE, {"pipeline": flat}).semantic) == flat

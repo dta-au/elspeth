@@ -468,24 +468,22 @@ def _owned_sources(value: object) -> Mapping[str, SourceSpec]:
     return _sources(value)
 
 
-def _authoring_source(value: object, *, named: bool) -> AuthoringSource:
+def _authoring_source(value: object) -> AuthoringSource:
     if type(value) is AuthoringSource:
         _require(type(value.source) is SourceSpec)
-        _require(value.blob_id is None or not named)
         blob_id = _optional_text(value.blob_id)
         _require(blob_id is None or bool(blob_id.strip()))
         return AuthoringSource(_source(value.source), blob_id)
     wire = dict(_mapping(value))
     blob_id = None
     if "blob_id" in wire:
-        _require(not named)
         blob_id = _text(wire.pop("blob_id"))
         _require(bool(blob_id.strip()))
     return AuthoringSource(_source(wire), blob_id)
 
 
 def _authoring_sources(value: object) -> Mapping[str, AuthoringSource]:
-    return MappingProxyType({name: _authoring_source(item, named=True) for name, item in _mapping(value).items()})
+    return MappingProxyType({name: _authoring_source(item) for name, item in _mapping(value).items()})
 
 
 _CHANGE_ROOTS = ("sources", "nodes", "edges", "outputs", "metadata", "sources_order", "nodes_order", "edges_order", "outputs_order")
@@ -631,7 +629,7 @@ def _parse(value: object) -> PipelineStateResponse:
             tuple(_edge(item) for item in value.edges),
             tuple(_output(item) for item in value.outputs),
             _metadata(value.metadata),
-            None if value.source is None else _authoring_source(value.source, named=False),
+            None if value.source is None else _authoring_source(value.source),
             None if value.sources is None else _authoring_sources(value.sources),
         )
         _require_set_pipeline_arguments(result)
@@ -684,7 +682,7 @@ def _parse(value: object) -> PipelineStateResponse:
         tuple(_edge(item) for item in _array(wire["edges"])),
         tuple(_output(item) for item in _array(wire["outputs"])),
         _metadata(wire["metadata"]),
-        _authoring_source(wire["source"], named=False) if "source" in wire else None,
+        _authoring_source(wire["source"]) if "source" in wire else None,
         _authoring_sources(wire["sources"]) if "sources" in wire else None,
     )
     _require_set_pipeline_arguments(result)

@@ -151,7 +151,7 @@ _CSV_MAX_COLUMNS = 4096
 _INLINE_CSV_CANDIDATE_SCAN_LIMIT = 50
 _SOURCE_OPTION_KEYS_NOTE: Final[str] = " Omit server-owned source options: " + ", ".join(sorted(_SERVER_OWNED_SOURCE_OPTION_KEYS)) + "."
 _SOURCE_BINDING_NOTE: Final[str] = (
-    " Only singular source takes blob_id or inline_blob." + _INTERPRETATION_REQUIREMENTS_OWNERSHIP_SCHEMA_NOTE
+    " Each source takes blob_id. Only singular source takes inline_blob." + _INTERPRETATION_REQUIREMENTS_OWNERSHIP_SCHEMA_NOTE
 )
 _PIPELINE_SOURCE_OPTIONS_SCHEMA_NOTE: Final[str] = _SOURCE_OPTION_KEYS_NOTE + _SOURCE_BINDING_NOTE
 _SOURCE_OPTIONS_OWNERSHIP_SCHEMA_NOTE: Final[str] = (
@@ -629,7 +629,7 @@ def _manual_source_authoring_error(*, tool_name: str) -> str:
     return (
         f"{tool_name} must not be called with '{SOURCE_AUTHORING_KEY}' in source.options. "
         "source_authoring is reserved for ELSPETH's blob provenance writer and is stamped only when "
-        "a source is bound through set_source_from_blob, source.blob_id, or source.inline_blob."
+        "a source is bound through set_source_from_blob, source.blob_id, sources.<name>.blob_id or source.inline_blob."
     )
 
 
@@ -1123,6 +1123,8 @@ def _manual_source_blob_ref_error(*, tool_name: str, inline_blob_supported: bool
     """Return the source-options error for tools that reject manual blob_ref."""
     if inline_blob_supported:
         bind_path = "set_source_from_blob, source.blob_id, or source.inline_blob"
+    elif tool_name == "set_pipeline":
+        bind_path = "sources.<name>.blob_id"
     else:
         bind_path = "set_source_from_blob"
     return (
@@ -2194,7 +2196,7 @@ def _header_only_inline_csv_conflict(
             error_code="inline_source_comparison_incomplete",
             message=(
                 "Refusing header-only inline CSV because the ready uploaded CSV candidate scan limit was exceeded. "
-                "Bind the intended uploaded file with source.blob_id or call list_blobs then set_source_from_blob."
+                "Use source.blob_id or sources.<name>.blob_id, or call list_blobs then set_source_from_blob where offered."
             ),
         )
 
@@ -2222,7 +2224,7 @@ def _header_only_inline_csv_conflict(
         message=(
             "Refusing header-only inline CSV for set_pipeline because ready uploaded CSV blob(s) "
             f"with matching headers already exist in this session: {choices}. "
-            "Bind the uploaded file with source.blob_id or call list_blobs then set_source_from_blob."
+            "Use source.blob_id or sources.<name>.blob_id, or call list_blobs then set_source_from_blob where offered."
         ),
     )
 

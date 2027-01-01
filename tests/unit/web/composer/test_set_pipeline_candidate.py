@@ -619,9 +619,16 @@ def test_postbuilder_inline_quota_refusal_has_no_candidate_effects(tmp_path: Pat
                 )
             },
             "named `sources` map",
+            True,
+            False,
+            id="named-blob-backed",
+        ),
+        pytest.param(
+            {"orders": SourceSpec(plugin="csv", on_success="rows", options={"mode": "bind_source"}, on_validation_failure="discard")},
+            "named `sources` map",
             False,
             True,
-            id="named-blob-backed-round-trip-unavailable",
+            id="named-missing-identity-round-trip-unavailable",
         ),
         pytest.param(
             {
@@ -644,9 +651,9 @@ def test_postbuilder_inline_quota_refusal_has_no_candidate_effects(tmp_path: Pat
                 ),
             },
             "named `sources` map",
-            False,
             True,
-            id="multiple-sources-with-blob-round-trip-unavailable",
+            False,
+            id="multiple-sources-with-blob",
         ),
     ],
 )
@@ -689,7 +696,9 @@ def test_no_source_internal_defense_uses_prior_source_shape_for_repair_guidance(
     error = candidate.result.validation.errors[0].message
     assert expected_container in error
     assert ("blob_id" in error) is expects_blob_advice
-    assert ("inline_blob" in error) is expects_blob_advice
+    assert ("inline_blob" in error) is (expects_blob_advice and set(sources) == {"source"})
+    if expects_blob_advice and set(sources) != {"source"}:
+        assert "sources.<name>.blob_id" in error
     if expects_round_trip_gap:
         assert error == (
             "set_pipeline requires exactly one non-null source or sources object. "

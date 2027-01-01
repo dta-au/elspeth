@@ -270,7 +270,7 @@ Exact `set_pipeline_arguments` uses `source` for a sole default source.
 Full `get_pipeline_state` inspection returns `sources`, `nodes`, `edges`,
 `outputs`, `metadata` and `inspection`. A component read returns `sources`,
 a single `node` or a single `output` (including `sink_name`). Author with `source` or
-`sources` as below. Only `source` accepts `blob_id` or `inline_blob`.
+`sources` as below. Each input accepts `blob_id`. Only `source` accepts `inline_blob`.
 
 <!-- taught:begin tool-data get_pipeline_state data.sources row=pipeline; tool-data get_pipeline_state data.nodes row=pipeline; tool-data get_pipeline_state data.edges row=pipeline; tool-data get_pipeline_state data.outputs row=pipeline; tool-data get_pipeline_state data.metadata row=pipeline; tool-data get_pipeline_state data.node.* row=node; tool-data get_pipeline_state data.output.* row=output; tool-data get_pipeline_state data.metadata.* row=metadata -->
 <!-- canonical-field-inventory:start -->
@@ -278,7 +278,7 @@ a single `node` or a single `output` (including `sink_name`). Author with `sourc
 | --- | --- |
 | pipeline | `source`, `sources`, `nodes`, `edges`, `outputs`, `metadata` |
 | source | `plugin`, `blob_id`, `options`, `on_success`, `on_validation_failure`, `description`, `inline_blob` |
-| named_source | `plugin`, `options`, `on_success`, `on_validation_failure`, `description` |
+| named_source | `plugin`, `blob_id`, `options`, `on_success`, `on_validation_failure`, `description` |
 | inline_blob | `filename`, `mime_type`, `content`, `description` |
 | node | `id`, `node_type`, `plugin`, `input`, `on_success`, `on_error`, `options`, `condition`, `routes`, `fork_to`, `branches`, `policy`, `merge`, `trigger`, `output_mode`, `expected_output_count`, `timeout_seconds`, `description`, `scope_name`, `scope_opener`, `scope_policy` |
 | trigger | `count`, `timeout_seconds`, `condition` |
@@ -288,14 +288,15 @@ a single `node` or a single `output` (including `sink_name`). Author with `sourc
 <!-- canonical-field-inventory:end -->
 <!-- taught:end -->
 
-Named sources use the same routing semantics as the singular source without
-inline custody fields. `inline_blob` sits on `source` beside `options`, never
-inside it, and a source bound by `inline_blob` or `blob_id` authors no `path`.
+Named sources use the same routing rules as the singular source. Put each
+file's session UUID in `sources.<name>.blob_id`, beside `options`. Omit it or
+use `null` for an input without a file. Never supply a path for a bound file.
+`inline_blob` sits on `source` beside `options`, never inside it.
 For `source.blob_id` and `source.inline_blob`, `null` means absent.
 Two non-null bindings are ambiguous and rejected.
 
-Use `source` only for the canonical single-source custody shape; use `sources`
-for plural named roots. Use stable, descriptive source/node/output ids. Edges
+Use `source` for the sole default input and `sources` for one or more named
+inputs. Use stable, descriptive source/node/output ids. Edges
 state reviewed graph relationships, while routing fields still determine the
 runtime connection contract. Do not invent fields outside the terminal schema.
 

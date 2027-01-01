@@ -92,6 +92,21 @@ def test_nested_option_arrays_and_maps_are_frozen_but_each_export_is_detached() 
     assert projection.to_dict() == {"values": {"node_id": "step", "patch": patch}, "supplied_paths": [["node_id"], ["patch"]]}
 
 
+def test_named_selectors_bind_each_file_in_order_and_preserve_omission() -> None:
+    selector = "2e9e41eb-e34d-4918-b334-3c1e9ee0f8ff"
+    root = {"plugin": "csv", "on_success": "rows", "on_validation_failure": "discard"}
+
+    def project(**fields: object) -> dict[str, Any]:
+        sources = {"left": root, "right": {**root, **fields}}
+        return _project("set_pipeline", {"sources": sources, "nodes": [], "edges": [], "outputs": []})
+
+    assert project(blob_id=selector.upper()) == project(blob_id=selector)
+    assert project(blob_id=f" {selector}") != project(blob_id=selector)
+    assert project(blob_id=None) != project()
+    assert "blob_id" not in project()["values"]["sources"]["items"][0][1]
+    assert ["sources", "right", "blob_id"] in project(blob_id=None)["supplied_paths"]
+
+
 def test_model_defaults_and_wire_padding_share_one_admission(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("elspeth.web.composer.tools.generation.read_litellm_model_list", lambda: ["example/a"])
     strict = decode_wire_arguments("list_models", ToolContractDialect.OPENAI_STRICT, {"provider": None, "limit": None})

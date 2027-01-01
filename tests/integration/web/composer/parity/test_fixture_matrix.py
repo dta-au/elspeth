@@ -1,4 +1,4 @@
-"""Ten real-path freeform Composer capability fixtures.
+"""Real-path freeform Composer capability fixtures.
 
 Each case drives the production planner, proposal and accept lifecycle, then
 compares its committed graph, public YAML and declared capability shape with a
@@ -7,6 +7,7 @@ reference graph. The provider response is scripted; validation and commit are re
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 import pytest
@@ -110,14 +111,31 @@ def _assert_row_union_semantics(state: Any) -> None:
     assert list(gate["fork_to"]) == list(row_union["branches"])
 
 
+def _uploaded_csv_queue() -> dict[str, Any]:
+    fixture = deepcopy(next(case for case in PARITY_FIXTURES if case["class"] == "multi_source_queue"))
+    fixture["class"] = "uploaded_csv_queue"
+    fixture["intent"] = "Combine the uploaded orders.csv and refunds.csv through one queue and write the rows to JSON."
+    for expected in fixture["semantic_expectations"]["sources"]:
+        name = expected["name"]
+        source = fixture["canonical_arguments"]["sources"][name]
+        expected["plugin"] = source["plugin"] = "csv"
+        source["options"] = {"path": f"{name}.csv", "schema": {"mode": "observed"}}
+    return fixture
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize("fixture", PARITY_FIXTURES, ids=lambda fixture: fixture["class"])
+@pytest.mark.parametrize("fixture", [*PARITY_FIXTURES, _uploaded_csv_queue()], ids=lambda fixture: fixture["class"])
 async def test_freeform_derives_isomorphic_committed_graph(parity_env: ParityEnv, fixture: dict[str, Any]) -> None:
     reference, committed = await parity_env.drive_freeform(fixture)
 
     assert_isomorphic(committed, reference, left=f"freeform:{fixture['class']}", right="reference")
     if fixture["class"] == "row_union":
         _assert_row_union_semantics(committed)
+    if fixture["class"] == "uploaded_csv_queue":
+        assert list(committed.sources) == ["orders", "refunds"]
+        bindings = {name: source.options["blob_ref"] for name, source in committed.sources.items()}
+        assert len(set(bindings.values())) == 2
+        assert bindings == {name: source.options["blob_ref"] for name, source in reference.sources.items()}
 
     assert public_pipeline_semantics(committed) == public_pipeline_semantics(reference), (
         f"freeform:{fixture['class']}: public pipeline semantics diverged from reference"

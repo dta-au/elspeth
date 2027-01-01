@@ -2556,6 +2556,11 @@ _WEB_SOURCE_FILE_BINDING_MESSAGE = (
     "upload the file first if it is not already in this session's files."
 )
 
+_WEB_PIPELINE_FILE_BINDING_MESSAGE = (
+    "Source file path options (path or file) cannot be used in Composer. Upload the file to this session if needed. "
+    "Use source.blob_id or sources.<name>.blob_id in the proposal, or set_source_from_blob where offered."
+)
+
 
 def _validate_source_path(
     options: Mapping[str, Any],
@@ -4324,19 +4329,13 @@ def _row_union_node_contract_error(
     return None
 
 
-def _serialize_set_pipeline_source(
-    source: SourceSpec,
-    *,
-    allow_blob_binding: bool,
-) -> tuple[_SetPipelineSourcePayload | None, str | None]:
+def _serialize_set_pipeline_source(source: SourceSpec) -> tuple[_SetPipelineSourcePayload | None, str | None]:
     options = _serialize_authoring_options(source.options)
     blob_ref = source.options["blob_ref"] if "blob_ref" in source.options else None
     if blob_ref is not None:
-        if not allow_blob_binding:
-            return None, "named or multiple blob-backed sources cannot round-trip through set_pipeline v1"
         if type(blob_ref) is not str or not blob_ref.strip() or is_widened_blob_ref(blob_ref):
-            return None, "the default source has a non-scalar blob identity that set_pipeline v1 cannot bind safely"
-        for key in ("path", "blob_ref", "mode", SOURCE_AUTHORING_KEY):
+            return None, "the source has a non-scalar blob identity that set_pipeline cannot bind safely"
+        for key in (*SOURCE_LOCAL_PATH_OPTION_KEYS, "blob_ref", "mode", SOURCE_AUTHORING_KEY):
             if key in options:
                 del options[key]
         return (
@@ -4357,7 +4356,7 @@ def _serialize_set_pipeline_source(
         or ("mode" in source.options and source.options["mode"] == "bind_source")
         or (type(path_value) is str and "/blobs/" in path_value)
     ):
-        return None, "the blob-backed source is missing a scalar blob identity that set_pipeline v1 can bind safely"
+        return None, "the blob-backed source is missing a scalar blob identity that set_pipeline can bind safely"
     return (
         {
             "plugin": source.plugin,
@@ -4389,10 +4388,7 @@ def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[_SetPipe
         return None, "resolved authoring review state is not safely reconstructible"
     if set(state.sources) == {"source"}:
         try:
-            source_payload, error = _serialize_set_pipeline_source(
-                state.sources["source"],
-                allow_blob_binding=True,
-            )
+            source_payload, error = _serialize_set_pipeline_source(state.sources["source"])
         except (KeyError, TypeError, ValueError):
             return None, "resolved authoring review state is not safely reconstructible"
         if error is not None:
@@ -4404,10 +4400,7 @@ def _serialize_set_pipeline_arguments(state: CompositionState) -> tuple[_SetPipe
     serialized_sources: dict[str, _SetPipelineSourcePayload] = {}
     for source_name, source in state.sources.items():
         try:
-            source_payload, error = _serialize_set_pipeline_source(
-                source,
-                allow_blob_binding=False,
-            )
+            source_payload, error = _serialize_set_pipeline_source(source)
         except (KeyError, TypeError, ValueError):
             return None, "resolved authoring review state is not safely reconstructible"
         if error is not None:

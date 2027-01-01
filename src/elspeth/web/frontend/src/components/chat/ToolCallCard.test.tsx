@@ -5,6 +5,8 @@ import { ToolCallCard } from "./ToolCallCard";
 import type { CompositionProposal, CompositionState, ToolCall } from "@/types/api";
 import { compositionStateAuthorityFields } from "@/test/composerFixtures";
 import { expectNoIdentifiersInDefaultDom } from "@/test/defaultDomPins";
+import { useBlobStore } from "@/stores/blobStore";
+import { useSessionStore } from "@/stores/sessionStore";
 
 const toolCall: ToolCall = {
   id: "call-1",
@@ -49,6 +51,44 @@ const proposal: CompositionProposal = {
 };
 
 describe("ToolCallCard", () => {
+  it("pairs each input with its session file in declaration order and falls back to the selected id", () => {
+    const file = {
+      id: crypto.randomUUID(), session_id: proposal.session_id, filename: "sales.csv", mime_type: "text/csv",
+      size_bytes: 12, content_hash: null, created_at: proposal.created_at, created_by: "user" as const,
+      source_description: null, status: "ready" as const, creation_modality: "verbatim" as const,
+      created_from_message_id: null, creating_model_identifier: null, creating_model_version: null,
+      creating_provider: null, creating_composer_skill_hash: null, creating_arguments_hash: null,
+    };
+    const other = crypto.randomUUID();
+    const previous = useSessionStore.getState().activeSessionId;
+    const inventory = useBlobStore.getState();
+    useSessionStore.setState({ activeSessionId: proposal.session_id });
+    useBlobStore.setState({ activeSessionId: proposal.session_id, listCurrent: true, blobs: [file] });
+    try {
+      const source = { plugin: "csv", blob_id: file.id };
+      const { rerender, unmount } = render(<ToolCallCard toolCall={toolCall} proposal={{
+        ...proposal, arguments_redacted_json: { source },
+      }} />);
+      expect(screen.getByRole("listitem")).toHaveTextContent("sales.csv");
+      const named = {
+        ...proposal, declared_order: { sources: ["refunds", "orders"], branches: {} },
+        arguments_redacted_json: { sources: { orders: source, refunds: { ...source, blob_id: other } } },
+      };
+      rerender(<ToolCallCard toolCall={toolCall} proposal={named} />);
+      const entries = screen.getAllByRole("listitem");
+      expect(entries).toHaveLength(2);
+      expect(entries[0]).toHaveTextContent("refunds");
+      expect(entries[0]).toHaveTextContent(other);
+      expect(entries[1]).toHaveTextContent("orders");
+      expect(entries[1]).toHaveTextContent("sales.csv");
+      rerender(<ToolCallCard toolCall={toolCall} proposal={{ ...named, session_id: "different" }} />);
+      expect(screen.getAllByRole("listitem")[1]).toHaveTextContent(file.id);
+      unmount();
+    } finally {
+      useSessionStore.setState({ activeSessionId: previous });
+      useBlobStore.setState(inventory);
+    }
+  });
   it("shows safe repair guidance for a rejected mutation without its arguments", () => {
     render(<ToolCallCard toolCall={{
       ...toolCall, outcome: "rejected",

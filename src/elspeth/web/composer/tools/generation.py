@@ -1210,8 +1210,8 @@ _VALIDATION_ERROR_PATTERNS: Final[tuple[tuple[str, str, str], ...]] = (
         "The pipeline has no source; every pipeline reads rows from one source or from a map of named sources. "
         "set_pipeline is a full replacement, so source: null never means 'keep the existing source'.",
         "Include a source block in the set_pipeline call — plugin, on_success connection, and options with a schema. "
-        "Rebuilding an already-sourced pipeline: re-supply the existing source by copying its blob_id (from "
-        "get_pipeline_state or list_blobs) into source.blob_id, or resend inline_blob.",
+        "On rebuild keep each input's binding. Copy its ID from get_pipeline_state or list_blobs into "
+        "source.blob_id or sources.<name>.blob_id. Only source accepts inline_blob.",
     ),
     (
         r"no_sinks_configured|No sinks configured",
@@ -1878,7 +1878,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     DirectValidationGuidance(
         "source_binding_ambiguous",
         "The candidate supplies competing source bindings. No replacement was applied.",
-        "Keep the intended input and supply exactly one source or named sources map. For a blob-backed source, choose "
+        "Supply one source or one named sources map. Each named input may select a blob_id. For source, choose "
         "either an existing blob_id or new inline_blob content, never both.",
     ),
     DirectValidationGuidance(
@@ -1897,7 +1897,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "source_path_policy_invalid",
         "The Web Composer does not accept source file paths. The candidate was not applied.",
         "Upload the file if it is missing from this session. Use set_source_from_blob (where offered) or set "
-        "source.blob_id to the file's ID in the proposal. In standalone MCP, use a path inside the configured data root.",
+        "source.blob_id or sources.<name>.blob_id to the file's ID in the proposal. In standalone MCP, use a path inside the configured data root.",
     ),
     DirectValidationGuidance(
         "sink_path_policy_invalid",

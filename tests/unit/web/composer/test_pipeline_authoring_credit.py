@@ -84,7 +84,9 @@ def test_requested_and_delivered_credit_follow_exact_component_before_alias(sele
 @pytest.mark.parametrize("product", ["whole", "authoring", "unavailable"])
 async def test_notice_and_attempt_follow_actual_information(tmp_path: Path, product: str) -> None:
     # Same named upload in both the failing read and its whole-state control.
-    state = _state(nodes=(_node(node_id="classify", plugin="passthrough"),)) if product == "authoring" else _named_upload_state()
+    state = (
+        _state(nodes=(_node(node_id="classify", plugin="passthrough"),)) if product == "authoring" else _named_upload_state(missing_id=True)
+    )
     completion = _ScriptedCompletion(
         _response_with_call_id("inspect", _READ, {} if product == "whole" else {"component": _DOCUMENT}),
         _response_with_call_id("followup", _READ, {"component": "classify"}),

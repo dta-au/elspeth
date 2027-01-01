@@ -387,20 +387,16 @@ _SOURCE_CUSTODY_RULES: Final[tuple[str, ...]] = (
     "rule below.",
     "Custody owns the storage binding: author schema.mode and on_validation_failure on a blob-bound source, never path or blob_ref.",
     "A file the user NAMES but never uploaded, whose content is not in the "
-    "conversation, has NO legal binding: source paths must resolve to real "
-    "session-blob storage, so an invented path is always rejected. Discover "
+    "conversation, has NO legal binding. Discover "
     "first (list_blobs / list_composer_blobs, offset 0). An `Incomplete list:` "
     "hint means a file missing from this page may still exist. To check older files, "
     "call the same tool with the next offset until End of list. If nothing matches, ask one "
     "narrow upload/selection question — or, on a surface with no question "
     "channel, decline with a named gap. Never fabricate a path, blob id, or "
     "stand-in rows.",
-    # run-2 G4: the digest hands a discovered blobs/<name> PATH but nothing
-    # said which slot it binds to; sims put it in blob_id (UUID-typed) and died.
-    "A DISCOVERED operator file path (a blobs/<name> the session's discovery "
-    "facts or blob metadata handed you) binds through source options.path, "
-    "copied verbatim. A non-null source.blob_id must be a UUID returned "
-    "by a blob tool this session. A path in blob_id is always rejected.",
+    "Bind each uploaded input with its session UUID in source.blob_id or "
+    "sources.<name>.blob_id. Never supply options.path for an upload. "
+    "A path in blob_id is always rejected. Omit unused IDs or set them to null.",
     "For source.blob_id and source.inline_blob, null means absent. Two non-null bindings are ambiguous and rejected.",
     # Session 891b7b1e turn 2: the planner sent source: null intending
     # 'keep the existing source' and burned a repair turn on the rejection.
@@ -409,7 +405,8 @@ _SOURCE_CUSTODY_RULES: Final[tuple[str, ...]] = (
     "sources must be preserved in that shape; "
     "do not assume the current source is blob-bound. Retain source.blob_id "
     "only for an existing singular blob-bound source whose block carries "
-    "one; use source.inline_blob only when intentionally supplying new "
+    "one. Retain each sources.<name>.blob_id under the same name. "
+    "Use source.inline_blob only when intentionally supplying new "
     "literal data.",
     "ORDINARY/FREEFORM MUTATION SURFACE: when inspection and mutation tools "
     "are advertised, re-supply the complete existing `source` configuration "
@@ -421,8 +418,7 @@ _SOURCE_CUSTODY_RULES: Final[tuple[str, ...]] = (
     "PROPOSAL PLANNER SURFACE: read the current-state context and use only "
     "tools advertised in this request. Re-supply an existing source only "
     "when that context carries its exact authorable source binding. If the "
-    "authoritative binding is absent, redacted, diagnostic-only, or named/"
-    "multiple blob custody cannot round-trip, surface an exact-source/"
+    "authoritative binding is absent, redacted or diagnostic-only, surface an exact-source/"
     "round-trip gap and stop instead of guessing; never invoke an "
     "unadvertised inspection or mutation tool, and never fabricate or rebind "
     "source custody.",

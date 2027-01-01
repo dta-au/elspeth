@@ -72,6 +72,19 @@ function projectEntries(
 }
 
 describe("buildProposalDiff", () => {
+  it.each(["source", "orders"])("compares a replacement file with the known binding of %s", (name) => {
+    const state = makeState({
+      sources: { [name]: { plugin: "csv", options: { blob_ref: "current" } } },
+      nodes: [], edges: [], outputs: [],
+    });
+    function diff(blob_id: string) {
+      const spec = { plugin: "csv", blob_id };
+      const roots = name === "source" ? { source: spec } : { sources: { [name]: spec } };
+      return projectEntries("set_pipeline", { ...roots, nodes: [], edges: [], outputs: [] }, state);
+    }
+    expect(diff("current")).toEqual([]);
+    expect(diff("replacement")).toMatchObject([{ kind: "changed", identity: name }]);
+  });
   it("summarizes exact prompt edits without showing fragments or target text", () => {
     const diff = buildProposalDiff(
       "change_substring",

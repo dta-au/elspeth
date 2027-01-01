@@ -293,6 +293,17 @@ function metadataPatchEntries(
   return entries;
 }
 
+export function pipelineSources(args: Record<string, unknown>) {
+  const sources = new Map<string, Record<string, unknown>>();
+  for (const [name, spec] of Object.entries(asRecord(args.sources) ?? {})) {
+    const record = asRecord(spec);
+    if (record !== null) sources.set(name, record);
+  }
+  const single = asRecord(args.source);
+  if (single !== null) sources.set("source", single);
+  return sources;
+}
+
 /**
  * set_pipeline replaces the whole pipeline; project the args' collections
  * against the current state by identity. For identities present on both
@@ -315,19 +326,7 @@ function setPipelineEntries(
 ): DiffEntry[] {
   const entries: DiffEntry[] = [];
 
-  // A pipeline supplies either named sources or a single source.
-  const proposedSources = new Map<string, Record<string, unknown>>();
-  const namedSources = asRecord(args.sources);
-  if (namedSources !== null) {
-    for (const [name, spec] of Object.entries(namedSources)) {
-      const record = asRecord(spec);
-      if (record !== null) proposedSources.set(name, record);
-    }
-  }
-  const singleSource = asRecord(args.source);
-  if (singleSource !== null) {
-    proposedSources.set("source", singleSource);
-  }
+  const proposedSources = pipelineSources(args);
 
   const currentSources = current.sources ?? {};
   const sourceNames = Array.from(
@@ -345,10 +344,15 @@ function setPipelineEntries(
     const afterSummary = sourceSummaryFromArgs(name, after) ?? name;
     if (before === undefined) {
       entries.push(upsertEntry("source", name, undefined, null, afterSummary, after));
-    } else if (
-      providedKeysDiffer(before as unknown as Record<string, unknown>, after, new Map(), ledger)
-    ) {
-      entries.push(upsertEntry("source", name, before, sourceEntrySummary([name, before]), afterSummary, after));
+    } else {
+      const currentId = asString(before.options.blob_ref);
+      const proposedId = asString(after.blob_id);
+      const changed = providedKeysDiffer(before as unknown as Record<string, unknown>, after, new Map(), ledger);
+      const fileChanged = currentId && proposedId && currentId.toLowerCase() !== proposedId.toLowerCase();
+      if (changed || fileChanged) {
+        const summary = fileChanged ? `${afterSummary} with a different file` : afterSummary;
+        entries.push(upsertEntry("source", name, before, sourceEntrySummary([name, before]), summary, after));
+      }
     }
   }
 
@@ -396,8 +400,8 @@ function setPipelineEntries(
 
 /**
  * Compare only the keys the proposal actually provides against the current
- * fragment. Keys the fragment does not carry at all (e.g. blob_id /
- * inline_blob on source args) are skipped — we cannot honestly call them a
+ * fragment. Keys the fragment does not carry at all (e.g. inline_blob
+ * on source args) are skipped — we cannot honestly call them a
  * change to state the state model does not hold.
  *
  * Redacted option summaries are skipped for the same reason, one step

@@ -213,8 +213,10 @@ class ParityEnv:
 
     async def connected_arguments(self, fixture: Mapping[str, Any], session_id: UUID, content: bytes = b"value\n1\n") -> dict[str, Any]:
         pipeline = rewrite_source_paths(fixture["canonical_arguments"], self.data_dir, str(session_id))
-        if "source" in pipeline:
-            source = pipeline["source"]
+        sources = [pipeline["source"]] if "source" in pipeline else pipeline["sources"].values()
+        for source in sources:
+            if "path" not in source["options"]:
+                continue
             filename = Path(source["options"].pop("path")).name
             blob = await upload_source(self.app.state.session_engine, self.data_dir, session_id, content, filename=filename)
             source["blob_id"] = str(blob.id)

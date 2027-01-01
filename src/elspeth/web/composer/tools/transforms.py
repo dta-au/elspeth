@@ -546,7 +546,7 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
         "Add or update a pipeline node. Prompt templates must fit 65536 bytes and all prompt files must fit 262144 bytes each. Use explicit source schemas for wide field requirements. "
         "upsert_node replaces the node: when updating an existing configured transform/aggregation/collector, "
         "explicitly supply plugin and complete author-owned options. Try "
-        "get_pipeline_state(component='set_pipeline_arguments'). For named or multiple blob sources, read the node by id. "
+        "get_pipeline_state(component='set_pipeline_arguments'). If unavailable, read the node by id. "
         "To change only what an existing transform reads or where its rows go, send routing_only=true with id, "
         "node_type, input and only the routes that change: its plugin, options and description stay as stored, and "
         "the call does not re-check them. Applied edits return whole-graph `validation` and, instead of the echo, "
@@ -574,7 +574,7 @@ _UPSERT_NODE_DECLARATION = ToolDeclaration(
         "On structured prompts, changed prompt_template with prompt_template_parts: null "
         "replaces the whole prompt. Identical rendered text keeps its parts. Applied results list removed vague-term reviews in `superseded_review_ids`. "
         "Resend unchanged nodes from get_pipeline_state(component='set_pipeline_arguments') "
-        "if available. Blob bindings need a sole 'source' for this read. Changed prompt_template needs prompt_template_parts (prompt_template_parts_required)."
+        "if available. Keep each input's blob_id. Changed prompt_template needs prompt_template_parts (prompt_template_parts_required)."
     ),
     json_schema=_UPSERT_NODE_DECLARATION_JSON_SCHEMA,
     augments_on_failure=True,
