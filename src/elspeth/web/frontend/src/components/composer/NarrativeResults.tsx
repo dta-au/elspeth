@@ -76,6 +76,7 @@ import {
   fetchRunOutputPreview,
   fetchRunOutputs,
 } from "@/api/client";
+import { downloadErrorMessage } from "@/api/downloadError";
 import { MarkdownRenderer } from "@/components/chat/MarkdownRenderer";
 import { Button } from "@/components/ui";
 import { useExecutionStore } from "@/stores/executionStore";
@@ -172,6 +173,7 @@ interface LiveOutputsState {
   runId: string;
   /** First downloadable file whose preview passed backend verification. */
   downloadArtifact: RunOutputArtifact | null;
+  downloadError?: string;
   /** Concatenated non-empty `summary` strings extracted from the previews
    *  of every file artifact in the manifest. */
   extractedSummary: string;
@@ -344,16 +346,17 @@ export function NarrativeResults({ runId, summaryOverride }: NarrativeResultsPro
   const handleDownload = async (): Promise<void> => {
     if (downloadArtifact === null) return;
     if (runId === null) return;
+    const setDownloadError = (downloadError: string | undefined) => setLiveOutputs((current) =>
+      current?.downloadArtifact === downloadArtifact ? { ...current, downloadError } : current);
+    setDownloadError(undefined);
     try {
       const { data, filename } = await downloadRunOutputContent(
         runId,
         downloadArtifact.artifact_id,
       );
       triggerBrowserDownload(data, filename);
-    } catch {
-      // Download failures are surfaced by the canonical RunOutputsPanel
-      // banner; the narrative affordance is a complementary entry point,
-      // not an error-reporting surface.
+    } catch (error) {
+      setDownloadError(downloadErrorMessage(error));
     }
   };
 
@@ -390,6 +393,7 @@ export function NarrativeResults({ runId, summaryOverride }: NarrativeResultsPro
         </p>
       )}
 
+      {selectedOutputs?.downloadError && <p role="alert">{selectedOutputs.downloadError}</p>}
       {resolvedEventsInWindow.length > 0 && (
         <div
           className="narrative-results-interpretation-overlay"

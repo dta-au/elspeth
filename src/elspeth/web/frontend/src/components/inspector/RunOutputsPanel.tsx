@@ -252,6 +252,7 @@ export function RunOutputsPanel({ runId }: RunOutputsPanelProps) {
   };
 
   const handleDownload = async (artifact: RunOutputArtifact) => {
+    setError(null);
     try {
       const { data, filename } = await downloadRunOutputContent(
         runId,
@@ -261,7 +262,7 @@ export function RunOutputsPanel({ runId }: RunOutputsPanelProps) {
     } catch (err) {
       // Surface the failure inline against the manifest banner; less
       // intrusive than a toast, and the operator can click Refresh.
-      setError(formatError(err, "Download failed"));
+      if (runId === activeRunIdRef.current) setError(formatError(err, "Download failed"));
     }
   };
 

@@ -62,6 +62,8 @@ stays in the commit history.
   and again, the senior model is asked.
 - **A NUL character in a message or a session title is refused with a sentence**
   that says what to remove.
+- **Downloaded files keep their names.**
+- **A proxy's sign-in page is no longer saved as a result.**
 
 ---
 

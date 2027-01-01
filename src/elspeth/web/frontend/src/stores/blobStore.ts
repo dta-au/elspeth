@@ -3,6 +3,7 @@ import { create } from "zustand";
 import type { BlobMetadata } from "@/types/api";
 import * as api from "@/api/client";
 import { BlobListTruncatedError } from "@/api/blobListing";
+import { downloadErrorMessage } from "@/api/downloadError";
 import type { ApiError } from "@/types/index";
 import { storageQuotaMessage } from "@/utils/bytes";
 
@@ -424,6 +425,7 @@ export const useBlobStore = create<BlobState>((set, get) => ({
       ownerEpoch: ownerState.activationEpoch,
       ownsStore: ownerState.activeSessionId === sessionId,
     };
+    if (ownership.ownsStore) set({ error: null });
     try {
       const { data, filename } = await api.downloadBlobContent(
         sessionId,
@@ -438,14 +440,14 @@ export const useBlobStore = create<BlobState>((set, get) => ({
       a.click();
       document.body.removeChild(a);
       URL.revokeObjectURL(url);
-    } catch {
+    } catch (error) {
       const current = get();
       if (
         ownership.ownsStore &&
         current.activeSessionId === ownership.sessionId &&
         current.activationEpoch === ownership.ownerEpoch
       ) {
-        set({ error: "Download failed." });
+        set({ error: downloadErrorMessage(error) });
       }
     }
   },

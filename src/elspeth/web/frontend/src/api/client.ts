@@ -3,6 +3,7 @@ import { keyedRunId } from "@/utils/executionKeys";
 import { formatBytes } from "@/utils/bytes";
 import { authFetch, currentAuthGeneration, getPageToken, isCurrentAuthGeneration, responseOwnsCredential } from "./authSession";
 import { BLOB_LIST_MAX_FILES, BLOB_LIST_PAGE_SIZE, BlobListTruncatedError } from "./blobListing";
+import { DownloadError } from "./downloadError";
 // ============================================================================
 // ELSPETH API Client
 //
@@ -1691,6 +1692,15 @@ export async function fetchRunOutputPreview(
   return parseResponse<RunOutputArtifactPreview>(response);
 }
 
+function downloadFilename(response: Response): string {
+  const fields = response.headers.get("Content-Disposition")?.match(/(?:[^;"]|"(?:[^"\\]|\\.)*")+/g) ?? [];
+  const encoded = fields.map((field) => /^\s*filename\*=utf-8''(\S+)\s*$/i.exec(field)?.[1]).find(Boolean);
+  if (encoded !== undefined) return decodeURIComponent(encoded);
+  const plain = fields.map((field) => /^\s*filename="([^"]+)"\s*$/i.exec(field)?.[1]).find(Boolean);
+  if (plain !== undefined) return plain;
+  throw new DownloadError("Nothing was saved because the response had no file name — sign in again and try again.");
+}
+
 /**
  * Fetch the full bytes of an artefact and return them as a Blob plus
  * the server-suggested filename (parsed from Content-Disposition).
@@ -1713,9 +1723,7 @@ export async function downloadRunOutputContent(
   if (!response.ok) {
     await parseResponse<never>(response);
   }
-  const disposition = response.headers.get("Content-Disposition");
-  const filenameMatch = disposition?.match(/filename="(.+)"/);
-  const filename = filenameMatch?.[1] ?? "download";
+  const filename = downloadFilename(response);
   const data = await response.blob();
   return { data, filename };
 }
@@ -1875,9 +1883,7 @@ export async function downloadBlobContent(
     await parseResponse<never>(response);
   }
 
-  const disposition = response.headers.get("Content-Disposition");
-  const filenameMatch = disposition?.match(/filename="(.+)"/);
-  const filename = filenameMatch?.[1] ?? "download";
+  const filename = downloadFilename(response);
   const data = await response.blob();
   return { data, filename };
 }

@@ -68,7 +68,10 @@ function serveContent(originalText: string, deliveredText = () => originalText) 
     if (input === metadataUrl) return Response.json(metadata);
     if (input === `${metadataUrl}/content`) {
       return new Response(encoder.encode(deliveredText()), {
-        headers: { "Content-Type": "text/csv; charset=utf-8" },
+        headers: {
+          "Content-Type": "text/csv; charset=utf-8",
+          "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(metadata.filename)}`,
+        },
       });
     }
     throw new Error(`Unexpected mocked request: ${String(input)}`);
@@ -120,7 +123,11 @@ describe("inline-source raw-byte integrity through the HTTP client", () => {
     metadata.size_bytes = bytes.byteLength;
     fetchSpy.mockImplementation(async (input: RequestInfo | URL) => {
       if (input === metadataUrl) return Response.json(metadata);
-      if (input === `${metadataUrl}/content`) return new Response(bytes);
+      if (input === `${metadataUrl}/content`) {
+        return new Response(bytes, {
+          headers: { "Content-Disposition": `attachment; filename*=UTF-8''${encodeURIComponent(metadata.filename)}` },
+        });
+      }
       throw new Error(`Unexpected mocked request: ${String(input)}`);
     });
     render(<ChatPanel />);
