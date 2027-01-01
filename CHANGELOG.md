@@ -59,7 +59,13 @@ stays in the commit history.
    branch may stay there.
 9. In the same Web pipelines, a model step whose later question reads an
    earlier answer is refused. Make two model steps and put the check between
-   them.
+   them. A run of a pipeline refused under 8 or 9 cannot be resumed unchanged.
+10. Provision a new Sessions database for the Web (epoch 90). An earlier one is
+    refused, and there is no migration. Save your pipelines and uploaded files
+    outside the application first. The Landscape database stays at epoch 59.
+11. Rename every output and every connection between steps that is called
+    `discard`. The name is refused now; as a destination it always drops the
+    row. Branches of a fork, a coalesce or a row union may keep it.
 
 ### Fixed
 
@@ -126,6 +132,21 @@ stays in the commit history.
   preview of a file.
 - **Every merge records its step.** If the merge record is damaged,
   `explain` reports the error and stops.
+- **The approval of a web request covers the whole request.** The card shows the
+  address, the method, the body field, the query, the header names and the
+  paging. If one of them or a header value changes, ELSPETH asks again.
+- **The Composer reads text files in UTF-16 and UTF-32** if they start with an
+  encoding mark, and names the encoding. For UTF-7 it says how to save the file.
+- **The Composer no longer takes a file's first record for its headings** when
+  the source names the columns itself.
+- The question about a file's columns reaches you; before, the check for the
+  card could refuse the card.
+- When you approve a prompt from a file, the card and the answer name the file.
+- **After a request that was too large, the message says what was saved** and how
+  to go on. It offers the saved version only if there is one.
+- **If the database fails while the Composer reads, the edit before it is kept**
+  and shown. Before, the turn ended as a plugin crash.
+- A run whose source takes the text of an uploaded file can be recorded.
 
 ---
 
