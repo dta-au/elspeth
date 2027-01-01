@@ -1176,7 +1176,9 @@ def with_prompt_shield_reviews(
     state: CompositionState, snapshot: PluginAvailabilitySnapshot, *, accepted_from: CompositionState | None = None
 ) -> CompositionState:
     """Fill missing Web decisions after reconciliation, before validation and event preparation."""
-    if (PluginCapability.PROMPT_SHIELD, ControlMode.REQUIRED) in snapshot.control_modes:
+    required = (PluginCapability.PROMPT_SHIELD, ControlMode.REQUIRED) in snapshot.control_modes
+    subjects = tuple(n for n in state.nodes if _document_model(n)) if required else state.nodes
+    if not subjects:
         return state
     available = any(cap is PluginCapability.PROMPT_SHIELD and plugin is not None for cap, plugin in snapshot.selected)
     reader = any(
@@ -1188,9 +1190,9 @@ def with_prompt_shield_reviews(
             "aws_textract_inline_analysis",
         )
     )
-    findings = {f.node_id: f for f in _prompt_shield_findings(state, has_card=None)}
+    findings = {f.node_id: f for f in _prompt_shield_findings(state, has_card=None, subjects=subjects)}
     changed: dict[str, NodeSpec] = {}
-    for node in state.nodes:
+    for node in subjects:
         if node.id not in findings and (
             not _decision_applies(node, user_term=PROMPT_SHIELD_USER_TERM) or not _llm_has_shield_recommendation(node)
         ):
@@ -1231,7 +1233,7 @@ def with_prompt_shield_reviews(
         changed[node.id] = replace(node, options=options)
     reviewed = replace(state, nodes=tuple(changed[n.id] if n.id in changed else n for n in state.nodes)) if changed else state
     if accepted_from is not None and findings:
-        return keep_matching_shield_decisions(accepted_from, reviewed)
+        return keep_matching_shield_decisions(accepted_from, reviewed, documents_only=required)
     return reviewed
 
 
@@ -1239,10 +1241,11 @@ def _prompt_shield_findings(
     state: CompositionState,
     *,
     has_card: bool | None = False,
+    subjects: tuple[NodeSpec, ...] | None = None,
 ) -> tuple[_PromptShieldFinding, ...]:
     graph = _output_stream_graph(state.nodes, state.sources)
     findings: list[_PromptShieldFinding] = []
-    for node in state.nodes:
+    for node in subjects if subjects is not None else state.nodes:
         document = _document_model(node)
         if not document and not node_has_capability(node, PluginCapability.LLM):
             continue
@@ -5322,13 +5325,17 @@ def _with_rows(node: NodeSpec, replacements: Mapping[_ReviewIdentity, Interpreta
     return replace(node, options={**node.options, INTERPRETATION_REQUIREMENTS_KEY: rows})
 
 
-def keep_matching_shield_decisions(current: CompositionState, chosen: CompositionState) -> CompositionState:
+def keep_matching_shield_decisions(
+    current: CompositionState, chosen: CompositionState, *, documents_only: bool = False
+) -> CompositionState:
     """A revert or fork can select a pending version of the exact inputs since acknowledged."""
     before = {n.id: n for n in current.nodes}
     old_graph = _output_stream_graph(current.nodes, current.sources)
     graph = _output_stream_graph(chosen.nodes, chosen.sources)
     replacements: dict[str, NodeSpec] = {}
     for node in chosen.nodes:
+        if documents_only and not _document_model(node):
+            continue
         if node.id not in before or not _llm_has_shield_recommendation(node):
             continue
         prior = before[node.id]

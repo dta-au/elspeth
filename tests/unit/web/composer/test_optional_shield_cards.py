@@ -21,6 +21,7 @@ from elspeth.web.interpretation_state import (
     _prompt_shield_artifact_hash,
     interpretation_sites,
     keep_matching_shield_decisions,
+    pending_execution_interpretation_sites,
     pipeline_decision_facts,
     prompt_shield_recommendation_warning_groups,
     reconcile_authoritative_reviews,
@@ -190,6 +191,28 @@ def test_document_review_depends_on_the_analyzer(analyzer: str, expected: bool) 
         assert "prebuilt-read or prebuilt-layout" in draft
         [unavailable] = _cards(with_prompt_shield_reviews(state, replace(snapshot, selected=())))
         assert "prebuilt" not in unavailable and unavailable.endswith("You can go on.")
+
+
+@pytest.mark.parametrize("mode", [ControlMode.RECOMMEND, ControlMode.REQUIRED])
+@pytest.mark.parametrize("analyzer,expected", [("prebuilt-read", []), ("prebuilt-layout", []), ("my-custom-analyzer", ["read"])])
+def test_document_advice_at_execution(mode: ControlMode, analyzer: str, expected: list[str]) -> None:
+    _, snapshot = _trained_view()
+    policy = replace(snapshot, control_modes=((PluginCapability.PROMPT_SHIELD, mode),))
+    before = _state(_node("read", "azure_content_understanding", {"analyzer_id": analyzer, "source_field": "input_file"}))
+    after = with_prompt_shield_reviews(before, policy)
+    assert after.nodes[0].options["analyzer_id"] == analyzer
+    assert len(_cards(after)) == len(expected)
+    assert [s.component_id for s in pending_execution_interpretation_sites(after) if s.user_term == PROMPT_SHIELD_USER_TERM] == expected
+    assert with_prompt_shield_reviews(after, policy) is after
+
+
+def test_required_document_advice_leaves_ordinary_model_alone() -> None:
+    _, snapshot = _trained_view()
+    policy = replace(snapshot, control_modes=((PluginCapability.PROMPT_SHIELD, ControlMode.REQUIRED),))
+    state = _unshielded(upstream="scraped")
+    document = _node("read", "azure_content_understanding", {"analyzer_id": "custom", "source_field": "input_file"})
+    reviewed = with_prompt_shield_reviews(state.with_node(document), policy)
+    assert [s.component_id for s in interpretation_sites(reviewed) if s.user_term == PROMPT_SHIELD_USER_TERM] == ["read"]
 
 
 def test_optional_shield_instructions_cover_every_model_without_asking() -> None:
