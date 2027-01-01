@@ -11,7 +11,7 @@ stays in the commit history.
 
 ---
 
-## 0.8.22 - 2027-01-01
+## 0.8.22 - 2027-01-02
 
 This release is about editing a pipeline by chat. Refusals name what fits, a
 failed turn leaves the pipeline as it was, and long chats keep the user's own

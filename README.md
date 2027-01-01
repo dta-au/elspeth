@@ -123,7 +123,7 @@ migration, reset or downgrade.
 
 ### 0.8.22
 
-Follow the [0.8.22 upgrade notes](CHANGELOG.md#0822---2027-01-01).
+Follow the [0.8.22 upgrade notes](CHANGELOG.md#0822---2027-01-02).
 Finish or abandon interrupted runs. Export pipelines and save uploaded
 files with the old application before upgrading. Preserve that installation
 with its databases and files. Provision a fresh Landscape database (epoch 59)

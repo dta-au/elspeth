@@ -5,7 +5,7 @@ delete, recreate, restamp, or silently repair them. Unsupported stores are
 refused before incompatible writes. This guidance provides no in-place
 migration and sets no expiry for the preservation policy.
 
-Use the [upgrade notes](../../CHANGELOG.md#0822---2027-01-01) for the release change.
+Use the [upgrade notes](../../CHANGELOG.md#0822---2027-01-02) for the release change.
 
 ## Current Cutover: 0.8.22 candidate (session epoch 89, Landscape epoch 59)
 

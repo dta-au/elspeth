@@ -228,7 +228,7 @@ defined by [systemd.service](https://www.freedesktop.org/software/systemd/man/la
 Every upgrade has a deliberate availability interruption. Do not start the
 replacement until the old process is gone.
 
-1. [Finish work and export pipelines](../../CHANGELOG.md#0822---2027-01-01).
+1. [Finish work and export pipelines](../../CHANGELOG.md#0822---2027-01-02).
    **Drain the public origin.** If Azure Front Door is present, remove or
    disable the VM origin in its route, wait for existing requests to drain,
    and confirm the public endpoint no longer reaches this VM. For a direct VM,
