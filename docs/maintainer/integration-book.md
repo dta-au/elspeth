@@ -86,18 +86,41 @@ in the agents' memory, not here.
 |---|---|---|---|
 | **Maintainer** | The project owner | Direction, the scope of each release, and everything that is hard to undo | |
 | **Integration monitor** | One session for the whole project | The independent view of all lines, the scope, the shared machine, the first point of contact for the maintainer | Ordinary fixes, fix reviews, landings |
-| **Branch lead** | One session for each release line, always three: a working lead, a planning lead and a collector | The plan, triage, briefs, the decisive read of every change, landing, the integration branch and its board | Bulk building. A lead's context is the scarcest resource in its line |
+| **Branch lead** | One session for each release line | The plan, triage, briefs, the decisive read of every change, landing, the integration branch and its board | Bulk building. A lead's context is the scarcest resource in its line |
 | **Builder, bug fixer, reviewer** | Temporary AI agents, started by a branch lead for one piece of work | The brief they were given | Merging, pushing, editing the CHANGELOG, stopping processes, starting more work |
-
-**The three leads.** The working lead builds its release and brings it out. The
-planning lead, one release ahead, supports the working lead and plans its own
-release. The collector, two releases ahead, gathers scope and writes the
-packages, and builds nothing. When a release is out, everybody moves up one
-place and a new collector starts.
 
 Every role except the maintainer's is held by an AI agent. "Independent
 reviewer" in this book means an agent that has not worked on the piece. It
 never means a review by a person, and no text may suggest one.
+
+### The three release leads
+
+There are always three branch leads, each for one release. A lane for a limited
+purpose, such as a bug burndown, has its own lead and does not count.
+
+| | Working lead | Planning lead | Collector |
+|---|---|---|---|
+| **Release** | The one being built | The next one | The one after that |
+| **Job** | Builds its release and brings it out | Plans its own release until it can be built | Collects scope and writes it down as packages |
+| **Ends with** | The release is merged | A core the maintainer has chosen, and packages that are ready | Nothing lost: every piece of scope is in a package |
+| **May** | Build, land, run tests first | Read code, try something briefly, prepare builds, help the working lead at a blocker | Read code, try something briefly to find a size |
+| **May not** | Take in scope outside its core | Steer the working release, or build before the maintainer starts its own | Build, land or run wide tests |
+| **Pace** | Full | Full | Quiet. Idle time is fine and is not filled |
+
+- **Help at a blocker.** The working lead asks the planning lead directly and
+  names the piece. The planning lead returns it with its state.
+- **New scope goes to the collector.** The exceptions are a proven P0 or P1,
+  which is repaired at once in the release being built, and a small piece in
+  code that is open anyway.
+- **Each move between releases is a line in the package's custody table.** A
+  package ends landed, closed with a reason, or dropped by the maintainer. What
+  the maintainer ordered for a release by name moves only on their word.
+- **The line moves up when the maintainer starts building the planned release.**
+  The planning lead becomes the working lead, the collector becomes the planning
+  lead, and a new collector takes over what nobody chose. The former working lead
+  hands over and closes its session.
+- **The monitor watches the rule.** It reports a missing lead until one is there,
+  and holds a piece of work that starts too early.
 
 **The role texts**
 
