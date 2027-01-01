@@ -3997,7 +3997,7 @@ Configure operational telemetry exports (OTLP, Azure Monitor, Datadog, console).
 
 **Key distinction:**
 - **Landscape**: Authoritative audit record with complete lineage, persisted forever
-- **Telemetry**: Operational visibility, real-time streaming, ephemeral, for dashboards/alerting
+- **Telemetry**: Operational visibility, real-time streaming, ephemeral, for dashboards/alerting. Delivery is not guaranteed
 
 ```yaml
 telemetry:
@@ -4071,13 +4071,11 @@ telemetry:
 
 | Mode | Behavior | Trade-off |
 |------|----------|-----------|
-| `block` | Block pipeline when exporters can't keep up | Complete telemetry, may slow pipeline |
+| `block` | Wait up to 30 seconds for queue space, then drop the incoming event | Fewer lost events, may slow pipeline |
 | `drop` | Evict the oldest queued event to admit the newest when full | No pipeline impact, lossy telemetry |
 | `slow` | Reserved | Refused at runtime |
 
-**Not yet met in 0.8.22:** `block` waits at most 30 seconds for queue space and then drops the incoming event.
-
-**Recommendation:** Use `block` for debugging sessions (complete data), `drop` for production (no pipeline impact).
+**Recommendation:** Use `drop` in production, so that a run does not wait for monitoring. Use `block` while debugging, to lose fewer events. Neither mode guarantees delivery. The complete record is Landscape.
 
 ### Exporter Configuration
 

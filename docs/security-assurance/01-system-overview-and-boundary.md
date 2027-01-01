@@ -49,8 +49,8 @@ system [EV-003], [EV-626], [EV-627].
 
 ## 2. System purpose
 
-ELSPETH (Extensible Layered Secure Pipeline Engine for Transformation and
-Handling) builds, validates, runs and audits data and large language model
+ELSPETH (Extensible Layered System for Processing, Evaluation, Transformation
+and Handling) builds, validates, runs and audits data and large language model
 (LLM) workflows whose outputs must be reviewed, explained and reproduced. A
 pipeline is a directed graph of **sources → transforms, gates and barriers →
 sinks**. The Landscape records row lineage, routing, external calls, effects

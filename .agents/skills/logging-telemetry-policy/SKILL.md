@@ -13,7 +13,9 @@ description: >
 Telemetry provides **real-time operational visibility** alongside the Landscape audit trail.
 
 - **Landscape**: Legal record, complete lineage, persisted forever, source of truth
-- **Telemetry**: Operational visibility, real-time streaming, ephemeral, for dashboards/alerting
+- **Telemetry**: Operational visibility, real-time streaming, ephemeral, for dashboards/alerting. Delivery is not guaranteed
+
+**Nothing that must be audited or kept may go only to telemetry.** An event can be lost at any time, and that is no fault.
 
 **No Silent Failures:** Any telemetry emission point MUST either send what it has OR explicitly acknowledge "I have nothing" (with failure reason if applicable). Never silently swallow events or exceptions. This applies to `telemetry_emit` callbacks, `TelemetryManager.emit()`, exporter failures, and disabled states (log once at startup).
 

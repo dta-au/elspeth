@@ -1,6 +1,6 @@
 # ELSPETH Design System
 
-A design system for **ELSPETH** — *Extensible Layered Secure Pipeline Engine for Transformation and Handling* — reconstructed from the product's own frontend source so design agents can build on-brand interfaces, mocks, and assets.
+A design system for **ELSPETH** — *Extensible Layered System for Processing, Evaluation, Transformation and Handling* — reconstructed from the product's own frontend source so design agents can build on-brand interfaces, mocks, and assets.
 
 > **Sources used to build this system**
 > - GitHub: **https://github.com/dta-au/elspeth** (the `dta-au/elspeth` repository)
