@@ -120,7 +120,7 @@ def test_to_dict_serializes_enum_and_datetimes() -> None:
 
 
 def test_to_dict_records_every_public_field_in_field_order() -> None:
-    private = {"private_failure", "private_diagnostics", "private_request"}
+    private = {"private_failure", "private_diagnostics", "private_request", "private_provider_cost_malformed"}
     names = [field.name for field in dataclasses.fields(ComposerLLMCall)]
 
     assert private < set(names)
