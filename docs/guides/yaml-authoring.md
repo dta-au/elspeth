@@ -460,6 +460,18 @@ the same forked source row, not unrelated rows with equal business keys.
 | `merge: union` | Combine fields; choose `union_collision_policy: last_wins`, `first_wins`, or `fail`. The default is `last_wins` in declared branch order. |
 | `merge: select` + `select_branch` | Use the named branch's row. |
 
+| Join policy | If a check rejects one branch |
+| --- | --- |
+| `require_all` | The group fails; no joined row is delivered. |
+| full `quorum` | The group fails, like `require_all`. |
+| partial `quorum` | Other branches may satisfy the quorum and deliver the row. |
+| `best_effort` | Surviving branches may deliver the row after every branch is accounted for or the wait ends. |
+| `first` | The first surviving arrival may already have delivered the row. |
+| `row_union` | The group fails because every branch is required. |
+
+To keep the whole row back, put the check before the split, or use
+`require_all` (a full quorum has the same effect).
+
 Only merges that wait for every branch (`require_all` or a full `quorum`)
 can take a second worker. With `first`, a smaller `quorum` or `best_effort`
 with a timeout, the result can depend on which branch arrives first.
@@ -601,7 +613,9 @@ substitute for it: missing children could otherwise be replaced by the next
 parent's children. The scope policy is required: `require_all` refuses an
 incomplete group; `best_effort` permits results from surviving members with
 the loss still audited. Collector plugin failure is settled as a whole-group
-verdict through scope policy and nesting.
+verdict through scope policy and nesting. In a Web policy that requires a
+prompt shield or a content-safety check of text from before the expansion,
+put the check before the opener or use `require_all`.
 
 If a collector runs inside another scope or a fork that ends at a coalesce
 or row union, each successful flush must produce exactly one row for the

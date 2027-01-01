@@ -105,7 +105,7 @@ from elspeth.core.dag.guarantees import ResolutionMode
 from elspeth.core.dag.models import GraphValidationError
 from elspeth.core.expression_types import UNRESOLVED, ResultKinds, SchemaFieldType, Unresolved, expression_kinds, input_kinds
 from elspeth.core.templates import PromptTemplateRefusal, extract_jinja2_field_usage
-from elspeth.plugins.infrastructure.base import aggregation_trigger_count_cap_error
+from elspeth.plugins.infrastructure.base import aggregation_batch_cap_notice, aggregation_trigger_count_cap_error
 from elspeth.plugins.infrastructure.templates import TemplateError, create_sandboxed_environment, find_runtime_unbound_variables
 from elspeth.plugins.sources.field_normalization import (
     describe_undeclared_row_fields,
@@ -3926,7 +3926,8 @@ def edge_lowering_error(edge: EdgeSpec, *, from_kind: ComponentKind | None, to_k
                 "the whole merge group then fails — the branches that did arrive are recorded as failed too — so this "
                 "pattern normally needs policy 'best_effort' as well (merge whatever arrived once every branch is "
                 "accounted for). 'quorum' merges once the configured number of branches arrive; 'first' merges on the "
-                "first arrival alone. These are different semantics: ask the user which they want."
+                "first arrival alone. When operator policy requires a branch check, use 'require_all' or put that check "
+                "before the split. These are different semantics: ask the user which they want."
             )
         return None
     if from_kind == "row_union":
@@ -10686,6 +10687,23 @@ class CompositionState:
 
         for component, message in prompt_shield_recommendation_warning_groups(self):
             warnings.append(_warn(component, message, "medium"))
+
+        caps = _known_transform_plugin_batch_caps()
+        for node in self.nodes:
+            if node.node_type != "aggregation" or node.plugin is None or node.plugin not in caps:
+                continue
+            batch_trigger, _ = _parse_aggregation_trigger(node.id, node.trigger or {})
+            if batch_trigger is None:
+                continue
+            notice = aggregation_batch_cap_notice(
+                node.id,
+                node.plugin,
+                caps[node.plugin],
+                has_count=batch_trigger.has_count,
+                needs_whole_source=node.plugin in _known_transform_plugins_requiring_complete_source_batch(),
+            )
+            if notice is not None:
+                warnings.append(_warn(f"node:{node.id}", notice, "medium"))
 
         # Build connection-field targets (wiring that doesn't require edges)
         connection_targets = _runtime_connection_targets(self.sources, self.nodes)

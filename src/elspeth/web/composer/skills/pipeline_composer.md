@@ -589,6 +589,11 @@ required content-safety check directly after it. Before the model, gates, queues
 row unions, coalesces with `merge: union`, `passthrough`, `keyword_filter` and
 pass-through checks may intervene only when every arm is covered and no step adds fields or changes values;
 after it, only gates, queues, row unions and pass-through checks may intervene.
+In a partial group, a required branch check may stay only when every field it
+reads is a model answer written in that branch; otherwise use `require_all` or,
+when the text exists before the split and isn't checked there yet, put the check
+there, and for a collector move the model and its check before the step that
+opens the group.
 
 <!-- taught:begin failure-data * data.repair.post_hoc_form.tool_sequence -->
 Under a credential failure's `repair` → `post_hoc_form`, `tool_sequence` is
@@ -1096,6 +1101,8 @@ node, a change of `lookup`, `image_inputs`, `output_fields` or
 whole row can read. Keep separate nodes where different system
 roles, model settings, intervening checks or error/checkpoint boundaries are
 required. Grouping still makes a separate model call for each query.
+When a required check must stand between dependent queries, use separate model
+steps with that check between them.
 The system prompt states the LLM's role and task constraints. The user template
 passes the actual upstream fields the node needs and asks for the requested
 reply. Discover those fields before writing

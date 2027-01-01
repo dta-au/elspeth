@@ -451,6 +451,7 @@ _FORK_COALESCE_RULES: Final[tuple[str, ...]] = (
     "compatible node-wide model, system prompt and sampling settings, prefer "
     "a SINGLE llm node with named queries when separate nodes were not requested. "
     "For a sequence, use a queries list and query_input_mode: ordered; later queries may explicitly bind earlier validated outputs. "
+    "When a required check must stand between dependent questions, use separate model steps with that check between them. "
     "Each query remains a separate model call. Preserve "
     "requested separate branches even when their input is the same. Use "
     "fork/coalesce when branch settings, inputs or processing chains differ.",
@@ -501,7 +502,10 @@ _FORK_COALESCE_RULES: Final[tuple[str, ...]] = (
     "(requires timeout_seconds), or first, and merge union or nested. Engine "
     "quorum/select require fields this surface cannot author. Use best_effort "
     "with an explicit timeout when partial branch arrival is intended; it "
-    "merges arriving branches where require_all would drop an incomplete row.",
+    "merges arriving branches where require_all would drop an incomplete row. "
+    "In a partial group, a required branch check may stay only when every field it reads is a model answer written in that branch; "
+    "otherwise use require_all or, when the text exists before the split and isn't checked there yet, put the check there. "
+    "For a collector, move the model and its check before the step that opens the group.",
     "A coalesce consumes ONLY the connections named in its branches values. "
     "Its input field is required by the schema but is not a consuming "
     "binding — set it to the first branch's arriving connection by "
