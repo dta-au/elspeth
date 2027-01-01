@@ -9,6 +9,7 @@ from contextlib import closing
 
 import pytest
 import yaml
+from pydantic import TypeAdapter, ValidationError
 
 FIELDS = ("id", "dest", "name")
 
@@ -474,19 +475,24 @@ def test_existing_original_names_resolve_at_write(tmp_path, fmt):
 
 
 def test_every_local_output_that_can_append_is_checked_at_the_start(tmp_path):
-    from typing import get_args
-
     from elspeth.plugins.infrastructure.config_base import LocalFileSinkConfig
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 
+    def can_append(model):
+        try:
+            TypeAdapter(model.model_fields["mode"].annotation).validate_python("append")
+        except ValidationError:
+            return False
+        return True
+
     local = {
-        sink.name: sink.config_model.model_fields["mode"]
+        sink.name: can_append(sink.config_model)
         for sink in get_shared_plugin_manager().get_sinks()
         if issubclass(sink.config_model, LocalFileSinkConfig)
     }
     files = {"csv": "csv", "json": "jsonl", "text": "text"}
     # A new output that appends belongs in check_fresh_append_targets and in this table.
-    assert {name for name, mode in local.items() if "append" in get_args(mode.annotation)} == set(files)
+    assert {name for name, appends in local.items() if appends} == set(files)
     assert "document" in local
     for name, fmt in files.items():
         root = tmp_path / name
@@ -494,3 +500,17 @@ def test_every_local_output_that_can_append_is_checked_at_the_start(tmp_path):
         path = root / f"aux.{fmt}"
         path.write_bytes(b'"open')
         early(root, path, b'"open', run(root, cfg), "Cannot append to")
+
+
+def test_a_file_that_a_dependency_replaces_does_not_stop_the_run(tmp_path):
+    child = tmp_path / "child"
+    child_cfg = config(child, [row(0, "aux", "fresh", added="x")])
+    shared = child / "aux.csv"
+    (child / "settings.yaml").write_text(yaml.safe_dump(child_cfg, sort_keys=False), encoding="utf-8")
+    cfg = config(tmp_path, [row(1, "aux", "new", added="y")], append=True)
+    cfg["sinks"]["aux"]["options"]["path"] = str(shared)
+    cfg["depends_on"] = [{"name": "child", "settings": "child/settings.yaml"}]
+    shared.write_bytes(b'"open')
+    result = run(tmp_path, cfg)
+    assert result.exit_code == 0, result.output
+    assert [record["name"] for record in read(shared)] == ["fresh", "new"]

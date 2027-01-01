@@ -11,6 +11,7 @@ import os
 from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NoReturn, NotRequired, Protocol, TypedDict, cast, get_args
 
@@ -1012,6 +1013,30 @@ def _load_raw_yaml(config_path: Path) -> dict[str, Any]:
     return raw_config
 
 
+def _files_dependencies_replace(config: ElspethSettings, settings_path: Path) -> frozenset[Path]:
+    """Name the local files that a dependency writes anew before this pipeline appends to them."""
+    if not config.depends_on:
+        return frozenset()
+    from elspeth.core.config import _expand_env_vars
+    from elspeth.engine.dependency_resolver import dependency_settings_paths
+
+    replaced: set[Path] = set()
+    for dependency in dependency_settings_paths(settings_path):
+        sinks = _load_raw_yaml(dependency).get("sinks")
+        # The dependency's own start reports a malformed shape.
+        for sink in sinks.values() if isinstance(sinks, dict) else ():
+            options = sink.get("options") if isinstance(sink, dict) else None
+            if (
+                not isinstance(options, dict)
+                or options.get("mode", "write") != "write"
+                or options.get("collision_policy") == "auto_increment"
+            ):
+                continue
+            if isinstance(path := options.get("path"), str):
+                replaced.add(Path(_expand_env_vars({"path": path})["path"]).resolve())
+    return frozenset(replaced)
+
+
 def _raw_run_mode_before_secrets(raw_config: Mapping[str, Any]) -> RunMode:
     """Resolve mode with the same case-insensitive key semantics as settings loading."""
     mode_keys = [key for key in raw_config if type(key) is str and key.casefold() == "run_mode"]
@@ -1512,7 +1537,8 @@ def run(
     # assembly above remains free of sink publication preflight.
     try:
         execution_sinks, execution_sink_modes, sink_effect_admission = _preflight_execution_sinks(config, plugins)
-        check_fresh_append_targets(config.run_mode, execution_sinks, graph)
+        replaced = partial(_files_dependencies_replace, config, settings_path)
+        check_fresh_append_targets(config.run_mode, execution_sinks, graph, replaced)
     except contract_errors.TIER_1_ERRORS:
         raise
     except Exception as e:
@@ -2555,7 +2581,8 @@ def _bootstrap_and_run_impl(
         max_bound_region_depth=config.max_bound_region_depth,
     )
     graph.validate()
-    check_fresh_append_targets(config.run_mode, execution_sinks, graph)
+    replaced = partial(_files_dependencies_replace, config, settings_path)
+    check_fresh_append_targets(config.run_mode, execution_sinks, graph, replaced)
 
     passphrase = _resolve_command_audit_passphrase(config)
     if config.run_mode is RunMode.LIVE:

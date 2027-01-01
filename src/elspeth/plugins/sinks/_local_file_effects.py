@@ -768,7 +768,7 @@ def _no_access_acl(fd: int) -> bool:
     try:
         os.getxattr(fd, "system.posix_acl_access")
     except OSError as exc:
-        return exc.errno == errno.ENODATA
+        return exc.errno in (errno.ENODATA, errno.EOPNOTSUPP)  # no list on this file, or none on this file system
     return False
 
 

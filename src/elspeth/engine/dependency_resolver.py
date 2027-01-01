@@ -146,6 +146,14 @@ def detect_cycles(
     checked_depths[canonical] = _depth
 
 
+def dependency_settings_paths(settings_path: Path) -> tuple[Path, ...]:
+    """Return the settings files of all direct and indirect dependencies."""
+    visited: dict[str, int] = {}
+    detect_cycles(settings_path, _checked_depths=visited)
+    own = str(settings_path.resolve())
+    return tuple(Path(path) for path in visited if path != own)
+
+
 def _hash_settings_file(path: Path) -> str:
     """SHA-256 hash of the canonical JSON representation of settings."""
     with path.open(encoding="utf-8") as f:

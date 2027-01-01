@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import errno
 import json
 import os
 import shutil
@@ -405,3 +406,21 @@ def test_resume_after_swap(tmp_path: Path, mode: int) -> None:
     assert (target.stat().st_ino, _access(target)) == published
     assert _words(target) == ["old", "new"]
     assert _access(target) == (mode, group)
+
+
+@pytest.mark.parametrize("code,kept", [(errno.ENODATA, True), (errno.EOPNOTSUPP, True), (errno.EIO, False)])
+def test_replacement_keeps_the_bits_where_no_access_list_exists(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, code: int, kept: bool
+) -> None:
+    target, cfg = _settings(tmp_path, "csv", "write", 1)
+    _publish(cfg)
+    target.chmod(0o640)
+
+    def no_list(*_args: object) -> bytes:
+        raise OSError(code, "no access list")
+
+    monkeypatch.setattr(os, "getxattr", no_list)
+    _, cfg = _settings(tmp_path, "csv", "write", 2)
+    _publish(cfg)
+    assert _words(target) == ["new"]
+    assert stat.S_IMODE(target.stat().st_mode) == (0o640 if kept else 0o600)

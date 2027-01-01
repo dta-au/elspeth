@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
 from weakref import WeakValueDictionary
@@ -24,7 +25,7 @@ from elspeth.engine.orchestrator.run_mode_policy import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from elspeth.core.config import ElspethSettings
     from elspeth.core.dag import ExecutionGraph
@@ -34,6 +35,10 @@ if TYPE_CHECKING:
 class AppendTargetError(ValueError):
     """A local file cannot accept the configured append."""
 
+    def __init__(self, output: str, message: str) -> None:
+        super().__init__(message)
+        self.output = output
+
 
 def bind_csv_routes(sinks: Mapping[str, SinkProtocol], graph: ExecutionGraph) -> None:
     from elspeth.plugins.infrastructure.base import BaseSink
@@ -41,6 +46,7 @@ def bind_csv_routes(sinks: Mapping[str, SinkProtocol], graph: ExecutionGraph) ->
 
     ids = graph.get_sink_id_map()
     for name, sink in sinks.items():
+        # BaseSink only narrows the protocol for the type checker.
         if isinstance(sink, BaseSink) and isinstance(sink, CSVSink) and sink.needs_first_publication and not sink.requires_audit_context:
             incoming = graph.get_incoming_edges(ids[SinkName(name)])
             sink.route_can_widen = any(
@@ -48,7 +54,13 @@ def bind_csv_routes(sinks: Mapping[str, SinkProtocol], graph: ExecutionGraph) ->
             )
 
 
-def check_fresh_append_targets(mode: RunMode, sinks: Mapping[str, SinkProtocol], graph: ExecutionGraph) -> None:
+def check_fresh_append_targets(
+    mode: RunMode,
+    sinks: Mapping[str, SinkProtocol],
+    graph: ExecutionGraph,
+    replaced: Callable[[], frozenset[Path]] = frozenset,
+) -> None:
+    """Refuse unusable append files. ``replaced`` names files that a dependency writes anew first."""
     if mode is not RunMode.LIVE:
         return
     from elspeth.plugins.infrastructure.base import BaseSink
@@ -58,7 +70,8 @@ def check_fresh_append_targets(mode: RunMode, sinks: Mapping[str, SinkProtocol],
     from elspeth.plugins.sinks.text_sink import TextSink
 
     bind_csv_routes(sinks, graph)
-    for sink in sinks.values():
+    for name, sink in sinks.items():
+        # BaseSink only narrows the protocol for the type checker.
         if not isinstance(sink, BaseSink) or not isinstance(sink, (CSVSink, JSONSink, TextSink)):
             continue
         if (target := sink.write_target()).on_existing != "append":
@@ -70,7 +83,11 @@ def check_fresh_append_targets(mode: RunMode, sinks: Mapping[str, SinkProtocol],
             reason = result.error_message
         except (OSError, ValueError) as exc:
             reason = exc.reason if isinstance(exc, AppendBoundaryError) else str(exc)
-        raise AppendTargetError(f"Cannot append to {target.display}: {str(reason).rstrip('.')}. Repair the file or choose another output.")
+        if Path(target.display).resolve() in replaced():
+            continue
+        raise AppendTargetError(
+            name, f"Cannot append to {target.display}: {str(reason).rstrip('.')}. Repair the file or choose another output."
+        )
 
 
 def _checked_run_mode(config: PipelineConfig, settings: ElspethSettings | None) -> tuple[RuntimeRunMode, tuple[tuple[object, type], ...]]:

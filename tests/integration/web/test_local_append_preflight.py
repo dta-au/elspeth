@@ -4,11 +4,18 @@ from pathlib import Path
 
 import pytest
 
+from elspeth.engine.orchestrator.run_modes import AppendTargetError
 from elspeth.plugins.sinks.csv_sink import CSVSink
 from elspeth.web.composer.state import OutputSpec, SourceSpec
+from elspeth.web.execution.service import _sanitize_error_for_client
 from elspeth.web.landscape_access import read_audit_run_status
 from tests.helpers import recovered_run_app
 from tests.integration.web.test_run_outcome_follows_the_audit_record import _released
+
+
+def test_live_progress_names_the_output_but_not_its_path() -> None:
+    message = _sanitize_error_for_client(AppendTargetError("primary", "Cannot append to /private/output.csv"))
+    assert "Output 'primary' cannot append" in message and "/private" not in message
 
 
 @pytest.mark.integration
