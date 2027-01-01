@@ -1909,10 +1909,7 @@ async def test_run_advisor_checkpoint_emits_progress(make_service, simple_state)
 
 
 @pytest.mark.asyncio
-async def test_summarize_renders_intent_values_but_redacts_secret_shaped_keys(simple_state):
-    """The summary surfaces allowlisted intent-bearing option VALUES while
-    leaving non-allowlisted (potentially secret) keys as names only.
-    """
+async def test_summarize_renders_intent_values_but_redacts_declared_secret_options(simple_state):
     from elspeth.web.composer.advisor_context import summarize_pipeline_for_advisor
     from elspeth.web.composer.state import NodeSpec
 
@@ -2270,7 +2267,7 @@ def _render_production_options(options: dict[str, Any], *, plugin: str, componen
 
 
 @pytest.mark.parametrize(("plugin", "component"), [("llm", "node"), ("csv", "source")])
-def test_render_schema_separates_observed_contracts_from_complete_redacted_authored_values(plugin: str, component: str) -> None:
+def test_render_schema_separates_observed_contracts_from_complete_authored_values(plugin: str, component: str) -> None:
 
     rendered = _render_production_options(
         {
@@ -2299,7 +2296,16 @@ def test_render_schema_separates_observed_contracts_from_complete_redacted_autho
         "audit_fields": ["trace_id"],
     }
     assert authored["opaque"] == _OPAQUE_SCHEMA_INJECTION_SENTINEL
-    assert "PRIVATE_SCHEMA_CREDENTIAL_CANARY" not in rendered
+    assert "PRIVATE_SCHEMA_CREDENTIAL_CANARY" in rendered
+
+
+def test_render_options_redacts_an_exact_plugin_declared_path() -> None:
+    rendered = _render_production_options(
+        {"provider": "openrouter", "api_key": "PRIVATE_OPTION_CANARY"},
+        plugin="llm",
+    )
+    assert "PRIVATE_OPTION_CANARY" not in rendered
+    assert "redacted" in rendered
 
 
 def test_render_schema_canonicalizes_field_type_flexible_contract() -> None:
@@ -5695,8 +5701,13 @@ def test_build_advisor_user_message_neutralizes_begin_end_spoof_in_schema_excerp
 
 
 @pytest.mark.parametrize("choice", [None, False, True], ids=["absent", "false", "true"])
-@pytest.mark.parametrize(("plugin", "component"), [("llm", "node"), ("csv", "source"), ("csv", "sink")])
-def test_render_options_exposes_retention_and_semantic_values_while_redacting_credentials(choice, plugin: str, component: str):
+@pytest.mark.parametrize(
+    ("plugin", "component", "declares_api_key"),
+    [("llm", "node", True), ("csv", "source", False), ("csv", "sink", False)],
+)
+def test_render_options_exposes_retention_and_semantic_values_while_redacting_declared_credentials(
+    choice, plugin: str, component: str, declares_api_key: bool
+):
 
     options = {
         "path": "withheld-output-location.csv",
@@ -5721,8 +5732,11 @@ def test_render_options_exposes_retention_and_semantic_values_while_redacting_cr
     assert "path=withheld-output-location.csv" in rendered
     assert "service_token_field=withheld-field-canary" in rendered
     assert "unknown_boolean=True" in rendered
-    assert 'api_key={"redacted":"<redacted-secret>"}' in rendered
-    assert "withheld-key-canary" not in rendered
+    if declares_api_key:
+        assert 'api_key={"redacted":"<redacted-secret>"}' in rendered
+        assert "withheld-key-canary" not in rendered
+    else:
+        assert "api_key=withheld-key-canary" in rendered
     assert "values withheld" not in rendered
     assert options == before
 

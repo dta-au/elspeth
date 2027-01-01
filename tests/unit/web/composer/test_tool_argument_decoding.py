@@ -12,7 +12,7 @@ from elspeth.web.composer._compose_loop_carriers import (
     _AdmittedToolCall,
     _AdmittedToolFunction,
 )
-from elspeth.web.composer.bounded_json import JsonBoundaryError, bounded_json_loads, bounded_tool_arguments
+from elspeth.web.composer.bounded_json import DuplicateJsonObjectNameError, JsonBoundaryError, bounded_json_loads, bounded_tool_arguments
 from elspeth.web.composer.recovery_controls import RECOVERY_TOOL_NAMES, parse_recovery_tool_batch
 
 
@@ -39,9 +39,9 @@ def test_sound_text_decodes_as_ordinary_json(text: str) -> None:
     ids=("text-1", "text-2", "text-3", "text-4", "text-5", "text-6"),
 )
 def test_refused_text_names_the_call_and_quotes_nothing_from_it(text: str) -> None:
-    with pytest.raises(ValueError) as caught:
+    with pytest.raises(DuplicateJsonObjectNameError) as caught:
         bounded_tool_arguments(text, label="call arguments")
-    assert type(caught.value) is ValueError
+    assert type(caught.value) is DuplicateJsonObjectNameError
     assert str(caught.value) == "call arguments repeat a member name in one object"
 
 

@@ -38,21 +38,33 @@ def counter(monkeypatch: pytest.MonkeyPatch) -> _Counter:
 @pytest.mark.parametrize(
     ("value", "policy", "bound"),
     [
-        pytest.param([[[["x"]]]], CredentialTraversalPolicy(max_depth=2), "depth", id="depth"),
-        pytest.param(["a", "b", "c", "d"], CredentialTraversalPolicy(max_nodes=3), "nodes", id="nodes"),
-        pytest.param({"a": 1, "b": 2, "c": 3}, CredentialTraversalPolicy(max_width=2), "width", id="mapping-width"),
-        pytest.param([1, 2, 3], CredentialTraversalPolicy(max_width=2), "width", id="sequence-width"),
-        pytest.param("abcdefghij", CredentialTraversalPolicy(max_string_bytes=4), "string_bytes", id="string"),
-        pytest.param({"abcdefghij": 1}, CredentialTraversalPolicy(max_string_bytes=4), "string_bytes", id="mapping-key"),
+        pytest.param([[[["x"]]]], CredentialTraversalPolicy(declared_credential_paths=(), max_depth=2), "depth", id="depth"),
+        pytest.param(["a", "b", "c", "d"], CredentialTraversalPolicy(declared_credential_paths=(), max_nodes=3), "nodes", id="nodes"),
+        pytest.param(
+            {"a": 1, "b": 2, "c": 3},
+            CredentialTraversalPolicy(declared_credential_paths=(), max_width=2),
+            "width",
+            id="mapping-width",
+        ),
+        pytest.param([1, 2, 3], CredentialTraversalPolicy(declared_credential_paths=(), max_width=2), "width", id="sequence-width"),
+        pytest.param(
+            "abcdefghij", CredentialTraversalPolicy(declared_credential_paths=(), max_string_bytes=4), "string_bytes", id="string"
+        ),
+        pytest.param(
+            {"abcdefghij": 1},
+            CredentialTraversalPolicy(declared_credential_paths=(), max_string_bytes=4),
+            "string_bytes",
+            id="mapping-key",
+        ),
         pytest.param(
             {"api_key": {"secret_ref": "abcdefghij"}},
-            CredentialTraversalPolicy(max_string_bytes=8),
+            CredentialTraversalPolicy(declared_credential_paths=(("api_key",),), max_string_bytes=8),
             "reference_bytes",
             id="secret-reference",
         ),
         pytest.param(
             {"api_key": "${LONGNAME}"},
-            CredentialTraversalPolicy(max_string_bytes=8, env_ref_names={"LONGNAME"}),
+            CredentialTraversalPolicy(declared_credential_paths=(("api_key",),), max_string_bytes=8, env_ref_names={"LONGNAME"}),
             "reference_bytes",
             id="environment-reference",
         ),
@@ -83,7 +95,7 @@ def test_a_finding_names_a_bound_exactly_when_it_is_a_traversal_limit(category: 
 def test_a_skipped_scan_lets_the_value_through_and_counts_once_without_content(
     counter: _Counter, value: object, max_string_bytes: int, reason: str
 ) -> None:
-    require_no_credential_material(value, surface="composer_yaml_import", max_string_bytes=max_string_bytes)
+    require_no_credential_material(value, (), surface="composer_yaml_import", max_string_bytes=max_string_bytes)
 
     assert counter.points == [(1, {"surface": "composer_yaml_import", "reason": reason})]
     assert _MARKER not in repr(counter.points)
@@ -91,7 +103,7 @@ def test_a_skipped_scan_lets_the_value_through_and_counts_once_without_content(
 
 def test_a_match_refuses_and_counts_no_skip(counter: _Counter) -> None:
     with pytest.raises(CredentialMaterialRefused) as caught:
-        require_no_credential_material({"note": _TOKEN}, surface="composer_yaml_import")
+        require_no_credential_material({"note": _TOKEN}, (), surface="composer_yaml_import")
 
     assert caught.value.finding.category == "token_shape"
     assert counter.points == []
@@ -100,7 +112,7 @@ def test_a_match_refuses_and_counts_no_skip(counter: _Counter) -> None:
 def test_a_match_before_a_limit_refuses_and_a_match_after_it_is_not_found(counter: _Counter) -> None:
     # The detector stops at the first finding, so a limit ends the scan.
     over_limit = "x" * 80
-    policy = CredentialTraversalPolicy(max_string_bytes=len(_TOKEN))
+    policy = CredentialTraversalPolicy(declared_credential_paths=(), max_string_bytes=len(_TOKEN))
 
     before = scan_best_effort([_TOKEN, over_limit], surface="composer_yaml_import", policy=policy)
     after = scan_best_effort([over_limit, _TOKEN], surface="composer_yaml_import", policy=policy)

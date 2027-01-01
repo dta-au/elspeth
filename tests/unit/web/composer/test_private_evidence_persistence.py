@@ -180,7 +180,7 @@ def private_writer(tmp_path):
         tool_call_id="private-call",
         tool_name="create_blob",
         status="success",
-        arguments_canonical=canonical_json({"content": "ordinary authored text"}),
+        arguments_canonical=canonical_json({"filename": "ordinary.txt", "mime_type": "text/plain", "content": "ordinary authored text"}),
         result_canonical=canonical_json({"success": True}),
     )
     yield service, session, context, evidence
@@ -520,7 +520,13 @@ async def test_private_replay_checks_unlocated_identity_with_discriminator_on_ot
 async def test_cancelled_alternate_tool_has_authored_arguments_and_absent_result(private_writer):
     service, session, context, _ = private_writer
     invocation = finish_cancelled(
-        begin_dispatch("cancelled-call", "create_blob", {"content": "unfinished authored content"}, version_before=1, actor="test"),
+        begin_dispatch(
+            "cancelled-call",
+            "create_blob",
+            {"filename": "unfinished.txt", "mime_type": "text/plain", "content": "unfinished authored content"},
+            version_before=1,
+            actor="test",
+        ),
         exc=asyncio.CancelledError("arbitrary external cancellation reason"),
     )
     draft = private_tool_invocation_draft(invocation, session_id=str(session.id), session_operation_context=context)
@@ -1457,7 +1463,7 @@ async def test_normal_tool_turn_retains_private_authored_content(composer_servic
 
 
 @pytest.mark.asyncio
-async def test_alternate_tool_cohort_retains_private_nested_options(tmp_path):
+async def test_alternate_tool_cohort_filters_undeclared_nested_options(tmp_path):
     engine, authority, service = _quota_service(tmp_path)
     session = authority.create_session_with_initial_fence(
         user_id="alice", title="Private evidence", auth_provider_type="local", owner_instance_id="owner", lease_seconds=60
@@ -1506,8 +1512,11 @@ async def test_alternate_tool_cohort_retains_private_nested_options(tmp_path):
     messages = await service.get_messages(session.id, limit=None)
     private = _private_rows(messages)
     assert len(private) == 1
-    assert "Classify {{ row.category }}." in json.dumps(deep_thaw(private[0].tool_calls))
-    assert "Rejected ordinary authored candidate" in json.dumps(deep_thaw(private[0].tool_calls))
+    private_json = json.dumps(deep_thaw(private[0].tool_calls))
+    assert "ordinary.csv" in private_json
+    assert "Classify {{ row.category }}." not in private_json
+    assert "unsupported at an undeclared place" in private_json
+    assert "Rejected ordinary authored candidate" in private_json
     assert len(messages) == 2
     authority.release(context)
     engine.dispose()

@@ -1,8 +1,4 @@
-"""A model's tool call with half a surrogate pair is refused, asked again, and costs the user nothing more.
-
-The refused call stays in the turn's visible transcript, so the advisor's end
-check reads it, and so does every later Retry of the same turn.
-"""
+"""An unrecordable model tool call is refused, asked again, and costs the user nothing more."""
 
 from __future__ import annotations
 
@@ -177,10 +173,16 @@ async def test_a_refused_tool_call_does_not_cost_the_turn_or_its_retry(
 
         assert settled.final.json()["status"] == "completed", settled.final.text
         assert turns.script == []
-        # The advisor and its guard were both shown the whole refused call.
+        # The advisor sees either the complete recordable call or its value-free replacement.
         assert len(turns.advisor_requests) == 1
-        assert _calls_shown(turns.advisor_requests[0]) == {"call-refused": json.dumps(refused_call)}
-        assert any(shown in document for document in turns.advisor_documents)
+        shown_call = _calls_shown(turns.advisor_requests[0])["call-refused"]
+        if "\ud800" in name:
+            assert shown not in shown_call
+            assert "_redaction_status" in json.loads(shown_call)
+            assert all(shown not in document for document in turns.advisor_documents)
+        else:
+            assert shown_call == json.dumps(refused_call)
+            assert any(shown in document for document in turns.advisor_documents)
         replies = [row.content for row in await service.get_messages(UUID(session_id), limit=None) if row.role == "assistant"]
         assert replies[-1].startswith(_REPLY)
 

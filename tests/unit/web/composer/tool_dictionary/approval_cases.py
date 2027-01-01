@@ -87,6 +87,7 @@ from tests.unit.web.composer.tool_dictionary.web_cases import (
     _arguments,
     _feedback,
     _observe_schema_rejection,
+    _recorded_messages,
     _refusal,
     _sequence,
 )
@@ -322,7 +323,7 @@ async def _compose(
     for item, request in zip(checkpoints, calls, strict=True):
         assert item.arguments.content is not None
         prepared = json.loads(item.arguments.content)
-        assert prepared["messages"] == request["messages"] and prepared["tools"] == request["tools"]
+        assert prepared["messages"] == _recorded_messages(request["messages"]) and prepared["tools"] == request["tools"]
     entries = _persisted_assistant_entries(composer, str(sid))
     steps: list[WebStep] = []
     diagnostics = [item for item in stored if item.status != "provider_request"]
@@ -642,6 +643,15 @@ def assert_approval_meaning(run: ApprovalRun) -> None:
         if equal:
             expected["patch"]["name"] = target
         assert inv.private_authoring.raw_arguments == json.dumps(expected)
+        if index == 0 and run.refusal == "invalid-description":
+            assert step.stored.arguments.content is not None
+            assert json.loads(step.stored.arguments.content) == {
+                "patch": {"description": "<number filtered: unsupported at an undeclared place>"}
+            }
+            assert (step.stored.wire_arguments.disposition, step.stored.wire_arguments.reasons) == (
+                "unavailable",
+                ("unsupported",),
+            )
         assert inv.result_canonical is not None
         recorded = json.loads(inv.result_canonical)
         feedback = json.loads(step.wire.blocks[0].text)

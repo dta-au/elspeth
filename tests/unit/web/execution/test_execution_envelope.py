@@ -494,7 +494,6 @@ def test_restore_refuses_missing_version_metadata_before_dispatch() -> None:
 @pytest.mark.parametrize(
     ("config", "refusal"),
     [
-        pytest.param({"token": "${ACCESS}", "api_key": "literal-not-permitted"}, LiteralCredentialEnvelopeRefused, id="literal-credential"),
         pytest.param({"token": "${ACCESS}", "path": "${UNBOUND_PATH}"}, EnvironmentReferenceEnvelopeRefused, id="unbound-environment"),
         pytest.param({"token": "${ACCESS:-literal-fallback}"}, EnvironmentReferenceEnvelopeRefused, id="fallback-at-admitted-site"),
         # An admitted name at a position that was never admitted is literal text, not a reference.
@@ -517,6 +516,35 @@ def test_capture_rejects_literal_credentials_and_unpinned_environment(
             secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
         )
     assert type(caught.value) is refusal
+
+
+@pytest.mark.parametrize(
+    "config",
+    (
+        {"sources": {"input": {"plugin": "llm", "options": {"api_key": "literal-not-permitted"}}}},
+        {"transforms": [{"name": "ask", "plugin": "llm", "options": {"api_key": "literal-not-permitted"}}]},
+        {
+            "sinks": {
+                "main": {
+                    "plugin": "database",
+                    "options": {"url": "literal-not-permitted", "table": "records", "schema": {"mode": "observed"}},
+                }
+            }
+        },
+    ),
+    ids=("source", "transform", "sink"),
+)
+def test_capture_rejects_literal_at_a_plugin_declared_path(config: dict[str, object]) -> None:
+    with pytest.raises(LiteralCredentialEnvelopeRefused):
+        capture_execution_envelope(
+            FrozenRunSettings(snapshot(), config, config, None),
+            user_id="user",
+            auth_provider_type="oidc",
+            resolver=None,
+            implementation_fingerprint="d" * 64,
+            deployment_generation="image-1",
+            secret_wiring_hash=EMPTY_SECRET_WIRING_POLICY.canonical_hash,
+        )
 
 
 def test_control_capture_accepts_the_same_documents_without_the_defect() -> None:

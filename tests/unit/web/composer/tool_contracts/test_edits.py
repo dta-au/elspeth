@@ -26,6 +26,7 @@ from elspeth.web.blobs.service import _row_to_blob_record
 from elspeth.web.composer import tool_batch
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.recorded_call import recorded_call
 from elspeth.web.composer.state import CompositionState, EdgeSpec, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tool_error_payloads import arg_error_payload
 from elspeth.web.composer.tools import _common, _dispatch, blobs
@@ -449,7 +450,13 @@ async def send(s: Any, n: str, path: str, sends: Row, patch: pytest.MonkeyPatch)
         assert inv.tool_call_id == item.tool_call_id == k and inv.status.value == item.status
         assert (item.result.content, item.result.retained_sha256) == (inv.result_canonical, inv.result_hash)
         if n in GRAPH:
-            assert item.tool_name == n and item.arguments.content is not None and json.loads(item.arguments.content) == sends[k]
+            assert item.tool_name == n and item.arguments.content is not None
+            recorded_arguments = json.loads(item.arguments.content)
+            expected_arguments, reasons = recorded_call(n, sends[k])
+            if reasons:
+                assert item.arguments.disposition == "filtered"
+                assert item.arguments.reasons == ("unsupported",)
+            assert recorded_arguments == expected_arguments
             version = draft(n).version if path.startswith("stage") else expected(draft(n), n, k).version
             same_draft(dispatch.state, replace(snapshots[i + 1][0], version=version))
         else:
@@ -1122,6 +1129,7 @@ async def check(s: Any, n: str, path: str, out: Row, doc: Row) -> None:
                 if k in REJECT:
                     args = read.REDACTED | {"field_count": len(args)}
                 else:
+                    args = recorded_call(n, args)[0]
                     wanted = expected(state, n, k)
                     want["state"] = wanted.to_dict()
                     assert tuple(wire["state"]["sources"]) == tuple(wanted.sources)

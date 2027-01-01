@@ -737,15 +737,16 @@ async def test_visible_companion_rolls_back_with_its_actual_tool_cohort(visible_
     assert await service.get_messages(session.id, limit=None) == []
 
 
-def test_capture_redacts_a_key_under_any_name_and_keeps_an_ordinary_identity():
+def test_capture_redacts_a_maker_marked_value_in_declared_text_and_keeps_an_ordinary_identity():
     from tests.unit.web.composer.test_turn_effects import CONTEXT
 
-    def capture(value: str) -> VisibleToolEvent:
+    def capture(description: str) -> VisibleToolEvent:
+        value = json.dumps({"patch": {"name": "12345678-1234-1234-1234-123456789012", "description": description}})
         return VisibleToolEvent.capture(
             context=CONTEXT,
             request_id="request",
             tool_call_id="call",
-            tool_name="example",
+            tool_name="set_metadata",
             received_arguments=value,
             effective_arguments=value,
             selected_result=value,
@@ -754,17 +755,13 @@ def test_capture_redacts_a_key_under_any_name_and_keeps_an_ordinary_identity():
             display_result="{}",
         )
 
-    identity = "12345678-1234-1234-1234-123456789012"
-    for key in ("api_key", "blob_id", "ordinary_key"):
-        captured = capture(json.dumps({key: "sk-" + "d" * 20 + "T3Bl" + "bkFJ" + "D" * 20}))
-        payload = json.loads(captured.payload_json)
-        # The scan marks the key in place. A text that it misses is withheld whole, with a gap.
-        assert payload["availability_gaps"] == []
-        for name in ("received_arguments", "effective_arguments", "selected_result"):
-            assert json.loads(payload[name]) == {key: "<redacted-sensitive:api_key>"}
-        assert captured.payload_hash == hashlib.sha256(captured.payload_json.encode()).hexdigest()
-    for key in ("blob_id", "ordinary_key"):
-        assert identity in capture(json.dumps({key: identity})).payload_json
+    captured = capture("sk-" + "d" * 20 + "T3Bl" + "bkFJ" + "D" * 20)
+    payload = json.loads(captured.payload_json)
+    assert payload["availability_gaps"] == []
+    expected = {"patch": {"name": "12345678-1234-1234-1234-123456789012", "description": "<redacted-sensitive:api_key>"}}
+    for name in ("received_arguments", "effective_arguments", "selected_result"):
+        assert json.loads(payload[name]) == expected
+    assert captured.payload_hash == hashlib.sha256(captured.payload_json.encode()).hexdigest()
 
 
 def test_retained_tool_text_finds_a_key_after_a_written_line_break() -> None:
@@ -782,20 +779,20 @@ def test_retained_tool_text_finds_a_key_after_a_written_line_break() -> None:
 
 
 @pytest.mark.parametrize(
-    "inline_value",
+    ("inline_value", "recordable"),
     [
-        {"content": "INLINE_CUSTODY_PRIVATE_CANARY", "filename": "input.csv", "mime_type": "text/csv"},
-        "INLINE_CUSTODY_PRIVATE_CANARY",
-        ["INLINE_CUSTODY_PRIVATE_CANARY", {"nested": "INLINE_CUSTODY_PRIVATE_CANARY"}],
-        {"unknown": {"nested": "INLINE_CUSTODY_PRIVATE_CANARY"}},
-        {"content": "bad\udc80INLINE_CUSTODY_PRIVATE_CANARY"},
+        ({"content": "INLINE_CUSTODY_PRIVATE_CANARY", "filename": "input.csv", "mime_type": "text/csv"}, True),
+        ("INLINE_CUSTODY_PRIVATE_CANARY", True),
+        (["INLINE_CUSTODY_PRIVATE_CANARY", {"nested": "INLINE_CUSTODY_PRIVATE_CANARY"}], True),
+        ({"unknown": {"nested": "INLINE_CUSTODY_PRIVATE_CANARY"}}, True),
+        ({"content": "bad\udc80INLINE_CUSTODY_PRIVATE_CANARY"}, False),
     ],
     ids=("valid", "string", "array", "unknown-fields", "surrogate"),
 )
-def test_capture_excludes_inline_custody_bytes_from_every_visible_tool_string(inline_value):
+def test_capture_excludes_inline_custody_bytes_from_every_visible_tool_string(inline_value, recordable):
     from tests.unit.web.composer.test_turn_effects import CONTEXT
 
-    authored = json.dumps({"source": {"inline_blob": inline_value}, "ordinary": "KEEP_ORDINARY_CANARY"})
+    authored = json.dumps({"source": {"inline_blob": inline_value}, "metadata": {"description": "KEEP_ORDINARY_CANARY"}})
     captured = VisibleToolEvent.capture(
         context=CONTEXT,
         request_id="request",
@@ -810,20 +807,29 @@ def test_capture_excludes_inline_custody_bytes_from_every_visible_tool_string(in
     )
     assert "INLINE_CUSTODY_PRIVATE_CANARY" not in captured.payload_json
     payload = json.loads(captured.payload_json)
-    for name in ("received_arguments", "effective_arguments", "selected_result"):
-        assert "KEEP_ORDINARY_CANARY" in payload[name]
+    if recordable:
+        for name in ("received_arguments", "effective_arguments", "selected_result"):
+            assert "KEEP_ORDINARY_CANARY" in payload[name]
+    else:
+        assert payload["received_arguments"] is payload["effective_arguments"] is None
+        assert "INLINE_CUSTODY_PRIVATE_CANARY" not in payload["selected_result"]
+        assert "KEEP_ORDINARY_CANARY" in payload["selected_result"]
+        assert payload["availability_gaps"] == [
+            "received_arguments_malformed_json",
+            "effective_arguments_malformed_json",
+        ]
     assert captured.payload_hash == hashlib.sha256(captured.payload_json.encode()).hexdigest()
 
 
 @pytest.mark.parametrize(
-    "malformed",
+    ("malformed", "repeated"),
     [
-        '{"source":{"inline_blob":"INLINE_CUSTODY_PRIVATE_CANARY"}',
-        '{"source":{"inline_blob":"INLINE_CUSTODY_PRIVATE_CANARY"},"source":{}}',
+        ('{"source":{"inline_blob":"INLINE_CUSTODY_PRIVATE_CANARY"}', False),
+        ('{"source":{"inline_blob":"INLINE_CUSTODY_PRIVATE_CANARY"},"source":{}}', True),
     ],
     ids=("invalid-json", "duplicate-keys"),
 )
-def test_capture_refuses_unparseable_pipeline_strings_without_losing_ordinary_other_tools(malformed):
+def test_capture_distinguishes_broken_json_from_repeated_names_without_losing_ordinary_other_tools(malformed, repeated):
     from tests.unit.web.composer.test_turn_effects import CONTEXT
 
     pipeline = VisibleToolEvent.capture(
@@ -840,15 +846,19 @@ def test_capture_refuses_unparseable_pipeline_strings_without_losing_ordinary_ot
     )
     assert "INLINE_CUSTODY_PRIVATE_CANARY" not in pipeline.payload_json
     payload = json.loads(pipeline.payload_json)
-    for name in ("received_arguments", "effective_arguments", "selected_result"):
-        assert payload[name] is None
-        assert name + "_inline_custody_projection_unavailable" in payload["availability_gaps"]
-    ordinary = "ordinary non-JSON tool prose"
+    reason = "duplicate_keys" if repeated else "malformed_json"
+    assert payload["received_arguments"] is payload["effective_arguments"] is payload["selected_result"] is None
+    assert payload["availability_gaps"] == [
+        f"received_arguments_{reason}",
+        f"effective_arguments_{reason}",
+        "selected_result_inline_custody_projection_unavailable",
+    ]
+    ordinary = json.dumps({"patch": {"description": "ordinary tool text"}})
     control = VisibleToolEvent.capture(
         context=CONTEXT,
         request_id="request",
         tool_call_id="ordinary",
-        tool_name="ordinary_unknown_tool",
+        tool_name="set_metadata",
         received_arguments=ordinary,
         effective_arguments=ordinary,
         selected_result=ordinary,
@@ -943,7 +953,24 @@ def test_capture_preserves_json_quoting_in_all_three_retained_strings(name, tail
     from tests.unit.web.composer.test_turn_effects import CONTEXT
 
     note = 'Read "https://user:SYNTHETIC_LOGIN_CANARY@db.test/' + tail
-    authored = json.dumps({"options": {"note": note}, "ordinary": "KEEP"})
+
+    def arguments(value):
+        return {
+            "set_pipeline": {"nodes": [], "metadata": {"name": "KEEP", "description": value}},
+            "emit_pipeline_proposal": {"pipeline": {"nodes": [], "metadata": {"name": "KEEP", "description": value}}},
+            "upsert_node": {
+                "id": "KEEP",
+                "node_type": "transform",
+                "plugin": "llm",
+                "input": "rows",
+                "on_success": "output",
+                "on_error": "discard",
+                "options": {"model": value},
+            },
+            "patch_node_options": {"node_id": "KEEP", "patch": {"model": value}},
+        }[name]
+
+    authored = json.dumps(arguments(note))
     event = VisibleToolEvent.capture(
         context=CONTEXT,
         request_id="request",
@@ -960,7 +987,7 @@ def test_capture_preserves_json_quoting_in_all_three_retained_strings(name, tail
     assert payload["availability_gaps"] == []
     expected = 'Read "<redacted-sensitive:credential_url>' + tail
     for slot in ("received_arguments", "effective_arguments", "selected_result"):
-        assert json.loads(payload[slot]) == {"options": {"note": expected}, "ordinary": "KEEP"}
+        assert json.loads(payload[slot]) == arguments(expected)
     assert "SYNTHETIC_LOGIN_CANARY" not in event.payload_json
     assert VisibleToolEvent.from_envelope(event.to_envelope()) == event
 
@@ -974,12 +1001,12 @@ def test_capture_preserves_nested_json_around_both_redacted_addresses(ending: st
         "second": "http://bob:SECOND_LOGIN_CANARY@two.test/" + ending,
         "ordinary": "KEEP",
     }
-    authored = json.dumps({"outer": json.dumps({"inner": json.dumps(inner)})})
+    authored = json.dumps({"patch": {"name": "KEEP", "description": json.dumps({"inner": json.dumps(inner)})}})
     event = VisibleToolEvent.capture(
         context=CONTEXT,
         request_id="request",
         tool_call_id="call",
-        tool_name="set_pipeline",
+        tool_name="set_metadata",
         received_arguments=authored,
         effective_arguments=authored,
         selected_result=authored,
@@ -994,7 +1021,7 @@ def test_capture_preserves_nested_json_around_both_redacted_addresses(ending: st
     expected = "<redacted-sensitive:credential_url>" + ending
     for slot in ("received_arguments", "effective_arguments", "selected_result"):
         outer = json.loads(payload[slot])
-        middle = json.loads(outer["outer"])
+        middle = json.loads(outer["patch"]["description"])
         assert json.loads(middle["inner"]) == {"first": expected, "second": expected, "ordinary": "KEEP"}
     assert VisibleToolEvent.from_envelope(event.to_envelope()) == event
 
@@ -1088,12 +1115,12 @@ def test_stored_outer_parse_and_unicode_failures_raise_audit_integrity_error(bod
 def test_capture_roundtrips_large_aggregate_without_omitting_any_ordinary_slot():
     from tests.unit.web.composer.test_turn_effects import CONTEXT
 
-    original = json.dumps({"ordinary": "a" * 400_000})
+    original = json.dumps({"patch": {"description": "a" * 400_000}})
     event = VisibleToolEvent.capture(
         context=CONTEXT,
         request_id="request",
         tool_call_id="call",
-        tool_name="set_pipeline",
+        tool_name="set_metadata",
         received_arguments=original,
         effective_arguments=original,
         selected_result=original,

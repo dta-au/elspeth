@@ -531,6 +531,23 @@ def test_user_secret_can_narrow_but_never_expand_policy() -> None:
     assert PluginId("transform", "azure_prompt_shield") not in snapshot.available
 
 
+def test_declared_option_alone_does_not_require_inventory_but_discovery_requirement_does() -> None:
+    settings = _settings(
+        plugin_allowlist=("sink:database", "transform:azure_prompt_shield"),
+        server_secret_allowlist=("AZURE_CONTENT_SAFETY_KEY",),
+    )
+    empty = _build(settings)
+    held = _build(settings, inventory=_Inventory(server=frozenset({"AZURE_CONTENT_SAFETY_KEY"})))
+    database = PluginId("sink", "database")
+    shield = PluginId("transform", "azure_prompt_shield")
+
+    assert database in empty.available
+    assert database in held.available
+    assert shield not in empty.available
+    assert PluginAvailability(shield, PluginUnavailableReason.CREDENTIAL_MISSING) in empty.unavailable
+    assert shield in held.available
+
+
 def test_profile_aliases_and_hash_are_principal_scoped() -> None:
     settings = _settings(
         llm_profiles={

@@ -33,7 +33,12 @@ from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRu
 from tests.helpers.composer_tool_calls import call_declared_tool
 from tests.helpers.tool_calls import execute_discovery_tool_with_context, execute_tool
 from tests.unit.web.composer.test_tools import _restricted_policy_pair
-from tests.unit.web.composer.test_wire_ref_review_reconciliation import _llm_state_with_model_review, _secret_wire
+from tests.unit.web.composer.test_wire_ref_review_reconciliation import (
+    _llm_state_with_model_review,
+    _secret_option_key,
+    _secret_wire,
+    _with_declared_secret_target,
+)
 from tests.unit.web.composer.tool_parity import ArgumentErrorFields
 
 
@@ -467,23 +472,34 @@ def test_wire_refuses_an_option_key_no_wiring_rule_can_name(key: str, dispatch: 
 
 
 @pytest.mark.parametrize(
-    "target,component,plugin,target_id,affected",
+    "target,component,plugin,target_id,affected,key",
     [
-        ("source", "source", "json", None, "source"),
-        ("source", "source", "json", None, "source:records"),
-        ("node", "transform", "passthrough", "clean", "clean"),
-        ("output", "sink", "json", "main", "main"),
+        ("source", "source", "azure_blob", None, "source", "sas_token"),
+        ("source", "source", "azure_blob", None, "source:records", "sas_token"),
+        ("node", "transform", "llm", "clean", "clean", "api_key"),
+        ("output", "sink", "azure_blob", "main", "main", "sas_token"),
     ],
 )
 def test_authorized_wiring_keeps_success_shape(
-    target: str, component: str, plugin: str, target_id: str | None, affected: str, context: ToolContext
+    target: str, component: str, plugin: str, target_id: str | None, affected: str, key: str, context: ToolContext
 ) -> None:
     state = _state()
+    if target == "source":
+        state = replace(
+            state, sources={"source": replace(state.sources["source"], plugin=plugin, options={"schema": {"mode": "observed"}})}
+        )
+    elif target == "node":
+        state = replace(state, nodes=(replace(state.nodes[0], plugin=plugin),))
+    else:
+        state = replace(state, outputs=(replace(state.outputs[0], plugin=plugin, options={"schema": {"mode": "observed"}}),))
     if affected == "source:records":
         state = replace(state, sources={"records": state.sources["source"]})
     before = state.to_dict()
+    policy = _policy(component, plugin, key)
+    if plugin == "azure_blob":
+        policy = SecretWiringPolicy(rules=(replace(policy.rules[0], origin="https://success.blob.core.windows.net"),))
     result = call_declared_tool(
-        "wire_secret_ref", _wire_arguments(target, target_id), state, replace(context, secret_wiring_policy=_policy(component, plugin))
+        "wire_secret_ref", _wire_arguments(target, target_id, key), state, replace(context, secret_wiring_policy=policy)
     )
     assert result.success is True
     assert result.updated_state.version == 8
@@ -497,7 +513,7 @@ def test_authorized_wiring_keeps_success_shape(
         if target == "node"
         else result.updated_state.outputs[0].options
     )
-    assert deep_thaw(wired)["api_key"] == {"secret_ref": "ROUTE_REF"}
+    assert deep_thaw(wired)[key] == {"secret_ref": "ROUTE_REF"}
     assert state.to_dict() == before
 
 
@@ -585,7 +601,10 @@ def test_availability_discovery_remains_successful_metadata(available: bool, lis
 def test_real_review_drift_refuses_wire_as_whole_graph_operation(
     target: str, dispatch: bool, context: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    state = _llm_state_with_model_review({"blob_ref": "00000000-0000-4000-8000-000000000001", "mode": "inline_content", "sha256": "0" * 64})
+    state = _with_declared_secret_target(
+        _llm_state_with_model_review({"blob_ref": "00000000-0000-4000-8000-000000000001", "mode": "inline_content", "sha256": "0" * 64}),
+        target,
+    )
     state = replace(state, version=7)
     args, wiring = _secret_wire(state, target)
     reconcile = secrets.reconcile_authoritative_reviews
@@ -628,7 +647,7 @@ def test_injected_canonical_boundary_refuses_changed_private_proposal(
     target: str, dispatch: bool, context: ToolContext, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Inject the owned final boundary; do not claim this is natural reach."""
-    state = replace(_llm_state_with_model_review("openai/gpt-4o"), version=7)
+    state = replace(_with_declared_secret_target(_llm_state_with_model_review("openai/gpt-4o"), target), version=7)
     args, wiring = _secret_wire(state, target)
     before = state.to_dict()
     observed: list[CompositionState] = []
@@ -644,7 +663,7 @@ def test_injected_canonical_boundary_refuses_changed_private_proposal(
             if target == "node"
             else proposed.outputs[0].options
         )
-        assert deep_thaw(options)["api_key"] == {"secret_ref": "OTHER_API_KEY"}
+        assert deep_thaw(options)[_secret_option_key(target)] == {"secret_ref": "OTHER_API_KEY"}
         observed.append(proposed)
         return "Generic canonical requirement refusal."
 

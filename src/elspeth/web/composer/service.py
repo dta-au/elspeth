@@ -57,6 +57,7 @@ from elspeth.contracts.composer_messages import (
 )
 from elspeth.contracts.composer_progress import ComposerProgressEvent, ComposerProgressSink, ProviderSizeReason
 from elspeth.contracts.composer_provider_request import FunctionTool
+from elspeth.contracts.credential_material import MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE
 from elspeth.contracts.errors import AuditIntegrityError, FailedTurnMetadata, carries_audit_integrity_failure
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.prompt_guard import PromptGuardContentPart, PromptGuardTrust
@@ -212,6 +213,7 @@ from elspeth.web.composer.strict_transport import (
 from elspeth.web.composer.tools import ToolResult, is_blob_store_only_mutation_tool
 from elspeth.web.composer.tools.generation import MalformedSourceProofClaim, ProofUnavailable
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
+from elspeth.web.credential_guard import CredentialMaterialRefused, CurrentToolLoopThinkingRefused
 from elspeth.web.execution.completion_gates import (
     CompletionGateFacts,
 )
@@ -371,6 +373,16 @@ def _tool_batch_staged_terminal_interpretation_review_handoff(tool_outcomes: tup
 
 
 _REPLY_ONLY_HISTORY_PREFIX = "Historical tool protocol record (quoted data):\n"
+
+
+def _reply_rerequest_timeout(*, deadline: float, now: float, already_requested: bool) -> float | None:
+    remaining = deadline - now
+    return remaining if not already_requested and remaining > 0 else None
+
+
+@dataclass(slots=True)
+class _PrimaryRerequestState:
+    credential_answer_requested: bool = False
 
 
 class _QuotedToolResultFields(TypedDict):
@@ -1989,6 +2001,7 @@ class ComposerServiceImpl:
         failed_turn: FailedTurnMetadata | None,
         budget_frame: _ContextBudgetFrame,
         session_id: str | None,
+        rerequest_state: _PrimaryRerequestState,
         provider_owner: ProviderInvocationOwner | None = None,
         turn_evidence: TurnEvidence | None = None,
         last_chance: bool = False,
@@ -2026,6 +2039,9 @@ class ComposerServiceImpl:
         calls runs. The request is sent again with the reason after it, at most
         ``_RESPONSE_REREQUEST_BUDGET`` times. The reason belongs to that request
         only and never joins ``llm_messages``.
+
+        A refused model answer gets one separate re-request with a fixed,
+        value-free notice. Native thinking required for replay remains terminal.
         """
         await emit_progress(progress, model_call_progress_event(message))
         # Set for the one retry after a provider's context-limit rejection.
@@ -2062,6 +2078,16 @@ class ComposerServiceImpl:
                     context_budget=budget_record,
                 )
                 await self._require_unused_tool_call_ids(completion, session_id, recorder)
+            except CurrentToolLoopThinkingRefused:
+                raise
+            except CredentialMaterialRefused as exc:
+                if not exc.from_model_output:
+                    raise
+                if rerequest_state.credential_answer_requested:
+                    raise
+                rerequest_state.credential_answer_requested = True
+                request_messages = [*llm_messages, UserMessage(MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE)]
+                continue
             except _MalformedLLMResponseError as unusable:
                 if last_chance and unusable.empty_reply is not None:
                     # The final editing round can close without prose. Keep the
@@ -2395,6 +2421,7 @@ class ComposerServiceImpl:
         # 2026-09-22). ``None`` = none known: the END gate reviews as before.
         completion_gates: CompletionGateFacts | None = None,
         provider_owner: ProviderInvocationOwner | None = None,
+        rerequest_state: _PrimaryRerequestState,
     ) -> _ClassifyOutcome:
         """Phase P5 of the compose loop — anti-anchor + turn accounting.
 
@@ -2679,22 +2706,20 @@ class ComposerServiceImpl:
                 reply_refused_by_context_budget = False
                 remaining = deadline - asyncio.get_event_loop().time()
                 provider_failures: tuple[type[Exception], ...] = (TimeoutError, _BadRequestLLMError, *advisor_provider_failure_types())
-                # Nothing is prepared, recorded or announced for a call that will not be made.
-                if remaining > 0:
+
+                # A reply with no advertised tools cannot carry protocol tool
+                # blocks on providers such as Bedrock Converse. The loop's
+                # messages are fitted to the context budget first; the request
+                # then carries each complete historical record as attributed
+                # text. The planning/audit history stays unchanged and no tool
+                # is enabled.
+                async def prepare_reply_delivery(
+                    request_messages: list[ComposerMessage], *, shed_all_history: bool = False
+                ) -> tuple[list[ComposerMessage], list[FunctionTool], BlobDeliveryAttempt | None, ComposerContextBudgetRecord] | None:
+                    nonlocal reply_refused_by_context_budget
                     try:
-                        # A reply with no advertised tools cannot carry protocol tool
-                        # blocks on providers such as Bedrock Converse. The loop's
-                        # messages are fitted to the context budget first; the request
-                        # then carries each complete historical record as attributed
-                        # text. The planning/audit history stays unchanged and no tool
-                        # is enabled.
-                        (
-                            selected_reply_messages,
-                            selected_reply_tools,
-                            reply_delivery,
-                            reply_budget_record,
-                        ) = await self._prepare_primary_delivery(
-                            messages=llm_messages,
+                        return await self._prepare_primary_delivery(
+                            messages=request_messages,
                             tools=recovery_tool_definitions(self._planner_dialect),
                             recorder=recorder,
                             turn_evidence=turn_evidence,
@@ -2707,6 +2732,7 @@ class ComposerServiceImpl:
                             # The shed notice is sent below, after this stage's own announcement.
                             progress=None,
                             reply_stage=True,
+                            shed_all_history=shed_all_history,
                         )
                     except ComposerConvergenceError as refusal:
                         if refusal.reason != "context_budget_exceeded":
@@ -2720,7 +2746,6 @@ class ComposerServiceImpl:
                         measured = refusal.evidence
                         if type(measured) is not ContextBudgetEvidence:
                             raise AuditIntegrityError("A refused reply stage requires the measured size of its request") from refusal
-                        reply = None
                         reply_refused_by_context_budget = True
                         await self._completion._persist_reply_stage_refusal(
                             ReplyStageRefusal(
@@ -2734,7 +2759,18 @@ class ComposerServiceImpl:
                             session_id=session_id,
                             session_operation_context=session_operation_context,
                         )
-                    else:
+                        return None
+
+                # Nothing is prepared, recorded or announced for a call that will not be made.
+                if remaining > 0:
+                    prepared_reply = await prepare_reply_delivery(llm_messages)
+                    if prepared_reply is not None:
+                        (
+                            selected_reply_messages,
+                            selected_reply_tools,
+                            reply_delivery,
+                            reply_budget_record,
+                        ) = prepared_reply
                         reply_completion: _AdmittedLLMCompletion | None = None
                         reply_timeout = remaining
                         # Set for the one resend after a provider's context-limit rejection.
@@ -2763,6 +2799,33 @@ class ComposerServiceImpl:
                                     provider_custody=self._new_primary_custody(provider_owner),
                                     context_budget=reply_budget_record,
                                 )
+                            except CurrentToolLoopThinkingRefused:
+                                raise
+                            except CredentialMaterialRefused as exc:
+                                if not exc.from_model_output:
+                                    raise
+                                next_timeout = _reply_rerequest_timeout(
+                                    deadline=deadline,
+                                    now=asyncio.get_event_loop().time(),
+                                    already_requested=rerequest_state.credential_answer_requested,
+                                )
+                                if next_timeout is None:
+                                    break
+                                reply_timeout = next_timeout
+                                rerequest_state.credential_answer_requested = True
+                                prepared_reply = await prepare_reply_delivery(
+                                    [*llm_messages, UserMessage(MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE)],
+                                    shed_all_history=reply_resent,
+                                )
+                                if prepared_reply is None:
+                                    break
+                                (
+                                    selected_reply_messages,
+                                    selected_reply_tools,
+                                    reply_delivery,
+                                    reply_budget_record,
+                                ) = prepared_reply
+                                continue
                             except _BadRequestLLMError as rejection:
                                 unshed_history = any(
                                     kind is not None and chat_index not in reply_budget_record.shed_history_indices
@@ -2783,26 +2846,15 @@ class ComposerServiceImpl:
                                 # and send once more. Only smaller than the request already
                                 # admitted, so the budget cannot refuse it.
                                 reply_resent = True
+                                prepared_reply = await prepare_reply_delivery(llm_messages, shed_all_history=True)
+                                if prepared_reply is None:
+                                    break
                                 (
                                     selected_reply_messages,
                                     selected_reply_tools,
                                     reply_delivery,
                                     reply_budget_record,
-                                ) = await self._prepare_primary_delivery(
-                                    messages=llm_messages,
-                                    tools=recovery_tool_definitions(self._planner_dialect),
-                                    recorder=recorder,
-                                    turn_evidence=turn_evidence,
-                                    budget_frame=budget_frame,
-                                    state=state,
-                                    initial_version=initial_version,
-                                    composition_turns_used=composition_turns_used,
-                                    discovery_turns_used=discovery_turns_used,
-                                    failed_turn=failed_turn,
-                                    progress=None,
-                                    reply_stage=True,
-                                    shed_all_history=True,
-                                )
+                                ) = prepared_reply
                                 continue
                             except provider_failures:
                                 # The call audit retains the failure; a trusted notice
@@ -3010,6 +3062,7 @@ class ComposerServiceImpl:
                     session_id=session_id,
                     provider_owner=provider_owner,
                     turn_evidence=turn_evidence,
+                    rerequest_state=rerequest_state,
                     last_chance=True,
                     persisted_tool_call_turn=persisted_tool_call_turn,
                 )
@@ -3406,6 +3459,7 @@ class ComposerServiceImpl:
         # dispatch checkpoint to hook and is covered by the output-contract
         # clause instead, not by elision.
         pending_advisor_elision_indices: list[int] = []
+        rerequest_state = _PrimaryRerequestState()
 
         while True:
             # The compose-loop audit path captures the state id observed
@@ -3428,6 +3482,7 @@ class ComposerServiceImpl:
                     session_id=session_id,
                     provider_owner=provider_owner,
                     turn_evidence=turn_evidence,
+                    rerequest_state=rerequest_state,
                 )
             except (
                 ComposerConvergenceError,
@@ -4068,6 +4123,7 @@ class ComposerServiceImpl:
                 advisor_review_state=advisor_review_state,
                 completion_gates=completion_gates,
                 provider_owner=provider_owner,
+                rerequest_state=rerequest_state,
             )
             composition_turns_used += classify.composition_turns_delta
             discovery_turns_used += classify.discovery_turns_delta
@@ -4274,7 +4330,7 @@ class ComposerServiceImpl:
             try:
                 if provider_custody is None:
                     return await self._provider_gateway._call_llm_with_audit(
-                        messages, tools, timeout=remaining, recorder=recorder, credential_state=state, context_budget=context_budget
+                        messages, tools, timeout=remaining, recorder=recorder, context_budget=context_budget
                     )
                 return await self._provider_gateway._call_llm_with_audit(
                     messages,
@@ -4282,7 +4338,6 @@ class ComposerServiceImpl:
                     timeout=remaining,
                     recorder=recorder,
                     provider_custody=provider_custody,
-                    credential_state=state,
                     context_budget=context_budget,
                 )
             except PromptGuardRefused as exc:

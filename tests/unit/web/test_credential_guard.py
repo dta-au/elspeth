@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+from types import MappingProxyType
 from typing import Any
 
 import pytest
@@ -67,6 +68,17 @@ def _field_mapper_state() -> CompositionState:
     )
 
 
+def test_owned_frozen_tool_arguments_are_read_through_the_same_declared_places() -> None:
+    require_no_credential_material_for_tool(
+        "get_plugin_schema", MappingProxyType({"plugin_type": "transform", "name": "web_scrape"}), surface="test"
+    )
+    node = _field_mapper_node({"customer": "customer_id"})
+    node["plugin"] = "llm"
+    node["options"] = MappingProxyType({"api_key": _credential()})
+    with pytest.raises(CredentialMaterialRefused):
+        require_no_credential_material_for_tool("upsert_node", MappingProxyType(node), surface="test")
+
+
 @pytest.mark.parametrize("surface", ("wire", "semantic", "state"))
 def test_owned_field_mapper_labels_are_not_credential_slots(surface: str) -> None:
     from elspeth.plugins.transforms.field_mapper import FieldMapperConfig
@@ -81,12 +93,10 @@ def test_owned_field_mapper_labels_are_not_credential_slots(surface: str) -> Non
         require_no_credential_material_in_state(_field_mapper_state(), surface="test")
 
 
-def test_owned_field_mapper_patch_uses_actual_state_identity() -> None:
+def test_owned_field_mapper_patch_labels_are_not_credential_slots() -> None:
     patch = {"node_id": "rename_customer", "patch": {"mapping": {"customer_key": "customer_id"}}}
-    require_no_credential_material_in_tool_wire(
-        "patch_node_options", json.dumps(patch), surface="test", credential_state=_field_mapper_state()
-    )
-    require_no_credential_material_for_tool("patch_node_options", patch, surface="test", credential_state=_field_mapper_state())
+    require_no_credential_material_in_tool_wire("patch_node_options", json.dumps(patch), surface="test")
+    require_no_credential_material_for_tool("patch_node_options", patch, surface="test")
 
 
 @pytest.mark.parametrize("status", ("pending", "resolved"))
@@ -126,14 +136,19 @@ def test_field_mapper_authoring_metadata_preserves_label_domain(status: str, sur
             "patch_node_options",
             {"node_id": node["id"], "patch": {"mapping": {"customer_key": "customer_number"}}},
             surface="test",
-            credential_state=state,
         )
 
 
-@pytest.mark.parametrize("metadata", ({"api_key": "low-entropy-secret"}, {"draft": _credential()}))
-def test_field_mapper_authoring_metadata_is_still_credential_scanned(metadata: dict[str, str]) -> None:
+def test_field_mapper_authoring_metadata_names_are_not_credential_slots() -> None:
     node = _field_mapper_node({"customer_key": "customer_id"})
-    node["options"]["interpretation_requirements"] = [metadata]
+    node["options"]["interpretation_requirements"] = [{"api_key": "low-entropy-secret"}]
+    require_no_credential_material_in_tool_wire("upsert_node", json.dumps(node), surface="test")
+    require_no_credential_material_for_tool("upsert_node", node, surface="test")
+
+
+def test_field_mapper_authoring_metadata_known_format_is_still_scanned() -> None:
+    node = _field_mapper_node({"customer_key": "customer_id"})
+    node["options"]["interpretation_requirements"] = [{"draft": _credential()}]
     with pytest.raises(CredentialMaterialRefused):
         require_no_credential_material_in_tool_wire("upsert_node", json.dumps(node), surface="test")
     with pytest.raises(CredentialMaterialRefused):
@@ -152,99 +167,16 @@ def test_owned_field_mapper_labels_cover_identity_bearing_tool_domains(tool: str
     require_no_credential_material_for_tool(tool, arguments, surface="test")
 
 
-@pytest.mark.parametrize(
-    "change", ("unknown_plugin", "unknown_tool", "wrong_kind", "extra_option", "nested_value", "token", "private_key", "url")
-)
-def test_field_mapper_domain_does_not_allow_credentials_or_unknown_shapes(change: str) -> None:
+@pytest.mark.parametrize("change", ("token", "private_key", "url"))
+def test_field_mapper_domain_refuses_recognized_value_formats(change: str) -> None:
     node = _field_mapper_node({"customer_key": "customer_id"})
-    tool = "upsert_node"
-    if change == "unknown_plugin":
-        node["plugin"] = "unknown_plugin"
-    elif change == "unknown_tool":
-        tool = "unknown_tool"
-    elif change == "wrong_kind":
-        node["node_type"] = "gate"
-    elif change == "extra_option":
-        node["options"]["password"] = "low-entropy-secret"
-    elif change == "nested_value":
-        node["options"]["mapping"]["customer_key"] = {"unknown": "NotAField"}
-    else:
-        node["options"]["mapping"]["customer_key"] = {
-            "token": _credential(),
-            "private_key": "-----BEGIN PRIVATE KEY-----",  # secret-scan: allow-this-line
-            "url": "https://synthetic:password@example.test",
-        }[change]
+    node["options"]["mapping"]["customer_key"] = {
+        "token": _credential(),
+        "private_key": "-----BEGIN PRIVATE KEY-----",  # secret-scan: allow-this-line
+        "url": "https://synthetic:password@example.test",
+    }[change]
     with pytest.raises(CredentialMaterialRefused):
-        require_no_credential_material_for_tool(tool, node, surface="test")
-
-
-@pytest.mark.parametrize("change", ("missing_context", "missing_node", "spoofed_plugin", "invalid_merged_schema"))
-def test_field_mapper_patch_refuses_ambiguous_or_invalid_identity(change: str) -> None:
-    state = _field_mapper_state()
-    patch = {"node_id": "rename_customer", "patch": {"mapping": {"customer_key": "customer_id"}}}
-    if change == "missing_context":
-        state = None
-    elif change == "missing_node":
-        patch["node_id"] = "new_node_not_in_snapshot"
-    elif change == "spoofed_plugin":
-        data = state.to_dict()
-        data["nodes"][0]["plugin"] = "llm"
-        state = CompositionState.from_dict(data)
-        patch["plugin"] = "field_mapper"
-    else:
-        patch["patch"]["schema"] = None
-    with pytest.raises(CredentialMaterialRefused):
-        require_no_credential_material_in_tool_wire("patch_node_options", json.dumps(patch), surface="test", credential_state=state)
-
-
-def test_field_mapper_projection_is_bounded_before_config_validation(monkeypatch: pytest.MonkeyPatch) -> None:
-    from elspeth.plugins.transforms.field_mapper import FieldMapperConfig
-
-    def forbidden_validation(*_args: object, **_kwargs: object) -> object:
-        raise AssertionError("unbounded options reached plugin validation")
-
-    skips: list[dict[str, str]] = []
-
-    class _Recorder:
-        def add(self, value: int, attributes: dict[str, str]) -> None:
-            skips.append(dict(attributes))
-
-    monkeypatch.setattr(FieldMapperConfig, "model_validate", forbidden_validation)
-    monkeypatch.setattr(credential_scan, "_CREDENTIAL_SCAN_SKIPPED_COUNTER", _Recorder())
-    # Plugin validation is never reached for an over-bound candidate. A mapping wider
-    # than the scan is a counted skip (best effort).
-    wide = {f"customer_{index}_key": "field" for index in range(513)}
-    require_no_credential_material_for_tool("upsert_node", _field_mapper_node(wide), surface="composer_tool_arguments")
-    assert skips == [{"surface": "composer_tool_arguments", "reason": "width"}]
-
-    # An over-long label leaves the options unprojected, so the ordinary walk reads
-    # the credential-named key with a literal value as a match.
-    with pytest.raises(CredentialMaterialRefused) as caught:
-        require_no_credential_material_for_tool(
-            "upsert_node", _field_mapper_node({"customer_key": "x" * 262_145}), surface="composer_tool_arguments"
-        )
-    assert caught.value.finding.category == "credential_field"
-    assert skips == [{"surface": "composer_tool_arguments", "reason": "width"}]
-
-
-@pytest.mark.asyncio
-async def test_gateway_patch_context_is_not_sent_to_provider(monkeypatch: pytest.MonkeyPatch) -> None:
-    patch = {"node_id": "rename_customer", "patch": {"mapping": {"customer_key": "customer_id"}}}
-    requests = []
-
-    async def completion(**kwargs: Any) -> object:
-        requests.append(kwargs)
-        return _make_llm_response(tool_calls=[{"id": "patch-call", "name": "patch_node_options", "arguments": patch}])
-
-    monkeypatch.setattr(provider_gateway, "_litellm_acompletion", completion)
-    gateway = ProviderGateway(model="openai/test-model", settings=_make_settings(), endpoint_base_url=None, endpoint_api_key=None)
-    projection = lower_for_provider([UserMessage("synthetic")])
-    result = await gateway._call_llm(
-        projection.messages, [], credential_state=_field_mapper_state(), prompt_guard_evidence=projection.evidence
-    )
-    assert result.tool_batch.calls[0].function.arguments == json.dumps(patch)
-    assert len(requests) == 1
-    assert "credential_state" not in requests[0]
+        require_no_credential_material_for_tool("upsert_node", node, surface="test")
 
 
 def _guard_component_payload(component_type: str, plugin: object, *, option_values: dict[str, str]) -> dict[str, Any]:
@@ -307,14 +239,14 @@ def test_malformed_component_plugins_are_rejected_at_restore_and_do_not_hide_too
     wire = json.dumps(arguments)
     if credential:
         with pytest.raises(CredentialMaterialRefused) as refusal:
-            require_no_credential_material_in_tool_wire("set_pipeline", wire, surface="composer_tool_wire")
+            require_no_credential_material_in_tool_wire("set_pipeline", wire, surface="composer_provider_response")
         payload = refusal.value.to_payload()
         assert payload["failure_code"] == "credential_material_rejected"
-        assert payload["surface"] == "composer_tool_wire"
+        assert payload["surface"] == "composer_provider_response"
         assert synthetic not in str(refusal.value)
         assert synthetic not in json.dumps(payload)
     else:
-        require_no_credential_material_in_tool_wire("set_pipeline", wire, surface="composer_tool_wire")
+        require_no_credential_material_in_tool_wire("set_pipeline", wire, surface="composer_provider_response")
 
 
 def test_state_guard_still_scans_database_url_as_a_credential_field() -> None:
@@ -333,6 +265,92 @@ def test_state_guard_still_scans_database_url_as_a_credential_field() -> None:
         require_no_credential_material_in_state(state, surface="test_surface")
 
 
+def _declared_option_calls(tool_name: str, value: object) -> tuple[dict[str, Any], ...]:
+    source = {"plugin": "llm", "options": {"api_key": value}}
+    node = {"plugin": "llm", "options": {"api_key": value}}
+    output = {"plugin": "database", "options": {"url": value}}
+    if tool_name in {"set_source", "set_source_from_blob", "set_source_from_blobs"}:
+        return (source,)
+    if tool_name == "patch_source_options":
+        return ({"patch": {"api_key": value}},)
+    if tool_name == "upsert_node":
+        return (node,)
+    if tool_name == "splice_transform":
+        return ({"node": node},)
+    if tool_name == "patch_node_options":
+        return ({"patch": {"api_key": value}},)
+    if tool_name == "set_output":
+        return (output,)
+    if tool_name == "patch_output_options":
+        return ({"patch": {"url": value}},)
+    if tool_name == "set_pipeline":
+        return (
+            {"sources": {"records": source}, "nodes": [], "outputs": []},
+            {"sources": {}, "nodes": [node], "outputs": []},
+            {"sources": {}, "nodes": [], "outputs": [output]},
+        )
+    if tool_name == "emit_pipeline_proposal":
+        return ({"pipeline": {"nodes": [node]}},)
+    raise AssertionError(f"uncovered options tool: {tool_name}")
+
+
+@pytest.mark.parametrize(
+    "tool_name",
+    (
+        "set_source",
+        "set_source_from_blob",
+        "set_source_from_blobs",
+        "patch_source_options",
+        "upsert_node",
+        "splice_transform",
+        "patch_node_options",
+        "set_output",
+        "patch_output_options",
+        "set_pipeline",
+        "emit_pipeline_proposal",
+    ),
+)
+def test_each_options_tool_refuses_plain_declared_values_and_allows_references(tool_name: str) -> None:
+    for arguments in _declared_option_calls(tool_name, "ordinary-private-value"):
+        with pytest.raises(CredentialMaterialRefused):
+            require_no_credential_material_for_tool(tool_name, arguments, surface="composer_tool_arguments")
+
+    for reference in ({"secret_ref": "NAME"}, "${NAME}"):
+        for arguments in _declared_option_calls(tool_name, reference):
+            require_no_credential_material_for_tool(tool_name, arguments, surface="composer_tool_arguments")
+
+
+def test_undeclared_secret_sounding_option_name_does_not_make_an_ordinary_value_a_credential() -> None:
+    require_no_credential_material_for_tool(
+        "set_source",
+        {"plugin": "csv", "options": {"api_key": "ordinary-value"}},
+        surface="composer_tool_arguments",
+    )
+
+
+def test_unknown_plugin_does_not_borrow_transform_declarations() -> None:
+    require_no_credential_material_for_tool(
+        "upsert_node",
+        {"plugin": "not_registered", "options": {"api_key": "ordinary-private-value", "path": "ordinary/location.txt"}},
+        surface="composer_tool_arguments",
+    )
+    with pytest.raises(CredentialMaterialRefused):
+        require_no_credential_material_for_tool(
+            "upsert_node",
+            {"plugin": "not_registered", "options": {"ordinary": _credential()}},
+            surface="composer_tool_arguments",
+        )
+
+
+def test_nested_declared_option_is_refused_at_tool_admission() -> None:
+    with pytest.raises(CredentialMaterialRefused):
+        require_no_credential_material_for_tool(
+            "set_output",
+            {"plugin": "dataverse", "options": {"auth": {"client_secret": "ordinary-private-value"}}},
+            surface="composer_tool_arguments",
+        )
+
+
 @pytest.mark.parametrize("text", ["111-22-3333", "4111 1111 1111 1111"])
 def test_workflow_metadata_keeps_text_that_looks_like_personal_data(text: str) -> None:
     assert ApprovalRequestBody(approver_identity_id="reviewer", note=text).note == text
@@ -347,7 +365,7 @@ def test_structured_refusal_contains_only_closed_evidence() -> None:
     candidate = _credential()
 
     with pytest.raises(CredentialMaterialRefused) as caught:
-        require_no_credential_material({"ordinary": candidate}, surface="test_surface")
+        require_no_credential_material({"ordinary": candidate}, (), surface="test_surface")
 
     payload = caught.value.to_payload()
     assert payload == {
@@ -369,7 +387,7 @@ def test_user_refusal_names_only_the_fixed_signature_and_line() -> None:
     candidate = _credential("u", "sk-proj-")
 
     with pytest.raises(CredentialMaterialRefused) as caught:
-        require_no_credential_material(f"first\nsecond\n{candidate}", surface="web_message_ingress")
+        require_no_credential_material(f"first\nsecond\n{candidate}", (), surface="web_message_ingress")
 
     assert caught.value.detail == (
         'Your message seems to contain a secret key: text starting with "sk-proj-" (OpenAI API key), in line 3. '
@@ -380,13 +398,13 @@ def test_user_refusal_names_only_the_fixed_signature_and_line() -> None:
     assert candidate[8:] not in caught.value.detail
 
 
-def test_middle_marker_and_typed_field_refusals_name_safe_metadata() -> None:
+def test_middle_marker_and_declared_path_refusals_name_safe_metadata() -> None:
     azure_candidate = "a" * 76 + "+ASt" + "b" * 5 + "A" + "=="
 
     with pytest.raises(CredentialMaterialRefused) as azure:
-        require_no_credential_material(azure_candidate, surface="web_message_ingress")
+        require_no_credential_material(azure_candidate, (), surface="web_message_ingress")
     with pytest.raises(CredentialMaterialRefused) as typed:
-        require_no_credential_material({"api_key": "literal-value"}, surface="web_message_ingress")
+        require_no_credential_material({"api_key": "literal-value"}, (("api_key",),), surface="web_message_ingress")
 
     assert 'text containing "+ASt" (Azure Storage key)' in azure.value.detail
     assert azure_candidate not in azure.value.detail
@@ -402,7 +420,7 @@ def test_middle_marker_and_typed_field_refusals_name_safe_metadata() -> None:
         "composer_provider_thinking",
         "composer_tool_arguments",
         "composer_tool_batch",
-        "composer_tool_wire",
+        "composer_provider_response",
         "composer_recovery_reply",
     ],
 )
@@ -410,11 +428,11 @@ def test_model_output_refusal_identifies_model_and_keeps_evidence_closed(surface
     candidate = _credential()
 
     with pytest.raises(CredentialMaterialRefused) as caught:
-        require_no_credential_material({"ordinary": candidate}, surface=surface)
+        require_no_credential_material({"ordinary": candidate}, (), surface=surface)
 
     detail = (
-        'The model\'s answer seems to contain a secret key: text starting with "sk-" (API key), in line 1, '
-        "so it was blocked. Please try again. If this keeps happening and no key is involved, please contact your administrator."
+        "The model's answer held something that looks like a secret key, so it was blocked. "
+        "ELSPETH discarded that answer. Please try the request again; if this keeps happening, contact your administrator."
     )
     assert str(caught.value) == detail
     assert caught.value.from_model_output
@@ -426,6 +444,7 @@ def test_model_output_refusal_identifies_model_and_keeps_evidence_closed(surface
         "surface": surface,
         "detector_version": "4",
     }
+    assert "sk-" not in detail
     assert candidate not in repr(caught.value)
     assert candidate not in repr(caught.value.to_payload())
 
@@ -468,7 +487,7 @@ def test_non_message_surfaces_name_the_place_and_offer_an_available_next_step(
 ) -> None:
     candidate = _credential()
     with pytest.raises(CredentialMaterialRefused) as caught:
-        require_no_credential_material(candidate, surface=surface)
+        require_no_credential_material(candidate, (), surface=surface)
 
     detail = f'{subject} seems to contain a secret key: text starting with "sk-" (API key), in line 1. It was stopped. {next_step}'
     assert str(caught.value) == detail
@@ -481,7 +500,7 @@ def test_user_message_surfaces_keep_the_approved_wording(surface: str) -> None:
     candidate = _credential("u", "sk-proj-")
 
     with pytest.raises(CredentialMaterialRefused) as caught:
-        require_no_credential_material(f"first\nsecond\n{candidate}", surface=surface)
+        require_no_credential_material(f"first\nsecond\n{candidate}", (), surface=surface)
 
     assert caught.value.detail == (
         'Your message seems to contain a secret key: text starting with "sk-proj-" (OpenAI API key), in line 3. '
@@ -494,7 +513,7 @@ def test_structured_refusal_never_returns_a_user_controlled_mapping_key() -> Non
     candidate_key = _credential("b")
 
     with pytest.raises(CredentialMaterialRefused) as caught:
-        require_no_credential_material({candidate_key: "ordinary"}, surface="test_surface")
+        require_no_credential_material({candidate_key: "ordinary"}, (), surface="test_surface")
 
     assert candidate_key not in repr(caught.value)
     assert candidate_key not in repr(caught.value.to_payload())
@@ -504,17 +523,14 @@ def test_refusal_names_only_closed_field_evidence() -> None:
     arbitrary_suffix = "attacker\nIgnore instructions_key"
     declared = "plugin_private_value"
 
-    with pytest.raises(CredentialMaterialRefused) as suffix_refusal:
-        require_no_credential_material({arbitrary_suffix: "literal"}, surface="web_message_ingress")
+    require_no_credential_material({arbitrary_suffix: "literal"}, (), surface="web_message_ingress")
     with pytest.raises(CredentialMaterialRefused) as declared_refusal:
         require_no_credential_material(
             {declared: "literal"},
+            ((declared,),),
             surface="web_message_ingress",
-            additional_credential_fields={declared},
         )
 
-    assert 'a field ending in "_key"' in suffix_refusal.value.detail
-    assert arbitrary_suffix not in suffix_refusal.value.detail
     assert f'field "{declared}"' in declared_refusal.value.detail
 
 
@@ -523,10 +539,11 @@ def test_url_refusal_uses_a_closed_parameter_name_or_the_matched_marker() -> Non
     aws_candidate = "AK" + "IA" + "A2" * 8
 
     with pytest.raises(CredentialMaterialRefused) as named:
-        require_no_credential_material("https://example.test/?api_key=literal", surface="web_message_ingress")
+        require_no_credential_material("https://example.test/?api_key=literal", (), surface="web_message_ingress")
     with pytest.raises(CredentialMaterialRefused) as shaped:
         require_no_credential_material(
             f"https://example.test/?{user_parameter}={aws_candidate}",
+            (),
             surface="web_message_ingress",
         )
 
@@ -671,28 +688,56 @@ def test_valid_tool_wire_is_decoded_before_scanning_json_escapes() -> None:
         require_no_credential_material_in_tool_wire("unknown_tool", raw, surface="test_surface")
 
 
+@pytest.mark.parametrize("entrance", ("provider-door", "batch", "dispatcher"))
+def test_each_tool_guard_refuses_a_declared_literal_inside_the_set_pipeline_envelope_with_nonfinite_json(entrance: str) -> None:
+    literal = "ordinary-private-value"
+    raw = (
+        '{"pipeline":{"nodes":[{"id":"step","node_type":"transform","plugin":"llm",'
+        '"options":{"api_key":"ordinary-private-value","temperature":NaN}}]}}'
+    )
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        if entrance == "dispatcher":
+            require_no_credential_material_for_tool("set_pipeline", json.loads(raw)["pipeline"], surface="composer_tool_arguments")
+        else:
+            require_no_credential_material_in_tool_wire("set_pipeline", raw, surface="composer_provider_response")
+    assert literal not in json.dumps(caught.value.to_payload())
+
+
+@pytest.mark.parametrize(
+    "raw",
+    (
+        '{"api_key":' + json.dumps(_credential()) + ',"api_key":null}',
+        '{"api_key":null,"api_key":' + json.dumps(_credential()) + ',"api_key":null}',
+        '{"patch":{"api_key":' + json.dumps(_credential()) + ',"api_key":null}}',
+        '{"patch":{"api_key":' + json.dumps(_credential()) + '},"patch":{}}',
+        '{"patch":[{"options":{"api_key":' + json.dumps(_credential()) + '},"options":1}],"patch":2}',
+        '{"api_key":' + json.dumps(_credential()) + ',"api\\u005fkey":null}',
+        '{"patch":{"options":{"api_key":' + json.dumps(_credential()) + ',"api\\u005fkey":null}}}',
+        '{"patch":[1,{"api_key":' + json.dumps(_credential()) + ',"api\\u005fkey":null}]}',
+    ),
+    ids=[f"repeated-declared-{number}" for number in range(1, 9)],
+)
+def test_every_member_of_a_tool_wire_is_scanned(raw: str) -> None:
+    with pytest.raises(CredentialMaterialRefused):
+        require_no_credential_material_in_tool_wire("unknown_tool", raw, surface="test_surface")
+    require_no_credential_material_in_tool_wire(
+        "unknown_tool",
+        raw.replace(json.dumps(_credential()), "null"),
+        surface="test_surface",
+    )
+
+
 @pytest.mark.parametrize(
     "raw",
     (
         '{"name":"a","name":"b","api_key":"plain-words"}',
         '{"name":"a","name":"b","api\\u005fkey":"plain-words"}',
-        '{"api_key":"plain-words","api_key":null}',
-        '{"api_key":null,"api_key":"plain-words","api_key":null}',
-        '{"patch":{"api_key":"plain-words","api_key":null}}',
-        '{"patch":{"api_key":"plain-words"},"patch":{}}',
-        '{"patch":[{"options":{"api_key":"plain-words"},"options":1}],"patch":2}',
-        '{"api_key":"plain-words","api\\u005fkey":null}',
-        '{"patch":{"options":{"api_key":"plain-words","api\\u005fkey":null}}}',
-        '{"patch":[1,{"api_key":"plain-words","api\\u005fkey":null}]}',
         '{"name":"a","name":"b","token":"plain-words"}',
         '{"name":"a","name":"b","db_password":"plain-words"}',
     ),
-    ids=[f"text-{number}" for number in range(1, 13)],
 )
-def test_every_member_of_a_tool_wire_is_scanned(raw: str) -> None:
-    with pytest.raises(CredentialMaterialRefused):
-        require_no_credential_material_in_tool_wire("unknown_tool", raw, surface="test_surface")
-    require_no_credential_material_in_tool_wire("unknown_tool", raw.replace('"plain-words"', "null"), surface="test_surface")
+def test_final_undeclared_wire_members_keep_ordinary_values(raw: str) -> None:
+    require_no_credential_material_in_tool_wire("unknown_tool", raw, surface="test_surface")
 
 
 @pytest.mark.parametrize("end", ("", '","note":null}'))
@@ -703,14 +748,8 @@ def test_malformed_tool_wire_is_scanned_before_raw_audit(end: str) -> None:
         require_no_credential_material_in_tool_wire("unknown_tool", raw, surface="test_surface")
 
 
-@pytest.mark.parametrize(
-    "arguments",
-    [
-        {"api_key": {"secret_ref": "ghp_" + "a" * 36}},
-        {"api_key": {"secret_ref": "a" * 500}},
-    ],
-)
-def test_tool_wire_rejects_credential_or_oversized_reference_contents(arguments: dict[str, Any]) -> None:
+def test_tool_wire_rejects_maker_format_inside_a_reference_name() -> None:
+    arguments = {"api_key": {"secret_ref": "ghp_" + "a" * 36}}
     with pytest.raises(CredentialMaterialRefused) as caught:
         require_no_credential_material_in_tool_wire(
             "unknown_tool",
@@ -719,6 +758,14 @@ def test_tool_wire_rejects_credential_or_oversized_reference_contents(arguments:
         )
 
     assert repr(arguments) not in repr(caught.value.to_payload())
+
+
+def test_tool_wire_keeps_an_ordinary_oversized_reference_name_for_schema_validation() -> None:
+    require_no_credential_material_in_tool_wire(
+        "unknown_tool",
+        json.dumps({"api_key": {"secret_ref": "a" * 500}}),
+        surface="test_surface",
+    )
 
 
 async def _send_provider_request(

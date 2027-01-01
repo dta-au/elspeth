@@ -183,7 +183,6 @@ class _RecordingLLM(_FakeComposeLLM):
         tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         self.seen.append(copy.deepcopy(list(messages)))
@@ -191,7 +190,6 @@ class _RecordingLLM(_FakeComposeLLM):
             messages,
             tools,
             provider_custody=provider_custody,
-            credential_state=credential_state,
             prompt_guard_evidence=prompt_guard_evidence,
         )
 

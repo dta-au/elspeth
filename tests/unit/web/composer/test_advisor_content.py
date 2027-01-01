@@ -28,10 +28,10 @@ def test_large_bound_utf8_body_is_scanned_whole_without_modifying_the_wire(skips
     text = "é" * 180_000 + "VISIBLE_TAIL_CANARY"
     messages = [{"role": "user", "content": text}]
     # Without the witness the default string limit stops the scan: a counted skip.
-    require_no_credential_material(messages, surface=_SURFACE)
+    require_no_credential_material(messages, (), surface=_SURFACE)
     assert skips == [{"surface": _SURFACE, "reason": "string_bytes"}]
     residual = scan_prepared_advisor_content(messages, (PreparedAdvisorContent(0, text),), role="advisor")
-    require_no_credential_material(residual, surface=_SURFACE)
+    require_no_credential_material(residual, (), surface=_SURFACE)
     assert skips == [{"surface": _SURFACE, "reason": "string_bytes"}]
     assert messages[0]["content"] == text
 
@@ -72,7 +72,7 @@ def test_only_the_bound_scalar_changes_traversal_extent(case, skip_reason, skips
     if case == "other_body":
         messages.append({"role": "user", "content": "x" * 300_000})
     elif case == "nested_credential":
-        messages[0]["other"] = {"api_key": "secret-value"}
+        messages[0]["other"] = {"ordinary": "AKIA" + "A" * 16}
     else:
         cycle = []
         cycle.append(cycle)
@@ -80,11 +80,11 @@ def test_only_the_bound_scalar_changes_traversal_extent(case, skip_reason, skips
     residual = scan_prepared_advisor_content(messages, (PreparedAdvisorContent(0, "Bound body"),), role="advisor")
     if skip_reason is None:
         with pytest.raises(CredentialMaterialRefused):
-            require_no_credential_material(residual, surface=_SURFACE)
+            require_no_credential_material(residual, (), surface=_SURFACE)
         assert skips == []
     else:
         # The other values keep the default limits: the scan stops there as a counted skip.
-        require_no_credential_material(residual, surface=_SURFACE)
+        require_no_credential_material(residual, (), surface=_SURFACE)
         assert skips == [{"surface": _SURFACE, "reason": skip_reason}]
 
 
@@ -120,7 +120,7 @@ def test_full_body_witness_preserves_each_residual_resource_limit(case, reason, 
         }
     messages[0]["other"] = value
     residual = scan_prepared_advisor_content(messages, (PreparedAdvisorContent(0, "Bound body"),), role="advisor")
-    require_no_credential_material(residual, surface=_SURFACE)
+    require_no_credential_material(residual, (), surface=_SURFACE)
     assert skips == [{"surface": _SURFACE, "reason": reason}]
 
 

@@ -13,6 +13,7 @@ import pytest
 
 from elspeth.contracts.composer_llm_audit import ComposerContextBudgetRecord, ComposerLLMCallStatus
 from elspeth.contracts.composer_messages import UserMessage, lower_for_provider
+from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.web.composer.audit import llm_call_audit_envelope
 from elspeth.web.composer.context_budget_apply import detached_request_wire_bytes
@@ -286,3 +287,22 @@ def test_filtered_private_request_is_never_used_as_the_exact_token_anchor() -> N
 
     assert anchor.tokens is None
     assert anchor.reason == "recognized_credential"
+
+
+def test_unsupported_filtered_request_keeps_its_content_but_is_not_an_exact_token_anchor() -> None:
+    messages = (UserMessage("ordinary"),)
+    private = PrivateProviderContext("filtered", '{"messages":[],"tools":null}', ("unsupported",))
+    call = _make_call(model_requested=_COMPOSER, tool_contract_dialect=None, prompt_tokens=1, private_request=private)
+
+    anchor = request_anchor(
+        calls=(call,),
+        model=_COMPOSER,
+        dialect=None,
+        messages=messages,
+        tools=None,
+        mutable_positions=frozenset(),
+    )
+
+    assert private.canonical is not None
+    assert anchor.tokens is None
+    assert anchor.reason == "unsupported"

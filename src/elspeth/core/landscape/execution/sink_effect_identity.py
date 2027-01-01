@@ -100,7 +100,7 @@ def _closed_safe_value(value: object, path: str) -> object:
 # The settings of an output are a finite copy of plain values here, so the detector reads all of them.
 # With its limits for foreign data, a table of more than 512 columns would count as a credential.
 _WHOLE_VALUE: Final = CredentialTraversalPolicy(
-    max_depth=sys.maxsize, max_nodes=sys.maxsize, max_width=sys.maxsize, max_string_bytes=sys.maxsize
+    declared_credential_paths=(), max_depth=sys.maxsize, max_nodes=sys.maxsize, max_width=sys.maxsize, max_string_bytes=sys.maxsize
 )
 
 

@@ -12,7 +12,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
-from typing import Any, Final, Literal, TypedDict, final
+from typing import Any, Final, Literal, TypedDict, cast, final
 
 from pydantic import JsonValue
 
@@ -25,6 +25,7 @@ from elspeth.contracts.json_parser import parse_json_strict
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.web.composer.bounded_json import bounded_json_loads
 from elspeth.web.composer.inline_content import INLINE_CONTENT_MARKER
+from elspeth.web.composer.recorded_call import recorded_call_text
 from elspeth.web.composer.stored_tool_invocation import StoredToolInvocation, read_recorded_variant
 from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.validation import _redact_sensitive_content
@@ -83,12 +84,24 @@ def _retained_text(tool_name: str, name: str, value: str | None, gaps: list[str]
     if type(value) is not str:
         raise AuditIntegrityError("Visible tool evidence requires exact serialized strings")
     holds_pipeline = tool_name in {"set_pipeline", "emit_pipeline_proposal"}
-    if holds_pipeline:
+    if holds_pipeline and name == "selected_result":
         value, gap = _inline_custody_safe_text(value)
         if gap is not None:
             gaps.append(name + "_" + gap)
             return None
         assert value is not None
+    if name != "selected_result":
+        recorded = recorded_call_text(tool_name, value)
+        if recorded.text is None:
+            gaps.append(name + "_" + cast(str, recorded.gap))
+            return None
+        value = recorded.text
+        if holds_pipeline:
+            value, gap = _inline_custody_safe_text(value)
+            if gap is not None:
+                gaps.append(name + "_" + gap)
+                return None
+            assert value is not None
     redacted = _redact_sensitive_content(value)
     if holds_pipeline:
         projected_redacted, gap = _inline_custody_safe_text(redacted)
@@ -100,6 +113,7 @@ def _retained_text(tool_name: str, name: str, value: str | None, gaps: list[str]
     try:
         require_no_credential_material(
             redacted,
+            (),
             surface="composer_visible_tool_persistence",
             max_string_bytes=max(DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_string_bytes, len(redacted.encode("utf-8"))),
         )
@@ -107,6 +121,22 @@ def _retained_text(tool_name: str, name: str, value: str | None, gaps: list[str]
         gaps.append(name + "_credential_disclosure_refused")
         return None
     return redacted
+
+
+type ReceivedArgumentsGap = Literal[
+    "received_arguments_credential_disclosure_refused",
+    "received_arguments_credential_redaction_invalid_json",
+    "received_arguments_duplicate_keys",
+    "received_arguments_inline_custody_projection_unavailable",
+    "received_arguments_malformed_json",
+]
+
+
+def retained_received_arguments(tool_name: str, value: str) -> tuple[str | None, ReceivedArgumentsGap | None]:
+    """Return one model-received call projection and its value-free gap, if any."""
+    gaps: list[str] = []
+    retained = _retained_text(tool_name, "received_arguments", value, gaps)
+    return retained, cast(ReceivedArgumentsGap, gaps[0]) if gaps else None
 
 
 class VisibleToolEventContent(TypedDict):

@@ -117,9 +117,9 @@ ADMITTED_SCOPES: dict[str, SecretScope | None] = {SOURCE_KEY: None, NODE_KEY: No
 
 WIRING = SecretWiringPolicy(
     rules=(
-        SecretWiringRule(secret=SOURCE_KEY, component_type="source", plugin="csv", option_key="api_key"),
-        SecretWiringRule(secret=NODE_KEY, component_type="transform", plugin="value_transform", option_key="api_key"),
-        SecretWiringRule(secret=SINK_TOKEN, component_type="sink", plugin="csv", option_key="token"),
+        SecretWiringRule(secret=SOURCE_KEY, component_type="source", plugin="llm", option_key="api_key"),
+        SecretWiringRule(secret=NODE_KEY, component_type="transform", plugin="llm", option_key="api_key"),
+        SecretWiringRule(secret=SINK_TOKEN, component_type="sink", plugin="database", option_key="url"),
     )
 )
 
@@ -172,13 +172,9 @@ def _node(node_id: str, node_type: str, **fields: Any) -> NodeSpec:
 def _authored(source_options: Mapping[str, object] | None = None) -> CompositionState:
     return CompositionState(
         source=SourceSpec(
-            plugin="csv",
+            plugin="llm",
             on_success="rows",
-            options=(
-                {"path": "in.csv", "api_key": {"secret_ref": SOURCE_KEY}, "schema": {"mode": "observed"}}
-                if source_options is None
-                else source_options
-            ),
+            options=({"api_key": {"secret_ref": SOURCE_KEY}, "schema": {"mode": "observed"}} if source_options is None else source_options),
             on_validation_failure="discard",
             description="reads rows",
         ),
@@ -187,7 +183,7 @@ def _authored(source_options: Mapping[str, object] | None = None) -> Composition
             _node(
                 "enrich",
                 "transform",
-                plugin="value_transform",
+                plugin="llm",
                 on_error="discard",
                 options={
                     "api_key": "${" + NODE_KEY + "}",
@@ -250,8 +246,8 @@ def _authored(source_options: Mapping[str, object] | None = None) -> Composition
         outputs=(
             OutputSpec(
                 name="out",
-                plugin="csv",
-                options={"path": "out.csv", "token": {"secret_ref": SINK_TOKEN, "secret_scope": "server"}, "schema": {"mode": "observed"}},
+                plugin="database",
+                options={"url": {"secret_ref": SINK_TOKEN, "secret_scope": "server"}, "schema": {"mode": "observed"}},
                 on_write_failure="discard",
                 description="writes rows",
             ),
@@ -312,7 +308,7 @@ def _expected_sites(source_name: str) -> AdmittedSecretSites:
             AdmittedSecretSite(
                 ("transforms", NamedListEntry("search"), "options", "api_key"), PROFILE_KEY, "server", "marker", "operator_profile"
             ),
-            AdmittedSecretSite(("sinks", "out", "options", "token"), SINK_TOKEN, "server", "marker", "authored"),
+            AdmittedSecretSite(("sinks", "out", "options", "url"), SINK_TOKEN, "server", "marker", "authored"),
         )
     )
 
@@ -463,7 +459,7 @@ def _snapshot() -> PluginAvailabilitySnapshot:
     return PluginAvailabilitySnapshot.create(
         policy_hash="b" * 64,
         principal_scope="oidc:user",
-        available=frozenset({PluginId("source", "csv")}),
+        available=frozenset({PluginId("source", "llm")}),
         unavailable=(),
         selected=(),
         usable_profile_aliases=(),
@@ -684,7 +680,7 @@ def test_a_dotted_key_is_never_admitted_as_the_nested_path_a_rule_names() -> Non
     lowering = _lower(authored)
     assert lowering is not None
     lowered, references = lowering
-    nested_rule = SecretWiringRule(secret=SOURCE_KEY, component_type="source", plugin="csv", option_key="auth.api_key")
+    nested_rule = SecretWiringRule(secret=SOURCE_KEY, component_type="source", plugin="llm", option_key="auth.api_key")
     admission = admit_secret_sites(
         authored=authored,
         lowered=lowered,
@@ -704,7 +700,7 @@ def test_a_key_spelled_as_a_list_position_is_never_admitted_as_that_position() -
     lowering = _lower(authored)
     assert lowering is not None
     lowered, references = lowering
-    list_rule = SecretWiringRule(secret=SOURCE_KEY, component_type="source", plugin="csv", option_key="auth.[0]")
+    list_rule = SecretWiringRule(secret=SOURCE_KEY, component_type="source", plugin="llm", option_key="auth.[0]")
     admission = admit_secret_sites(
         authored=authored,
         lowered=lowered,
@@ -793,13 +789,13 @@ def test_a_key_spelled_as_an_index_too_long_for_int_is_refused_without_raising()
     assert leading_zero.addressable is True
 
 
-def test_a_list_position_stays_addressable_by_the_rule_that_names_it() -> None:
-    """The control for the test above: the same rule admits the list item it names."""
+def test_a_rule_cannot_make_a_list_position_credential_bearing() -> None:
+    """An addressable list position is still refused when the selected plugin does not declare it."""
     authored = _authored({"path": "in.csv", "auth": [{"secret_ref": SOURCE_KEY}], "schema": {"mode": "observed"}})
     lowering = _lower(authored)
     assert lowering is not None
     lowered, references = lowering
-    list_rule = SecretWiringRule(secret=SOURCE_KEY, component_type="source", plugin="csv", option_key="auth.[0]")
+    list_rule = SecretWiringRule(secret=SOURCE_KEY, component_type="source", plugin="llm", option_key="auth.[0]")
     admission = admit_secret_sites(
         authored=authored,
         lowered=lowered,
@@ -807,8 +803,16 @@ def test_a_list_position_stays_addressable_by_the_rule_that_names_it() -> None:
         inventory_names=frozenset(ADMITTED_SCOPES),
         secret_wiring_policy=SecretWiringPolicy(rules=(*WIRING.rules, list_rule)),
     )
-    assert [refusal for refusal in admission.refusals if refusal.secret_name == SOURCE_KEY] == []
-    assert [site.secret_name for site in admission.sites.sites if site.secret_name == SOURCE_KEY] == [SOURCE_KEY]
+    assert admission.refused
+    assert [site.document_path for site in admission.sites.sites if site.secret_name == SOURCE_KEY] == [
+        ("sources", "source", "options", "auth", 0)
+    ]
+    assert [
+        (item.component_id, item.plugin, [(violation.field_path, violation.secret_name) for violation in item.violations])
+        for item in admission.disallowed
+    ] == [("source", "llm", [("auth.[0]", SOURCE_KEY)])]
+    assert admission.unauthorized == ()
+    assert admission.refusals == ()
 
 
 # --- admission: plant through the authored state ----------------------------------------------------------------

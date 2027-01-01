@@ -2781,7 +2781,11 @@ class TestGetBlobContentGuards:
         from elspeth.web.composer.tools import blobs as composer_blob_tools
 
         # A smaller credential scan bound leaves an attachment at the limit readable.
-        monkeypatch.setattr(credential_material, "DEFAULT_CREDENTIAL_TRAVERSAL_POLICY", CredentialTraversalPolicy(max_string_bytes=1_024))
+        monkeypatch.setattr(
+            credential_material,
+            "DEFAULT_CREDENTIAL_TRAVERSAL_POLICY",
+            CredentialTraversalPolicy(declared_credential_paths=(), max_string_bytes=1_024),
+        )
         self._replace_content("x" * ATTACHMENT_CONTENT_MAX_BYTES)
         assert self._get_whole_content().success
         monkeypatch.undo()

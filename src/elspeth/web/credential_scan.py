@@ -40,7 +40,6 @@ CredentialScanSurface = Literal[
     "composer_source_inspection",
     "composer_tool_arguments",
     "composer_tool_batch",
-    "composer_tool_wire",
     "composer_visible_tool_persistence",
     "composer_yaml_import",
     "prompt_file_text",

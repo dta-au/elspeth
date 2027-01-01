@@ -470,25 +470,48 @@ def _llm_state_with_model_review(model_value: object) -> CompositionState:
 _SECRET_TARGETS = ("node", "source", "output")
 
 
+def _secret_option_key(target: str) -> str:
+    return "api_key" if target == "node" else "sas_token"
+
+
+def _with_declared_secret_target(state: CompositionState, target: str) -> CompositionState:
+    if target == "source":
+        source = state.sources["source"]
+        return replace(state, sources={"source": replace(source, plugin="azure_blob", options={"schema": {"mode": "observed"}})})
+    if target == "output":
+        output = state.outputs[0]
+        return replace(state, outputs=(replace(output, plugin="azure_blob", options={"schema": {"mode": "observed"}}),))
+    return state
+
+
 def _secret_wire(state: CompositionState, target: str) -> tuple[dict[str, Any], ToolContext]:
-    """Arguments and a wiring policy that admit ``OTHER_API_KEY`` into ``target``'s ``api_key``."""
+    """Arguments and a wiring policy that admit ``OTHER_API_KEY`` at a declared path on ``target``."""
+    option_key = _secret_option_key(target)
     if target == "node":
-        return {"name": "OTHER_API_KEY", "target": "node", "target_id": "classify", "option_key": "api_key"}, _secret_context()
+        return {"name": "OTHER_API_KEY", "target": "node", "target_id": "classify", "option_key": option_key}, _secret_context()
     component_type: Literal["source", "sink"]
     if target == "source":
         component_type = "source"
         plugin = state.sources["source"].plugin
-        args: dict[str, Any] = {"name": "OTHER_API_KEY", "target": "source", "option_key": "api_key"}
+        args: dict[str, Any] = {"name": "OTHER_API_KEY", "target": "source", "option_key": option_key}
     elif target == "output":
         component_type = "sink"
         plugin = state.outputs[0].plugin
-        args = {"name": "OTHER_API_KEY", "target": "output", "target_id": state.outputs[0].name, "option_key": "api_key"}
+        args = {"name": "OTHER_API_KEY", "target": "output", "target_id": state.outputs[0].name, "option_key": option_key}
     else:
         raise AssertionError(f"unknown secret target {target!r}")
     context = replace(
         _secret_context(),
         secret_wiring_policy=SecretWiringPolicy(
-            rules=(SecretWiringRule(secret="OTHER_API_KEY", component_type=component_type, plugin=plugin, option_key="api_key"),)
+            rules=(
+                SecretWiringRule(
+                    secret="OTHER_API_KEY",
+                    component_type=component_type,
+                    plugin=plugin,
+                    option_key=option_key,
+                    origin="https://reviews.blob.core.windows.net",
+                ),
+            )
         ),
     )
     return args, context
@@ -511,7 +534,7 @@ def test_wire_secret_ref_every_target_arm_refuses_a_drifted_resolved_review(targ
     any arm to an unreconciled result turns its row red.
     """
     drifted_model = {"blob_ref": "00000000-0000-4000-8000-000000000001", "mode": "inline_content", "sha256": "0" * 64}
-    state = _llm_state_with_model_review(drifted_model)
+    state = _with_declared_secret_target(_llm_state_with_model_review(drifted_model), target)
     args, context = _secret_wire(state, target)
 
     result = call_declared_tool("wire_secret_ref", args, state, context)
@@ -525,13 +548,13 @@ def test_wire_secret_ref_every_target_arm_refuses_a_drifted_resolved_review(targ
 
 @pytest.mark.parametrize("target", _SECRET_TARGETS)
 def test_wire_secret_ref_keeps_a_coherent_resolved_review(target: str) -> None:
-    state = _llm_state_with_model_review(_MODEL)
+    state = _with_declared_secret_target(_llm_state_with_model_review(_MODEL), target)
     args, context = _secret_wire(state, target)
 
     result = call_declared_tool("wire_secret_ref", args, state, context)
 
     assert result.success is True, [error.message for error in result.validation.errors]
     wired = result.updated_state
-    assert deep_thaw(_wired_component_options(wired, target))["api_key"] == {"secret_ref": "OTHER_API_KEY"}
+    assert deep_thaw(_wired_component_options(wired, target))[_secret_option_key(target)] == {"secret_ref": "OTHER_API_KEY"}
     assert _requirement_status(wired, "classify", "llm_model_choice") == "resolved"
     assert wired.version == state.version + 1

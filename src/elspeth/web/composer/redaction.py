@@ -208,6 +208,7 @@ _SAFE_PUBLIC_RESPONSE_INTEGER_FIELDS = frozenset(
 # producer census in tests/unit/web/composer/test_error_class_producer_census.py.
 _SAFE_ARG_ERROR_CLASSES = frozenset(
     {
+        "DuplicateJsonObjectNameError",
         "IntegerDomainError",
         "JSONDecodeError",
         "JsonBoundaryError",

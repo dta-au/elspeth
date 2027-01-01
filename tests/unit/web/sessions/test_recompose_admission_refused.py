@@ -21,7 +21,7 @@ from unittest.mock import AsyncMock
 import pytest
 from sqlalchemy import select
 
-from elspeth.contracts.credential_material import find_credential_material
+from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY, find_credential_material
 from elspeth.web.composer.protocol import ComposerAdmissionRefused, ComposerService, ComposerServiceError
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.sessions.models import chat_messages_table
@@ -121,7 +121,7 @@ def test_recompose_generic_composer_service_error_still_502_without_failure_code
 
 
 def _credential_refusal(surface: str) -> CredentialMaterialRefused:
-    finding = find_credential_material({"value": "sk-" + "c" * 20 + "T3Bl" + "bkFJ" + "C" * 20})
+    finding = find_credential_material({"value": "sk-" + "c" * 20 + "T3Bl" + "bkFJ" + "C" * 20}, DEFAULT_CREDENTIAL_TRAVERSAL_POLICY)
     assert finding is not None
     return CredentialMaterialRefused(surface=surface, finding=finding)
 

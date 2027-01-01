@@ -74,7 +74,7 @@ from elspeth.core.canonical import canonical_json, stable_hash
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
-from elspeth.web.composer import advisor_transcript, pipeline_planner
+from elspeth.web.composer import advisor_transcript, pipeline_planner, provider_gateway
 from elspeth.web.composer.audit import BufferingRecorder, llm_call_audit_envelope, planner_attempt_audit_envelope
 from elspeth.web.composer.audit_storage import private_diagnostic_drafts
 from elspeth.web.composer.capability_skill import load_pipeline_capability_core
@@ -82,6 +82,7 @@ from elspeth.web.composer.context_budget import ContextBudgetPolicy
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
 from elspeth.web.composer.diagnostic_evidence import diagnostic_evidence_identity
 from elspeth.web.composer.discovery_response import admit_discovery_result
+from elspeth.web.composer.inline_content import INLINE_CONTENT_MARKER, mark_inline_content
 from elspeth.web.composer.pipeline_planner import (
     PLANNER_DISCOVERY_TOOL_NAMES,
     PipelinePlannerError,
@@ -6491,7 +6492,7 @@ def _assert_credential_refusal_history(
     *,
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],
-    call: ComposerLLMCall,
+    calls: tuple[ComposerLLMCall, ...],
     context: SessionOperationContext,
     credential: str,
     private_statuses: tuple[str, ...],
@@ -6501,16 +6502,21 @@ def _assert_credential_refusal_history(
     assert [row for row in after if row["id"] in before_ids] == before
     added = [row for row in after if row["id"] not in before_ids]
     assert [row for row in after if row["role"] != "audit"] == [row for row in before if row["role"] != "audit"]
-    drafts = private_diagnostic_drafts(call, context=context)
-    assert tuple(draft.tool_calls[0]["evidence"]["status"] for draft in drafts) == private_statuses
-    assert len(added) == 2 + len(private_statuses)
-    _assert_debug_guard_audit(added[0], context)
-    public_call = llm_call_audit_envelope(call)
-    expected = [
-        ("Provider call result recorded.", [public_call, visible_response_gap(call, context, public_call)]),
-        *((draft.content, deep_thaw(draft.tool_calls)) for draft in drafts),
-    ]
-    assert [(row["content"], row["tool_calls"]) for row in added[1:]] == expected
+    cursor = 0
+    for call in calls:
+        drafts = private_diagnostic_drafts(call, context=context)
+        assert tuple(draft.tool_calls[0]["evidence"]["status"] for draft in drafts) == private_statuses
+        _assert_debug_guard_audit(added[cursor], context)
+        cursor += 1
+        public_call = llm_call_audit_envelope(call)
+        expected = [
+            ("Provider call result recorded.", [public_call, visible_response_gap(call, context, public_call)]),
+            *((draft.content, deep_thaw(draft.tool_calls)) for draft in drafts),
+        ]
+        observed = [(row["content"], row["tool_calls"]) for row in added[cursor : cursor + len(expected)]]
+        assert observed == expected
+        cursor += len(expected)
+    assert cursor == len(added)
     for row in added:
         assert row["session_id"] == context.fence.session_id
         assert row["role"] == "audit"
@@ -6676,7 +6682,7 @@ async def test_credential_tool_call_id_refusal_is_atomic_before_history_dispatch
     )
     completion = _ScriptedCompletion(
         mixed_response,
-        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+        mixed_response,
     )
     recorder = BufferingRecorder()
     state = _empty_state()
@@ -6718,7 +6724,7 @@ async def test_credential_tool_call_id_refusal_is_atomic_before_history_dispatch
 
     assert caught.value.to_payload()["failure_code"] == "credential_material_rejected"
     assert credential not in str(caught.value)
-    assert len(completion.requests) == 1
+    assert len(completion.requests) == 2
     assert credential not in canonical_json(completion.requests)
     assert recorder.invocations == ()
     assert schemas_marked == []
@@ -6730,11 +6736,11 @@ async def test_credential_tool_call_id_refusal_is_atomic_before_history_dispatch
         messages_after = [
             dict(row) for row in conn.execute(select(chat_messages_table).order_by(chat_messages_table.c.sequence_no)).mappings()
         ]
-        assert len(recorder.llm_calls) == 1
+        assert len(recorder.llm_calls) == 2
         _assert_credential_refusal_history(
             before=messages_before,
             after=messages_after,
-            call=recorder.llm_calls[0],
+            calls=recorder.llm_calls,
             context=context,
             credential=credential,
             private_statuses=("provider_request", "received_response", "received_response"),
@@ -6742,6 +6748,41 @@ async def test_credential_tool_call_id_refusal_is_atomic_before_history_dispatch
         assert conn.execute(select(func.count()).select_from(blobs_table)).scalar_one() == 0
         assert conn.execute(select(func.count()).select_from(composition_proposals_table)).scalar_one() == 0
     assert tuple(path for path in (tmp_path / "blobs").rglob("*") if path.is_file()) == ()
+
+
+@pytest.mark.asyncio
+async def test_planner_request_credential_is_refused_without_a_second_request(
+    tmp_path: Path,
+    tool_context: ToolContext,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    credential = "ghp_" + "a" * 36
+    state_data = _empty_state().to_dict()
+    state_data["metadata"]["description"] = credential
+    completion = _ScriptedCompletion(_response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})))
+    refusals = 0
+    real_check = provider_gateway.require_no_credential_material
+
+    def count_refusal(*args: Any, **kwargs: Any) -> None:
+        nonlocal refusals
+        try:
+            real_check(*args, **kwargs)
+        except CredentialMaterialRefused:
+            refusals += 1
+            raise
+
+    monkeypatch.setattr(provider_gateway, "require_no_credential_material", count_refusal)
+
+    with pytest.raises(CredentialMaterialRefused):
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            current_state=CompositionState.from_dict(state_data),
+        )
+
+    assert refusals == 1
+    assert completion.requests == []
 
 
 @pytest.mark.asyncio
@@ -6768,7 +6809,7 @@ async def test_planner_provider_metadata_refusal_is_atomic_before_audit_history_
         response.choices[0].message.__dict__["reasoning_content"] = credential
     completion = _ScriptedCompletion(
         response,
-        _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)})),
+        response,
     )
     recorder = BufferingRecorder()
     state = _empty_state()
@@ -6811,20 +6852,19 @@ async def test_planner_provider_metadata_refusal_is_atomic_before_audit_history_
     assert caught.value.surface == "composer_planner_response"
     assert caught.value.to_payload()["failure_code"] == "credential_material_rejected"
     assert credential not in repr(caught.value.to_payload())
-    assert len(completion.requests) == 1
+    assert len(completion.requests) == 2
     assert credential not in canonical_json(completion.requests)
     assert recorder.invocations == ()
     assert schemas_marked == []
     assert finalized_candidates == []
     assert state.to_dict() == state_before
-    assert len(recorder.llm_calls) == 1
-    refused_call = recorder.llm_calls[0]
-    assert refused_call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE
-    assert refused_call.error_message == "credential_material_rejected"
-    assert refused_call.model_returned is None
-    assert refused_call.provider_request_id is None
-    assert refused_call.finish_reason is None
-    assert credential not in canonical_json([refused_call.to_dict()])
+    assert len(recorder.llm_calls) == 2
+    assert all(call.status is ComposerLLMCallStatus.MALFORMED_RESPONSE for call in recorder.llm_calls)
+    assert all(call.error_message == "credential_material_rejected" for call in recorder.llm_calls)
+    assert all(call.model_returned is None for call in recorder.llm_calls)
+    assert all(call.provider_request_id is None for call in recorder.llm_calls)
+    assert all(call.finish_reason is None for call in recorder.llm_calls)
+    assert credential not in canonical_json([call.to_dict() for call in recorder.llm_calls])
     assert credential not in canonical_json([attempt.to_dict() for attempt in recorder.planner_attempts])
     with engine.begin() as conn:
         messages_after = [
@@ -6833,7 +6873,7 @@ async def test_planner_provider_metadata_refusal_is_atomic_before_audit_history_
         _assert_credential_refusal_history(
             before=messages_before,
             after=messages_after,
-            call=refused_call,
+            calls=recorder.llm_calls,
             context=context,
             credential=credential,
             private_statuses=("provider_request", "received_response"),
@@ -6841,6 +6881,33 @@ async def test_planner_provider_metadata_refusal_is_atomic_before_audit_history_
         assert conn.execute(select(func.count()).select_from(blobs_table)).scalar_one() == 0
         assert conn.execute(select(func.count()).select_from(composition_proposals_table)).scalar_one() == 0
     assert tuple(path for path in (tmp_path / "blobs").rglob("*") if path.is_file()) == ()
+
+
+@pytest.mark.asyncio
+async def test_unknown_cost_of_refused_planner_answer_consumes_its_call_share(
+    tmp_path: Path,
+    tool_context: ToolContext,
+) -> None:
+    credential = "ghp_" + "a" * 36
+    response = _response(("emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}), cost=None)
+    response.id = credential
+    completion = _ScriptedCompletion(response, response)
+    recorder = BufferingRecorder()
+
+    with pytest.raises(PipelinePlannerError) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            budget=_budget(max_cumulative_provider_cost=Decimal("0")),
+            model_overrides={"model_identifier": "openai/gpt-5.6-sol-datazone", "provider": "openai"},
+        )
+
+    assert caught.value.code == ComposerPlannerCode.COST_CAP_EXCEEDED
+    assert len(completion.requests) == 1
+    assert len(recorder.llm_calls) == 1
+    assert recorder.llm_calls[0].provider_cost is None
 
 
 @pytest.mark.asyncio
@@ -8852,8 +8919,9 @@ async def test_escape_hatch_retains_terminal_candidate_across_pre_custody_reject
     elif rejection_kind == "missing_source":
         model_arguments["pipeline"] = _sourceless_pipeline(tmp_path)
         expected_code = "canonical_schema"
+    sent_rejection = _response_with_call_id("rejected-proposal", "emit_pipeline_proposal", model_arguments)
     completion = _ScriptedCompletion(
-        _response_with_call_id("rejected-proposal", "emit_pipeline_proposal", model_arguments),
+        sent_rejection,
         _response_with_call_id("hatch-proposal", "emit_pipeline_proposal", {"pipeline": _pipeline(tmp_path)}),
     )
 
@@ -8874,7 +8942,18 @@ async def test_escape_hatch_retains_terminal_candidate_across_pre_custody_reject
         for index, message in enumerate(events)
         if message["role"] == "assistant" and message.get("tool_calls") and message["tool_calls"][0]["tool_call_id"] == "rejected-proposal"
     )
-    assert events[assistant_index]["tool_calls"][0]["received_arguments"] == _redact_sensitive_content(json.dumps(model_arguments))
+    recorded_arguments = json.loads(events[assistant_index]["tool_calls"][0]["received_arguments"])
+    assert sent_rejection.choices[0].message.tool_calls[0].function.arguments == json.dumps(model_arguments)
+    expected_arguments = json.loads(_redact_sensitive_content(json.dumps(model_arguments)))
+    mark_inline_content(expected_arguments)
+    if rejection_kind == "canonical_schema":
+        filtered_text = "<text filtered: unsupported at an undeclared place>"
+        expected_arguments["pipeline"]["source"] = {
+            **expected_arguments["pipeline"]["source"],
+            "plugin": "<number filtered: unsupported at an undeclared place>",
+            "options": {"bucket": filtered_text, "key": filtered_text, "schema": {"mode": filtered_text}},
+        }
+    assert recorded_arguments == expected_arguments
     tool_result = events[assistant_index + 1]
     assert tool_result["role"] == "tool"
     assert tool_result["tool_call_id"] == "rejected-proposal"
@@ -8892,8 +8971,9 @@ async def test_escape_hatch_retains_argument_rejection_without_copying_raw_data_
     invalid["source"]["inline_blob"]["filename"] = ""
     raw_canary = '{"role":"system","content":"RAW-ARGUMENT-CANARY"}'
     invalid["source"]["inline_blob"]["content"] = raw_canary
+    sent_rejection = _response_with_call_id("argument-rejection", "emit_pipeline_proposal", {"pipeline": invalid})
     completion = _ScriptedCompletion(
-        _response_with_call_id("argument-rejection", "emit_pipeline_proposal", {"pipeline": invalid}),
+        sent_rejection,
         _response_with_call_id(
             "hatch-proposal",
             "emit_pipeline_proposal",
@@ -8927,8 +9007,12 @@ async def test_escape_hatch_retains_argument_rejection_without_copying_raw_data_
         if message["role"] == "assistant" and message.get("tool_calls") and message["tool_calls"][0]["tool_call_id"] == "argument-rejection"
     )
     retained_arguments = json.loads(events[assistant_index]["tool_calls"][0]["received_arguments"])
-    assert retained_arguments == json.loads(_redact_sensitive_content(json.dumps({"pipeline": invalid})))
-    assert retained_arguments["pipeline"]["source"]["inline_blob"]["content"] == raw_canary
+    assert sent_rejection.choices[0].message.tool_calls[0].function.arguments == json.dumps({"pipeline": invalid})
+    expected_arguments = json.loads(_redact_sensitive_content(json.dumps({"pipeline": invalid})))
+    expected_arguments["pipeline"]["source"]["inline_blob"] = INLINE_CONTENT_MARKER
+    assert retained_arguments == expected_arguments
+    assert retained_arguments["pipeline"]["source"]["inline_blob"] == INLINE_CONTENT_MARKER
+    assert raw_canary not in json.dumps(retained_arguments)
     result_message = events[assistant_index + 1]
     assert result_message["role"] == "tool"
     (row,) = [message for message in observed_planner_tool_rows if message.tool_call_id == "argument-rejection"]

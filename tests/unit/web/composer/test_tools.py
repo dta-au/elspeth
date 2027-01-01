@@ -272,6 +272,7 @@ def _mock_catalog() -> MagicMock:
             config_fields=[],
         ),
         PluginSummary(name="aws_s3", description="S3 source", plugin_type="source", config_fields=[]),
+        PluginSummary(name="azure_blob", description="Azure Blob source", plugin_type="source", config_fields=[]),
     ]
     catalog.list_transforms.return_value = [
         PluginSummary(
@@ -312,6 +313,7 @@ def _mock_catalog() -> MagicMock:
         PluginSummary(name="json", description="JSON sink", plugin_type="sink", config_fields=[]),
         PluginSummary(name="text", description="Text sink", plugin_type="sink", config_fields=[]),
         PluginSummary(name="aws_s3", description="S3 sink", plugin_type="sink", config_fields=[]),
+        PluginSummary(name="azure_blob", description="Azure Blob sink", plugin_type="sink", config_fields=[]),
         PluginSummary(name="database", description="Database sink", plugin_type="sink", config_fields=[]),
     ]
     catalog.get_schema.return_value = PluginSchemaInfo(
@@ -1792,9 +1794,15 @@ class TestSecretTools:
         r1 = execute_tool(
             "set_source",
             {
-                "plugin": "csv",
+                "plugin": "azure_blob",
                 "on_success": "t1",
-                "options": {"path": "/data/in.csv", "schema": {"mode": "observed"}},
+                "options": {
+                    "account_url": "https://tools.blob.core.windows.net",
+                    "sas_token": {"secret_ref": "EARLIER_SAS_TOKEN"},
+                    "container": "input",
+                    "blob_path": "rows.csv",
+                    "schema": {"mode": "observed"},
+                },
                 "on_validation_failure": "quarantine",
             },
             state,
@@ -1807,21 +1815,27 @@ class TestSecretTools:
             {
                 "name": "OPENROUTER_API_KEY",
                 "target": "source",
-                "option_key": "api_key",
+                "option_key": "sas_token",
             },
             r1.updated_state,
             catalog,
             secret_service=svc,
             user_id="test-user",
-            secret_wiring_policy=_wiring_policy("OPENROUTER_API_KEY", "source", "csv", "api_key"),
+            secret_wiring_policy=_wiring_policy(
+                "OPENROUTER_API_KEY", "source", "azure_blob", "sas_token", origin="https://tools.blob.core.windows.net"
+            ),
         )
         assert r2.success is True
         assert _default_source(r2.updated_state) is not None
 
         opts = deep_thaw(_default_source(r2.updated_state).options)
-        assert opts["api_key"] == {"secret_ref": "OPENROUTER_API_KEY"}
-        # Original options preserved
-        assert opts["path"] == "/data/in.csv"
+        assert opts == {
+            "account_url": "https://tools.blob.core.windows.net",
+            "sas_token": {"secret_ref": "OPENROUTER_API_KEY"},
+            "container": "input",
+            "blob_path": "rows.csv",
+            "schema": {"mode": "observed"},
+        }
 
     def test_wire_secret_ref_rejects_source_non_credential_field(self) -> None:
         """wire_secret_ref must enforce the same placement policy as set_source."""
@@ -1956,7 +1970,7 @@ class TestSecretTools:
             {
                 "name": "OPENROUTER_API_KEY",
                 "target": "source",
-                "option_key": "api_key",
+                "option_key": "sas_token",
             },
             state,
             catalog,
@@ -2002,9 +2016,15 @@ class TestSecretTools:
         r1 = execute_tool(
             "set_source",
             {
-                "plugin": "csv",
+                "plugin": "azure_blob",
                 "on_success": "t1",
-                "options": {"path": "/data/in.csv", "schema": {"mode": "observed"}},
+                "options": {
+                    "account_url": "https://tools.blob.core.windows.net",
+                    "sas_token": {"secret_ref": "EARLIER_SAS_TOKEN"},
+                    "container": "input",
+                    "blob_path": "rows.csv",
+                    "schema": {"mode": "observed"},
+                },
                 "on_validation_failure": "quarantine",
             },
             state,
@@ -2016,13 +2036,15 @@ class TestSecretTools:
             {
                 "name": "OPENROUTER_API_KEY",
                 "target": "source",
-                "option_key": "api_key",
+                "option_key": "sas_token",
             },
             r1.updated_state,
             catalog,
             secret_service=svc,
             user_id="test-user",
-            secret_wiring_policy=_wiring_policy("OPENROUTER_API_KEY", "source", "csv", "api_key"),
+            secret_wiring_policy=_wiring_policy(
+                "OPENROUTER_API_KEY", "source", "azure_blob", "sas_token", origin="https://tools.blob.core.windows.net"
+            ),
         )
         assert r2.success is True
         assert r2.prior_validation is not None
@@ -2034,9 +2056,15 @@ class TestSecretTools:
         r = execute_tool(
             "set_source",
             {
-                "plugin": "csv",
+                "plugin": "azure_blob",
                 "on_success": "t1",
-                "options": {"path": "/data/in.csv", "schema": {"mode": "observed"}},
+                "options": {
+                    "account_url": "https://tools.blob.core.windows.net",
+                    "sas_token": {"secret_ref": "EARLIER_SAS_TOKEN"},
+                    "container": "input",
+                    "blob_path": "rows.csv",
+                    "schema": {"mode": "observed"},
+                },
                 "on_validation_failure": "quarantine",
             },
             _empty_state(),
@@ -2060,14 +2088,16 @@ class TestSecretTools:
             {
                 "name": "OPENROUTER_API_KEY",
                 "target": "source",
-                "option_key": "api_key",
+                "option_key": "sas_token",
             },
             state,
             catalog,
             secret_service=svc,
             user_id="test-user",
             prior_validation=threaded,
-            secret_wiring_policy=_wiring_policy("OPENROUTER_API_KEY", "source", "csv", "api_key"),
+            secret_wiring_policy=_wiring_policy(
+                "OPENROUTER_API_KEY", "source", "azure_blob", "sas_token", origin="https://tools.blob.core.windows.net"
+            ),
         )
         assert result.success is True
         assert result.prior_validation is threaded
@@ -2080,9 +2110,11 @@ class TestSecretTools:
         secret_args = {
             "name": "OPENROUTER_API_KEY",
             "target": "source",
-            "option_key": "api_key",
+            "option_key": "sas_token",
         }
-        wiring_policy = _wiring_policy("OPENROUTER_API_KEY", "source", "csv", "api_key")
+        wiring_policy = _wiring_policy(
+            "OPENROUTER_API_KEY", "source", "azure_blob", "sas_token", origin="https://tools.blob.core.windows.net"
+        )
         # Fresh (no threading)
         result_fresh = execute_tool(
             "wire_secret_ref",
@@ -2243,8 +2275,14 @@ class TestSecretWiringAuthorization:
             "set_output",
             {
                 "sink_name": "main",
-                "plugin": "csv",
-                "options": {"path": "/data/out.csv", "schema": {"mode": "observed"}},
+                "plugin": "azure_blob",
+                "options": {
+                    "account_url": "https://tools.blob.core.windows.net",
+                    "sas_token": {"secret_ref": "EARLIER_SAS_TOKEN"},
+                    "container": "output",
+                    "blob_path": "rows.csv",
+                    "schema": {"mode": "observed"},
+                },
                 "on_write_failure": "discard",
             },
             _empty_state(),
@@ -2253,16 +2291,24 @@ class TestSecretWiringAuthorization:
         assert r1.success is True
         result = execute_tool(
             "wire_secret_ref",
-            {"name": "SINK_API_KEY", "target": "output", "target_id": "main", "option_key": "api_key"},
+            {"name": "SINK_API_KEY", "target": "output", "target_id": "main", "option_key": "sas_token"},
             r1.updated_state,
             catalog,
             secret_service=self._svc(),
             user_id="test-user",
-            secret_wiring_policy=_wiring_policy("SINK_API_KEY", "sink", "csv", "api_key"),
+            secret_wiring_policy=_wiring_policy(
+                "SINK_API_KEY", "sink", "azure_blob", "sas_token", origin="https://tools.blob.core.windows.net"
+            ),
         )
         assert result.success is True
         output = next(o for o in result.updated_state.outputs if o.name == "main")
-        assert deep_thaw(output.options)["api_key"] == {"secret_ref": "SINK_API_KEY"}
+        assert deep_thaw(output.options) == {
+            "account_url": "https://tools.blob.core.windows.net",
+            "sas_token": {"secret_ref": "SINK_API_KEY"},
+            "container": "output",
+            "blob_path": "rows.csv",
+            "schema": {"mode": "observed"},
+        }
 
     def test_authorization_runs_before_marker_write_not_after(self) -> None:
         """A denied wiring never reaches placement/endpoint policy — the
@@ -4173,10 +4219,11 @@ class TestUpsertNodeRowUnion:
             {
                 "id": "aggregation_node",
                 "node_type": "aggregation",
-                "plugin": None,
+                "plugin": "batch_stats",
                 "input": "rows",
                 "on_success": "aggregated",
                 "on_error": "discard",
+                "options": {"schema": {"mode": "observed"}, "value_field": "value"},
                 "timeout_seconds": 30,
             },
             {

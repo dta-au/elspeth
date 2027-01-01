@@ -710,7 +710,7 @@ def scan_values_of_state(state: CompositionState) -> int:
     tree = credential_material_tool_arguments_projection("set_pipeline", state.to_dict())
 
     def fits(limit: int) -> bool:
-        finding = find_credential_material(tree, CredentialTraversalPolicy(max_nodes=limit))
+        finding = find_credential_material(tree, CredentialTraversalPolicy(declared_credential_paths=(), max_nodes=limit))
         if finding is None:
             return True
         if finding.category == "traversal_limit" and limit < SCAN_CEILING:
@@ -775,7 +775,7 @@ def _inline_blob_caps() -> tuple[int, int]:
 def _scan_limit() -> int:
     from elspeth.contracts.credential_material import CredentialTraversalPolicy
 
-    return CredentialTraversalPolicy().max_nodes
+    return CredentialTraversalPolicy(declared_credential_paths=()).max_nodes
 
 
 def _file_entry(file: FixtureFile) -> JsonObject:

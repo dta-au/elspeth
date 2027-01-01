@@ -160,10 +160,12 @@ def _diagnostics_response(*, shape: str, request_id: str) -> ModelResponse:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surface", ["text", "advisor"])
 @pytest.mark.parametrize("shape", ["empty_choices", "missing_content", "malformed_content"])
 async def test_diagnostics_malformed_response_credential_metadata_is_refused_before_audit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    surface: str,
     shape: str,
 ) -> None:
     candidate = "ghp_" + "a" * 36
@@ -176,9 +178,11 @@ async def test_diagnostics_malformed_response_credential_metadata_is_refused_bef
         composer_rate_limit_per_minute=10,
         shareable_link_signing_key=b"\x00" * 32,
         composer_model="openai/primary-datazone",
+        composer_advisor_model="openai/advisor-datazone",
     )
     service = ComposerServiceImpl.for_trained_operator(catalog=MagicMock(spec=CatalogService), settings=settings)
     response = _diagnostics_response(shape=shape, request_id=candidate)
+    response.usage.cost = 0.0123
     requests: list[dict[str, Any]] = []
 
     async def complete(**kwargs: Any) -> ModelResponse:
@@ -189,22 +193,28 @@ async def test_diagnostics_malformed_response_credential_metadata_is_refused_bef
     recorder = BufferingRecorder()
 
     with pytest.raises(CredentialMaterialRefused) as caught:
-        await service._provider_gateway._call_text_llm_with_audit(
-            [UserMessage("Explain.")],
-            timeout=5.0,
-            recorder=recorder,
-        )
+        if surface == "advisor":
+            await service._advisor_checkpoint._call_advisor_with_audit(advisor_request(problem_summary="stuck"), recorder=recorder)
+        else:
+            await service._provider_gateway._call_text_llm_with_audit(
+                [UserMessage("Explain.")],
+                timeout=5.0,
+                recorder=recorder,
+            )
 
-    assert caught.value.surface == "composer_provider_response"
+    assert caught.value.surface == ("composer_advisor_response" if surface == "advisor" else "composer_provider_response")
     assert caught.value.to_payload()["detail"] == (
-        'The model\'s answer seems to contain a secret key: text starting with "ghp_" (GitHub token), in line 1, '
-        "so it was blocked. Please try again. If this keeps happening and no key is involved, please contact your administrator."
+        "The model's answer held something that looks like a secret key, so it was blocked. "
+        "ELSPETH discarded that answer. Please try the request again; if this keeps happening, contact your administrator."
     )
     assert len(requests) == 1
     assert len(recorder.llm_calls) == 1
     call = recorder.llm_calls[0]
     assert call.status.value == "malformed_response"
     assert call.error_message == "credential_material_rejected"
+    assert (call.prompt_tokens, call.completion_tokens, call.total_tokens) == (100, 20, 120)
+    assert call.provider_cost == 0.0123
+    assert call.model_returned is None and call.provider_request_id is None
     assert candidate not in repr(call.to_dict())
 
 

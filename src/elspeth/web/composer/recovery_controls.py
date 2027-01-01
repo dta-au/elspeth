@@ -95,13 +95,13 @@ def parse_recovery_tool_call(name: str, arguments: JsonValue, tool_call_id: str)
         handoff = _admit(name, HandoffArguments, arguments)
         if not handoff.message.strip():
             raise UnusableModelResponse(f"{name} needs a message that is not blank")
-        require_no_credential_material(handoff.message, surface="composer_recovery_reply")
+        require_no_credential_material(handoff.message, (), surface="composer_recovery_reply")
         return GraphRecoveryIntent(handoff.action, handoff.message, None, tool_call_id)
     if name == "restore_parked_graph":
         restore = _admit(name, RestoreArguments, arguments)
         if not restore.message.strip() or not restore.park_id.strip():
             raise UnusableModelResponse(f"{name} needs a message and a park_id that are not blank")
-        require_no_credential_material(restore.message, surface="composer_recovery_reply")
+        require_no_credential_material(restore.message, (), surface="composer_recovery_reply")
         return GraphRecoveryIntent("restore_parked_graph", restore.message, restore.park_id, tool_call_id)
     return None
 

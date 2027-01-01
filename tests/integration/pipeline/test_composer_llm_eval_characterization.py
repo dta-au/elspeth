@@ -146,7 +146,6 @@ class _ReplayLLM:
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         return self.next_response()

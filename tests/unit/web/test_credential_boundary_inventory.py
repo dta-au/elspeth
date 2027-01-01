@@ -603,11 +603,11 @@ def test_provider_guard_mutation_control_detects_removal() -> None:
     source = """
 async def call_provider():
     response = await completion()
-    require_no_credential_material(response)
+    require_no_credential_material(response, ())
     return response
 """
     assert "require_no_credential_material" in _scoped_calls(source)["call_provider"]
-    mutant = source.replace("require_no_credential_material(response)", "pass")
+    mutant = source.replace("require_no_credential_material(response, ())", "pass")
     assert "require_no_credential_material" not in _scoped_calls(mutant)["call_provider"]
 
 
@@ -617,8 +617,9 @@ def test_common_tool_owners_hold_the_guard_for_new_tools_automatically() -> None
         "src/elspeth/web/composer/tool_batch.py": (
             "require_no_credential_material",
             "require_no_credential_material_in_llm_metadata",
-            "require_no_credential_material_in_tool_wire",
         ),
+        "src/elspeth/web/composer/provider_gateway.py": ("require_no_credential_material_in_tool_wire",),
+        "src/elspeth/web/composer/pipeline_planner.py": ("require_no_credential_material_in_tool_wire",),
         "src/elspeth/composer_mcp/server.py": ("require_no_credential_material_for_tool",),
     }
 

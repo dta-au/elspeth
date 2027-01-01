@@ -20,6 +20,7 @@ from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.core.config import RuntimeNodeName
 from elspeth.core.templates import MAX_JINJA_TEMPLATE_BYTES, template_size_refusal
 from elspeth.web.composer._producer_resolver import source_producer_id
+from elspeth.web.composer.error_codes import missing_plugin_error_code
 from elspeth.web.composer.inventory_response_contracts import (
     PLUGIN_INDEX_DETAILS_TOOL,
     PLUGIN_INDEX_RESPONSE_CONTRACT,
@@ -1070,6 +1071,13 @@ def _execute_upsert_node(
             return _saved_graph_rejection_result(
                 state, f"Node '{node_id}': {trigger_error}", error_code="aggregation_trigger_invalid", rejected_component=node_ref
             )
+    if node_type in ("transform", "aggregation", "collector") and plugin is None:
+        return _saved_graph_rejection_result(
+            state,
+            f"Node '{node_id}': {node_type} plugin is required.",
+            error_code=missing_plugin_error_code(node_type),
+            rejected_component=node_ref,
+        )
 
     fork_to: tuple[str, ...] | None = tuple(validated.fork_to) if validated.fork_to is not None else None
 
@@ -2710,7 +2718,6 @@ def _execute_change_substring(validated: ChangeSubstringArgumentsModel, state: C
             "patch_node_options",
             {"node_id": target.node_id, "patch": dict(patch)},
             surface="composer_tool_arguments",
-            credential_state=state,
         )
     except CredentialMaterialRefused as exc:
         return _substring_refusal(state, exc.detail, "credential_material_rejected")

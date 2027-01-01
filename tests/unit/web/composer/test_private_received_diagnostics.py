@@ -368,8 +368,19 @@ def _received(raw, *, name="set_output", call_id="call-private"):
     return {"choices": [{"message": {"tool_calls": [{"id": call_id, "function": {"name": name, "arguments": raw}}]}}]}
 
 
-@pytest.mark.parametrize("raw", ['{"x":1,"x":2}', '{"x":', "\ud800", '"\\ud800"', "x" * (1024 * 1024 + 1), str(2**60), None])
-def test_invalid_argument_wire_is_unavailable_without_source_prefix(raw):
+@pytest.mark.parametrize(
+    ("raw", "wire_disposition"),
+    [
+        ('{"x":1,"x":2}', "unavailable"),
+        ('{"x":', "unavailable"),
+        ("\ud800", "unavailable"),
+        ('"\\ud800"', "unavailable"),
+        ("x" * (1024 * 1024 + 1), "unavailable"),
+        (str(2**60), "unavailable"),
+        (None, "unavailable"),
+    ],
+)
+def test_invalid_argument_wire_is_unavailable_without_source_prefix(raw, wire_disposition):
     (receipt,) = capture_received_response(_received(raw), namespace="request", ordinal=1, known_tools=frozenset({"set_output"}))
     assert receipt.arguments_canonical is None
     from elspeth.web.composer.diagnostic_evidence import build_private_tool_evidence
@@ -387,7 +398,9 @@ def test_invalid_argument_wire_is_unavailable_without_source_prefix(raw):
         result_canonical=receipt.result_canonical,
     )
     assert evidence.arguments.disposition == "unavailable"
-    assert evidence.wire_arguments.disposition == "unavailable"
+    assert evidence.wire_arguments.disposition == wire_disposition
+    if raw == '{"x":1,"x":2}':
+        assert evidence.wire_arguments.reasons == ("duplicate_keys",)
 
 
 def test_received_work_and_namespaces_are_bounded_independently_of_admission():
@@ -423,7 +436,12 @@ def test_shared_retention_budget_includes_credential_projection_expansion():
     from tests.unit.contracts.test_composer_llm_audit import _make_call
     from tests.unit.web.sessions.test_token_usage_adapters import _compose_context
 
-    response = _received(json.dumps([{"token": 1}] * 2000))
+    arguments = {
+        "pipeline": {
+            "outputs": [{"plugin": "database", "options": {"url": "x"}} for _ in range(600)],
+        }
+    }
+    response = _received(json.dumps(arguments), name="set_pipeline")
     response["choices"][0]["message"]["tool_calls"] *= 32
     receipts = capture_received_response(response, namespace="r", ordinal=1, known_tools=frozenset())
     drafts = private_diagnostic_drafts(_make_call(private_diagnostics=receipts), context=_compose_context("s"))

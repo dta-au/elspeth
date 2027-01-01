@@ -24,7 +24,7 @@ from scripts.staging import structural_cycle as cycle
 from scripts.staging.fixture_setup import graph_document_bytes, setup_fixture
 from scripts.staging.opslib import REPO_ROOT, ApiError, HttpResponse, OperationFailed, UsageError, WebClient
 
-from elspeth.contracts.credential_material import CredentialTraversalPolicy, find_credential_material
+from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY, CredentialTraversalPolicy, find_credential_material
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 from elspeth.web import credential_scan
 from elspeth.web.blobs.routes import create_blobs_router
@@ -48,7 +48,7 @@ from tests.unit.web.sessions.test_routes import _make_app
 BASE = "http://127.0.0.1:8451"
 PROFILE = "task-role"
 # The server's whole-state credential scan limit, read from the policy rather than restated.
-SCAN_LIMIT = CredentialTraversalPolicy().max_nodes
+SCAN_LIMIT = CredentialTraversalPolicy(declared_credential_paths=()).max_nodes
 
 
 SECRET_NAME = "TEST_LLM_KEY"
@@ -457,7 +457,7 @@ def test_250_file_held_queries_keep_the_stored_state_within_the_scan_bound(tmp_p
     assert summary["measures"]["state_scan_values_at_import"] == 3068
     state = _stored_state(server, session)
     assert lgf.scan_values_of_state(state) == 4087 <= SCAN_LIMIT
-    assert find_credential_material(state.to_dict()) is None
+    assert find_credential_material(state.to_dict(), DEFAULT_CREDENTIAL_TRAVERSAL_POLICY) is None
     require_no_credential_material_in_state(state, surface="composer_yaml_import")
 
 

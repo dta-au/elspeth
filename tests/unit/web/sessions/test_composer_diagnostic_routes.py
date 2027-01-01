@@ -145,7 +145,13 @@ async def test_private_admission_follows_the_exact_planner_attempt(test_client: 
     assert operation.reference not in generic.text and discovery.admission.reference not in generic.text
 
 
-async def _write_private_evidence(service, session_id: UUID, *, call_id: str = "call_private"):
+async def _write_private_evidence(
+    service,
+    session_id: UUID,
+    *,
+    call_id: str = "call_private",
+    arguments: dict[str, Any] | None = None,
+):
     async with acquire_compose_context(service, session_id) as context:
         envelope = build_private_tool_evidence(
             session_id=str(session_id),
@@ -155,7 +161,7 @@ async def _write_private_evidence(service, session_id: UUID, *, call_id: str = "
             tool_name="patch_node_options",
             status="success",
             arguments_canonical=canonical_json(
-                {"node_id": "classify", "options": {"prompt_template": "Keep the full ordinary reference."}}
+                arguments or {"node_id": "classify", "patch": {"prompt_template": "Keep the full ordinary reference."}}
             ),
             result_canonical=canonical_json({"success": False, "message": "Please clarify the reference category."}),
         ).to_envelope()
@@ -232,7 +238,7 @@ async def test_private_evidence_roundtrips_but_all_generic_views_and_history_exc
     row = response.json()[0]
     assert row["message_id"] == str(private.id)
     assert row["created_at"]
-    assert json.loads(row["evidence"]["arguments"]["content"])["options"]["prompt_template"] == "Keep the full ordinary reference."
+    assert json.loads(row["evidence"]["arguments"]["content"])["patch"]["prompt_template"] == "Keep the full ordinary reference."
     assert json.loads(row["evidence"]["result"]["content"])["message"] == "Please clarify the reference category."
     all_flags = "include_tool_rows=true&include_llm_audit=true&include_raw_content=true&include_rejection_reasons=true"
     for query in ("", f"?{all_flags}"):
@@ -242,6 +248,25 @@ async def test_private_evidence_roundtrips_but_all_generic_views_and_history_exc
     history = _composer_chat_history(await service.get_messages(session.id, limit=None))
     assert len(history) == 1
     assert history[0].content == "Build the requested pipeline."
+
+
+@pytest.mark.asyncio
+async def test_filtered_unsupported_evidence_reaches_the_diagnostic_response_with_content(test_client: SyncASGITestClient) -> None:
+    service = test_client.app.state.session_service
+    session = await service.create_session("alice", "Filtered diagnostics", "local")
+    await _write_private_evidence(
+        service,
+        session.id,
+        arguments={"node_id": "classify", "patch": {}, "outside": "not disclosed"},
+    )
+
+    response = await _get(test_client, f"/api/sessions/{session.id}/diagnostic-evidence")
+
+    arguments = response.json()[0]["evidence"]["arguments"]
+    assert arguments["disposition"] == "filtered"
+    assert arguments["reasons"] == ["unsupported"]
+    assert "filtered: unsupported" in arguments["content"]
+    assert "not disclosed" not in arguments["content"]
 
 
 @pytest.mark.asyncio

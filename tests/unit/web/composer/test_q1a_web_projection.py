@@ -264,7 +264,7 @@ async def test_canonicalization_refusal_precedes_schema(
         ("{", "JSONDecodeError", "Invalid JSON in arguments: "),
         (
             '{"PRIVATE": 1, "PRIVATE": 2}',
-            "ValueError",
+            "DuplicateJsonObjectNameError",
             "Invalid JSON in arguments: list_sources arguments repeat a member name in one object",
         ),
     ],

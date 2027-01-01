@@ -849,7 +849,7 @@ def register_session_routes(router: APIRouter) -> None:
         title = body.title
         if title is not None:
             try:
-                require_no_credential_material(title, surface="session_title")
+                require_no_credential_material(title, (), surface="session_title")
             except CredentialMaterialRefused as exc:
                 raise HTTPException(status_code=422, detail=exc.to_payload()) from exc
         if title is None:
@@ -963,7 +963,7 @@ def register_session_routes(router: APIRouter) -> None:
         compose, fork or archive is serialised against it rather than raced.
         """
         try:
-            require_no_credential_material(body.title, surface="session_title")
+            require_no_credential_material(body.title, (), surface="session_title")
         except CredentialMaterialRefused as exc:
             raise HTTPException(status_code=422, detail=exc.to_payload()) from exc
         session = await _verify_session_ownership(session_id, user, request)
@@ -1068,7 +1068,7 @@ def register_session_routes(router: APIRouter) -> None:
         The original session is never mutated.
         """
         try:
-            require_no_credential_material(body.new_message_content, surface="web_fork_message_ingress")
+            require_no_credential_material(body.new_message_content, (), surface="web_fork_message_ingress")
         except CredentialMaterialRefused as exc:
             raise HTTPException(status_code=422, detail=exc.to_payload()) from exc
         await _verify_session_ownership(session_id, user, request)

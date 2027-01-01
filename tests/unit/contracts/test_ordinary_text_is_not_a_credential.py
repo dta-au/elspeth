@@ -17,10 +17,13 @@ import pytest
 
 from elspeth.contracts import credential_material as credential_material_module
 from elspeth.contracts.credential_material import (
+    DEFAULT_CREDENTIAL_TRAVERSAL_POLICY,
     REDACTED_CREDENTIAL_TEXT,
-    find_credential_material,
     redact_credential_urls,
     scrub_credential_material,
+)
+from elspeth.contracts.credential_material import (
+    find_credential_material as _find_credential_material,
 )
 from elspeth.contracts.secret_scrub import scrub_payload_for_audit, scrub_text_for_audit
 from elspeth.contracts.sink_effects import _freeze_bounded_evidence
@@ -63,6 +66,12 @@ DATABASE_ADDRESSES = (
     "PostgreSQL",
     "Redis",
 )
+
+
+def find_credential_material_without_declared_paths(value):
+    return _find_credential_material(value, DEFAULT_CREDENTIAL_TRAVERSAL_POLICY)
+
+
 ORDINARY = (
     *(f"The {word}: Hunter2xyz is what the field held" for word in _WORDS),
     *(f"the form shows {word}=Hunter2xyz in row 3" for word in _WORDS),
@@ -93,7 +102,7 @@ ORDINARY = (
 
 @pytest.mark.parametrize("text", ORDINARY)
 def test_ordinary_text_passes_unchanged(text: str) -> None:
-    assert find_credential_material(text) is None
+    assert find_credential_material_without_declared_paths(text) is None
     assert scrub_credential_material(text) == text
     assert scrub_text_for_audit(text) == text
     assert scrub_payload_for_audit({"note": text, text: 1}) == {"note": text, text: 1}
@@ -107,7 +116,7 @@ def test_base64_sha512_and_npm_integrity_pass_every_consumer_unchanged() -> None
     values = (checksum, f"sha512-{checksum}")
 
     for value in values:
-        assert find_credential_material(value) is None
+        assert find_credential_material_without_declared_paths(value) is None
         assert scrub_credential_material(value) == value
         assert scrub_text_for_audit(value) == value
         assert scrub_payload_for_audit({"note": value}) == {"note": value}
@@ -121,7 +130,7 @@ def test_a_known_key_format_is_still_found_beside_the_same_words() -> None:
     key = "AK" + "IA" + "".join(secrets.choice(string.ascii_uppercase + "234567") for _ in range(16))
     text = f"The password: {key} is what the field held"
 
-    finding = find_credential_material(text)
+    finding = find_credential_material_without_declared_paths(text)
 
     assert finding is not None and finding.category == "token_shape"
     assert key not in str(scrub_credential_material(text))
@@ -135,7 +144,7 @@ def test_a_known_key_format_is_still_found_beside_the_same_words() -> None:
 def test_authorization_header_bearer_is_found_and_redacted_by_the_shared_table(header: str) -> None:
     text = header + ":" + " Bearer " + "aB3x" * 10
 
-    finding = find_credential_material(text)
+    finding = find_credential_material_without_declared_paths(text)
 
     assert finding is not None
     assert finding.pattern_name == "authorization_bearer"
@@ -179,7 +188,7 @@ def test_an_address_with_a_password_stays_hidden_also_when_the_url_parser_reject
     password = secrets.token_hex(8)
     text = f"The request to https://alice:{password}@{host}/x did not work"
 
-    assert find_credential_material(text) is not None
+    assert find_credential_material_without_declared_paths(text) is not None
     assert password not in str(scrub_credential_material(text))
     assert password not in _redact_sensitive_content(text)
     assert password not in str(safe_failure_text(text, 2048))
@@ -190,7 +199,7 @@ def test_a_database_address_with_a_password_is_found_and_hidden(address: str) ->
     password = secrets.token_hex(8)
     text = f"The step could not reach {address}{password}@db.example.test:6379/0 at noon"
 
-    finding = find_credential_material(text)
+    finding = find_credential_material_without_declared_paths(text)
 
     assert finding is not None and finding.category == "credential_url"
     assert scrub_credential_material(text) == REDACTED_CREDENTIAL_TEXT
@@ -204,7 +213,7 @@ def test_a_password_in_an_address_inside_json_text_is_found(address: str) -> Non
     password = secrets.token_hex(8)
     text = f'{{"store":"{address}{password}@cache:6379","owner":"ops@example.test"}}'
 
-    finding = find_credential_material(text)
+    finding = find_credential_material_without_declared_paths(text)
 
     assert finding is not None and finding.category == "credential_url"
     assert _redact_sensitive_content(text) == '{"store":"<redacted-sensitive:credential_url>","owner":"ops@example.test"}'
@@ -300,7 +309,7 @@ def test_database_credential_address_redaction_work_grows_linearly_for_a_long_ne
 def test_an_address_without_a_credential_that_the_url_parser_rejects_stays_readable_everywhere(address: str) -> None:
     text = f"The request to {address} did not work"
 
-    assert find_credential_material(text) is None
+    assert find_credential_material_without_declared_paths(text) is None
     assert scrub_credential_material(text) == text
     assert _redact_sensitive_content(text) == text
     assert safe_failure_text(text, 2048) == text
@@ -365,7 +374,7 @@ def test_ipv6_address_password_remains_hidden_by_every_text_projection() -> None
     password = secrets.token_hex(8)
     text = f"Before https://alice:{password}@[::1]/x after"
 
-    assert find_credential_material(text) is not None
+    assert find_credential_material_without_declared_paths(text) is not None
     assert password not in str(scrub_credential_material(text))
     assert password not in _redact_sensitive_content(text)
     assert password not in str(safe_failure_text(text, 2048))
@@ -373,7 +382,7 @@ def test_ipv6_address_password_remains_hidden_by_every_text_projection() -> None
 
 def test_ambiguous_rejected_addresses_are_not_refused() -> None:
     for address in ("https://host:[port]/path@version", "https://example.org:[PORT]/users/@me"):
-        assert find_credential_material(address) is None
+        assert find_credential_material_without_declared_paths(address) is None
 
 
 def test_rejected_address_match_work_grows_with_input_length(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -3,8 +3,8 @@
 Walks every plugin in the live registry, takes every option its config model
 declares ``EmittedToOutput`` (top-level and inside nested config models, on the
 bare model and on every discriminated variant), and plants a secret reference
-under a credential-shaped key inside that option. Both secret-placement callers
-must refuse it: the validation phase, under an exact wiring rule so placement is
+inside that option. Both secret-placement callers must refuse it, because no
+plugin declares the place as a secret or because its value reaches the output: the validation phase, under an exact wiring rule so placement is
 the only control that can refuse, and the composer tools. Every transform option
 named in ``output_naming_config_keys`` gets the same probes, plus a reference
 placed directly at the option.
@@ -30,6 +30,7 @@ from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem, Secre
 from elspeth.core.secrets import collect_secret_ref_marker_sites
 from elspeth.plugins.infrastructure.base import BaseTransform, declares_discriminated_config_variants
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.tools._common import _secret_ref_placement_error
 from elspeth.web.execution._validation_authoring import validate_secret_evidence
@@ -134,6 +135,10 @@ def _probes(plant: Callable[[], object]) -> list[tuple[str, str, str, dict[str, 
     return [(kind, name, path, options) for (kind, name, path), options in sorted(probes.items())]
 
 
+def _secret_emitted_overlaps(emitted: set[tuple[str, str, str]], secrets: set[tuple[str, str, str]]) -> set[tuple[str, str, str]]:
+    return emitted & secrets
+
+
 def _output_naming_probes(plant: Callable[[], object]) -> list[tuple[str, str, dict[str, object]]]:
     """Read each transform class declaration directly from the live registry."""
     probes: list[tuple[str, str, dict[str, object]]] = []
@@ -225,9 +230,8 @@ def test_positive_control_the_walk_finds_a_known_output_naming_option() -> None:
 def test_validation_refuses_a_secret_nested_in_every_output_naming_option(
     plugin: str, option_name: str, options: dict[str, object]
 ) -> None:
-    refusals = _validation_refusals("transform", plugin, options)
-    assert any("written to output" in message for message in refusals), (
-        f"transform/{plugin} output-naming option {option_name!r}: nested reference was not refused: {refusals}"
+    assert _validation_refusals("transform", plugin, options), (
+        f"transform/{plugin} output-naming option {option_name!r}: nested reference was not refused"
     )
 
 
@@ -235,9 +239,8 @@ def test_validation_refuses_a_secret_nested_in_every_output_naming_option(
     ("plugin", "option_name", "options"), _OUTPUT_NAMING_NESTED, ids=[f"{p}:{n}" for p, n, _o in _OUTPUT_NAMING_NESTED]
 )
 def test_composer_refuses_a_secret_nested_in_every_output_naming_option(plugin: str, option_name: str, options: dict[str, object]) -> None:
-    error = _secret_ref_placement_error("transform", plugin, options)
-    assert error is not None and "written to output" in error, (
-        f"transform/{plugin} output-naming option {option_name!r}: nested reference was not refused: {error!r}"
+    assert _secret_ref_placement_error("transform", plugin, options) is not None, (
+        f"transform/{plugin} output-naming option {option_name!r}: nested reference was not refused"
     )
 
 
@@ -273,6 +276,23 @@ def test_positive_controls_the_walk_finds_known_and_nested_declarations() -> Non
     assert nested, "Positive control: no emitted declaration inside a nested config model was found."
 
 
+def test_no_registered_option_is_both_a_declared_secret_and_written_to_output() -> None:
+    emitted = {(kind, name, path) for kind, name, path, _options in _NESTED}
+    secrets = {
+        (kind, plugin.name, ".".join(path))
+        for kind, plugins in (
+            ("source", get_shared_plugin_manager().get_sources()),
+            ("transform", get_shared_plugin_manager().get_transforms()),
+            ("sink", get_shared_plugin_manager().get_sinks()),
+        )
+        for plugin in plugins
+        for path in declared_plugin_secret_config_paths(plugin)
+    }
+    assert _secret_emitted_overlaps(emitted, secrets) == set()
+    injected = next(iter(emitted))
+    assert _secret_emitted_overlaps(emitted, {*secrets, injected}) == {injected}
+
+
 def test_positive_control_the_walk_includes_discriminated_variant_models() -> None:
     """Placement looks declarations up on the bare model; the gate must also probe every variant model."""
     bare_models = {model for kind, name, model in _registered_models() if model is _bare_model(kind, name)}
@@ -288,19 +308,16 @@ def _bare_model(kind: str, name: str) -> object:
 
 @pytest.mark.parametrize(("kind", "plugin", "path", "options"), _NESTED, ids=[f"{k}/{n}:{p}" for k, n, p, _o in _NESTED])
 def test_validation_refuses_a_secret_nested_in_every_emitted_option(kind: str, plugin: str, path: str, options: dict[str, object]) -> None:
-    refusals = _validation_refusals(kind, plugin, options)
-    assert any("written to output" in message for message in refusals), (
-        f"{kind}/{plugin} option {path!r} is declared EmittedToOutput, but a secret reference under a credential-shaped "
-        f"key inside it passed validation placement under an exact wiring rule: {refusals}"
+    assert _validation_refusals(kind, plugin, options), (
+        f"{kind}/{plugin} option {path!r} is declared EmittedToOutput, but a secret reference inside it passed "
+        "validation placement under an exact wiring rule"
     )
 
 
 @pytest.mark.parametrize(("kind", "plugin", "path", "options"), _NESTED, ids=[f"{k}/{n}:{p}" for k, n, p, _o in _NESTED])
 def test_composer_refuses_a_secret_nested_in_every_emitted_option(kind: str, plugin: str, path: str, options: dict[str, object]) -> None:
-    error = _secret_ref_placement_error(cast(Any, kind), plugin, options)
-    assert error is not None and "written to output" in error, (
-        f"{kind}/{plugin} option {path!r} is declared EmittedToOutput, but a secret reference under a credential-shaped "
-        f"key inside it passed composer placement: {error!r}"
+    assert _secret_ref_placement_error(cast(Any, kind), plugin, options) is not None, (
+        f"{kind}/{plugin} option {path!r} is declared EmittedToOutput, but a secret reference inside it passed composer placement"
     )
 
 

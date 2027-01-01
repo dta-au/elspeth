@@ -23,8 +23,14 @@ from elspeth.web.composer.progress import (
     client_cancelled_progress_event,
     context_reduced_progress_event,
     convergence_progress_event,
+    model_call_progress_event,
 )
 from elspeth.web.sessions.routes._helpers import _composer_progress_sink
+
+
+@pytest.mark.parametrize("message", ("Choose the next update", "Choose an HTML input and JSON output"))
+def test_model_call_progress_is_not_selected_from_message_words(message: str) -> None:
+    assert model_call_progress_event(message).headline == "I'm asking the model to choose the next safe pipeline update."
 
 
 class TestComposerProgressEvent:

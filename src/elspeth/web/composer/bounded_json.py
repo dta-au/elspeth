@@ -25,6 +25,10 @@ class JsonBoundaryError(ValueError):
     """Untrusted JSON exceeded a fixed structural or byte boundary."""
 
 
+class DuplicateJsonObjectNameError(ValueError):
+    """Untrusted JSON repeated one object member name."""
+
+
 @dataclass(slots=True)
 class JsonTraversalBudget:
     """One aggregate budget shared by a complete JSON-like traversal."""
@@ -133,6 +137,24 @@ def _validate_decoded_json(value: Any, *, label: str) -> None:
     _validate_json_structure(value, label=label)
 
 
+def require_bounded_json_value(value: JsonValue, *, label: str) -> None:
+    """Hold an already-decoded JSON value to the shared structural bounds."""
+    _validate_json_structure(value, label=label)
+
+
+def require_bounded_depth(value: object, *, label: str) -> None:
+    """Bound nesting without deciding whether scalar values are valid JSON."""
+    stack = [(value, 0)]
+    while stack:
+        current, depth = stack.pop()
+        if depth > JSON_MAX_DEPTH:
+            raise JsonBoundaryError(f"{label} exceeds the {JSON_MAX_DEPTH}-level JSON depth limit")
+        if type(current) is dict:
+            stack.extend((child, depth + 1) for child in current.values())
+        elif type(current) is list:
+            stack.extend((child, depth + 1) for child in current)
+
+
 def bounded_json_loads(
     raw: object,
     *,
@@ -180,7 +202,7 @@ def bounded_tool_arguments(raw: str, *, label: str) -> JsonValue:
     def unique_members(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
         members = dict(pairs)
         if len(members) != len(pairs):
-            raise ValueError(f"{label} repeat a member name in one object")
+            raise DuplicateJsonObjectNameError(f"{label} repeat a member name in one object")
         return members
 
     decoded: JsonValue = bounded_json_loads(raw, label=label, object_pairs_hook=unique_members)

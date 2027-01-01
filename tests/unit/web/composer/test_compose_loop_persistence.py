@@ -15,13 +15,14 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 import pytest
-from sqlalchemy import select, text, update
+from sqlalchemy import MetaData, select, text, update
 
 from elspeth.contracts.composer_audit import ComposerToolInvocation, ComposerToolStatus, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_interpretation import InterpretationChoice, InterpretationKind
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_progress import ComposerProgressEvent
+from elspeth.contracts.credential_material import MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
@@ -63,7 +64,7 @@ from tests.helpers.session_fences import acquire_compose_context, seed_live_comp
 from tests.helpers.stage_entry import require_stage_entry
 from tests.helpers.tool_calls import admit_stand_in
 from tests.helpers.web_sources import graph_source, inline_csv_source
-from tests.unit.web.composer._helpers import _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
+from tests.unit.web.composer._helpers import _empty_state, _stub_advisor_end_gate_clean  # noqa: F401  (autouse end-gate CLEAN stub)
 
 
 async def _run_one_turn(
@@ -619,25 +620,37 @@ async def test_field_mapper_patch_batch_uses_owned_identity_and_refuses_stale_sn
             "upsert_node",
             {**node, "plugin": "llm", "options": {"schema": {"mode": "observed"}}},
         )
-        calls[1][2]["patch"]["mapping"] = {"api_key": "private_value"}
+        calls[1][2]["patch"] = {"api_key": "private_value"}
     handler_calls = _record_real_tool_handlers(monkeypatch)
-    responses = [_admit_composer_llm_completion(_tool_batch_response(*calls)), _admit_composer_llm_completion(_raw_text_response("Done."))]
-
-    async def internal_completion(_messages: Any, _tools: Any, **_kwargs: Any) -> _AdmittedLLMCompletion:
-        return responses.pop(0)
+    responses = [_tool_batch_response(*calls), _raw_text_response("Done.")]
+    if replace_identity:
+        second_calls = [
+            calls[0],
+            (calls[1][0] + "-second", calls[1][1], {"node_id": node["id"], "patch": {"api_key": "private_value-second"}}),
+        ]
+        responses = [_tool_batch_response(*calls), _tool_batch_response(*second_calls)]
 
     async def run() -> Any:
-        with patch.object(service._provider_gateway, "_call_llm", new=internal_completion):
-            return await service._run_one_turn_for_test(
-                session_id=result_session_id, current_state_id=str(saved.id), initial_state=state_from_record(saved)
+        with patch("litellm.acompletion", side_effect=responses):
+            return await service.compose(
+                "Change the renaming.",
+                [],
+                state_from_record(saved),
+                session_id=result_session_id,
+                current_state_id=str(saved.id),
             )
 
     if replace_identity:
         with pytest.raises(CredentialMaterialRefused) as caught:
             await run()
-        assert caught.value.surface == "composer_tool_wire"
+        assert caught.value.surface == "composer_provider_response"
         assert handler_calls == []
-        assert await sessions.get_messages(UUID(result_session_id), limit=None) == before_messages
+        # Only the audit rows of the two provider requests are new. The refused calls are in none of them.
+        after_messages = await sessions.get_messages(UUID(result_session_id), limit=None)
+        assert after_messages[: len(before_messages)] == before_messages
+        added = after_messages[len(before_messages) :]
+        assert {row.role for row in added} == {"audit"}
+        assert repr(added).count("private_value") == 0
         assert await sessions.get_state_versions(UUID(result_session_id)) == before_versions
     else:
         await run()
@@ -788,7 +801,10 @@ async def test_private_evidence_keeps_valid_json_rejected_wire_envelope_and_actu
     assert caught is None
     evidence = _private_evidence_for_call(composer_service_with_real_sessions, result_session_id, "private-envelope")
     assert evidence.status == "arg_error"
-    assert evidence.arguments.content == canonical_json(arguments)
+    projected = json.loads(evidence.arguments.content)
+    assert projected["pipeline"].startswith("<text filtered:")
+    assert projected["unexpected"].startswith("<text filtered:")
+    assert evidence.arguments.reasons == ("unsupported",)
     assert evidence.result.disposition == "retained"
     assert evidence.result.content is not None
     result = json.loads(evidence.result.content)
@@ -812,33 +828,71 @@ def _assert_no_blob_side_effects(
 
 
 @pytest.mark.asyncio
-async def test_mixed_internal_tool_batch_refuses_atomically_before_any_handler_or_persistence(
+async def test_plain_llm_api_key_is_refused_before_any_session_table_stores_it(
+    composer_service_with_real_sessions: ComposerServiceImpl,
+    result_session_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    candidates = ("ordinary-private-value", "another-ordinary-private-value")
+
+    def answer(index: int) -> Any:
+        return _tool_batch_response(
+            (
+                f"call_plain_declared_value_{index}",
+                "upsert_node",
+                {
+                    "id": f"answer-{index}",
+                    "node_type": "transform",
+                    "plugin": "llm",
+                    "input": "rows",
+                    "on_success": "answers",
+                    "on_error": "discard",
+                    "options": {"api_key": candidates[index]},
+                },
+            )
+        )
+
+    responses = [answer(0), answer(1)]
+
+    handler_calls = _record_real_tool_handlers(monkeypatch)
+    sessions_service = composer_service_with_real_sessions._sessions_service
+    assert sessions_service is not None
+
+    with patch("litellm.acompletion", side_effect=responses) as sdk, pytest.raises(CredentialMaterialRefused):
+        await composer_service_with_real_sessions.compose("Add a model step.", [], _empty_state(), session_id=result_session_id)
+
+    assert sdk.call_count == 2
+    requests = [call.kwargs["messages"] for call in sdk.call_args_list]
+    assert all(message.get("content") != MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE for message in requests[0])
+    assert sum(message.get("content") == MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE for message in requests[1]) == 1
+    assert handler_calls == []
+    metadata = MetaData()
+    metadata.reflect(bind=sessions_service._engine)
+    with sessions_service._engine.connect() as conn:
+        for table in metadata.sorted_tables:
+            rows = conn.execute(select(table)).mappings().all()
+            assert all(candidate not in repr(rows) for candidate in candidates), table.name
+
+
+@pytest.mark.asyncio
+async def test_mixed_tool_batch_refuses_atomically_before_any_handler_or_persistence(
     composer_service_with_real_sessions: ComposerServiceImpl,
     result_session_id: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     candidate = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
-    completion = _admit_composer_llm_completion(
-        _tool_batch_response(
+    second_candidate = "sk-" + "b" * 20 + "T3Bl" + "bkFJ" + "B" * 20
+
+    def response(value: str, suffix: str) -> Any:
+        return _tool_batch_response(
             (
-                "call_clean_blob",
+                "call_clean_blob-" + suffix,
                 "create_blob",
                 {"filename": "must-not-exist.txt", "mime_type": "text/plain", "content": "ordinary"},
             ),
-            ("call_credential", "set_metadata", {"patch": {"description": candidate}}),
+            ("call_credential-" + suffix, "set_metadata", {"patch": {"description": value}}),
         )
-    )
-
-    async def _internal_completion(
-        _messages: Any,
-        _tools: Any,
-        *,
-        provider_custody: object | None = None,
-        credential_state: object | None = None,
-        prompt_guard_evidence: DetachedPromptGuardEvidence,
-    ) -> _AdmittedLLMCompletion:
-        return completion
 
     handler_calls = _record_real_tool_handlers(monkeypatch)
     sessions_service = composer_service_with_real_sessions._sessions_service
@@ -846,14 +900,13 @@ async def test_mixed_internal_tool_batch_refuses_atomically_before_any_handler_o
     before_messages = await sessions_service.get_messages(UUID(result_session_id))
     before_state = await sessions_service.get_current_state(UUID(result_session_id))
 
-    with pytest.raises(CredentialMaterialRefused) as caught:
-        await _run_one_turn(
-            composer_service_with_real_sessions,
-            llm=_internal_completion,
-            session_id=result_session_id,
-        )
+    with (
+        patch("litellm.acompletion", side_effect=[response(candidate, "one"), response(second_candidate, "two")]),
+        pytest.raises(CredentialMaterialRefused) as caught,
+    ):
+        await composer_service_with_real_sessions.compose("Add a model step.", [], _empty_state(), session_id=result_session_id)
 
-    assert caught.value.surface == "composer_tool_wire"
+    assert caught.value.surface == "composer_provider_response"
     assert candidate not in repr(caught.value.to_payload())
     assert handler_calls == []
     _assert_no_blob_side_effects(
@@ -863,8 +916,10 @@ async def test_mixed_internal_tool_batch_refuses_atomically_before_any_handler_o
     )
     assert await sessions_service.get_current_state(UUID(result_session_id)) == before_state
     after_messages = await sessions_service.get_messages(UUID(result_session_id))
-    assert after_messages == before_messages
-    assert candidate not in repr(after_messages)
+    assert after_messages[: len(before_messages)] == before_messages
+    added = after_messages[len(before_messages) :]
+    assert {row.role for row in added} == {"audit"}
+    assert repr(added).count(candidate) == repr(added).count(second_candidate) == repr(added).count("must-not-exist.txt") == 0
     with cast(Any, sessions_service)._engine.connect() as conn:
         assert (
             conn.execute(
@@ -946,20 +1001,19 @@ async def test_internal_completion_control_metadata_refuses_atomically_before_an
             provider_metadata=replace(completion.provider_metadata, **{credential_field: metadata_value}),
         )
 
-    delivered = False
+    first_completion = True
 
     async def _internal_completion(
         _messages: Any,
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
-        nonlocal delivered
-        if delivered:
-            return _text_response("The requested metadata has been saved.")
-        delivered = True
+        nonlocal first_completion
+        if credential_field in {"reasoning_content", "reasoning_details"} and not first_completion:
+            return _text_response("ordinary")
+        first_completion = False
         return completion
 
     handler_calls = _record_real_tool_handlers(monkeypatch)
@@ -1012,9 +1066,9 @@ async def test_internal_completion_control_metadata_refuses_atomically_before_an
     assert caught.value.surface == expected_surface
     assert candidate not in repr(caught.value.to_payload())
     llm_calls = caught.value.__dict__["llm_calls"]
-    assert len(llm_calls) == 1
-    assert llm_calls[0].status.value == "malformed_response"
-    assert llm_calls[0].error_message == "credential_material_rejected"
+    assert len(llm_calls) == (1 if credential_field == "thinking_blocks" else 2)
+    assert all(call.status.value == "malformed_response" for call in llm_calls)
+    assert all(call.error_message == "credential_material_rejected" for call in llm_calls)
     assert candidate not in canonical_json([call.to_dict() for call in llm_calls])
     assert handler_calls == []
     _assert_no_blob_side_effects(
@@ -1058,7 +1112,6 @@ async def test_internal_no_tool_completion_is_refused_before_audit_or_history(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         return completion
@@ -1077,9 +1130,9 @@ async def test_internal_no_tool_completion_is_refused_before_audit_or_history(
 
     assert caught.value.surface == "composer_provider_response"
     llm_calls = caught.value.__dict__["llm_calls"]
-    assert len(llm_calls) == 1
-    assert llm_calls[0].status.value == "malformed_response"
-    assert llm_calls[0].error_message == "credential_material_rejected"
+    assert len(llm_calls) == 2
+    assert all(call.status.value == "malformed_response" for call in llm_calls)
+    assert all(call.error_message == "credential_material_rejected" for call in llm_calls)
     assert candidate not in canonical_json([call.to_dict() for call in llm_calls])
     assert await sessions_service.get_current_state(UUID(result_session_id)) == before_state
     assert await sessions_service.get_messages(UUID(result_session_id)) == before_messages
@@ -1850,7 +1903,6 @@ async def test_tool_batch_snapshots_calls_before_first_await(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -1926,7 +1978,6 @@ async def test_tool_batch_snapshots_calls_before_preference_await(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -2016,7 +2067,6 @@ async def test_tool_batch_rejects_session_reused_id_before_current_turn_proposal
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -2423,7 +2473,6 @@ async def test_current_loop_schema_valid_semantic_arg_error_persists_only_closed
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -2492,7 +2541,6 @@ async def test_current_loop_non_object_arg_error_matches_durable_projection_and_
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -2626,7 +2674,6 @@ async def test_current_loop_plugin_crash_with_invalid_arguments_uses_closed_clas
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -2759,7 +2806,6 @@ async def test_step2_persists_intercepted_advisor_tool_call_rows(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -2843,7 +2889,6 @@ async def test_step2_advisor_compose_timeout_persists_recovery_envelope(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -2931,7 +2976,6 @@ async def test_step2_advisor_compose_timeout_preserves_audit_failure_primacy(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -2999,7 +3043,6 @@ async def test_step2_redacts_intercepted_advisor_unknown_arguments_before_persis
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -3055,7 +3098,6 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -3102,7 +3144,7 @@ async def test_step2_unknown_tool_display_is_redacted_and_visible_evidence_retai
     event = VisibleToolEvent.from_envelope(tool_rows[0]["tool_calls"][0])
     assert event.tool_call_id == "call_unknown_canary"
     evidence = json.loads(event.payload_json)
-    assert json.loads(evidence["received_arguments"]) == {canary_key: canary_value}
+    assert json.loads(evidence["received_arguments"]) == {canary_key: "<text filtered: unsupported at an undeclared place>"}
     assert json.loads(evidence["effective_arguments"]) == {"_redaction_status": "tool_not_offered"}
     display_rows = [
         {"role": row["role"], "content": row["content"], "tool_calls": row["tool_calls"] if row["role"] == "assistant" else None}
@@ -3136,7 +3178,6 @@ async def test_step2_registered_tool_missing_manifest_fails_before_persistence(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return response
@@ -3256,7 +3297,6 @@ async def test_overlapping_composes_keep_tool_audits_with_their_own_sessions(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         prompt = json.dumps(messages)
@@ -3461,7 +3501,6 @@ async def test_cancellation_during_sync_tool_waits_for_result_audit_persist(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         nonlocal llm_calls
@@ -3863,7 +3902,6 @@ async def test_unwind_failure_retains_only_current_turn_after_committed_prefix(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)

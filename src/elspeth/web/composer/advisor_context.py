@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict, cast
 from uuid import UUID
@@ -11,7 +11,7 @@ from uuid import UUID
 from jinja2 import TemplateSyntaxError
 from pydantic import JsonValue
 
-from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT, is_secret_field, scrub_credential_material
+from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT, scrub_credential_material
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.literal_values import literal_values
 from elspeth.contracts.prompt_guard import PROMPT_GUARD_MAX_TEXT_CHARACTERS, PromptGuardContentPart
@@ -37,6 +37,7 @@ from elspeth.web.composer.tools.sessions import (
     ADVISOR_TRIGGER_DETERMINISTIC_END,
 )
 from elspeth.web.interpretation_state import structured_prompt_segments
+from elspeth.web.secrets.ref_policy import plugin_secret_config_paths
 from elspeth.web.validation import _redact_sensitive_content
 
 if TYPE_CHECKING:
@@ -1068,14 +1069,17 @@ def _advisor_prompt_text(value: object, prompt_files: AdvisorPromptFiles, *, key
     return text, text is None
 
 
-def _advisor_option_value(value: object, *, key: str | None = None) -> JsonValue:
+def _advisor_option_value(value: object, *, key: str | None = None, declared_paths: Collection[tuple[str, ...]] = ()) -> JsonValue:
     """Copy complete authored JSON through the shared credential policy.
 
     Only recognized sensitive fields/material are replaced. Parsed top-level
     source references have a separate producer-owned positional projection.
     Unsupported owned state refuses instead of silently publishing a partial graph.
     """
-    if key is not None and is_secret_field(key):
+    child_paths = (
+        declared_paths if key is None or () in declared_paths else {path[1:] for path in declared_paths if path and path[0] == key}
+    )
+    if () in child_paths:
         # Object framing keeps repeated whole-section credential redaction
         # idempotent: a scalar sentinel still resembles a credential assignment.
         return {"redacted": REDACTED_CREDENTIAL_TEXT}
@@ -1087,10 +1091,10 @@ def _advisor_option_value(value: object, *, key: str | None = None) -> JsonValue
             redacted_key = cast(str, _advisor_option_value(child_key))
             if redacted_key in projected:
                 raise AdvisorGraphCoverageUnavailable("Advisor graph redaction made option keys ambiguous")
-            projected[redacted_key] = _advisor_option_value(child, key=child_key)
+            projected[redacted_key] = _advisor_option_value(child, key=child_key, declared_paths=child_paths)
         return projected
     if isinstance(value, list | tuple):
-        return [_advisor_option_value(child) for child in value]
+        return [_advisor_option_value(child, declared_paths=child_paths) for child in value]
     if type(value) is str:
         # Scalar-only use avoids the audit scrubber's container-size policy:
         # configured collections are never replaced merely for being large.
@@ -1462,6 +1466,7 @@ def _render_options_for_advisor_parts(
     """
     if not options:
         return (PromptGuardContentPart("no options"),)
+    declared_paths = () if plugin is None else plugin_secret_config_paths("transform" if component == "node" else component, plugin)
     if component == "source":
         options = redact_source_storage_path({"source": {"options": deep_thaw(options)}})["source"]["options"]
     value_parts: list[tuple[PromptGuardContentPart, ...]] = []
@@ -1531,7 +1536,7 @@ def _render_options_for_advisor_parts(
                     )
                 )
             continue
-        safe_value = _advisor_option_value(options[key], key=key)
+        safe_value = _advisor_option_value(options[key], key=key, declared_paths=declared_paths)
         display_key = cast(str, _advisor_option_value(key))
         if key == "queries":
             safe_options = {**options, "queries": safe_value}

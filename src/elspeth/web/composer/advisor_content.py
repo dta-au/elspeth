@@ -47,6 +47,7 @@ def scan_prepared_advisor_content(
             raise AuditIntegrityError("Prepared Advisor content differs from the exact physical request")
         require_no_credential_material(
             witness.content,
+            (),
             surface="composer_advisor_complete_content",
             max_string_bytes=max(DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_string_bytes, len(witness.content.encode("utf-8"))),
         )

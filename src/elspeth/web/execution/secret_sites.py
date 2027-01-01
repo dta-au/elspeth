@@ -53,7 +53,7 @@ from elspeth.web.composer.yaml_generator import (
 )
 from elspeth.web.execution._validation_materialization import _source_policy_component_id
 from elspeth.web.plugin_policy.validation import OperatorProfileSecretReference
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields, emitted_option_values_for_secret_placement
+from elspeth.web.secrets.ref_policy import emitted_option_values_for_secret_placement, plugin_secret_config_paths
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, secret_wiring_authorization_error
 
 SecretSiteRefusalKind = Literal["unaccounted", "unaddressable", "outside_options"]
@@ -254,8 +254,8 @@ def admit_secret_sites(
     def judge_placement(component_id: str | None, component_type: str, plugin: str, lowered: SourceSpec | NodeSpec | OutputSpec) -> None:
         violations = collect_disallowed_secret_ref_markers(
             lowered.options,
+            plugin_secret_config_paths(component_type, plugin),
             inventory_names,
-            additional_allowed_fields=allowed_secret_ref_fields(component_type, plugin),
             emitted_option_values=emitted_option_values_for_secret_placement(component_type, plugin, lowered.options),
         )
         if violations:

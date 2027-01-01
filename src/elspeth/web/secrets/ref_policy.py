@@ -8,37 +8,26 @@ from typing import TYPE_CHECKING
 from pydantic import BaseModel
 
 from elspeth.contracts.emitted_option import EmittedOptionValue, emitted_option_entries, emitted_option_fields
-from elspeth.core.secrets import SECRET_FIELD_NAMES, SECRET_FIELD_SUFFIXES, STRUCTURAL_FIELD_EXEMPTIONS
+from elspeth.plugins.infrastructure.secret_declarations import PluginClass, declared_plugin_secret_config_paths
 
 if TYPE_CHECKING:
     from elspeth.plugins.infrastructure.base import BaseTransform
 
-_PLUGIN_SPECIFIC_SECRET_REF_FIELDS: dict[tuple[str, str], frozenset[str]] = {
-    ("sink", "database"): frozenset({"url"}),
-}
 
-
-def allowed_secret_ref_fields(component_type: str, plugin_name: str) -> frozenset[str]:
-    """Return plugin-specific non-heuristic fields that may carry secret refs."""
-    # This policy projection runs before plugin-identity admission, so compare
-    # against known names without hashing an unvalidated authored value.
-    for (allowed_type, allowed_name), fields in _PLUGIN_SPECIFIC_SECRET_REF_FIELDS.items():
-        if component_type == allowed_type and plugin_name == allowed_name:
-            return fields
-    return frozenset()
+def plugin_secret_config_paths(component_type: str, plugin_name: str) -> frozenset[tuple[str, ...]]:
+    plugin = next((item for item in _registered_plugins(component_type) if item.name == plugin_name), None)
+    return frozenset({()}) if plugin is None else declared_plugin_secret_config_paths(plugin)
 
 
 def allowed_secret_ref_fields_text(
     component_type: str,
     plugin_name: str,
     *,
-    extra_fields: Collection[str] = frozenset(),
+    extra_paths: Collection[tuple[str, ...]] = frozenset(),
 ) -> str:
     """Human-readable credential field policy for validation errors."""
-    exact_names = sorted(SECRET_FIELD_NAMES | allowed_secret_ref_fields(component_type, plugin_name) | frozenset(extra_fields))
-    suffixes = ", ".join(SECRET_FIELD_SUFFIXES)
-    exemptions = ", ".join(sorted(STRUCTURAL_FIELD_EXEMPTIONS))
-    return f"{', '.join(exact_names)} or fields ending in {suffixes} (structural fields {exemptions} excepted)"
+    paths = sorted(plugin_secret_config_paths(component_type, plugin_name) | frozenset(extra_paths))
+    return ", ".join(".".join(path) for path in paths) or "none declared"
 
 
 def emitted_option_values_for_secret_placement(
@@ -109,20 +98,23 @@ def _registered_config_model(component_type: str, plugin_name: str) -> type[Base
     hashing an unvalidated authored value. The bare model is used, as there:
     an authored ``provider`` does not choose which declarations apply.
     """
+    plugin = next((item for item in _registered_plugins(component_type) if item.name == plugin_name), None)
+    model = None if plugin is None else plugin.get_config_model()
+    if model is None:
+        return model
+    if not issubclass(model, BaseModel):
+        raise TypeError(f"{plugin_name} configuration model must inherit BaseModel")
+    return model
+
+
+def _registered_plugins(component_type: str) -> Collection[PluginClass]:
     from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
 
     manager = get_shared_plugin_manager()
     if component_type == "source":
-        models = [plugin.get_config_model() for plugin in manager.get_sources() if plugin.name == plugin_name]
-    elif component_type == "transform":
-        models = [plugin.get_config_model() for plugin in manager.get_transforms() if plugin.name == plugin_name]
-    elif component_type == "sink":
-        models = [plugin.get_config_model() for plugin in manager.get_sinks() if plugin.name == plugin_name]
-    else:
-        raise ValueError(f"secret placement: unknown component type {component_type!r}")
-    if not models or models[0] is None:
-        return None
-    model = models[0]
-    if not issubclass(model, BaseModel):
-        raise TypeError(f"{plugin_name} configuration model must inherit BaseModel")
-    return model
+        return manager.get_sources()
+    if component_type == "transform":
+        return manager.get_transforms()
+    if component_type == "sink":
+        return manager.get_sinks()
+    raise ValueError(f"secret placement: unknown component type {component_type!r}")

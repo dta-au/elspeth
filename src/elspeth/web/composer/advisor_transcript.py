@@ -31,6 +31,7 @@ from elspeth.web.composer.context_budget import CONTEXT_BUDGET_FALLBACK_BYTES_PE
 from elspeth.web.composer.context_budget_history import is_public_call
 from elspeth.web.composer.control_messages import replay_composer_control_message
 from elspeth.web.composer.prompt_guard_rendering import JsonPath, json_content_parts
+from elspeth.web.composer.recorded_call import recorded_call_text
 from elspeth.web.composer.stored_result import require_invocation_display
 from elspeth.web.composer.stored_tool_invocation import (
     StoredToolInvocation,
@@ -40,8 +41,10 @@ from elspeth.web.composer.stored_tool_invocation import (
 from elspeth.web.composer.visible_tool_event import (
     VISIBLE_RESPONSE_GAP_KIND,
     VISIBLE_TOOL_EVENT_KIND,
+    ReceivedArgumentsGap,
     VisibleToolEvent,
     recorded_call_status,
+    retained_received_arguments,
     validate_visible_response_gap,
 )
 from elspeth.web.composer.withheld_replies import COMPOSER_WITHHELD_REPLY_KIND, COMPOSER_WITHHELD_REPLY_SCHEMA, WithheldReplyOrigin
@@ -129,6 +132,7 @@ class _VisibleCall(TypedDict):
     argument_provenance: _ArgumentProvenance
     effective_arguments_ref: NotRequired[Literal["received_arguments"]]
     effective_arguments: NotRequired[str]
+    received_arguments_gap: NotRequired[ReceivedArgumentsGap]
 
 
 class _ConfirmedDelivery(TypedDict):
@@ -784,7 +788,7 @@ def _redacted_events(events: Sequence[_TranscriptEvent]) -> list[_TranscriptEven
         if content is not None:
             value["content"] = _redact_text(content)
         if "tool_calls" in value:
-            value["tool_calls"] = [_redacted_call(call) for call in value["tool_calls"]]
+            value["tool_calls"] = [_redacted_call(call, stored=value["source"] == "persisted_session") for call in value["tool_calls"]]
         if value["source"] == "persisted_session":
             if "provider_visible_prose_before_backend_augmentation" in value:
                 value["provider_visible_prose_before_backend_augmentation"] = _redact_text(
@@ -800,12 +804,22 @@ def _redacted_events(events: Sequence[_TranscriptEvent]) -> list[_TranscriptEven
     return projected
 
 
-def _redacted_call(call: _VisibleCall) -> _VisibleCall:
+def _redacted_call(call: _VisibleCall, *, stored: bool = False) -> _VisibleCall:
+    """Judge a current call; a stored call was judged by its writer."""
     value = call.copy()
-    if value["received_arguments"] is not None:
+    if value["received_arguments"] is not None and stored:
         value["received_arguments"] = _redact_text(value["received_arguments"])
+    elif value["received_arguments"] is not None:
+        received, gap = retained_received_arguments(value["tool_name"], value["received_arguments"])
+        value["received_arguments"] = received
+        if gap is not None:
+            value["received_arguments_gap"] = gap
+            value.pop("effective_arguments_ref", None)
     if "effective_arguments" in value:
-        value["effective_arguments"] = _redact_text(value["effective_arguments"])
+        effective = value["effective_arguments"] if stored else recorded_call_text(value["tool_name"], value["effective_arguments"]).text
+        if effective is None:
+            raise AuditIntegrityError("Advisor transcript finalized tool arguments are not strict JSON")
+        value["effective_arguments"] = _redact_text(effective)
     return value
 
 
@@ -936,7 +950,7 @@ def _recover_read_bodies(events: list[_StoredEvent], reader: TranscriptBlobReade
                 text, encoding = decode_marked_text(raw)
                 # Full-file inspection precedes slicing, exactly as the
                 # existing reader. No credential or traversal cap bypass.
-                require_no_credential_material({"content": text}, surface="advisor_historical_read_recovery")
+                require_no_credential_material({"content": text}, (), surface="advisor_historical_read_recovery")
             except (UnicodeDecodeError, UnsupportedMarkedTextEncodingError, CredentialMaterialRefused):
                 event["read_body_availability"] = "unavailable_blob_disclosure_refused"
                 continue

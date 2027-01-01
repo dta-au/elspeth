@@ -127,7 +127,7 @@ def test_file_content_is_never_resolved_as_a_secret_reference(content: bytes, tm
     )
     state = CompositionState(
         source=SourceSpec(
-            plugin="csv",
+            plugin="llm",
             on_success="rows",
             options={"path": str(inputs / "in.csv"), "schema": {"mode": "observed"}, "api_key": {"secret_ref": "AUTH_KEY"}},
             on_validation_failure="discard",
@@ -159,7 +159,7 @@ def test_file_content_is_never_resolved_as_a_secret_reference(content: bytes, tm
         yaml_generator,
         secret_service=secrets,
         secret_wiring_policy=SecretWiringPolicy(
-            rules=(SecretWiringRule(secret="AUTH_KEY", component_type="source", plugin="csv", option_key="api_key"),)
+            rules=(SecretWiringRule(secret="AUTH_KEY", component_type="source", plugin="llm", option_key="api_key"),)
         ),
         user_id="user-1",
         session_id=_SESSION_ID,

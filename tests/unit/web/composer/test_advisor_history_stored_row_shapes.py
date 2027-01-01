@@ -177,6 +177,7 @@ async def test_every_row_a_real_tool_turn_stores_reads_back_on_the_next_turn(tmp
 
     events = _events(session_id=session_id, current=current, request="Next request", records=records)
 
+    assert "writer-census-value" not in json.dumps(events)
     answered = [event["tool_call_id"] for event in events if event["role"] == "tool" and event.get("tool_call_id") in set(call_ids)]
     assert answered == call_ids
     assert events[-1]["content_ref"] == "complete_original_user_request_section"

@@ -17,7 +17,8 @@ from elspeth.core.secrets import (
 from elspeth.core.template_materialization import FILE_BACKED_TEMPLATE_OPTION_REGISTRY, TemplateOptionMaterializer
 from elspeth.plugins.infrastructure.base import BaseSink, BaseSource, BaseTransform
 from elspeth.plugins.infrastructure.manager import PluginManager
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields, emitted_option_values_for_secret_placement
+from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
+from elspeth.web.secrets.ref_policy import emitted_option_values_for_secret_placement
 from tests.fixtures.deployment_options import with_deployment_connection_options
 
 BuiltinPluginClass = type[BaseSource] | type[BaseTransform] | type[BaseSink]
@@ -217,20 +218,17 @@ def parse_and_validate_example(reference: BuiltinReference) -> None:
     options = declaring_node.get("options", {})
     assert isinstance(options, Mapping), f"{plugin_cls.name}.example_use options must be a mapping"
 
-    plugin_specific_credential_fields = allowed_secret_ref_fields(
-        reference.kind,
-        plugin_cls.name,
-    )
+    plugin_specific_credential_fields = declared_plugin_secret_config_paths(plugin_cls)
     credential_violations = collect_credential_field_violations(
         options,
-        additional_credential_fields=plugin_specific_credential_fields,
+        plugin_specific_credential_fields,
     )
     assert not credential_violations, (
         f"{plugin_cls.name}.example_use contains literal credential fields: {sorted(set(credential_violations))!r}"
     )
     secret_ref_violations = collect_disallowed_secret_ref_markers(
         options,
-        additional_allowed_fields=plugin_specific_credential_fields,
+        plugin_specific_credential_fields,
         emitted_option_values=emitted_option_values_for_secret_placement(reference.kind, plugin_cls.name, options),
     )
     assert not secret_ref_violations, (

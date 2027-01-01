@@ -152,13 +152,13 @@ class EmittedOptionValue(NamedTuple):
     """One declared emitted option found in raw or validated config.
 
     ``path`` is the display path: each segment is the field's alias, or its
-    name when it has none. ``authored_key`` is the key the value was found
-    under in that mapping, which differs from the last path segment when an
-    aliased field is written by its own name.
+    name when it has none. ``authored_path`` holds the keys the value was found
+    under, from the whole options down. They differ from the display path when
+    an aliased field is written by its own name.
     """
 
     path: str
-    authored_key: str
+    authored_path: tuple[str | int, ...]
     value: object
     reason: str
 
@@ -205,6 +205,7 @@ def emitted_option_entries(
         model,
         value,
         "",
+        (),
         nested_only=nested_only,
         for_env_expansion=for_env_expansion,
         top_level_declarations=top_level_declarations,
@@ -215,6 +216,7 @@ def _model_emitted_values(
     model: type[BaseModel] | None,
     value: object,
     prefix: str,
+    authored: tuple[str | int, ...],
     *,
     nested_only: bool,
     for_env_expansion: bool,
@@ -243,29 +245,33 @@ def _model_emitted_values(
             path = f"{prefix}.{display_name}" if prefix else display_name
             item = values[key]
             if name in declared and (prefix or not nested_only):
-                yield EmittedOptionValue(path=path, authored_key=key, value=item, reason=declared[name])
-            yield from _annotation_emitted_values(field.annotation, item, path, for_env_expansion=for_env_expansion)
+                yield EmittedOptionValue(path=path, authored_path=(*authored, key), value=item, reason=declared[name])
+            yield from _annotation_emitted_values(field.annotation, item, path, (*authored, key), for_env_expansion=for_env_expansion)
     if top_level_declarations is not None and not prefix and not nested_only:
         for option_name, reason in top_level_declarations.items():
             if option_name in values and option_name not in declared:
-                yield EmittedOptionValue(path=option_name, authored_key=option_name, value=values[option_name], reason=reason)
+                yield EmittedOptionValue(path=option_name, authored_path=(option_name,), value=values[option_name], reason=reason)
 
 
-def _annotation_emitted_values(annotation: object, value: object, path: str, *, for_env_expansion: bool) -> Iterator[EmittedOptionValue]:
+def _annotation_emitted_values(
+    annotation: object, value: object, path: str, authored: tuple[str | int, ...], *, for_env_expansion: bool
+) -> Iterator[EmittedOptionValue]:
     if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        yield from _model_emitted_values(annotation, value, path, nested_only=False, for_env_expansion=for_env_expansion)
+        yield from _model_emitted_values(annotation, value, path, authored, nested_only=False, for_env_expansion=for_env_expansion)
         return
     origin = get_origin(annotation)
     args = get_args(annotation)
     if origin in (Union, UnionType):
         for member in args:
-            yield from _annotation_emitted_values(member, value, path, for_env_expansion=for_env_expansion)
+            yield from _annotation_emitted_values(member, value, path, authored, for_env_expansion=for_env_expansion)
     elif origin is list and args and isinstance(value, list | tuple):
         for index, item in enumerate(value):
-            yield from _annotation_emitted_values(args[0], item, f"{path}[{index}]", for_env_expansion=for_env_expansion)
+            yield from _annotation_emitted_values(
+                args[0], item, f"{path}[{index}]", (*authored, index), for_env_expansion=for_env_expansion
+            )
     elif origin is dict and len(args) == 2 and isinstance(value, Mapping):
         for key, item in value.items():
-            yield from _annotation_emitted_values(args[1], item, f"{path}[{key!r}]", for_env_expansion=for_env_expansion)
+            yield from _annotation_emitted_values(args[1], item, f"{path}[{key!r}]", (*authored, key), for_env_expansion=for_env_expansion)
 
 
 @trust_boundary(

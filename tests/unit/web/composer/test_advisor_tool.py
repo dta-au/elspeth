@@ -551,23 +551,20 @@ async def test_advisor_credential_arguments_are_refused_before_egress() -> None:
             )
         ]
     )
-    turns = [_admit_composer_llm_completion(advisor_tool_call), _make_text_only_response("done")]
 
     with (
-        patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as mock_llm,
-        patch(
-            "litellm.acompletion",
-            new_callable=AsyncMock,
-        ) as mock_acompletion,
+        patch("litellm.acompletion", new_callable=AsyncMock, return_value=advisor_tool_call) as completion,
+        pytest.raises(CredentialMaterialRefused) as caught,
     ):
-        mock_llm.side_effect = turns
-        mock_acompletion.return_value = _make_advisor_response()
-        with pytest.raises(CredentialMaterialRefused) as caught:
-            await service.compose("help me", [], state, session_id=session_id)
+        await service.compose("help me", [], state, session_id=session_id)
 
-    assert caught.value.surface == "composer_tool_wire"
+    assert caught.value.surface == "composer_provider_response"
     assert openai_key not in repr(caught.value.to_payload())
-    assert mock_acompletion.await_count == 0
+    # The answer is asked for once more and refused again. No request goes to the advisor.
+    assert [call.kwargs["model"] for call in completion.await_args_list] == [service._model] * 2
+    assert service._model != service._settings.composer_advisor_model
+    for call in completion.await_args_list:
+        assert json.dumps(call.kwargs["messages"], default=str).count(openai_key) == 0
 
 
 @pytest.mark.asyncio

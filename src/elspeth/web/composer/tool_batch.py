@@ -209,7 +209,6 @@ from elspeth.web.credential_guard import (
     CredentialMaterialRefused,
     require_no_credential_material,
     require_no_credential_material_in_llm_metadata,
-    require_no_credential_material_in_tool_wire,
 )
 from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.interpretation_state import (
@@ -389,6 +388,7 @@ def _admit_tool_batch(tool_calls: Sequence[Any]) -> _AdmittedToolBatch:
             raise UnusableModelResponse("Composer tool batch contains a non-string provider tool-call ID")
         require_no_credential_material(
             {"tool_call_id": call_id},
+            (),
             surface="composer_provider_response",
         )
         if not is_utf8_encodable(call_id):
@@ -407,6 +407,7 @@ def _admit_tool_batch(tool_calls: Sequence[Any]) -> _AdmittedToolBatch:
             raise UnusableModelResponse("Composer tool batch contains malformed provider function metadata")
         require_no_credential_material(
             {"tool_name": function_name},
+            (),
             surface="composer_provider_response",
         )
         if not is_utf8_encodable(function_name):
@@ -1143,10 +1144,8 @@ async def run_tool_batch(
     if ctx.turn_evidence is not None:
         ctx.turn_evidence.invalidate_abandonment()
     # Scan the complete response metadata before progress, history, audit,
-    # proposal, blob, or state effects. Internal adapters can supply an
-    # already-admitted completion without passing through ProviderGateway, so
-    # this common owner must cover prose, identifiers, reasoning, and mixed
-    # batches all-or-nothing as well.
+    # proposal, blob, or state effects. This common owner covers prose,
+    # identifiers, reasoning, and mixed batches all-or-nothing.
     scrub = require_no_credential_material_in_llm_metadata(
         content=raw_assistant_content,
         tool_calls=tuple((call.id, call.function.name) for call in assistant_tool_calls),
@@ -1160,16 +1159,6 @@ async def run_tool_batch(
         surface="composer_tool_batch",
     )
     completion = replace(completion, provider_metadata=scrub.apply(completion.provider_metadata))
-    from elspeth.web.credential_guard import credential_state_for_tool_batch
-
-    batch_credential_state = credential_state_for_tool_batch(state, tuple(call.function.name for call in assistant_tool_calls))
-    for tool_call in assistant_tool_calls:
-        require_no_credential_material_in_tool_wire(
-            tool_call.function.name,
-            tool_call.function.arguments,
-            surface="composer_tool_wire",
-            credential_state=batch_credential_state,
-        )
     provider_model_version = completion.provider_metadata.model_returned or ctx.provenance.model_identifier
 
     # A call outside the offer runs nothing, so progress reports no work for it.

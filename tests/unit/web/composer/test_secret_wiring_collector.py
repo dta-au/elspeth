@@ -65,8 +65,8 @@ def _context(policy: SecretWiringPolicy | None) -> ToolContext:
     )
 
 
-def test_wire_collector_target_authorized_by_transform_rule() -> None:
-    """Collectors reuse the transform-plugin secret policy vocabulary."""
+def test_wire_collector_target_cannot_invent_a_credential_option() -> None:
+    """An exact allowlist rule cannot make an undeclared collector option credential-bearing."""
     state = _collector_state()
     policy = SecretWiringPolicy(
         rules=(
@@ -86,9 +86,11 @@ def test_wire_collector_target_authorized_by_transform_rule() -> None:
         _context(policy),
     )
 
-    assert result.success is True
-    collector = result.updated_state.nodes[0]
-    assert deep_thaw(collector.options)["api_key"] == {"secret_ref": "COLLECTOR_API_KEY"}
+    assert result.success is False
+    assert result.updated_state is state
+    assert result.validation.errors[0].error_code == "disallowed_secret_ref"
+    assert "none declared" in result.validation.errors[0].message
+    assert "api_key" not in deep_thaw(result.updated_state.nodes[0].options)
 
 
 def test_wire_collector_target_without_policy_reaches_authorization_denial() -> None:

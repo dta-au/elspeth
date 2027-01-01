@@ -23,7 +23,6 @@ from elspeth.contracts.credential_material import (
     REDACTED_CREDENTIAL_TEXT,
     CredentialTraversalPolicy,
     find_credential_material,
-    is_secret_field,
     scrub_credential_material,
 )
 from elspeth.contracts.errors import AuditIntegrityError
@@ -39,8 +38,8 @@ from elspeth.web.composer.bounded_json import (
     JsonBoundaryError,
     bounded_json_loads,
 )
-from elspeth.web.credential_guard import field_mapper_credential_options_projection
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
+from elspeth.web.composer.recorded_call import recorded_call
+from elspeth.web.composer.tool_argument_schemas import ENVELOPE_KEY, ENVELOPE_TOOL
 
 DIAGNOSTIC_EVIDENCE_KIND: Final = "composer_diagnostic_evidence"
 DIAGNOSTIC_EVIDENCE_SCHEMA: Final = "composer.private-tool-evidence.v2"
@@ -59,6 +58,7 @@ _REASONS: Final = frozenset(
 )
 _DISPOSITIONS: Final = frozenset({"retained", "filtered", "unavailable", "not_returned"})
 _POLICY = CredentialTraversalPolicy(
+    declared_credential_paths=(),
     max_depth=JSON_MAX_DEPTH,
     max_nodes=JSON_MAX_ITEMS,
     max_width=JSON_MAX_ITEMS,
@@ -398,105 +398,36 @@ def _retained(value: JsonValue, reasons: set[str]) -> DiagnosticPayload:
     return DiagnosticPayload("filtered" if reasons else "retained", "json", content, _digest(content), tuple(sorted(reasons)))
 
 
-def _project(
-    value: JsonValue,
-    *,
-    tool_name: str,
-    additional_fields: tuple[str, ...],
-    reasons: set[str],
-    root: bool = False,
-    path: tuple[str | int, ...] = (),
-    field_mapper_options: bool = False,
-    field_labels: bool = False,
-) -> JsonValue:
-    """Preserve semantic JSON and remove classified leaf/credential values."""
+def _without_credentials(value: JsonValue, reasons: set[str]) -> JsonValue:
+    """Preserve semantic JSON and remove recognized credential formats."""
     if type(value) is dict:
-        projected: dict[str, JsonValue] = {}
-        plugin = value["plugin"] if "plugin" in value else None
-        node_component = (
-            (root and tool_name == "upsert_node")
-            or (tool_name == "splice_transform" and path == ("node",))
-            or (
-                len(path) >= 2
-                and path[-2] == "nodes"
-                and path[:-2] in {(), ("pipeline",), ("data",), ("data", "pipeline"), ("state",), ("data", "state")}
-                and tool_name in {"set_pipeline", "emit_pipeline_proposal", "upsert_node", "splice_transform", "patch_node_options"}
-            )
-        )
-        mapper = (
-            node_component
-            and plugin == "field_mapper"
-            and (("node_type" in value and value["node_type"] == "transform") or (tool_name == "splice_transform" and path == ("node",)))
-            and "options" in value
-            and field_mapper_credential_options_projection(value["options"]) is not value["options"]
-        )
-        sink_component = (root and tool_name == "set_output") or (
-            len(path) >= 2
-            and path[-2] == "outputs"
-            and path[:-2]
-            in {
-                (),
-                ("pipeline",),
-                ("data",),
-                ("data", "pipeline"),
-                ("state",),
-                ("data", "state"),
-            }
-        )
-        plugin_fields = tuple(allowed_secret_ref_fields("sink", plugin)) if sink_component and type(plugin) is str else ()
-        # Existing output patches may omit plugin identity. Conservatively
-        # classify this one known declared option slot, without treating every
-        # authored reference URL as a credential or propagating option metadata.
-        option_fields = additional_fields if not root else ()
-        if tool_name == "patch_output_options" and path == ("patch",):
-            option_fields = (*option_fields, "url")
+        kept: dict[str, JsonValue] = {}
         for key, child in value.items():
             if find_credential_material(key, _POLICY) is not None:
                 reasons.add("recognized_credential")
-                continue
-            structural = field_labels or (root and tool_name == "wire_secret_ref" and key == "option_key")
-            if not structural and is_secret_field(key, option_fields):
-                policy = CredentialTraversalPolicy(
-                    additional_credential_fields=option_fields,
-                    max_depth=JSON_MAX_DEPTH,
-                    max_nodes=JSON_MAX_ITEMS,
-                    max_width=JSON_MAX_ITEMS,
-                    max_string_bytes=JSON_MAX_TOTAL_UTF8_BYTES,
-                )
-                if find_credential_material({key: child}, policy) is None:
-                    projected[key] = child
-                else:
-                    projected[key] = REDACTED_CREDENTIAL_TEXT
-                    reasons.add("credential_field")
             else:
-                projected[key] = _project(
-                    child,
-                    tool_name=tool_name,
-                    additional_fields=((additional_fields if root else ()) + plugin_fields)
-                    if key == "options" or (root and key == "patch")
-                    else (),
-                    reasons=reasons,
-                    path=(*path, key),
-                    field_mapper_options=mapper and key == "options",
-                    field_labels=field_mapper_options and key == "mapping",
-                )
-        return projected
+                kept[key] = _without_credentials(child, reasons)
+        return kept
     if type(value) is list:
-        return [
-            _project(item, tool_name=tool_name, additional_fields=additional_fields, reasons=reasons, path=(*path, index))
-            for index, item in enumerate(value)
-        ]
+        return [_without_credentials(item, reasons) for item in value]
     if type(value) is str and (find_credential_material(value, _POLICY) is not None or scrub_credential_material(value) != value):
         reasons.add("recognized_credential")
         return REDACTED_CREDENTIAL_TEXT
     return value
 
 
-def _canonical_payload(
-    content: str | None, *, tool_name: str, additional_fields: tuple[str, ...], absent_result: bool = False
-) -> DiagnosticPayload:
+def _call_for_record(value: JsonValue, tool_name: str, reasons: set[str], *, own_arguments: bool = False) -> JsonValue:
+    """Apply the declared-place rule, except to facts that the server wrote itself."""
+    if not own_arguments:
+        value, found = recorded_call(tool_name, value)
+        reasons.update(found)
+    return _without_credentials(value, reasons)
+
+
+def _canonical_payload(content: str | None, *, tool_name: str | None, own_arguments: bool = False) -> DiagnosticPayload:
+    """Filter a call when named, or a tool result when unnamed."""
     if content is None:
-        return DiagnosticPayload("not_returned", "json", None, None) if absent_result else _unavailable("not_recorded")
+        return DiagnosticPayload("not_returned", "json", None, None) if tool_name is None else _unavailable("not_recorded")
     try:
         value = _decode_canonical(content)
     except JsonBoundaryError:
@@ -506,7 +437,12 @@ def _canonical_payload(
     if type(value) is dict and ("_unparseable_arguments" in value or "_canonicalization_error" in value):
         return _unavailable("canonical_sentinel")
     reasons: set[str] = set()
-    return _retained(_project(value, tool_name=tool_name, additional_fields=additional_fields, reasons=reasons, root=True), reasons)
+    filtered = (
+        _without_credentials(value, reasons)
+        if tool_name is None
+        else _call_for_record(value, tool_name, reasons, own_arguments=own_arguments)
+    )
+    return _retained(filtered, reasons)
 
 
 type DiagnosticEvidenceDomain = Literal[
@@ -610,9 +546,9 @@ def build_private_tool_evidence(
     raw_arguments: str | None = None,
     authority_arguments_canonical: str | None = None,
     error_category: str | None = None,
-    additional_credential_fields: tuple[str, ...] = (),
     evidence_id: str | None = None,
     admission: AdmittedOperation | None = None,
+    own_arguments: bool = False,
 ) -> ComposerDiagnosticEvidence:
     """Build filtered evidence from owned canonical authoring/result payloads.
 
@@ -625,10 +561,10 @@ def build_private_tool_evidence(
     the complete arguments, and the events of an ordinary proposal, whose own
     row holds them. All other records name the admission by its reference.
     """
-    arguments = _canonical_payload(arguments_canonical, tool_name=tool_name, additional_fields=additional_credential_fields)
+    arguments = _canonical_payload(arguments_canonical, tool_name=tool_name, own_arguments=own_arguments)
     if error_category in {"wire_json_invalid", "wire_json_bounds", "canonicalization"}:
         arguments = _unavailable("canonical_sentinel")
-    result = _canonical_payload(result_canonical, tool_name=tool_name, additional_fields=additional_credential_fields, absent_result=True)
+    result = _canonical_payload(result_canonical, tool_name=None)
     authority: DiagnosticPayload | None = None
     if authority_arguments_canonical is not None:
         if tool_name not in {"set_pipeline", "emit_pipeline_proposal"}:
@@ -647,7 +583,7 @@ def build_private_tool_evidence(
             if arguments_canonical is None or canonical_json(restored) != arguments_canonical:
                 raise ValueError("Authority and arguments differ")
             reasons: set[str] = set()
-            filtered = _project(restored, tool_name=tool_name, additional_fields=additional_credential_fields, reasons=reasons, root=True)
+            filtered = _call_for_record(restored, tool_name, reasons, own_arguments=own_arguments)
             assert type(filtered) is dict
             if tool_name == "emit_pipeline_proposal":
                 filtered_pipeline = filtered["pipeline"] if "pipeline" in filtered else None
@@ -672,10 +608,10 @@ def build_private_tool_evidence(
             wire = _unavailable("malformed_json", encoding="wire_text")
         else:
             findings: set[str] = set()
-            _project(decoded, tool_name=tool_name, additional_fields=additional_credential_fields, reasons=findings, root=True)
+            _call_for_record(decoded, tool_name, findings, own_arguments=own_arguments)
             semantic = decoded
-            if tool_name == "set_pipeline" and type(decoded) is dict and set(decoded) == {"pipeline"}:
-                semantic = decoded["pipeline"]
+            if tool_name == ENVELOPE_TOOL and type(decoded) is dict and set(decoded) == {ENVELOPE_KEY}:
+                semantic = decoded[ENVELOPE_KEY]
             if findings:
                 wire = DiagnosticPayload("unavailable", "wire_text", None, None, tuple(sorted(findings)))
             else:

@@ -164,7 +164,7 @@ async def admit(
     settings = request.app.state.settings
     if isinstance(body, SendMessageRequest):
         try:
-            require_no_credential_material(body.content, surface="web_message_ingress")
+            require_no_credential_material(body.content, (), surface="web_message_ingress")
         except CredentialMaterialRefused as exc:
             raise HTTPException(status_code=422, detail=exc.to_payload()) from exc
         compartment_ingress_record(body.content, own_compartment_id=settings.compartment_id)

@@ -338,6 +338,7 @@ class _RuntimePluginNode:
     name: str
     plugin: str
     options: object
+    plugin_type: Literal["source", "transform", "sink"]
 
 
 @trust_boundary(
@@ -351,13 +352,23 @@ class _RuntimePluginNode:
     ),
     non_raising=True,
 )
-def _runtime_config_plugin_nodes(config: Mapping[str, object]) -> list[_RuntimePluginNode]:
-    """Every well-formed plugin node, over the sections ``_discover_blob_content_refs`` walks."""
+def _runtime_config_plugin_nodes(config: Mapping[str, object], *, sources_and_sinks: bool = False) -> list[_RuntimePluginNode]:
+    """Every well-formed plugin node, over the sections ``_discover_blob_content_refs`` walks.
+
+    Sources and sinks only on request: either may have the name of a step.
+    """
     found: list[_RuntimePluginNode] = []
-    for collection_key in _NODE_COLLECTION_KEYS:
+    collections: list[tuple[Literal["source", "transform", "sink"], str]] = [("transform", key) for key in _NODE_COLLECTION_KEYS]
+    if sources_and_sinks:
+        collections += [("source", "source"), ("source", "sources"), ("sink", "sinks")]
+    for plugin_type, collection_key in collections:
         if collection_key not in config:
             continue
         nodes = config[collection_key]
+        if collection_key == "source" and type(nodes) is dict:
+            nodes = [{"name": "source"} | nodes]
+        elif collection_key in {"sources", "sinks"} and type(nodes) is dict:
+            nodes = [({"name": name} | node) if type(name) is str and type(node) is dict else node for name, node in nodes.items()]
         if type(nodes) is not list:
             continue
         for node in cast(list[object], nodes):
@@ -369,7 +380,7 @@ def _runtime_config_plugin_nodes(config: Mapping[str, object]) -> list[_RuntimeP
             name = node_dict["name"]
             plugin = node_dict["plugin"]
             if type(name) is str and type(plugin) is str:
-                found.append(_RuntimePluginNode(name, plugin, node_dict["options"] if "options" in node_dict else None))
+                found.append(_RuntimePluginNode(name, plugin, node_dict["options"] if "options" in node_dict else None, plugin_type))
     return found
 
 

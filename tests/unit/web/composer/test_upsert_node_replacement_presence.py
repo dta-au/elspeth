@@ -148,31 +148,26 @@ def test_explicit_null_or_empty_configuration_keeps_existing_validation(plugin: 
 
     assert all(entry.error_code != "argument_error" for entry in result.validation.errors)
     if plugin is None:
-        assert result.success
-        assert result.updated_state.nodes[0].plugin is None
-        assert result.updated_state.nodes[0].options == {}
-        assert any(entry.error_code == "transform_missing_plugin" for entry in result.validation.errors)
+        assert not result.success
+        assert result.updated_state is state
+        assert result.validation.errors[0].error_code == "transform_missing_plugin"
+        assert "plugin is required" in result.validation.errors[0].message
     else:
         assert not result.success
         assert result.updated_state is state
         assert result.validation.errors[0].error_code == "plugin_options_invalid"
 
 
-def test_fresh_node_omissions_keep_existing_incomplete_construction_behavior() -> None:
+def test_fresh_node_omissions_are_refused_at_the_edit() -> None:
     state = _empty_state()
     arguments = {"id": "new_step", "node_type": "transform", "input": "rows", "on_error": "discard"}
 
     result = _public_upsert(arguments, state)
 
-    assert result.success, result.validation.errors
-    assert result.updated_state.nodes[0].plugin is None
-    assert result.updated_state.nodes[0].options == {}
-    assert any(entry.error_code == "transform_missing_plugin" for entry in result.validation.errors)
-
-    # A saved incomplete node has no configured plugin to erase either.
-    repeated = _public_upsert(arguments, result.updated_state)
-    assert repeated.success, repeated.validation.errors
-    assert repeated.updated_state.nodes[0].plugin is None
+    assert not result.success
+    assert result.updated_state is state
+    assert result.validation.errors[0].error_code == "transform_missing_plugin"
+    assert "plugin is required" in result.validation.errors[0].message
 
 
 def test_plugin_kind_change_still_requires_explicit_replacement_configuration() -> None:

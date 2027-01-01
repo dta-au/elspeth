@@ -44,6 +44,7 @@ from elspeth.core.landscape.execution.sink_effect_identity import (
     resolve_sink_effect_members,
 )
 from elspeth.plugins.infrastructure.manager import PluginManager
+from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
 
 
 @dataclass(frozen=True)
@@ -481,7 +482,7 @@ def test_pipeline_identity_binds_ordered_payload_and_safe_target_without_leaking
             sink_node_id="sink-1",
             role=SinkEffectRole.PRIMARY,
             sink_config={"format": "json"},
-            target_config={"password": "not-safe"},
+            target_config={"url": "https://user:pass@example.com/x"},
             members=members,
         )
 
@@ -656,7 +657,7 @@ def test_the_size_of_the_settings_is_no_credential_and_hides_none(large: object)
     with pytest.raises(ValueError, match="target_config must be credential-free"):
         compute_sink_effect_target_hash({"fields": large, "url": "https://user:pass@example.com/x"})
     with pytest.raises(ValueError, match="target_config must be credential-free"):
-        compute_sink_effect_target_hash({"fields": [large, {"password": "hunter2hunter2"}]})
+        compute_sink_effect_target_hash({"fields": [large, {"value": "ghp_" + "a" * 36}]})
 
 
 def _example_options() -> dict[str, dict[str, object]]:
@@ -674,6 +675,34 @@ def test_the_options_of_every_output_without_a_credential_are_read_as_they_are()
     for plugin, example in options.items():
         assert sink_effect_target_config(example, plugin_name=plugin) == example, plugin
         assert node_identity_config(example, plugin_name=plugin) == example, plugin
+
+
+def test_each_declared_output_credential_is_removed_before_effect_hash() -> None:
+    manager = PluginManager()
+    manager.register_builtin_plugins()
+    plain_value = "invented declared output option material"
+    seen: set[tuple[str, tuple[str, ...]]] = set()
+
+    for sink in manager.get_sinks():
+        for path in declared_plugin_secret_config_paths(sink):
+            assert path
+            options: dict[str, object] = {"ordinary_option": "ordinary output option material"}
+            target = options
+            for field in path[:-1]:
+                child: dict[str, object] = {}
+                target[field] = child
+                target = child
+            target[path[-1]] = plain_value
+
+            hash_input = sink_effect_target_config(options, plugin_name=sink.name)
+
+            assert plain_value not in canonical_json(hash_input), (sink.name, path)
+            assert compute_sink_effect_target_hash(hash_input)
+            seen.add((sink.name, path))
+
+    assert ("database", ("url",)) in seen
+    assert ("dataverse", ("auth", "client_secret")) in seen
+    assert ("power_automate", ("auth", "trigger_url_secret")) in seen
 
 
 _SECRET = "only-in-the-settings-Zq7"
@@ -869,7 +898,7 @@ _PIPELINE_REFUSALS: dict[str, tuple[dict[str, object], type[BaseException], str]
     "member_not_exact": ({"members": (_plain_member(0), object())}, ValueError, "pipeline identity requires exact non-empty members"),
     "members_not_dense": ({"members": (_plain_member(0), _plain_member(2))}, ValueError, "pipeline members must be dense and ordered"),
     "members_reversed": ({"members": (_plain_member(1), _plain_member(0))}, ValueError, "pipeline members must be dense and ordered"),
-    "sink_config_credential": ({"sink_config": {"password": "hunter2hunter2"}}, ValueError, "sink_config must be credential-free"),
+    "sink_config_credential": ({"sink_config": {"value": "ghp_" + "a" * 36}}, ValueError, "sink_config must be credential-free"),
     "target_config_credential": (
         {"target_config": {"url": "https://user:pass@example.com/x"}},
         ValueError,
@@ -879,7 +908,7 @@ _PIPELINE_REFUSALS: dict[str, tuple[dict[str, object], type[BaseException], str]
     "role_and_members_none": ({"role": "primary", "members": None}, TypeError, "role must be exact SinkEffectRole"),
     "run_id_and_raising_members": ({"run_id": "", "members": _raising_members()}, ValueError, "run_id and sink_node_id must be non-empty"),
     "members_and_sink_config": (
-        {"members": (_plain_member(0), _plain_member(2)), "sink_config": {"password": "hunter2hunter2"}},
+        {"members": (_plain_member(0), _plain_member(2)), "sink_config": {"value": "ghp_" + "a" * 36}},
         ValueError,
         "pipeline members must be dense and ordered",
     ),

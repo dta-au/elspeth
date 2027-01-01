@@ -2,48 +2,27 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator, Mapping
-from typing import Any, Literal, cast, get_args
+from collections.abc import Mapping
+from typing import Any, Literal, cast
 
 import pytest
-from pydantic import BaseModel
 
 from elspeth.contracts.secrets import DeferredSecretValueValidation
 from elspeth.core.config import ElspethSettings
-from elspeth.core.secrets import SECRET_REF_VALIDATION_PLACEHOLDER, deferred_secret_value_validation, is_secret_field
+from elspeth.core.secrets import SECRET_REF_VALIDATION_PLACEHOLDER, deferred_secret_value_validation
 from elspeth.core.security.secret_audit import SecretAccessRecorder
-from elspeth.plugins.infrastructure.base import declares_discriminated_config_variants
 from elspeth.plugins.infrastructure.manager import get_shared_plugin_manager
+from elspeth.plugins.infrastructure.secret_declarations import declared_plugin_secret_config_paths
 from elspeth.web.composer.state import CompositionState, NodeSpec, OutputSpec, PipelineMetadata, SourceSpec
 from elspeth.web.composer.yaml_generator import generate_pipeline_dict
 from elspeth.web.execution._rendered_pipeline_yaml import RenderedPipelineYaml
 from elspeth.web.execution._validation_authoring import validate_secret_evidence
 from elspeth.web.execution._validation_model import AuthoredValidatedState, MaterializedYaml, PhaseReport, PolicyLoweredState
 from elspeth.web.execution._validation_runtime import load_runtime_settings
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy, SecretWiringRule
 
 Kind = Literal["source", "transform", "sink"]
 _NAME = "ANY_SECRET"
-
-
-def _models(annotation: object) -> Iterator[type[BaseModel]]:
-    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-        yield annotation
-    for argument in get_args(annotation):
-        yield from _models(argument)
-
-
-def _credential_paths(model: type[BaseModel], kind: Kind, plugin: str, above: frozenset[type[BaseModel]]) -> Iterator[tuple[str, ...]]:
-    if model in above:
-        return
-    for name, field in model.model_fields.items():
-        key = field.alias or name
-        if is_secret_field(key) or key in allowed_secret_ref_fields(kind, plugin):
-            yield (key,)
-        for nested in _models(field.annotation):
-            for path in _credential_paths(nested, kind, plugin, above | {model}):
-                yield (key, *path)
 
 
 def _registered_credential_fields() -> list[tuple[Kind, str, tuple[str, ...]]]:
@@ -56,17 +35,7 @@ def _registered_credential_fields() -> list[tuple[Kind, str, tuple[str, ...]]]:
     )
     for kind, plugins in groups:
         for plugin in plugins:
-            models = [plugin.get_config_model()]
-            if declares_discriminated_config_variants(plugin):
-                models.extend(plugin.discriminated_variants()[1].values())
-            for model in models:
-                if model is not None:
-                    found.update(
-                        dict.fromkeys((kind, plugin.name, path) for path in _credential_paths(model, kind, plugin.name, frozenset()))
-                    )
-    # The LLM plugins take their tracing options as a plain mapping.
-    for kind in ("source", "transform"):
-        found.update(dict.fromkeys((cast(Kind, kind), "llm", ("tracing", key)) for key in ("connection_string", "secret_key")))
+            found.update(dict.fromkeys((kind, plugin.name, path) for path in sorted(declared_plugin_secret_config_paths(plugin))))
     return list(found)
 
 

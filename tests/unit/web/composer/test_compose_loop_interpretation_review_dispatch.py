@@ -259,7 +259,6 @@ class _ScriptedLLM:
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         self.messages.append(_messages)
@@ -5063,7 +5062,6 @@ async def test_review_handoff_generates_fresh_reply_after_persisted_narration(
         tools: list[dict[str, Any]],
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         if {tool["function"]["name"] for tool in tools} == {"handoff_to_user", "restore_parked_graph"}:
@@ -5436,7 +5434,6 @@ async def test_review_reply_is_bounded_audited_and_cannot_dispatch(
         tools: list[dict[str, Any]],
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         nonlocal reply_calls

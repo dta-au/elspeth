@@ -244,7 +244,6 @@ class _ScriptedLLM:
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         if not self._responses:

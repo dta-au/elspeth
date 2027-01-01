@@ -156,9 +156,9 @@ from elspeth.web.paths import (
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from elspeth.web.secrets.ref_policy import (
-    allowed_secret_ref_fields,
     allowed_secret_ref_fields_text,
     emitted_option_values_for_secret_placement,
+    plugin_secret_config_paths,
 )
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
 from elspeth.web.sessions.protocol import SessionOperationAuthority
@@ -2184,21 +2184,17 @@ def _build_credential_wiring_contract_failure(
     The post-hoc ``wire_secret_ref`` sequence is still documented as
     the secondary path for nodes that already exist in state.
     """
-    plugin_specific_fields = (
-        allowed_secret_ref_fields(plugin_type, plugin_name) if plugin_type is not None and plugin_name is not None else frozenset()
-    )
-    if component_type == "node" and plugin_type == "transform" and plugin_name == "field_mapper":
-        from elspeth.web.credential_guard import field_mapper_credential_options_projection
-
-        options = field_mapper_credential_options_projection(options)
+    plugin_paths = () if plugin_type is None or plugin_name is None else plugin_secret_config_paths(plugin_type, plugin_name)
     fields = tuple(
         dict.fromkeys(
             collect_credential_field_violations(
                 options,
-                additional_credential_fields=plugin_specific_fields,
+                plugin_paths,
             )
         )
     )
+    if fields and () in plugin_paths:
+        fields = ("options",)
     if not fields:
         return None
 
@@ -3640,7 +3636,7 @@ def _secret_ref_placement_error(
     """
     secret_ref_placement_violations = collect_disallowed_secret_ref_markers(
         options,
-        additional_allowed_fields=allowed_secret_ref_fields(plugin_type, plugin_name),
+        plugin_secret_config_paths(plugin_type, plugin_name),
         emitted_option_values=emitted_option_values_for_secret_placement(plugin_type, plugin_name, options),
     )
     if not secret_ref_placement_violations:

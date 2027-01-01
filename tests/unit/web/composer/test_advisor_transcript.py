@@ -98,15 +98,16 @@ def test_current_events_keep_original_args_linked_to_backend_finalization_and_de
     owner = AdvisorTranscriptOwner(request="Build the requested draft")
     messages: list[ComposerMessage] = [SystemMessage("STATIC_SKILL_CANARY"), UserMessage("CATALOG_CANARY")]
     owner.begin_messages(messages)
+    received = '{ "patch": {"name": "authored"} }'
     assistant = attach_provider_thinking(
-        AssistantMessage(content="A visible explanation", tool_calls=(ToolCallRecord("call-1", "set_pipeline", '{ "node": "authored" }'),)),
+        AssistantMessage(content="A visible explanation", tool_calls=(ToolCallRecord("call-1", "set_metadata", received),)),
         [{"type": "thinking", "thinking": "HIDDEN_CANARY", "signature": "opaque"}],
     )
     messages.append(assistant)
     owner.observe_messages(messages)
-    effective = '{"node":"authored","review":"backend-added"}'
+    effective = '{"patch":{"name":"authored","description":"backend-added"}}'
     active = _BatchAssistant(len(messages) - 1, assistant, owner)
-    updated = active.edit_call(messages, call_index=0, tool_call_id="call-1", tool_name="set_pipeline", encoded=effective)
+    updated = active.edit_call(messages, call_index=0, tool_call_id="call-1", tool_name="set_metadata", encoded=effective)
     assert updated.message.thinking is assistant.thinking
     notice = UserMessage("Visible backend notice")
     messages.append(notice)
@@ -116,7 +117,7 @@ def test_current_events_keep_original_args_linked_to_backend_finalization_and_de
     snapshot = owner.snapshot()
     value = json.loads(snapshot.provider_json)
     call = value["events"][0]["tool_calls"][0]
-    assert call["received_arguments"] == '{ "node": "authored" }'
+    assert call["received_arguments"] == received
     assert call["effective_arguments"] == effective
     assert call["argument_provenance"] == "provider_received_then_backend_finalized"
     assert value["events"][1]["content"] == notice.content
@@ -160,6 +161,35 @@ def test_interleaved_argument_edits_keep_each_receipt_and_latest_effective_value
         assert "effective_arguments_ref" not in visible
         assert visible["argument_provenance"] == "provider_received_then_backend_finalized"
         assert owner.current_tool_strings(original.id, original.name) == (original.arguments, effective, None, None)
+
+
+@pytest.mark.parametrize(
+    ("received", "marker"),
+    [
+        ('{"patch":{"description":"MADE_UP"', "received_arguments_malformed_json"),
+        ('{"patch":{"description":"MADE_UP","description":"second"}}', "received_arguments_duplicate_keys"),
+        ('{"patch":{"description":' + "[" * 70 + '"MADE_UP"' + "]" * 70 + "}}", "received_arguments_malformed_json"),
+    ],
+    ids=["broken", "repeated-name", "deep"],
+)
+def test_a_model_argument_gap_does_not_block_the_advisor_from_reading_its_correction(received: str, marker: str) -> None:
+    corrected = '{"patch":{"description":"Corrected"}}'
+    owner = AdvisorTranscriptOwner(request="Edit the draft")
+    owner.record_provider_reply(
+        provider_call_id="physical",
+        message={
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": "call", "type": "function", "function": {"name": "set_metadata", "arguments": received}}],
+        },
+    )
+    owner.observe_messages([AssistantMessage(content=None, tool_calls=(ToolCallRecord("call", "set_metadata", corrected),))])
+
+    (event,) = json.loads(owner.snapshot().provider_json)["events"]
+    call = event["tool_calls"][0]
+    assert "MADE_UP" not in json.dumps(call)
+    assert marker in json.dumps(call)
+    assert call["effective_arguments"] == corrected
 
 
 def _tool_result(call_id: str, content: str, origin: ToolResultOrigin) -> ToolResultMessage:

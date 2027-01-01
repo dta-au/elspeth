@@ -33,7 +33,6 @@ from tests.helpers.web_sources import graph_source
 from tests.unit.web.composer.test_tools import (
     _STUB_SHA256,
     _STUB_SHA256_ALT,
-    _assert_credential_material_refusal,
     _blob_operation,
     _default_source,
     _empty_state,
@@ -472,7 +471,9 @@ class TestSetPipeline:
         with pytest.raises(CredentialMaterialRefused) as caught:
             execute_tool("set_pipeline", args, state, catalog)
 
-        _assert_credential_material_refusal(caught.value, literal_value=literal)
+        assert caught.value.surface == "composer_tool_arguments"
+        assert caught.value.finding.category == "credential_field"
+        assert literal not in repr(caught.value.to_payload())
         assert state.nodes == ()
 
     def test_set_pipeline_rejects_placeholder_database_table_without_mutating_state(self) -> None:
@@ -820,7 +821,7 @@ class TestSetPipeline:
         assert "http.abuse_contact" in result.validation.errors[0].message
         assert "ANY_SECRET" in result.validation.errors[0].message
         assert "only credential-bearing fields" in result.validation.errors[0].message
-        assert "api_key" in result.validation.errors[0].message
+        assert "auth.credential" in result.validation.errors[0].message
 
     def test_upsert_node_rejects_secret_ref_in_non_credential_field(self) -> None:
         state = _empty_state()
@@ -876,7 +877,9 @@ class TestSetPipeline:
                 catalog,
             )
 
-        _assert_credential_material_refusal(caught.value, literal_value=literal)
+        assert caught.value.surface == "composer_tool_arguments"
+        assert caught.value.finding.category == "credential_field"
+        assert literal not in repr(caught.value.to_payload())
         assert state.nodes == ()
 
     def test_upsert_node_llm_prevalidation_ignores_review_metadata(self) -> None:

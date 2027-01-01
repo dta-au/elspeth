@@ -17,6 +17,7 @@ from unittest.mock import AsyncMock, patch
 import pytest
 
 from elspeth.core.canonical import canonical_json
+from elspeth.web.composer import provider_gateway
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_TOOL_RESULT_STUB
 from elspeth.web.composer.prompts import STATE_CONTEXT_PREFIX
@@ -368,16 +369,31 @@ async def test_a_send_within_the_estimate_is_recorded_as_such() -> None:
 
 
 @pytest.mark.asyncio
-async def test_control_a_credential_in_a_small_graph_is_refused_before_any_provider_call() -> None:
+async def test_control_a_credential_in_a_small_graph_is_refused_before_any_provider_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     state_data = large_graph_dict(3)
     state_data["nodes"][2]["options"]["api_key"] = "sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20
     service, session_id = _service(_GENEROUS_SETTING)
     provider = _RecordingProvider(_make_llm_response(content="Done."))
+    refusals = 0
+    real_check = provider_gateway.require_no_credential_material
+
+    def count_refusal(*args: Any, **kwargs: Any) -> None:
+        nonlocal refusals
+        try:
+            real_check(*args, **kwargs)
+        except CredentialMaterialRefused:
+            refusals += 1
+            raise
+
+    monkeypatch.setattr(provider_gateway, "require_no_credential_material", count_refusal)
 
     with pytest.raises(CredentialMaterialRefused) as exc_info:
         await _compose(service, session_id, provider, state=CompositionState.from_dict(state_data))
 
     assert provider.requests == []
+    assert refusals == 1
     # The held graph is not re-scanned at turn start; the provider request scan
     # refuses the token in the bytes it would send, before any provider call.
     assert exc_info.value.surface == "composer_provider_request"

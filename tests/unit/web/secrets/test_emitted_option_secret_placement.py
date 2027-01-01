@@ -3,10 +3,10 @@
 Some plugin options are written to output: a source's ``field_mapping``
 values become row keys and column names, and a sink's ``headers`` mapping
 values become the artifact's header row. A secret reference nested in such an
-option under a credential-shaped key (``api_key``) must be refused by secret
-placement at both callers: the validation phase and the composer tools. The
-refusal must hold even when an exact operator wiring rule authorizes the
-destination, because the rule is a separate control.
+undeclared option must be refused by secret placement at both callers: the
+validation phase and the composer tools. Exact plugin declarations now refuse
+these sites before the emitted-value rule; an operator wiring rule cannot make
+an undeclared site credential-bearing.
 """
 
 from __future__ import annotations
@@ -173,7 +173,7 @@ _EMITTED_CASES = [
 
 
 @pytest.mark.parametrize(("component_type", "plugin", "options", "path_fragment"), _EMITTED_CASES)
-def test_validation_refuses_secret_inside_emitted_option_under_exact_rule(
+def test_validation_refuses_undeclared_secret_inside_emitted_option_under_exact_rule(
     component_type: str, plugin: str, options: dict[str, Any], path_fragment: str
 ) -> None:
     result = _validate(component_type, plugin, options)
@@ -183,14 +183,15 @@ def test_validation_refuses_secret_inside_emitted_option_under_exact_rule(
     message = result.errors[0].message
     assert path_fragment in message
     assert _SECRET in message
-    assert "written to output" in message
+    assert "only credential-bearing fields" in message
+    assert "none declared" in message
 
 
 @pytest.mark.parametrize(
     ("component_type", "plugin", "options", "path_fragment"),
     [case for case in _EMITTED_CASES if "env-ref" not in str(case.id)],
 )
-def test_composer_placement_refuses_secret_marker_inside_emitted_option(
+def test_composer_placement_refuses_undeclared_secret_marker_inside_emitted_option(
     component_type: str, plugin: str, options: dict[str, Any], path_fragment: str
 ) -> None:
     # The composer caller sees markers only; ``${NAME}`` forms reach it as
@@ -199,7 +200,8 @@ def test_composer_placement_refuses_secret_marker_inside_emitted_option(
 
     assert error is not None, "a secret marker inside an emitted option passed composer placement"
     assert path_fragment in error
-    assert "written to output" in error
+    assert "only credential-bearing fields" in error
+    assert "none declared" in error
 
 
 def test_credential_sibling_of_an_emitted_option_is_still_admitted() -> None:
@@ -227,22 +229,16 @@ def test_marker_directly_at_an_emitted_option_keeps_the_existing_refusal_text() 
     assert "written to output" not in error
 
 
-@pytest.mark.parametrize(
-    ("plugin", "declared_option", "naming_option"),
-    [
-        ("blob_csv_expand", "columns", "row_index_field"),
-        # The naming option sorts first by name, so only the rule puts the declared option first.
-        ("web_scrape", "text_separator", "content_field"),
-    ],
-)
-def test_model_declared_refusals_precede_output_naming_refusals(plugin: str, declared_option: str, naming_option: str) -> None:
-    """A transform's config-model declarations are reported before its output-naming options, whatever the authored order."""
-    options = {naming_option: {"api_key": _MARKER}, declared_option: {"api_key": _MARKER}}
+def test_declared_credential_is_admitted_beside_a_refused_output_naming_option() -> None:
+    """The selected plugin's exact declaration, not an option's name, separates the two sites."""
+    options = {
+        "content_field": {"api_key": _MARKER},
+        "auth": {"credential": _MARKER},
+    }
 
-    error = _secret_ref_placement_error("transform", plugin, options)
+    error = _secret_ref_placement_error("transform", "web_scrape", options)
 
     assert error is not None
-    declared_path, naming_path = f"{declared_option}.api_key", f"{naming_option}.api_key"
-    assert declared_path in error
-    assert naming_path in error
-    assert error.index(declared_path) < error.index(naming_path), error
+    assert "content_field.api_key" in error
+    assert "Allowed credential-bearing fields: auth.credential" in error
+    assert error.count(_SECRET) == 1

@@ -409,11 +409,12 @@ def test_source_credential_refusal_retains_repair_without_literal(finalized: boo
     # before the handler. Exercise the handler's defense and its real finalizer.
     literal = "literal-source-key-for-contract-test"
     state = _saved_state("orders")
+    state = replace(state, sources={"orders": replace(state.sources["orders"], plugin="llm")})
     args = {"source_name": "orders", "patch": {"api_key": literal}}
     if tool == "set_source":
         args = {
             "source_name": "orders",
-            "plugin": "csv",
+            "plugin": "llm",
             "options": {**_options(), "api_key": literal},
             "on_success": "scrape_in",
             "on_validation_failure": "discard",

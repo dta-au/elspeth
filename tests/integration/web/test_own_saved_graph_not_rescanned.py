@@ -33,7 +33,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import insert
 
-from elspeth.contracts.credential_material import find_credential_material, is_credential_match
+from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY, find_credential_material, is_credential_match
 from elspeth.web import credential_scan
 from elspeth.web.app import create_app
 from elspeth.web.composer.protocol import ComposerResult
@@ -142,7 +142,7 @@ def _planted_state(state: CompositionState) -> CompositionState:
 
 def _assert_the_removed_scan_would_refuse(state: CompositionState) -> None:
     """Control: the planted value is credential material to the detector and to the removed state guard."""
-    finding = find_credential_material(state.to_dict())
+    finding = find_credential_material(state.to_dict(), DEFAULT_CREDENTIAL_TRAVERSAL_POLICY)
     assert finding is not None
     assert is_credential_match(finding)
     with pytest.raises(CredentialMaterialRefused):
@@ -286,7 +286,9 @@ def test_a_graph_past_the_scan_limit_opens_and_its_compose_turn_reaches_the_prov
     assert record is not None
     state = state_from_record(record)
     # Control: the whole-graph scan the removed sites ran stops at its node limit on this graph.
-    limit = find_credential_material(credential_material_tool_arguments_projection("set_pipeline", state.to_dict()))
+    limit = find_credential_material(
+        credential_material_tool_arguments_projection("set_pipeline", state.to_dict()), DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
+    )
     assert limit is not None
     assert (limit.category, limit.bound) == ("traversal_limit", "nodes")
 

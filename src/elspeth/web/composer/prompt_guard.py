@@ -314,7 +314,7 @@ def _request(
     genuine_user = _USER_PROMPT.get() if user_prompt is None else user_prompt
     supported = genuine_user is not None
     user = genuine_user if genuine_user is not None else ""
-    require_no_credential_material(user, surface="composer_prompt_guard_request")
+    require_no_credential_material(user, (), surface="composer_prompt_guard_request")
     partitions = tuple(None for _ in messages) if content_parts is None else content_parts
     validate_prompt_guard_content_parts(messages, partitions)
     argument_partitions = tuple(None for _ in messages) if tool_argument_parts is None else tool_argument_parts
@@ -404,14 +404,14 @@ def _request(
                 if part.trust is not None:
                     continue
                 text = inspection_text(part)
-                require_no_credential_material(text, surface="composer_prompt_guard_request")
+                require_no_credential_material(text, (), surface="composer_prompt_guard_request")
                 documents.append(_labelled_unit(f"Message {index}, content part {part_index}", text, limit=pack_characters))
                 inspected.append(text)
         if argument_entries:
             for entry in argument_entries:
                 for part_index, part in enumerate(entry.parts):
                     text = inspection_text(part)
-                    require_no_credential_material(text, surface="composer_prompt_guard_request")
+                    require_no_credential_material(text, (), surface="composer_prompt_guard_request")
                     label = f"Message {index}, tool call {entry.tool_call_index}, argument part {part_index}"
                     documents.append(_labelled_unit(label, text, limit=pack_characters))
                     inspected.append(text)

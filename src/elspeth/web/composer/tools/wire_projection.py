@@ -62,6 +62,7 @@ from elspeth.contracts.freeze import deep_thaw, freeze_fields
 from elspeth.contracts.open_mappings import JsonSchemaNode
 from elspeth.contracts.trust_boundary import trust_boundary
 from elspeth.web.composer.protocol import ToolArgumentError
+from elspeth.web.composer.tool_argument_schemas import ENVELOPE_KEY, ENVELOPE_TOOL
 from elspeth.web.composer.tools._dispatch import _TOOL_SCHEMA_BY_NAME, WIRE_KEYWORD_ALLOWLIST, get_tool_definitions
 from elspeth.web.composer.tools.strict_profile import StrictViolationKind, check_openai_strict
 
@@ -296,16 +297,12 @@ def omission_instruction_matches(text: str) -> bool:
 
 # ---------------------------------------------------------------- projection
 
-# The one tool whose web arguments carry a provider envelope.
-_ENVELOPE_TOOL: Final[str] = "set_pipeline"
-_ENVELOPE_KEY: Final[str] = "pipeline"
-
 
 def _envelope(parameters: JsonSchemaNode) -> dict[str, Any]:
     return {
         "type": "object",
-        "properties": {_ENVELOPE_KEY: parameters},
-        "required": [_ENVELOPE_KEY],
+        "properties": {ENVELOPE_KEY: parameters},
+        "required": [ENVELOPE_KEY],
         "additionalProperties": False,
     }
 
@@ -521,8 +518,8 @@ def project_tool(
     flat = deepcopy(definition["parameters"])
     if type(flat) is not dict:
         raise WireProjectionError(f"{name}: parameters must be an object")
-    decode_plan: tuple[DecodeNode, ...] = (EnvelopeUnwrap(key=_ENVELOPE_KEY),) if name == _ENVELOPE_TOOL else ()
-    none_parameters = _envelope(flat) if name == _ENVELOPE_TOOL else flat
+    decode_plan: tuple[DecodeNode, ...] = (EnvelopeUnwrap(key=ENVELOPE_KEY),) if name == ENVELOPE_TOOL else ()
+    none_parameters = _envelope(flat) if name == ENVELOPE_TOOL else flat
     free_form = any(row.kind is StrictViolationKind.FREE_FORM_OBJECT for row in check_openai_strict(flat, tool=name))
     if dialect == ToolContractDialect.NONE or free_form:
         return WireTool(
@@ -534,7 +531,7 @@ def project_tool(
             ledger=(),
             promoted_paths=frozenset(),
         )
-    if name == _ENVELOPE_TOOL:
+    if name == ENVELOPE_TOOL:
         raise WireProjectionError(f"{name}: no strict projection rule for an enveloped tool")
     projection = _StrictProjection(name)
     parameters, orphaned = projection.project(flat, "", (), promoted=False, is_items=False)
@@ -729,7 +726,7 @@ def assert_wire_projection_faithful(
         expected = {
             "name": name,
             "description": definition["description"],
-            "parameters": _envelope(parameters) if name == _ENVELOPE_TOOL else parameters,
+            "parameters": _envelope(parameters) if name == ENVELOPE_TOOL else parameters,
         }
         if not _same_json(tool.thawed_function(), expected):
             raise WireProjectionError(f"{name}: none W is not S")

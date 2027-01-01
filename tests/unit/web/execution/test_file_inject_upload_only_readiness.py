@@ -445,6 +445,8 @@ def test_runtime_config_refusals_read_every_node_section() -> None:
         "transforms": [{"name": "t", "plugin": "file_inject", "options": literal}],
         "aggregations": [{"name": "g", "plugin": "file_inject", "options": literal}],
         "collectors": [{"name": "k", "plugin": "reference_join", "options": literal}],
+        "sources": {"t": {"plugin": "csv", "options": {}}},
+        "sinks": {"g": {"plugin": "json", "options": {}}},
     }
 
     assert [refusal.field_path for refusal in guard.file_inject_runtime_config_refusals(config)] == [

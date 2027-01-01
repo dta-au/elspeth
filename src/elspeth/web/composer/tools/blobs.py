@@ -177,7 +177,7 @@ def _credential_safe_blob_discovery_result(
 ) -> ToolResult | None:
     """Return a fixed tool refusal when legacy blob output is unsafe."""
     try:
-        require_no_credential_material(payload, surface=surface)
+        require_no_credential_material(payload, (), surface=surface)
     except CredentialMaterialRefused as exc:
         return _failure_result(
             state,

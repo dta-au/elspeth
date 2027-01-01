@@ -26,6 +26,7 @@ from elspeth.contracts.composer_audit import (
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
 from elspeth.contracts.composer_planner_audit import ComposerPlannerAttempt
 from elspeth.contracts.freeze import deep_thaw
+from elspeth.contracts.hashing import canonical_json, stable_hash
 from elspeth.web.composer import audit, tool_batch
 from elspeth.web.composer._compose_loop_carriers import _DispatchOutcome
 from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
@@ -109,6 +110,39 @@ _MARKERS: dict[str, dict[str, object]] = {
     "text-marker": {"_elspeth_no_arguments": "yes"},
     "marked-extra": {"_elspeth_no_arguments": True, "extra": True},
 }
+_FILTERED_NUMBER = "<number filtered: unsupported at an undeclared place>"
+_FILTERED_TEXT = "<text filtered: unsupported at an undeclared place>"
+
+
+def _recorded_arguments(sent: Any) -> Any:
+    """What the record holds of a call: a free value without a declared place is filtered, all else stays."""
+    recorded = deepcopy(sent)
+    if type(recorded) is not dict:
+        return recorded
+    if type(recorded.get("_elspeth_no_arguments")) is str:
+        recorded["_elspeth_no_arguments"] = _FILTERED_TEXT
+    patch = recorded.get("patch")
+    if type(patch) is str:
+        recorded["patch"] = _FILTERED_TEXT
+    elif type(patch) is dict:
+        for field in ("name", "description"):
+            if type(patch.get(field)) is int:
+                patch[field] = _FILTERED_NUMBER
+        if "title" in patch:
+            patch["title"] = _FILTERED_TEXT
+    return recorded
+
+
+def _recorded_messages(sent: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The messages of one request as its record holds them. Only the filtered arguments differ."""
+    messages = deepcopy(sent)
+    for message in messages:
+        for call in message.get("tool_calls") or ():
+            arguments = json.loads(call["function"]["arguments"])
+            recorded = _recorded_arguments(arguments)
+            if recorded != arguments:
+                call["function"]["arguments"] = canonical_json(recorded)
+    return messages
 
 
 def _refused(name: str, case: str) -> bool:
@@ -206,19 +240,23 @@ class WebStep:
         assert authoring is not None
         assert stored.tool_name == inv.tool_name and stored.tool_call_id == inv.tool_call_id
         assert stored.status == inv.status.value
-        assert stored.arguments.disposition == stored.result.disposition == "retained"
         assert authoring.raw_arguments is not None and authoring.arguments_canonical is not None
+        private = json.loads(authoring.arguments_canonical)
+        recorded = _recorded_arguments(private)
+        assert stored.result.disposition == "retained"
+        assert stored.arguments.disposition == ("retained" if recorded == private else "filtered")
         sent = json.loads(authoring.raw_arguments)
-        if type(sent) is dict and sent != json.loads(authoring.arguments_canonical):
+        if recorded != private or (type(sent) is dict and sent != private):
             # Null for a field left alone and the no-argument marker are decoded before P4 compares
-            # wire to semantic bytes. P4 explicitly omits that wire text today.
-            assert stored.wire_arguments.disposition == "unavailable"
-            assert stored.wire_arguments.reasons == ("semantic_mismatch",)
+            # wire to semantic bytes. A value without a declared place is found before that
+            # comparison. Either way the raw wire text is omitted.
+            reason = "unsupported" if recorded != private else "semantic_mismatch"
+            assert (stored.wire_arguments.disposition, stored.wire_arguments.reasons) == ("unavailable", (reason,))
             assert stored.wire_arguments.content is None
         else:
-            assert stored.wire_arguments.disposition == "retained"
+            assert (stored.wire_arguments.disposition, stored.wire_arguments.reasons) == ("retained", ())
             assert stored.wire_arguments.content == authoring.raw_arguments
-        assert stored.arguments.content == authoring.arguments_canonical
+        assert stored.arguments.content == (authoring.arguments_canonical if recorded == private else canonical_json(recorded))
         if inv.error_category is ToolArgumentErrorCategory.WIRE_ENVELOPE:
             # The strict marker rejection retains raw authoring privately and audits a sentinel.
             assert json.loads(inv.arguments_canonical) == {
@@ -228,6 +266,10 @@ class WebStep:
         elif inv.error_category is ToolArgumentErrorCategory.WIRE_NOT_OBJECT:
             # The record of a call always holds an object. The private copy keeps what was sent.
             assert json.loads(inv.arguments_canonical) == {"_decoded_non_object": sent}
+        elif recorded != private:
+            # The turn keeps what was sent; the record keeps the filtered form under its own hash.
+            assert inv.arguments_canonical == authoring.arguments_canonical
+            assert stored.arguments.retained_sha256 == stable_hash(recorded) != inv.arguments_hash
         else:
             assert (stored.arguments.content, stored.arguments.retained_sha256) == (inv.arguments_canonical, inv.arguments_hash)
         assert (stored.result.content, stored.result.retained_sha256) == (inv.result_canonical, inv.result_hash)
@@ -409,7 +451,7 @@ async def _execute(ref: ObservationRef, surface: SurfaceKey, data_dir: Path) -> 
         assert checkpoint.arguments.content is not None
         prepared = json.loads(checkpoint.arguments.content)
         assert prepared["capture_boundary"] == "prepared_litellm_messages_and_tools"
-        assert prepared["messages"] == request["messages"] and prepared["tools"] == request["tools"]
+        assert prepared["messages"] == _recorded_messages(request["messages"]) and prepared["tools"] == request["tools"]
     entries = _persisted_assistant_entries(composer, sid)
     responses = _persisted_tool_responses(composer, sid)
     assert tuple(entries) == tuple(item.tool_call_id for item in stored) == tuple(row["tool_call_id"] for row in responses) == ids
@@ -519,7 +561,7 @@ def assert_web_meaning(run: WebExecution) -> None:
             assert json.loads(step.stored.arguments.content) == []
         else:
             semantic = _MARKERS[expected] if expected in _MARKERS else json.loads(_INPUTS[name, expected])
-            assert json.loads(step.stored.arguments.content) == semantic
+            assert json.loads(step.stored.arguments.content) == _recorded_arguments(semantic)
         tool = step.wire.blocks[0]
         assert tool.role == "tool" and tool.call_id == inv.tool_call_id
         payload = json.loads(tool.text)

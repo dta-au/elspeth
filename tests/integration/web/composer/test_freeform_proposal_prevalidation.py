@@ -58,7 +58,13 @@ from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.provider_quota import ProviderInvocationOwner
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
 from elspeth.web.composer.service import ComposerAvailability, ComposerServiceImpl
-from elspeth.web.composer.state import CompositionState, PipelineMetadata, SourceSpec, ValidationEntry, ValidationSummary
+from elspeth.web.composer.state import (
+    CompositionState,
+    PipelineMetadata,
+    SourceSpec,
+    ValidationEntry,
+    ValidationSummary,
+)
 from elspeth.web.composer.tools import ToolResult
 from elspeth.web.composer.tools._common import ToolContext
 from elspeth.web.composer.tools._registry import _REGISTERED_TOOLS, resolve_tool_effects
@@ -160,7 +166,6 @@ class _ScriptedLLM:
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         self.message_snapshots.append(deepcopy(prompt_guard_evidence.for_transport(messages)))
@@ -1991,12 +1996,14 @@ async def test_inline_candidate_materializes_one_custody_safe_proposal_without_r
     request_ids = {diagnostic_evidence_identity("provider-request", call.call_id) for call in result.llm_calls}
     authoring_id = diagnostic_evidence_identity("tool-authoring", "call_inline")
     assert set(by_identity) == request_ids | {authoring_id}
-    for call in result.llm_calls:
+    # The second request repeats the call with ELSPETH's own marker in place of the
+    # file's text. The record checks every repeated call, so it filters that marker.
+    for call, disposition in zip(result.llm_calls, ("retained", "filtered"), strict=True):
         request = by_identity[diagnostic_evidence_identity("provider-request", call.call_id)]
         assert request.status == "provider_request"
         assert request.tool_name == "composer_provider_context"
         assert request.tool_call_id == call.call_id
-        assert request.arguments.disposition == "retained"
+        assert request.arguments.disposition == disposition
         assert request.arguments.content is not None
         assert raw_canary not in request.arguments.content
     assert all(item.operation_id == compose_lease.context.fence.operation_id for item in evidence)
@@ -2037,6 +2044,13 @@ async def test_inline_candidate_materializes_one_custody_safe_proposal_without_r
     assert "[redacted inline content held for custody]" not in caplog.text
     assert len(message_snapshots) == 2
     assert raw_canary not in json.dumps(message_snapshots[1])
+    replayed_arguments = next(
+        call["function"]["arguments"]
+        for message in message_snapshots[1]
+        for call in message.get("tool_calls", ())
+        if call["id"] == "call_inline"
+    )
+    assert json.loads(replayed_arguments) == {"pipeline": safe_redacted_arguments}
     assert result.llm_calls[1].messages_hash == stable_hash(message_snapshots[1])
 
     blob_service = BlobServiceImpl(harness.engine, tmp_path)
@@ -2393,8 +2407,9 @@ async def test_malformed_inline_blob_never_survives_full_compose_surfaces(
         raise AssertionError(malformed_shape)
 
     repaired = _inline_pipeline_args(tmp_path)
+    sent_invalid = _raw_tool_turn(f"call_malformed_{malformed_shape}", "set_pipeline", invalid)
     llm = _ScriptedProvider(
-        _raw_tool_turn(f"call_malformed_{malformed_shape}", "set_pipeline", invalid),
+        sent_invalid,
         _raw_tool_turn(f"call_repaired_{malformed_shape}", "set_pipeline", repaired),
         _raw_fake_llm_response(content="The repaired inline proposal is pending approval."),
     )
@@ -2434,8 +2449,19 @@ async def test_malformed_inline_blob_never_survives_full_compose_surfaces(
     assert len(rejected_records) == 1
     rejected = rejected_records[0]
     assert rejected.tool_name == "set_pipeline" and rejected.status == ComposerToolStatus.ARG_ERROR.value
-    assert rejected.arguments.disposition == "retained" and rejected.arguments.content is not None
-    assert json.loads(rejected.arguments.content) == invalid
+    assert rejected.arguments.disposition == "filtered" and rejected.arguments.content is not None
+    assert json.loads(sent_invalid.choices[0].message.tool_calls[0].function.arguments) == {"pipeline": invalid}
+    expected_record = deepcopy(invalid)
+    filtered = "<text filtered: unsupported at an undeclared place>"
+    if malformed_shape == "scalar":
+        expected_record["source"]["inline_blob"] = filtered
+    elif malformed_shape == "list":
+        expected_record["source"]["inline_blob"] = [filtered, {"nested": filtered}]
+    elif malformed_shape == "unknown":
+        expected_record["source"]["inline_blob"]["unknown"] = {"payload": filtered}
+    else:
+        expected_record["sources"]["named"]["inline_blob"]["unknown"] = filtered
+    assert json.loads(rejected.arguments.content) == expected_record
 
 
 @pytest.mark.asyncio
@@ -2684,7 +2710,6 @@ async def test_candidate_prior_validation_runtime_error_uses_plugin_crash_audit_
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         nonlocal armed, llm_calls
@@ -2760,7 +2785,6 @@ async def test_candidate_prior_validation_base_exception_is_audited_once_and_pro
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         nonlocal armed, llm_calls
@@ -3308,17 +3332,23 @@ async def test_secret_marker_admission_uses_policy_once_without_resolving_values
         SecretWiringRuleSettings(
             secret="PIPELINE_API_KEY",
             component_type="source",
-            plugin="csv" if policy_match else "csv_near_match",
-            option_key="api_key",
+            plugin="azure_blob",
+            option_key="sas_token",
+            origin="https://tools.blob.core.windows.net" if policy_match else "https://tools-near-match.blob.core.windows.net",
         ),
     )
     harness = _harness(tmp_path, secret_service=_AdmissionSecretInventory(), secret_rules=rules)
     state = _incremental_base_state(tmp_path)
+    options: dict[str, Any] = {"account_url": "https://tools.blob.core.windows.net", "schema": {"mode": "observed"}}
     if already_wired:
-        source = state.sources["source"]
-        state = state.with_source(replace(source, options={**deep_thaw(source.options), "api_key": {"secret_ref": "PIPELINE_API_KEY"}}))
+        options["sas_token"] = {"secret_ref": "PIPELINE_API_KEY"}
+    state = state.with_source(replace(state.sources["source"], plugin="azure_blob", options=options))
     llm = _ScriptedLLM(
-        _tool_turn("call_secret", "wire_secret_ref", {"name": "PIPELINE_API_KEY", "target": "source", "option_key": "api_key"}),
+        _tool_turn(
+            "call_secret",
+            "wire_secret_ref",
+            {"name": "PIPELINE_API_KEY", "target": "source", "option_key": "sas_token"},
+        ),
         _fake_llm_response(content="Done."),
     )
     with (

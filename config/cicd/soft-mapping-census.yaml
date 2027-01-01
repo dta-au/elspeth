@@ -14,7 +14,7 @@ files:
     dict[str, object]: 2
   src/elspeth/composer_mcp/server.py:
     dict[str, Any]: 4
-    mapping[str, JsonValue]: 3
+    mapping[str, JsonValue]: 4
   src/elspeth/config_loading.py:
     Mapping[str, object]: 2
     boundary: 2
@@ -788,14 +788,12 @@ files:
     dict[str, object]: 1
   src/elspeth/web/catalog/protocol.py:
     Mapping[str, object]: 1
-  src/elspeth/web/catalog/schema_parse.py:
-    dict[str, Any]: 3
   src/elspeth/web/catalog/schemas.py:
     dict[str, Any]: 1
     mapping[str, JsonValue]: 2
   src/elspeth/web/catalog/service.py:
     Mapping[str, object]: 1
-    dict[str, Any]: 8
+    dict[str, Any]: 7
   src/elspeth/web/composer/_compose_loop_carriers.py:
     Mapping[str, Any]: 2
   src/elspeth/web/composer/_producer_resolver.py:
@@ -900,6 +898,8 @@ files:
   src/elspeth/web/composer/received_arguments.py:
     Mapping[str, Any]: 4
     dict[str, Any]: 2
+  src/elspeth/web/composer/recorded_call.py:
+    mapping[str, JsonValue]: 35
   src/elspeth/web/composer/redaction.py:
     Mapping[str, Any]: 1
     Mapping[str, object]: 1
@@ -928,6 +928,8 @@ files:
     mapping[str, JsonValue]: 2
   src/elspeth/web/composer/stored_tool_invocation.py:
     mapping[str, JsonValue]: 6
+  src/elspeth/web/composer/tool_argument_schemas.py:
+    mapping[str, JsonValue]: 7
   src/elspeth/web/composer/tool_batch.py:
     Mapping[str, Any]: 3
     dict[str, Any]: 1
@@ -1034,7 +1036,7 @@ files:
   src/elspeth/web/coordination/run_recovery_authority.py:
     dict[str, Any]: 1
   src/elspeth/web/credential_guard.py:
-    mapping[str, JsonValue]: 5
+    mapping[str, JsonValue]: 4
   src/elspeth/web/doctor.py:
     dict[str, Any]: 1
     dict[str, object]: 1
@@ -1169,8 +1171,8 @@ totals:
   PluginOptions: 19
   UnparsedObject: 10
   boundary: 68
-  dict[str, Any]: 775
+  dict[str, Any]: 771
   dict[str, object]: 381
-  mapping[str, JsonValue]: 196
+  mapping[str, JsonValue]: 238
   mapping[str, wider Any]: 17
-  soft: 2128
+  soft: 2124

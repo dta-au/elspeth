@@ -124,7 +124,6 @@ async def test_failed_mutation_persists_unredacted_rejection_row(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -167,7 +166,6 @@ async def test_argument_error_persists_rejection_row_with_raw_message(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)
@@ -202,7 +200,6 @@ async def test_successful_mutation_persists_no_rejection_row(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)

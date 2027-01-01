@@ -359,8 +359,8 @@ _CREDENTIAL_URL_ADDRESS_REST_RE = re.compile(re.escape(_CREDENTIAL_URL_REDACTION
 class CredentialTraversalPolicy:
     """Explicit resource and reference policy for one detector traversal."""
 
+    declared_credential_paths: Collection[tuple[str, ...]]
     env_ref_names: Collection[str] = frozenset()
-    additional_credential_fields: Collection[str] = frozenset()
     max_depth: int = 32
     max_nodes: int = 4096
     max_width: int = 512
@@ -380,7 +380,6 @@ class CredentialMaterialFinding:
     match_word: CredentialMatchWord | None = None
     line: int | None = None
     field_name: str | None = None
-    field_suffix: str | None = None
     pattern_name: str | None = None
 
     def __post_init__(self) -> None:
@@ -390,8 +389,6 @@ class CredentialMaterialFinding:
             raise ValueError("A credential finding pairs its fixed signature and match word")
         if self.line is not None and self.line < 1:
             raise ValueError("A credential finding line must be positive")
-        if self.field_name is not None and self.field_suffix is not None:
-            raise ValueError("A credential finding names either a closed field or a closed suffix")
 
 
 @dataclass(frozen=True, slots=True)
@@ -401,6 +398,12 @@ class CredentialRefusalCopy:
     detail: str
     headline: str
     next_step: str
+
+
+MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE: Final = (
+    "The previous model answer was refused because it contained something that looks like a credential. "
+    "The answer was discarded. Send the complete answer again without repeating or referring to any part of the refused answer."
+)
 
 
 def credential_refusal_copy(
@@ -418,16 +421,14 @@ def credential_refusal_copy(
         description = f'text {relation} "{finding.signature}" ({kind})'
     elif finding.field_name is not None:
         description = f'{finding.kind or "secret value"} in field "{finding.field_name}"'
-    elif finding.field_suffix is not None:
-        description = f'{finding.kind or "secret value"} in a field ending in "{finding.field_suffix}"'
     else:
         description = finding.kind or "a recognized secret key"
     if finding.line is not None:
         description += f", in line {finding.line}"
 
     if author == "model":
-        headline = f"The model's answer seems to contain a secret key: {description}, so it was blocked."
-        next_step = "Please try again. If this keeps happening and no key is involved, please contact your administrator."
+        headline = "The model's answer held something that looks like a secret key, so it was blocked."
+        next_step = "ELSPETH discarded that answer. Please try the request again; if this keeps happening, contact your administrator."
     else:
         subject = {
             "message": "Your message",
@@ -459,7 +460,6 @@ class _DetectedMaterial:
     pattern: CredentialPattern | None = None
     line: int | None = None
     field_name: str | None = None
-    field_suffix: str | None = None
     kind: str | None = None
 
     def finding(self, location: CredentialLocation, *, field_name: str | None = None) -> CredentialMaterialFinding:
@@ -472,29 +472,25 @@ class _DetectedMaterial:
             match_word=pattern.match_word if pattern is not None else None,
             line=self.line,
             field_name=self.field_name or field_name,
-            field_suffix=self.field_suffix,
             pattern_name=pattern.name if pattern is not None else None,
         )
 
 
-DEFAULT_CREDENTIAL_TRAVERSAL_POLICY: Final[CredentialTraversalPolicy] = CredentialTraversalPolicy()
+DEFAULT_CREDENTIAL_TRAVERSAL_POLICY: Final[CredentialTraversalPolicy] = CredentialTraversalPolicy(declared_credential_paths=())
 
 
-def is_secret_field(field_name: str, additional_fields: Collection[str] = frozenset()) -> bool:
+def is_secret_field(field_name: str) -> bool:
     """Return whether ``field_name`` is in the closed credential vocabulary."""
-    field, suffix = _credential_field_evidence(field_name, additional_fields)
+    field, suffix = _credential_field_evidence(field_name)
     return field is not None or suffix is not None
 
 
-def _credential_field_evidence(field_name: str, additional_fields: Collection[str]) -> tuple[str | None, str | None]:
+def _credential_field_evidence(field_name: str) -> tuple[str | None, str | None]:
     """Return only field evidence drawn from a closed owned vocabulary."""
     normalized = field_name.lower()
     compact = normalized.replace("_", "").replace("-", "")
     if compact in _NORMALIZED_STRUCTURAL_FIELD_EXEMPTIONS:
         return None, None
-    declared = next((field for field in additional_fields if normalized == field.lower()), None)
-    if declared is not None:
-        return declared, None
     separator_normalized = normalized.replace("-", "_")
     if separator_normalized in SECRET_FIELD_NAMES:
         return separator_normalized, None
@@ -507,7 +503,7 @@ def _credential_field_evidence(field_name: str, additional_fields: Collection[st
 
 def find_credential_material(
     value: Any,
-    policy: CredentialTraversalPolicy = DEFAULT_CREDENTIAL_TRAVERSAL_POLICY,
+    policy: CredentialTraversalPolicy,
 ) -> CredentialMaterialFinding | None:
     """Return the first value-free credential finding in a bounded tree.
 
@@ -516,7 +512,7 @@ def find_credential_material(
     are allowed only as complete values under credential fields.
     """
     state = _TraversalState(policy=policy, active_ids=set())
-    return _find(value, state=state, depth=0, location="root", credential_parent=False, field_name=None)
+    return _find(value, state=state, depth=0, location="root", credential_parent=False, path=())
 
 
 @dataclass(slots=True)
@@ -533,7 +529,7 @@ def _find(
     depth: int,
     location: CredentialLocation,
     credential_parent: bool,
-    field_name: str | None,
+    path: tuple[str, ...],
 ) -> CredentialMaterialFinding | None:
     state.nodes += 1
     if depth > state.policy.max_depth:
@@ -546,20 +542,17 @@ def _find(
         reference_finding = _allowed_reference_finding(value, state.policy)
         if reference_finding is not False:
             return reference_finding
-        assert field_name is not None
-        safe_field, safe_suffix = _credential_field_evidence(field_name, state.policy.additional_credential_fields)
         return CredentialMaterialFinding(
             "credential_field",
             location,
-            field_name=safe_field,
-            field_suffix=safe_suffix,
+            field_name=None if () in state.policy.declared_credential_paths else ".".join(path),
             kind="secret value",
         )
     if type(value) is str:
         if len(value.encode("utf-8", errors="replace")) > state.policy.max_string_bytes:
             return _limit("string_bytes")
         detected = _classify_string(value)
-        return detected.finding(location, field_name=field_name) if detected is not None else None
+        return detected.finding(location) if detected is not None else None
     if value is None or type(value) in (bool, int, float):
         return None
     if type(value) in (dict, MappingProxyType):
@@ -578,13 +571,14 @@ def _find(
                 key_detected = _classify_string(key)
                 if key_detected is not None:
                     return key_detected.finding("mapping_key")
+                child_path = (*path, key)
                 finding = _find(
                     child,
                     state=state,
                     depth=depth + 1,
                     location="mapping_value",
-                    credential_parent=is_secret_field(key, state.policy.additional_credential_fields),
-                    field_name=key,
+                    credential_parent=() in state.policy.declared_credential_paths or child_path in state.policy.declared_credential_paths,
+                    path=child_path,
                 )
                 if finding is not None:
                     return finding
@@ -606,7 +600,7 @@ def _find(
                     depth=depth + 1,
                     location="sequence_item",
                     credential_parent=False,
-                    field_name=None,
+                    path=path,
                 )
                 if finding is not None:
                     return finding
@@ -667,6 +661,15 @@ def _allowed_reference_finding(
     if len(value.encode("utf-8", errors="replace")) > policy.max_string_bytes:
         return _limit("reference_bytes")
     return None
+
+
+def exact_env_ref_names(value: object) -> frozenset[str]:
+    """Return the names a value refers to as an exact ``${NAME}``. Such a text names a secret and holds none."""
+    if type(value) is str:
+        match = _EXACT_ENV_VAR_REF_PATTERN.fullmatch(value)
+        return frozenset() if match is None else frozenset({match.group(1)})
+    children = value.values() if type(value) is dict else value if type(value) is list else ()
+    return frozenset().union(*map(exact_env_ref_names, children))
 
 
 def _match_token_shape(value: str) -> tuple[CredentialPattern, re.Match[str]] | None:

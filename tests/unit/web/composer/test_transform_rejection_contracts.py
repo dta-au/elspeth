@@ -190,9 +190,7 @@ def test_transform_refusal_retains_saved_findings_code_subject_and_guidance(surf
         }
         code, subject = "gate_route_labels_mismatch", "node:decision"
     elif case == "aggregation-trigger":
-        args.update(
-            node_type="aggregation", plugin=None, output_mode="transform", expected_output_count=1, trigger={"condition": "end_of_source"}
-        )
+        args.update(node_type="aggregation", output_mode="transform", expected_output_count=1, trigger={"condition": "end_of_source"})
         code = "aggregation_trigger_invalid"
     elif case in {"batch-placement", "batch-fields"}:
         args["plugin"] = "batch_stats"
@@ -456,7 +454,7 @@ def test_transform_literal_credential_refusal_retains_complete_repair_payload(fi
     # The public guard refuses literal credentials before the handler. Exercise
     # the owner's independent defense, followed by its actual public finalizer.
     literal = "private-transform-credential-canary"
-    tool, args, state = _operation(operation, options={"schema": {"mode": "observed"}, "api_key": literal})
+    tool, args, state = _operation(operation, plugin="llm", options={"schema": {"mode": "observed"}, "api_key": literal})
     context = _context()
     result = _invoke("handler", tool, args, state, context)
     if finalized:
@@ -483,17 +481,20 @@ def test_transform_literal_credential_refusal_retains_complete_repair_payload(fi
 
 
 @pytest.mark.parametrize("operation", ["upsert", "patch", "splice", "replay"])
-def test_transform_public_credential_guard_precedes_saved_refusal(operation: Operation) -> None:
+def test_transform_dispatch_refuses_declared_literal_before_mutation(operation: Operation) -> None:
     tool, args, state = _operation(
         operation,
+        plugin="llm",
         options={
             "schema": {"mode": "observed"},
             "api_key": "private-transform-credential-canary",  # secret-scan: allow-this-line
         },
     )
     before = state.to_dict()
-    with pytest.raises(CredentialMaterialRefused):
+    with pytest.raises(CredentialMaterialRefused) as caught:
         _invoke("dispatch", tool, args, state, _context())
+    assert caught.value.surface == "composer_tool_arguments"
+    assert "private-transform-credential-canary" not in repr(caught.value.to_payload())
     assert state.to_dict() == before
 
 

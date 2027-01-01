@@ -16,13 +16,18 @@ from unittest.mock import patch
 import pytest
 from sqlalchemy import Engine, MetaData, select
 
-from elspeth.contracts.credential_material import find_credential_material
+from elspeth.contracts.credential_material import (
+    DEFAULT_CREDENTIAL_TRAVERSAL_POLICY,
+    MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE,
+    find_credential_material,
+)
 from elspeth.web.composer.protocol import ComposerPluginCrashError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.composer.service import ComposerServiceImpl
 from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.sessions.models import chat_messages_table
 from elspeth.web.sessions.routes._helpers import _llm_calls_from_exception
+from tests.unit.web.composer._helpers import _empty_state
 
 
 def _tool_call_response() -> Any:
@@ -39,7 +44,7 @@ def _text_response() -> Any:
 
 
 def _dispatch_refusal() -> CredentialMaterialRefused:
-    finding = find_credential_material({"value": "sk-" + "d" * 20 + "T3Bl" + "bkFJ" + "D" * 20})
+    finding = find_credential_material({"value": "sk-" + "d" * 20 + "T3Bl" + "bkFJ" + "D" * 20}, DEFAULT_CREDENTIAL_TRAVERSAL_POLICY)
     assert finding is not None
     return CredentialMaterialRefused(surface="composer_tool_arguments", finding=finding)
 
@@ -62,15 +67,12 @@ async def test_a_dispatch_time_credential_refusal_leaves_the_turn_as_a_credentia
     assert not isinstance(caught.value, ComposerPluginCrashError)
     # The model wrote the arguments, so the turn reports the model-output cause.
     assert caught.value.from_model_output
-    assert caught.value.progress_headline == (
-        'The model\'s answer seems to contain a secret key: text starting with "sk-" (API key), in line 1, so it was blocked.'
-    )
+    assert caught.value.progress_headline == "The model's answer held something that looks like a secret key, so it was blocked."
 
 
-# The gateway and the tool batch scan a model response for recognised
-# credentials before any call dispatches. The test scripts the gateway call and
-# removes the batch's scan to reach the dispatcher's own scan with real
-# arguments: the defence-in-depth case it exists for.
+# The gateway scans a model response before any call dispatches. This test
+# scripts below that boundary to reach the dispatcher's own scan with real
+# arguments.
 _CANARY = "sk-" + "c" * 20 + "T3Bl" + "bkFJ" + "C" * 20
 _KEPT_NAME = "Kept before the refusal"
 
@@ -111,51 +113,86 @@ def _tool_row_contents(engine: Engine, tool_call_id: str) -> list[dict[str, Any]
     return [json.loads(content) for (content,) in rows]
 
 
-_PLAIN_VALUE = "PLAINVALUE12345"
+_DECLARED_VALUE = "ordinary-private-value"
+_RECOGNIZED_VALUE = "sk-" + "n" * 20 + "T3Bl" + "bkFJ" + "N" * 20
 _NODE_WITH_A_VALUE = {
     "id": "answer",
     "node_type": "transform",
     "plugin": "llm",
     "input": "rows",
     "on_success": "answers",
-    "options": {"api_key": _PLAIN_VALUE},
+    "options": {"api_key": _DECLARED_VALUE},
 }
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("tool_name", "arguments"),
+    ("tool_name", "arguments", "candidate"),
     [
-        ("upsert_node", _NODE_WITH_A_VALUE),
-        ("patch_node_options", {"node_id": "answer", "patch": {"password": _PLAIN_VALUE}}),
-        ("set_pipeline", {"pipeline": {"nodes": [_NODE_WITH_A_VALUE]}}),
+        pytest.param("upsert_node", _NODE_WITH_A_VALUE, _DECLARED_VALUE, id="upsert-declared-option"),
+        pytest.param(
+            "patch_node_options",
+            {"node_id": "answer", "patch": {"api_key": _DECLARED_VALUE}},
+            _DECLARED_VALUE,
+            id="patch-declared-option",
+        ),
+        pytest.param(
+            "set_pipeline",
+            {"pipeline": {"nodes": [_NODE_WITH_A_VALUE]}},
+            _DECLARED_VALUE,
+            id="pipeline-declared-option",
+        ),
+        pytest.param(
+            "set_metadata",
+            {"patch": {"description": _RECOGNIZED_VALUE}},
+            _RECOGNIZED_VALUE,
+            id="maker-format-control",
+        ),
     ],
 )
-async def test_a_plain_value_in_a_field_named_for_a_credential_ends_the_turn_before_any_record(
+async def test_credential_material_ends_the_turn_before_any_record(
     composer_service_with_real_sessions: ComposerServiceImpl,
     result_session_id: str,
     tool_name: str,
     arguments: dict[str, Any],
+    candidate: str,
 ) -> None:
-    """The record of a tool call holds text, so the field name must be read before it, while the arguments are a mapping."""
-    kept = SimpleNamespace(id="kept", function=SimpleNamespace(name="set_metadata", arguments=json.dumps({"patch": {"name": _KEPT_NAME}})))
-    named = SimpleNamespace(id="named", function=SimpleNamespace(name=tool_name, arguments=json.dumps(arguments)))
-    response = _admit_composer_llm_completion(
-        SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[kept, named]))])
-    )
+    """A declared literal or maker-format key is refused before any call or audit record is written."""
+    second_candidate = "sk-" + "q" * 20 + "T3Bl" + "bkFJ" + "Q" * 20 if candidate == _RECOGNIZED_VALUE else candidate + "-second"
 
-    async def _fake_llm(_messages: Any, _tools: Any, **_kwargs: Any) -> Any:
-        return response
+    def replace(value: Any) -> Any:
+        if type(value) is dict:
+            return {name: replace(child) for name, child in value.items()}
+        if type(value) is list:
+            return [replace(child) for child in value]
+        return second_candidate if value == candidate else value
+
+    def answer(index: int, call_arguments: dict[str, Any]) -> Any:
+        calls = [
+            SimpleNamespace(
+                id=f"kept-{index}",
+                function=SimpleNamespace(name="set_metadata", arguments=json.dumps({"patch": {"name": f"{_KEPT_NAME} {index}"}})),
+            ),
+            SimpleNamespace(id=f"named-{index}", function=SimpleNamespace(name=tool_name, arguments=json.dumps(call_arguments))),
+        ]
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=calls))])
+
+    responses = [answer(1, arguments), answer(2, replace(arguments))]
 
     driver: Any = composer_service_with_real_sessions
     engine = composer_service_with_real_sessions._sessions_service._engine
-    with pytest.raises(CredentialMaterialRefused) as caught:
-        await driver._run_one_turn_for_test(llm=_fake_llm, session_id=result_session_id, current_state_id=None)
+    with patch("litellm.acompletion", side_effect=responses) as sdk, pytest.raises(CredentialMaterialRefused) as caught:
+        await driver.compose("Add a model step.", [], _empty_state(), session_id=result_session_id)
 
-    assert caught.value.surface == "composer_tool_wire"
+    assert caught.value.surface == "composer_provider_response"
     # No call of the answer ran and no record of it exists.
     assert _session_rows_containing(engine, _KEPT_NAME) == []
-    assert _session_rows_containing(engine, _PLAIN_VALUE) == []
+    assert _session_rows_containing(engine, candidate) == []
+    assert _session_rows_containing(engine, second_candidate) == []
+    assert sdk.call_count == 2
+    requests = [call.kwargs["messages"] for call in sdk.call_args_list]
+    assert all(message.get("content") != MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE for message in requests[0])
+    assert sum(message.get("content") == MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE for message in requests[1]) == 1
 
 
 @pytest.mark.asyncio
@@ -170,12 +207,7 @@ async def test_a_dispatch_refusal_keeps_the_batch_evidence_and_stores_no_refused
 
     driver: Any = composer_service_with_real_sessions
     engine = composer_service_with_real_sessions._sessions_service._engine
-    # The batch's wire scan refuses a recognised credential before any call
-    # dispatches; removing that first line reaches the dispatcher's own scan.
-    with (
-        patch("elspeth.web.composer.tool_batch.require_no_credential_material_in_tool_wire", lambda *_a, **_k: None),
-        pytest.raises(CredentialMaterialRefused) as caught,
-    ):
+    with pytest.raises(CredentialMaterialRefused) as caught:
         await driver._run_one_turn_for_test(llm=_fake_llm, session_id=result_session_id, current_state_id=None)
 
     # The dispatcher's own scan refused call 2.

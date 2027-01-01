@@ -106,6 +106,7 @@ def private_operation_failure_draft(capture: ComposerOperationFailureFacts, *, f
             }
         ),
         result_canonical=capture.facts.canonical,
+        own_arguments=True,
     )
     return AuditMessageDraft(
         role="audit",

@@ -46,6 +46,7 @@ from elspeth.web.composer.state import (
     ValidationSummary,
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture
+from elspeth.web.composer.tool_argument_schemas import tool_argument_schemas_with
 from elspeth.web.composer.tools._common import (
     _ECHO_OMITTED_HINT,
     ECHO_OMITTED,
@@ -395,8 +396,9 @@ _ALL_MUTATION_TOOL_NAMES: Final[frozenset[str]] = _MUTATION_TOOL_NAMES | _BLOB_M
 # ``_closed_root_schema`` reads it, so every advertised tool can be held to its
 # closed-root flat schema S, including the two carve-outs. Built once, at
 # import, after the trailing-tool invariant above has run.
+_OWNED_TOOL_ARGUMENT_SCHEMAS = tool_argument_schemas_with((_REQUEST_ADVISOR_HINT_DEFINITION, _REQUEST_INTERPRETATION_REVIEW_DEFINITION))
 _TOOL_SCHEMA_BY_NAME: Final[Mapping[str, Mapping[str, Any]]] = deep_freeze(
-    {definition["name"]: definition["parameters"] for definition in get_tool_definitions()}
+    {definition["name"]: _OWNED_TOOL_ARGUMENT_SCHEMAS[definition["name"]] for definition in get_tool_definitions()}
 )
 
 # JSON Schema keywords a strict provider grammar can express (plan §3.3 rule
@@ -913,7 +915,7 @@ def prepare_cacheable_discovery(
     if decl is None or not decl.cacheable:
         raise FrameworkBugError("Only declared cacheable discovery can be prepared")
     plain = arguments.to_wire()
-    require_no_credential_material_for_tool(tool_name, plain, surface="composer_tool_arguments", credential_state=state)
+    require_no_credential_material_for_tool(tool_name, plain, surface="composer_tool_arguments")
     require_schema_valid_arguments(tool_name, plain)
     context = ToolContext(catalog=catalog, plugin_snapshot=catalog.snapshot)
     bound = decl.binding.admit(tool_name, arguments, state, context, default_effects=decl.default_effects())
@@ -1050,7 +1052,7 @@ def execute_tool(
         raise FrameworkBugError("Reviewed pipeline arguments can only be dispatched to set_pipeline")
     # The checks below read exact JSON containers, so they get one plain copy.
     plain = arguments.to_wire()
-    require_no_credential_material_for_tool(tool_name, plain, surface="composer_tool_arguments", credential_state=state)
+    require_no_credential_material_for_tool(tool_name, plain, surface="composer_tool_arguments")
     if catalog.snapshot is not plugin_snapshot:
         raise ValueError("plugin_snapshot_catalog_mismatch")
 

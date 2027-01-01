@@ -8,16 +8,18 @@ from types import ModuleType
 from typing import Any, Literal
 
 import pytest
+from pydantic import Field
 
 from elspeth.contracts import Determinism
 from elspeth.plugins.infrastructure.base import BaseSink, BaseSource, BaseTransform
 from elspeth.plugins.infrastructure.config_base import PluginConfig, PluginConfigError
+from elspeth.plugins.infrastructure.secret_declarations import SECRET_CONFIG_FIELD_MARKER
 from elspeth.plugins.sinks.database_sink import DatabaseSink
 
 
 class _ReferenceConfig(PluginConfig):
     path: str
-    api_key: str | None = None
+    api_key: str | None = Field(default=None, repr=False, json_schema_extra={SECRET_CONFIG_FIELD_MARKER: True})
 
 
 class _ReferenceSource(BaseSource):

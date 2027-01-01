@@ -110,6 +110,10 @@ _PIPELINE_VALIDATION_ERRORS = ProducerSlot(_VALIDATION_ERROR, ("execution/valida
 
 _PROOF_CODES = Vocabulary("generation._BLOCKING_DIAGNOSTIC_CODES", lambda: generation._BLOCKING_DIAGNOSTIC_CODES)
 _ARGUMENT_CODES = Vocabulary("error_codes.TOOL_ARGUMENT_ERROR_CODES", lambda: error_codes.TOOL_ARGUMENT_ERROR_CODES)
+_MISSING_PLUGIN_CODES = Vocabulary(
+    "error_codes.missing_plugin_error_code",
+    lambda: (error_codes.missing_plugin_error_code(kind) for kind in ("transform", "aggregation", "collector")),
+)
 _GUIDANCE_CODES = Vocabulary("generation._VALIDATION_GUIDANCE_BY_CODE", lambda: generation._VALIDATION_GUIDANCE_BY_CODE)
 _EXACT_GUIDANCE_CODES = Vocabulary("generation.EXACT_VALIDATION_EXPLANATION_FACTS", lambda: generation.EXACT_VALIDATION_EXPLANATION_FACTS)
 _FUZZY_GUIDANCE_CODES = Vocabulary("generation._CLOSED_VALIDATION_ERROR_CODES", lambda: generation._CLOSED_VALIDATION_ERROR_CODES)
@@ -173,10 +177,12 @@ _PASS_THROUGH_SOURCES: dict[SiteKey, tuple[Upstream, ...]] = {
         CodeSlot("composer/tools/sources.py", "_InlineCsvSourceRefusal"),
     ),
     ("composer/tools/sessions.py", "_build_set_pipeline_candidate", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
+    ("composer/tools/sessions.py", "_build_set_pipeline_candidate", "missing_plugin_error_code(node_type)"): (_MISSING_PLUGIN_CODES,),
     ("composer/tools/state_inspection.py", "_summarized_validation", "entry.error_code"): (_ENTRY,),
     ("composer/tools/state_inspection.py", "enforce_state_inspection_limit", "primary.error_code"): (_ENTRY,),
     ("composer/tools/transforms.py", "_apply_guarded_node_option_patch", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
     ("composer/tools/transforms.py", "_commit_node_candidate", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
+    ("composer/tools/transforms.py", "_execute_upsert_node", "missing_plugin_error_code(node_type)"): (_MISSING_PLUGIN_CODES,),
     ("composer/tools/transforms.py", "_splice_refusal", "review_contract_error.error_code"): (_REVIEW_CONTRACT_ERROR,),
     ("composer/turn_audit.py", "_state_payload_for_compose_turn", "error.error_code"): (_ENTRY,),
     ("execution/_validation_authoring.py", "lower_plugin_policy", "item.error_code"): (_POLICY_FINDING,),

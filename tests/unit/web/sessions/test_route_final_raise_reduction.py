@@ -597,7 +597,7 @@ async def test_diagnostics_persists_original_before_final_raise(operation_store,
             assert provider_custody.service is service
             try:
                 if failure == "refusal":
-                    require_no_credential_material("ghp_" + "a" * 36, surface="composer_provider_response")
+                    require_no_credential_material("ghp_" + "a" * 36, (), surface="composer_provider_response")
                     pytest.fail("The planted value must be refused")
                 raise KeyError("diagnostics projection failed")
             except (CredentialMaterialRefused, KeyError) as error:

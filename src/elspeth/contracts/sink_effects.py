@@ -56,6 +56,7 @@ def check_publication_wait(*, acquired: bool) -> None:
 
 _SINK_EFFECT_EVIDENCE_MAX_BYTES: Final = 64 * 1024
 _SINK_EFFECT_EVIDENCE_CREDENTIAL_POLICY: Final = CredentialTraversalPolicy(
+    declared_credential_paths=(),
     max_nodes=_SINK_EFFECT_EVIDENCE_MAX_BYTES,
     max_width=_SINK_EFFECT_EVIDENCE_MAX_BYTES,
 )
@@ -442,6 +443,7 @@ def _freeze_effect_evidence(evidence: Mapping[str, object], field_name: str, *, 
     # Three mapping levels: the evidence, one list per field, and one entry
     # of three fields per diverted member.
     policy = CredentialTraversalPolicy(
+        declared_credential_paths=(),
         max_nodes=1 + len(_MEMBER_LIST_FIELDS) + len(accepted) + len(diverted) * (2 + len(_ATTRIBUTION_FIELDS)),
         max_width=max(len(_MEMBER_LIST_FIELDS), len(accepted), len(diverted)),
     )

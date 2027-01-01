@@ -140,7 +140,6 @@ class _Turn:
             tools: Any,
             *,
             provider_custody: object | None = None,
-            credential_state: object | None = None,
             prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> _AdmittedLLMCompletion:
             self.sent_tool_lists.append(tools)

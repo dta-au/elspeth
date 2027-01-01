@@ -76,6 +76,15 @@ def test_reviewed_slots_teaching_requires_all_queries_to_render_node_template() 
     assert "{{ lookup.<key> }}" in rendered
 
 
+def test_dependent_questions_keep_the_required_check_between_model_steps() -> None:
+    view, _snapshot = _trained_view()
+    rendered = "\n".join(build_planner_authoring_aids(view)["fork_coalesce"]["rules"])
+
+    assert (
+        "When a required check must stand between dependent questions, use separate model steps with that check between them." in rendered
+    )
+
+
 def test_required_control_text_distinguishes_input_and_output_adjacency(tmp_path: Path) -> None:
     from elspeth.contracts.plugin_capabilities import PluginCapability
 

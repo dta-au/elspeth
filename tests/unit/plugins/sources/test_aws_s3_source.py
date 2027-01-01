@@ -732,9 +732,9 @@ class TestAWSS3SourceRegistrationAndParsing:
         assert all(len(hint.text) <= 280 for hint in assistance.composer_hints)
 
     def test_aws_s3_endpoint_url_is_not_a_secret_ref_field(self) -> None:
-        from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
+        from elspeth.web.secrets.ref_policy import plugin_secret_config_paths
 
-        assert "endpoint_url" not in allowed_secret_ref_fields("source", "aws_s3")
+        assert ("endpoint_url",) not in plugin_secret_config_paths("source", "aws_s3")
 
     def test_registered_aws_s3_source_reports_endpoint_override_before_missing_profile(self) -> None:
         from pathlib import Path

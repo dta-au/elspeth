@@ -17,6 +17,7 @@ import logging
 import time
 import uuid
 from collections.abc import Awaitable, Callable, Mapping
+from contextlib import suppress
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import count
@@ -65,11 +66,13 @@ from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService
 from elspeth.web.composer import yaml_generator
 from elspeth.web.composer.audit import CREDENTIAL_REFUSAL_ERROR_MESSAGE, canonical_arguments
+from elspeth.web.composer.bounded_json import JsonBoundaryError
 from elspeth.web.composer.discovery_response import PLUGIN_DISCOVERY_RESPONSE_CONTRACTS, admit_discovery_result
 from elspeth.web.composer.intercepted_tools import require_owned_tools
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.protocol import ToolArgumentError
 from elspeth.web.composer.received_arguments import ReceivedToolArguments
+from elspeth.web.composer.recorded_call import recorded_call
 from elspeth.web.composer.redaction import redact_source_storage_path, safe_arg_error_class
 from elspeth.web.composer.state import CompositionState, EdgeContractDict, PipelineMetadata, ValidationEntryDict
 from elspeth.web.composer.tool_admission import AdmissionCapture
@@ -113,6 +116,14 @@ if TYPE_CHECKING:
 __all__ = ["create_server", "main"]
 
 logger = logging.getLogger(__name__)
+
+
+def _recorded_mcp_arguments(name: str, arguments: dict[str, JsonValue]) -> CanonicalArguments:
+    """Project one call before the local MCP record keeps it."""
+    recordable, _reasons = recorded_call(name, arguments)
+    if type(recordable) is not dict:
+        raise AuditIntegrityError("MCP call record projection lost its argument object")
+    return canonical_arguments(name, recordable)
 
 
 class _SemanticEdgeContractPayload(TypedDict):
@@ -356,6 +367,7 @@ def _dispatch_tool(
     session_checkout_ref: list[SessionCheckout | None] | None = None,
     mcp_root_authority: McpConfiguredRootAuthority | None = None,
     *,
+    arguments_admitted: bool = False,
     working_revision: str | None = None,
     result_sink: list[ToolResultVariant] | None = None,
 ) -> dict[str, Any]:
@@ -367,7 +379,8 @@ def _dispatch_tool(
     The result always has ``success``. Only calls about the working
     composition return its serialized ``state``.
     """
-    require_no_credential_material_for_tool(tool_name, arguments, surface="composer_mcp_tool_arguments", credential_state=state)
+    if not arguments_admitted:
+        require_no_credential_material_for_tool(tool_name, arguments, surface="composer_mcp_tool_arguments")
     if tool_name in _SESSION_TOOL_NAMES:
         require_arguments_conform_to_schema(tool_name, _SESSION_TOOL_VALIDATOR_BY_NAME[tool_name], arguments)
         if session_manager is None or session_checkout_ref is None:
@@ -785,19 +798,8 @@ def create_server(
         started_at = datetime.now(UTC)
         started_ns = time.monotonic_ns()
         version_before = snapshot.state.version
-        # Pre-compute canonical args + hash so the audit record is
-        # complete on every exit path. canonical_json may itself raise
-        # ValueError on non-finite floats (Tier-3 boundary policy);
-        # that's a structural input violation that pre-dates the tool
-        # dispatch and is recorded as ARG_ERROR.
-        try:
-            recorded_arguments = canonical_arguments(name, arguments)
-            canonicalization_failed: TypeError | ValueError | None = None
-        except (ValueError, TypeError) as canon_exc:
-            # Store only the argument-error class and top-level field count.
-            projection = arg_error_arguments(error_class=type(canon_exc).__name__, field_count=len(arguments)).to_wire()
-            recorded_arguments = CanonicalArguments(canonical_json(projection), stable_hash(projection))
-            canonicalization_failed = canon_exc
+        unavailable = {"_arguments_unavailable": "evidence_not_completed"}
+        recorded_arguments = CanonicalArguments(canonical_json(unavailable), stable_hash(unavailable))
 
         result_dict: dict[str, Any] | None = None
         status: ComposerToolStatus | None = None
@@ -877,16 +879,26 @@ def create_server(
         try:
             _require_undamaged_working_session()
 
+            try:
+                require_no_credential_material_for_tool(name, arguments, surface="composer_mcp_tool_arguments")
+            except JsonBoundaryError:
+                bounded = ToolArgumentError(
+                    argument=f"{name} arguments",
+                    expected="JSON within the size and nesting limits",
+                    actual_type="JSON outside the nesting limit",
+                    code="wire_json_bounds",
+                )
+                return _argument_error_result(bounded)
             # These paths can return feedback or start preflight before
             # _dispatch_tool applies its protective admission check.
-            if canonicalization_failed is not None or (name == "preview_pipeline" and runtime_preflight is not None):
-                require_no_credential_material_for_tool(
-                    name, arguments, surface="composer_mcp_tool_arguments", credential_state=snapshot.state
-                )
-
-            if canonicalization_failed is not None:
+            try:
+                canonical_arguments(name, arguments)
+            except (ValueError, TypeError) as exc:
                 # Pre-dispatch ARG_ERROR: malformed LLM arguments.
-                return _argument_error_result(canonicalization_failed)
+                return _argument_error_result(exc)
+            # A call over the limits of a record still runs; its record stays value-free.
+            with suppress(JsonBoundaryError):
+                recorded_arguments = _recorded_mcp_arguments(name, arguments)
 
             if name == "preview_pipeline" and runtime_preflight is not None:
                 try:
@@ -941,6 +953,7 @@ def create_server(
                     session_manager=session_manager,
                     session_checkout_ref=session_checkout_ref,
                     mcp_root_authority=mcp_root_authority,
+                    arguments_admitted=True,
                     working_revision=snapshot.revision,
                     result_sink=completed_results,
                 )

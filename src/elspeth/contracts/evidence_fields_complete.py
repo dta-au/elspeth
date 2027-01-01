@@ -25,7 +25,7 @@ def _recordable(name: str) -> bool:
         name.encode("utf-8")
     except UnicodeEncodeError:
         return False
-    return find_credential_material(name) is None
+    return find_credential_material(name, DEFAULT_CREDENTIAL_TRAVERSAL_POLICY) is None
 
 
 @dataclass(frozen=True, slots=True)

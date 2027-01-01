@@ -63,33 +63,33 @@ class TestEvaluateExecutionSecretGuard:
 
     def test_wired_secrets_across_components_are_disclosed(self) -> None:
         state = _state(
-            source=_source({"path": "/data/in.csv", "api_key": {"secret_ref": "SRC_KEY"}}),
-            nodes=(_node({"api_key": {"secret_ref": "NODE_KEY"}}),),
+            source=_source({"api_key": {"secret_ref": "SRC_KEY"}}, plugin="llm"),
+            nodes=(_node({"api_key": {"secret_ref": "NODE_KEY"}}, plugin="llm"),),
             outputs=(
-                OutputSpec(name="primary", plugin="csv", options={"token": {"secret_ref": "SINK_TOKEN"}}, on_write_failure="discard"),
+                OutputSpec(name="primary", plugin="database", options={"url": {"secret_ref": "SINK_TOKEN"}}, on_write_failure="discard"),
             ),
         )
         guard = evaluate_execution_secret_guard(state)
         assert guard is not None
         disclosed = {(w.secret_name, w.component_id, w.component_type, w.plugin, w.option_key) for w in guard.wirings}
         assert disclosed == {
-            ("SRC_KEY", "source", "source", "csv", "api_key"),
-            ("NODE_KEY", "node", "transform", "value_transform", "api_key"),
-            ("SINK_TOKEN", "primary", "sink", "csv", "token"),
+            ("SRC_KEY", "source", "source", "llm", "api_key"),
+            ("NODE_KEY", "node", "transform", "llm", "api_key"),
+            ("SINK_TOKEN", "primary", "sink", "database", "url"),
         }
         assert len(guard.ack_token) == 32
         assert "SRC_KEY" in guard.summary or "3" in guard.summary
 
     def test_env_marker_strings_count_only_for_inventory_names(self) -> None:
-        state = _state(source=_source({"path": "/data/in.csv", "api_key": "${MY_KEY}"}))
+        state = _state(source=_source({"api_key": "${MY_KEY}"}, plugin="llm"))
         assert evaluate_execution_secret_guard(state) is None
         guard = evaluate_execution_secret_guard(state, env_ref_names=frozenset({"MY_KEY"}))
         assert guard is not None
         assert guard.wirings[0].secret_name == "MY_KEY"
 
     def test_token_is_deterministic_and_rekeys_on_state_change(self) -> None:
-        state_a = _state(source=_source({"path": "/data/in.csv", "api_key": {"secret_ref": "KEY"}}))
-        state_b = _state(source=_source({"path": "/data/other.csv", "api_key": {"secret_ref": "KEY"}}))
+        state_a = _state(source=_source({"api_key": {"secret_ref": "KEY"}, "prompt_template": "first"}, plugin="llm"))
+        state_b = _state(source=_source({"api_key": {"secret_ref": "KEY"}, "prompt_template": "second"}, plugin="llm"))
         guard_a1 = evaluate_execution_secret_guard(state_a)
         guard_a2 = evaluate_execution_secret_guard(state_a)
         guard_b = evaluate_execution_secret_guard(state_b)
@@ -121,7 +121,7 @@ class TestEvaluateExecutionSecretGuard:
         assert first_guard.ack_token != changed_guard.ack_token
 
     def test_annotation_prepends_audit_comment_with_token(self) -> None:
-        state = _state(source=_source({"path": "/data/in.csv", "api_key": {"secret_ref": "KEY"}}))
+        state = _state(source=_source({"api_key": {"secret_ref": "KEY"}}, plugin="llm"))
         guard = evaluate_execution_secret_guard(state)
         assert guard is not None
         annotated = annotate_pipeline_yaml_with_secret_guard("pipeline: {}\n", guard)

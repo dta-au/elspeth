@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import inspect
 import json
 from urllib.parse import urlparse
 
@@ -13,10 +14,14 @@ from elspeth.contracts.credential_material import (
     CREDENTIAL_DETECTOR_VERSION,
     CREDENTIAL_PATTERNS,
     REDACTED_CREDENTIAL_TEXT,
+    CredentialMaterialFinding,
     CredentialTraversalPolicy,
     find_credential_material,
+    is_secret_field,
     scrub_credential_material,
 )
+
+_NO_DECLARED_PATHS = CredentialTraversalPolicy(declared_credential_paths=())
 
 
 def _openai_key(marker: str = "sk-proj-", fill: str = "a") -> str:
@@ -187,7 +192,7 @@ def _historical_real_form_examples() -> tuple[tuple[str, str], ...]:
     ],
 )
 def test_recognized_string_forms_return_value_free_categories(value: str, category: str) -> None:
-    finding = find_credential_material({"ordinary": [{"nested": value}]})
+    finding = find_credential_material({"ordinary": [{"nested": value}]}, _NO_DECLARED_PATHS)
 
     assert finding is not None
     assert finding.category == category
@@ -203,15 +208,15 @@ def test_every_registered_token_pattern_has_positive_and_negative_controls() -> 
     assert set(negative_examples) == registered
     for credential_pattern in CREDENTIAL_PATTERNS:
         assert credential_pattern.pattern.search(examples[credential_pattern.name]) is not None, credential_pattern.name
-        assert find_credential_material(examples[credential_pattern.name]) is not None, credential_pattern.name
+        assert find_credential_material(examples[credential_pattern.name], _NO_DECLARED_PATHS) is not None, credential_pattern.name
         for ordinary in negative_examples[credential_pattern.name]:
             assert credential_pattern.pattern.search(ordinary) is None, credential_pattern.name
-            assert find_credential_material(ordinary) is None, credential_pattern.name
+            assert find_credential_material(ordinary, _NO_DECLARED_PATHS) is None, credential_pattern.name
 
 
 def test_shared_sk_row_recognizes_each_maker_form() -> None:
     for form, candidate in _shared_sk_examples().items():
-        finding = find_credential_material(candidate)
+        finding = find_credential_material(candidate, _NO_DECLARED_PATHS)
 
         assert finding is not None, form
         assert finding.pattern_name == "api_key", form
@@ -223,7 +228,7 @@ def test_real_maker_forms_from_both_historical_tables_remain_recognized() -> Non
     assert len(historical) == 56
     assert len({label for label, _candidate in historical}) == 56
     for label, candidate in historical:
-        assert find_credential_material(candidate) is not None, label
+        assert find_credential_material(candidate, _NO_DECLARED_PATHS) is not None, label
 
 
 @pytest.mark.parametrize("candidate", _token_examples().values())
@@ -264,7 +269,7 @@ def test_each_maker_is_found_at_an_allowed_left_boundary(candidate: str, context
         "written_newline": r"\n" + candidate,
     }[context]
 
-    assert find_credential_material(value) is not None
+    assert find_credential_material(value, _NO_DECLARED_PATHS) is not None
 
 
 def test_marker_text_without_the_maker_shape_is_ordinary() -> None:
@@ -281,33 +286,33 @@ def test_marker_text_without_the_maker_shape_is_ordinary() -> None:
     )
 
     for value in harmless:
-        assert find_credential_material(value) is None, value
+        assert find_credential_material(value, _NO_DECLARED_PATHS) is None, value
 
 
 def test_sk_22_urlsafe_text_is_not_distinguishable_from_ordinary_language() -> None:
     candidate = "sk-" + _repeat("classification-pipeline", 22)
 
-    assert find_credential_material(candidate) is None
+    assert find_credential_material(candidate, _NO_DECLARED_PATHS) is None
 
 
 def test_bearer_without_an_authorization_header_does_not_make_a_key() -> None:
     candidate = "Bearer " + _repeat("ordinary-description", 24)
 
-    assert find_credential_material(candidate) is None
+    assert find_credential_material(candidate, _NO_DECLARED_PATHS) is None
 
 
 def test_azure_ad_client_secret_shape_does_not_match_ordinary_text() -> None:
     ordinary = "The design has 7Q~ as a notation, but it does not put that marker at the maker's fixed position inside a client secret."
 
-    assert find_credential_material(ordinary) is None
+    assert find_credential_material(ordinary, _NO_DECLARED_PATHS) is None
 
 
 @pytest.mark.parametrize("written_blank", (r"\n", r"\r", r"\t"))
 def test_written_blank_is_an_allowed_left_boundary_without_decoding(written_blank: str) -> None:
     candidate = _token_examples()["github_ghp_token"]
 
-    assert find_credential_material(written_blank + candidate) is not None
-    assert find_credential_material("n" + candidate) is None
+    assert find_credential_material(written_blank + candidate, _NO_DECLARED_PATHS) is not None
+    assert find_credential_material("n" + candidate, _NO_DECLARED_PATHS) is None
 
 
 @pytest.mark.parametrize(
@@ -320,17 +325,17 @@ def test_written_blank_is_an_allowed_left_boundary_without_decoding(written_blan
 )
 @pytest.mark.parametrize("suffix", ("_", "-prod"))
 def test_open_length_formats_do_not_need_a_right_boundary(candidate: str, suffix: str) -> None:
-    assert find_credential_material(candidate + suffix) is not None
+    assert find_credential_material(candidate + suffix, _NO_DECLARED_PATHS) is not None
 
 
 @pytest.mark.parametrize("suffix", ("_", "-", ".", ","))
 def test_fixed_length_formats_accept_non_alphanumeric_suffixes(suffix: str) -> None:
-    assert find_credential_material(_token_examples()["aws_akia_access_key"] + suffix) is not None
+    assert find_credential_material(_token_examples()["aws_akia_access_key"] + suffix, _NO_DECLARED_PATHS) is not None
 
 
 @pytest.mark.parametrize("suffix", ("a", "7"))
 def test_fixed_length_formats_reject_an_alphanumeric_suffix(suffix: str) -> None:
-    assert find_credential_material(_token_examples()["aws_akia_access_key"] + suffix) is None
+    assert find_credential_material(_token_examples()["aws_akia_access_key"] + suffix, _NO_DECLARED_PATHS) is None
 
 
 @pytest.mark.parametrize(
@@ -343,25 +348,26 @@ def test_fixed_length_formats_reject_an_alphanumeric_suffix(suffix: str) -> None
 )
 @pytest.mark.parametrize("suffix", ("-backup", "_old"))
 def test_ambiguous_fixed_sk_forms_reject_token_suffixes(candidate: str, suffix: str) -> None:
-    assert find_credential_material(candidate + suffix) is None
+    assert find_credential_material(candidate + suffix, _NO_DECLARED_PATHS) is None
 
 
 @pytest.mark.parametrize("candidate", _shared_sk_examples().values())
 def test_shared_sk_forms_accept_an_equals_delimiter(candidate: str) -> None:
-    assert find_credential_material(candidate + "=value") is not None
+    assert find_credential_material(candidate + "=value", _NO_DECLARED_PATHS) is not None
 
 
 @pytest.mark.parametrize("suffix", ("-backup", "_old", "=value"))
 def test_unmistakable_or_historical_fixed_forms_accept_non_alphanumeric_suffixes(suffix: str) -> None:
     for pattern_name, candidate in _token_examples().items():
-        assert find_credential_material(candidate + suffix) is not None, pattern_name
+        assert find_credential_material(candidate + suffix, _NO_DECLARED_PATHS) is not None, pattern_name
 
 
 def test_base64_without_an_azure_marker_is_ordinary_except_in_a_declared_secret_field() -> None:
     value = "a" * 86 + "=="
 
-    assert find_credential_material(value) is None
-    finding = find_credential_material({"secret_key": value})
+    assert find_credential_material(value, _NO_DECLARED_PATHS) is None
+    policy = CredentialTraversalPolicy(declared_credential_paths=(("secret_key",),))
+    finding = find_credential_material({"secret_key": value}, policy)
     assert finding is not None
     assert finding.category == "credential_field"
     assert finding.field_name == "secret_key"
@@ -370,14 +376,15 @@ def test_base64_without_an_azure_marker_is_ordinary_except_in_a_declared_secret_
 @pytest.mark.parametrize("key", ["api_key", "API-KEY", "nested_token", "connection_string"])
 @pytest.mark.parametrize("value", ["literal", 1, False, ["literal"], {"nested": "literal"}])
 def test_non_empty_values_under_credential_fields_are_refused(key: str, value: object) -> None:
-    finding = find_credential_material({"options": {key: value}})
+    policy = CredentialTraversalPolicy(declared_credential_paths=(("options", key),))
+    finding = find_credential_material({"options": {key: value}}, policy)
 
     assert finding is not None
     assert finding.category == "credential_field"
 
 
 def test_exact_managed_references_are_allowed_but_literal_fallback_is_not() -> None:
-    policy = CredentialTraversalPolicy(env_ref_names={"SERVICE_TOKEN"})
+    policy = CredentialTraversalPolicy(declared_credential_paths=(("api_key",),), env_ref_names={"SERVICE_TOKEN"})
 
     assert find_credential_material({"api_key": {"secret_ref": "SERVICE_TOKEN"}}, policy) is None
     assert find_credential_material({"api_key": {"secret_ref": "SERVICE_TOKEN", "secret_scope": "user"}}, policy) is None
@@ -391,8 +398,10 @@ def test_exact_managed_references_are_allowed_but_literal_fallback_is_not() -> N
 def test_managed_reference_contents_are_bounded_and_scanned() -> None:
     token = "ghp_" + "a" * 36
 
-    token_finding = find_credential_material({"api_key": {"secret_ref": token}})
-    oversized_finding = find_credential_material({"api_key": {"secret_ref": "a" * 500}}, CredentialTraversalPolicy(max_string_bytes=16))
+    policy = CredentialTraversalPolicy(declared_credential_paths=(("api_key",),))
+    token_finding = find_credential_material({"api_key": {"secret_ref": token}}, policy)
+    bounded = CredentialTraversalPolicy(declared_credential_paths=(("api_key",),), max_string_bytes=16)
+    oversized_finding = find_credential_material({"api_key": {"secret_ref": "a" * 500}}, bounded)
 
     assert token_finding is not None
     assert token_finding.category == "token_shape"
@@ -402,13 +411,12 @@ def test_managed_reference_contents_are_bounded_and_scanned() -> None:
 
 
 @pytest.mark.parametrize("key", ["access_token", "accessToken", "access-token", "custom-token"])
-def test_separator_normalized_credential_fields_are_refused_without_rewriting_ordinary_audit_values(key: str) -> None:
+def test_undeclared_credential_named_fields_are_ordinary_audit_values(key: str) -> None:
     value = {key: "low-entropy-secret"}
 
-    finding = find_credential_material(value)
+    finding = find_credential_material(value, _NO_DECLARED_PATHS)
 
-    assert finding is not None
-    assert finding.category == "credential_field"
+    assert finding is None
     assert scrub_credential_material(value) == value
 
 
@@ -424,7 +432,8 @@ def test_separator_normalized_credential_fields_are_refused_without_rewriting_or
     ],
 )
 def test_inexact_or_unapproved_values_under_credential_fields_are_refused(value: object) -> None:
-    finding = find_credential_material({"api_key": value}, CredentialTraversalPolicy(env_ref_names={"SERVICE_TOKEN"}))
+    policy = CredentialTraversalPolicy(declared_credential_paths=(("api_key",),), env_ref_names={"SERVICE_TOKEN"})
+    finding = find_credential_material({"api_key": value}, policy)
 
     assert finding is not None
     assert finding.category == "credential_field"
@@ -441,6 +450,7 @@ def test_structural_key_exemptions_remain_ordinary_values() -> None:
                 "alternate-key": "customer_code",
                 "alternateKey": "customer_code",
             },
+            _NO_DECLARED_PATHS,
         )
         is None
     )
@@ -448,7 +458,7 @@ def test_structural_key_exemptions_remain_ordinary_values() -> None:
 
 def test_mapping_keys_are_scanned_without_returning_the_key() -> None:
     secret_key = _openai_key("sk-")
-    finding = find_credential_material({secret_key: "ordinary"})
+    finding = find_credential_material({secret_key: "ordinary"}, _NO_DECLARED_PATHS)
 
     assert finding is not None
     assert finding.location == "mapping_key"
@@ -459,15 +469,15 @@ def test_single_url_decode_does_not_become_recursive_decode() -> None:
     once_encoded = "https://example.test/path?api%5Fkey=value"
     twice_encoded = "https://example.test/path?api%255Fkey=value"
 
-    assert find_credential_material(once_encoded) is not None
-    assert find_credential_material(twice_encoded) is None
+    assert find_credential_material(once_encoded, _NO_DECLARED_PATHS) is not None
+    assert find_credential_material(twice_encoded, _NO_DECLARED_PATHS) is None
 
 
 def test_once_decoded_url_values_are_scanned_for_token_shapes() -> None:
     candidate = _openai_key()
     once_encoded = candidate.replace("-", "%2D")
 
-    finding = find_credential_material(f"https://example.test/path?ordinary={once_encoded}")
+    finding = find_credential_material(f"https://example.test/path?ordinary={once_encoded}", _NO_DECLARED_PATHS)
 
     assert finding is not None
     assert finding.category == "sensitive_url_parameter"
@@ -476,14 +486,14 @@ def test_once_decoded_url_values_are_scanned_for_token_shapes() -> None:
 def test_a_rejected_http_url_without_a_credential_keeps_the_surrounding_text() -> None:
     malformed = "provider detail before http://[ordinary update after"
 
-    assert find_credential_material(malformed) is None
+    assert find_credential_material(malformed, _NO_DECLARED_PATHS) is None
     assert scrub_credential_material(malformed) == malformed
 
 
 def test_a_rejected_http_url_with_userinfo_still_hides_the_whole_text() -> None:
     malformed = "provider detail before http://app:synthetic-pass@[db/x after"
 
-    assert find_credential_material(malformed) is not None
+    assert find_credential_material(malformed, _NO_DECLARED_PATHS) is not None
     assert scrub_credential_material(malformed) == REDACTED_CREDENTIAL_TEXT
 
 
@@ -497,7 +507,7 @@ def test_a_rejected_http_url_with_userinfo_still_hides_the_whole_text() -> None:
     ],
 )
 def test_an_unparseable_url_does_not_stop_the_scan(value: object) -> None:
-    finding = find_credential_material(value)
+    finding = find_credential_material(value, _NO_DECLARED_PATHS)
 
     assert finding is not None
     assert finding.category == "token_shape"
@@ -516,7 +526,7 @@ def test_url_text_the_parser_rejects_still_gets_the_userinfo_and_parameter_check
     with pytest.raises(ValueError):
         urlparse(value.removeprefix("see "))
 
-    finding = find_credential_material(value)
+    finding = find_credential_material(value, _NO_DECLARED_PATHS)
 
     assert finding is not None
     assert finding.category == category
@@ -527,11 +537,12 @@ def test_text_the_url_parser_rejects_without_credentials_is_admitted(value: str)
     with pytest.raises(ValueError):
         urlparse(value)
 
-    assert find_credential_material(value) is None
+    assert find_credential_material(value, _NO_DECLARED_PATHS) is None
 
 
 def test_an_over_long_secret_reference_is_a_literal_in_a_credential_field() -> None:
-    finding = find_credential_material({"api_key": {"secret_ref": "a" * 300}})
+    policy = CredentialTraversalPolicy(declared_credential_paths=(("api_key",),))
+    finding = find_credential_material({"api_key": {"secret_ref": "a" * 300}}, policy)
 
     assert finding is not None
     assert finding.category == "credential_field"
@@ -541,16 +552,17 @@ def test_json_escapes_are_scanned_after_the_owner_decodes_them() -> None:
     candidate = _openai_key()
     decoded = json.loads(json.dumps({"ordinary": candidate}).replace("-", r"\u002d"))
 
-    finding = find_credential_material(decoded)
+    finding = find_credential_material(decoded, _NO_DECLARED_PATHS)
 
     assert finding is not None
     assert finding.category == "token_shape"
 
 
 def test_unpaired_unicode_surrogates_do_not_escape_the_bounded_detector() -> None:
-    assert find_credential_material({"ordinary": "\ud800"}) is None
+    assert find_credential_material({"ordinary": "\ud800"}, _NO_DECLARED_PATHS) is None
 
-    oversized = find_credential_material({"ordinary": "\ud800" * 4}, CredentialTraversalPolicy(max_string_bytes=3))
+    policy = CredentialTraversalPolicy(declared_credential_paths=(), max_string_bytes=3)
+    oversized = find_credential_material({"ordinary": "\ud800" * 4}, policy)
     assert oversized is not None
     assert oversized.category == "traversal_limit"
 
@@ -569,20 +581,21 @@ def test_unpaired_unicode_surrogates_do_not_escape_the_bounded_detector() -> Non
     ],
 )
 def test_out_of_scope_and_false_positive_controls_are_allowed(value: object) -> None:
-    assert find_credential_material(value) is None
+    assert find_credential_material(value, _NO_DECLARED_PATHS) is None
 
 
 def test_traversal_limits_cycles_and_non_json_objects_fail_closed_without_repr() -> None:
     too_deep: object = "leaf"
     for _ in range(4):
         too_deep = [too_deep]
-    depth_finding = find_credential_material(too_deep, CredentialTraversalPolicy(max_depth=2))
+    depth_policy = CredentialTraversalPolicy(declared_credential_paths=(), max_depth=2)
+    depth_finding = find_credential_material(too_deep, depth_policy)
     assert depth_finding is not None
     assert depth_finding.category == "traversal_limit"
 
     cyclic: list[object] = []
     cyclic.append(cyclic)
-    cycle_finding = find_credential_material(cyclic)
+    cycle_finding = find_credential_material(cyclic, _NO_DECLARED_PATHS)
     assert cycle_finding is not None
     assert cycle_finding.category == "unsupported_value"
 
@@ -590,7 +603,7 @@ def test_traversal_limits_cycles_and_non_json_objects_fail_closed_without_repr()
         def __repr__(self) -> str:
             raise AssertionError("detector must not render foreign values")
 
-    object_finding = find_credential_material(ReprExplodes())
+    object_finding = find_credential_material(ReprExplodes(), _NO_DECLARED_PATHS)
     assert object_finding is not None
     assert object_finding.category == "unsupported_value"
 
@@ -598,9 +611,9 @@ def test_traversal_limits_cycles_and_non_json_objects_fail_closed_without_repr()
 @pytest.mark.parametrize(
     ("value", "policy"),
     [
-        ({str(index): index for index in range(3)}, CredentialTraversalPolicy(max_width=2)),
-        ({"a": [1, 2]}, CredentialTraversalPolicy(max_nodes=2)),
-        ({"ordinary": "abcd"}, CredentialTraversalPolicy(max_string_bytes=3)),
+        ({str(index): index for index in range(3)}, CredentialTraversalPolicy(declared_credential_paths=(), max_width=2)),
+        ({"a": [1, 2]}, CredentialTraversalPolicy(declared_credential_paths=(), max_nodes=2)),
+        ({"ordinary": "abcd"}, CredentialTraversalPolicy(declared_credential_paths=(), max_string_bytes=3)),
     ],
 )
 def test_each_resource_budget_fails_closed(value: object, policy: CredentialTraversalPolicy) -> None:
@@ -624,8 +637,13 @@ def test_audit_scrub_uses_fixed_whole_value_sentinel_and_handles_cycles() -> Non
 
 
 def test_findings_carry_the_detector_version() -> None:
-    finding = find_credential_material(_openai_key())
+    finding = find_credential_material(_openai_key(), _NO_DECLARED_PATHS)
 
     assert CREDENTIAL_DETECTOR_VERSION == "4"
     assert finding is not None
     assert finding.detector_version == "4"
+
+
+def test_credential_findings_and_field_checks_expose_only_live_inputs() -> None:
+    assert "field_suffix" not in CredentialMaterialFinding.__annotations__
+    assert tuple(inspect.signature(is_secret_field).parameters) == ("field_name",)

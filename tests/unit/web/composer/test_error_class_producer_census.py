@@ -35,7 +35,7 @@ from textwrap import dedent
 import pytest
 
 from elspeth.core.canonical import canonical_json
-from elspeth.web.composer.bounded_json import bounded_json_loads
+from elspeth.web.composer.bounded_json import bounded_json_loads, bounded_tool_arguments
 from elspeth.web.composer.redaction import _SAFE_ARG_ERROR_CLASSES
 from tests.helpers.tree_gate import iter_gate_files
 
@@ -670,6 +670,7 @@ def _produced_arg_error_classes() -> set[str]:
         _raised_class_name(lambda: bounded_json_loads("[" * 2_000 + "]" * 2_000, label="a")),
         _raised_class_name(lambda: bounded_json_loads("[NaN]", label="a")),
         _raised_class_name(lambda: bounded_json_loads("[1e999]", label="a")),
+        _raised_class_name(lambda: bounded_tool_arguments('{"a": 1, "a": 2}', label="a")),
         # Canonicalization gate over decoded arguments: a JSON integer outside
         # the canonical domain.
         _raised_class_name(lambda: canonical_json(bounded_json_loads('{"a": 100000000000000000000000}', label="a"))),

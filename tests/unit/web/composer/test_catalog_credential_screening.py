@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from elspeth.contracts.credential_material import find_credential_material
+from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY, find_credential_material
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.composer.discovery_response import admit_discovery_result, serialize_admitted_discovery_result
 from elspeth.web.composer.state import CompositionState, PipelineMetadata
@@ -34,7 +34,7 @@ def llm_schema_text() -> str:
 
 
 def test_registered_llm_schema_passes_credential_screening(llm_schema_text: str) -> None:
-    assert find_credential_material(llm_schema_text) is None
+    assert find_credential_material(llm_schema_text, DEFAULT_CREDENTIAL_TRAVERSAL_POLICY) is None
 
 
 @pytest.mark.parametrize("config_name", ["AzureOpenAIConfig", "OpenRouterConfig"])
@@ -47,12 +47,12 @@ def test_registered_llm_schema_passes_credential_screening(llm_schema_text: str)
 def test_credentials_in_registered_schema_descriptions_remain_rejected(
     llm_schema_text: str, config_name: str, credential_text: str
 ) -> None:
-    assert find_credential_material(llm_schema_text) is None
+    assert find_credential_material(llm_schema_text, DEFAULT_CREDENTIAL_TRAVERSAL_POLICY) is None
     payload = json.loads(llm_schema_text)
     config = payload["data"]["json_schema"]["$defs"][config_name]
     config["description"] += "\n- " + credential_text
 
-    finding = find_credential_material(json.dumps(payload))
+    finding = find_credential_material(json.dumps(payload), DEFAULT_CREDENTIAL_TRAVERSAL_POLICY)
 
     assert finding is not None
     assert finding.category == "token_shape"

@@ -22,7 +22,7 @@ from elspeth.contracts.hashing import canonical_json
 from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer.bounded_json import JSON_MAX_TOTAL_UTF8_BYTES, JsonBoundaryError, JsonTraversalBudget
 from elspeth.web.composer.context_budget import CONTEXT_BUDGET_TOOL_RESULT_STUB
-from elspeth.web.composer.diagnostic_evidence import _POLICY, _decode, _DuplicateKeys, _project
+from elspeth.web.composer.diagnostic_evidence import _POLICY, _call_for_record, _decode, _DuplicateKeys, _without_credentials
 from elspeth.web.composer.protocol import ComposerAdmissionRefused
 from elspeth.web.composer.provider_thinking import native_thinking_blocks
 from elspeth.web.composer.redaction import MANIFEST
@@ -129,7 +129,7 @@ def _encoded_tool_json(
     if not scan:
         return value
     slot_reasons: set[str] = set()
-    projected = _project(decoded, tool_name=tool_name, additional_fields=(), reasons=slot_reasons, root=True)
+    projected = _without_credentials(decoded, slot_reasons) if tool_result else _call_for_record(decoded, tool_name, slot_reasons)
     reasons.update(slot_reasons)
     return canonical_json(projected) if slot_reasons else value
 
@@ -301,7 +301,7 @@ def capture_provider_context(
         if reasons:
             ordered_reasons = cast(
                 tuple[ProviderContextUnavailableReason, ...],
-                tuple(reason for reason in ("credential_field", "recognized_credential") if reason in reasons),
+                tuple(reason for reason in ("credential_field", "recognized_credential", "unsupported") if reason in reasons),
             )
             return PrivateProviderContext(disposition="filtered", canonical=content, reasons=ordered_reasons)
         return PrivateProviderContext(disposition="retained", canonical=content)

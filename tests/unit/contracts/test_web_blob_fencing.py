@@ -314,9 +314,9 @@ _PRODUCTION_ENDPOINT_PREAMBLE_AST_SHA256 = {
     # create_blob_upload: mainline's binary-document admission
     # (elspeth-0c6a343921) folded into ONE if/else arm so both admission
     # paths converge on the single fenced create (P4-C2).
-    "create_blob_upload": "90d999c343f392dc8ac0ca7e3486b465f1fc8a35438f82015039e79489ac8909",
+    "create_blob_upload": "808e51eb7852039ffc90519622df5fc565cb177df441463cc99bff1a81c96174",
     # create_blob_inline: the text-only smuggle rejection precedes the lease.
-    "create_blob_inline": "74d32bbeaa1e285f38b4b71fbf63b40598fd06dff3b1b2d379536c350f70fa43",
+    "create_blob_inline": "2ed61c3b3701d28123033d7a024e8499c9e2c974c844cfee2e66d0afeef0ba6d",
     "get_blob_metadata": "4f13d38282606a8945c2055a26b04e48816c1817f3de0f6480c55e703f3c454e",
     "download_blob_content": "7b362d54bb6b80f200f7dc8fa891f31ad124eb4eacc9658120850e6bfff7969f",
     "preview_blob_content": "62e2eb91414beff38eb50d5a5ae452771a343c985eb0fa5667d2ac0d3de5a189",
@@ -1985,11 +1985,11 @@ def test_user_request_route_rejects_an_additional_callable(endpoint_name: str) -
     (
         (
             "create_blob_upload",
-            '            require_no_credential_material(original_filename, surface="blob_filename")\n',
+            '            require_no_credential_material(original_filename, (), surface="blob_filename")\n',
         ),
         (
             "create_blob_inline",
-            '        require_no_credential_material(body.filename, surface="blob_filename")\n',
+            '        require_no_credential_material(body.filename, (), surface="blob_filename")\n',
         ),
     ),
 )

@@ -1,12 +1,11 @@
-"""A secret reference inside an emitted option is refused at /validate and at /execute.
+"""An undeclared secret reference is refused at /validate and at /execute.
 
 A source's ``field_mapping`` values become row keys and output column names,
 and a csv sink's ``headers`` mapping values become the artifact's header row.
-A server secret wired into either, under a credential-shaped key, must be
-refused by secret placement even when the deployment holds an exact wiring rule
-for that destination. ``/execute`` without a prior ``/validate`` must refuse it
-before a run is created, so the secret value never reaches output, the audit
-database or the payload store.
+A server secret wired into either cannot be made credential-bearing by an exact
+wiring rule: neither plugin declares these options as credentials. ``/execute``
+without a prior ``/validate`` must refuse it before a run is created, so the
+secret value never reaches output, the audit database or the payload store.
 
 Driven through the real routes with the in-process ASGI client and a real app.
 The wiring rule is added to the settings without validation, because
@@ -192,7 +191,8 @@ async def test_validate_refuses_secret_inside_emitted_option_under_exact_rule(
 
     assert observed["validate_is_valid"] is False, observed
     assert observed["validate_error_codes"] == ["disallowed_secret_ref"], observed
-    assert any("written to output" in message for message in observed["validate_messages"]), observed
+    assert any("only credential-bearing fields" in message for message in observed["validate_messages"]), observed
+    assert any("none declared" in message for message in observed["validate_messages"]), observed
     assert observed["canary_in_response"] is False
 
 
@@ -241,7 +241,8 @@ async def test_validate_refuses_secret_in_a_dataverse_column_name_under_exact_ru
 
     assert observed["validate_is_valid"] is False, observed
     assert observed["validate_error_codes"] == ["disallowed_secret_ref"], observed
-    assert any("written to output" in message for message in observed["validate_messages"]), observed
+    assert any("only credential-bearing fields" in message for message in observed["validate_messages"]), observed
+    assert any("auth.client_secret" in message for message in observed["validate_messages"]), observed
     assert observed["canary_in_response"] is False
 
 

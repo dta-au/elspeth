@@ -6171,6 +6171,36 @@ class TestSendMessageStateIdValidation:
 class TestMessageRoutes:
     """Tests for message send and retrieval endpoints."""
 
+    def test_everyday_field_names_are_sent_and_stored_as_chat_text(self, tmp_path) -> None:
+        content = "Use " + ", ".join(
+            (
+                "tender_key",
+                "customer_key",
+                "api_version",
+                "secret_santa",
+                "password_reset_count",
+                "token_count",
+                "customer_id",
+                "monkey",
+                "keyboard",
+            )
+        )
+        app, service = _make_app(tmp_path)
+        app.state.composer_service = _make_composer_mock(response_text="Got it!")
+        client = TestClient(app)
+        session_id = client.post("/api/sessions", json={"title": "Ordinary field names"}).json()["id"]
+
+        response = _settled_composer_response(
+            client,
+            app,
+            path=f"/api/sessions/{session_id}/messages",
+            body=message_body(content, operation_id=str(uuid.uuid4())),
+        )
+
+        assert response.status_code == 200
+        messages = asyncio.run(service.get_messages(uuid.UUID(session_id), limit=None))
+        assert messages[0].content == content
+
     def test_send_message(self, tmp_path) -> None:
         mock_composer = _make_composer_mock(response_text="Got it!")
 

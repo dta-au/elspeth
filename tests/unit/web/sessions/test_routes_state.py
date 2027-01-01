@@ -2794,10 +2794,7 @@ sinks:
 
     @pytest.mark.asyncio
     async def test_post_state_yaml_allows_structural_key_literal(self, tmp_path) -> None:
-        """Regression (elspeth-61f2c0732e): a literal ``data_key`` — the JSON
-        source's structural extraction key — must import cleanly rather than
-        tripping the fabricated-literal-credential rejection via the bare
-        ``_key`` suffix heuristic."""
+        """The JSON source's structural ``data_key`` option is not declared as a credential."""
         app, service = _make_app(tmp_path)
         client = TestClient(app)
 
@@ -3247,23 +3244,20 @@ also: *src
 
     @pytest.mark.asyncio
     async def test_post_state_yaml_rejects_literal_credential_value(self, tmp_path) -> None:
-        """Hardening (T-1): a pasted literal credential (not a {secret_ref: ...}
-        marker) in a credential-bearing field is rejected outright, before any
-        persistence -- unlike the tool-call composer surface, which only
-        catches this at /validate or runtime-preflight time (after the value
-        is already written into CompositionState), pasted YAML has no prior
-        tool-call gate, so it would otherwise reach save_composition_state and
-        get echoed back in the response verbatim. The response carries only
-        the fixed refusal classification and never the field or value."""
+        """A literal in a plugin-declared credential option is refused before persistence.
+
+        The response carries only the fixed refusal classification and never
+        the value.
+        """
         app, service = _make_app(tmp_path)
         client = TestClient(app)
 
         session = await service.create_session("alice", "Replay", "local")
-        secret_value = "sk-live-totally-real-credential-do-not-leak-1234567890"
+        secret_value = "ordinary-private-value"
         yaml_text = f"""
 sources:
   source:
-    plugin: csv
+    plugin: llm
     on_success: main
     options:
       api_key: {secret_value}

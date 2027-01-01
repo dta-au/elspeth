@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, Literal, NotRequired, TypedDict
 
-from pydantic import JsonValue, ValidationError
+from pydantic import JsonValue
 
 from elspeth.contracts.composer_llm_audit import AdmittedThinkingArtifact, ReasoningWithhold
 from elspeth.contracts.credential_material import (
@@ -16,20 +16,19 @@ from elspeth.contracts.credential_material import (
     CredentialMaterialFinding,
     CredentialTraversalPolicy,
     credential_refusal_copy,
+    exact_env_ref_names,
     find_credential_material,
-    is_secret_field,
 )
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.web.composer.bounded_json import (
     JSON_MAX_TOTAL_UTF8_BYTES,
     PROVIDER_ARTIFACT_UNAVAILABLE,
-    JsonBoundaryError,
-    _validate_json_structure,
-    bounded_json_loads,
+    require_bounded_depth,
 )
 from elspeth.web.composer.protocol import ComposerAdmissionRefused
+from elspeth.web.composer.recorded_call import secret_option_literals
 from elspeth.web.credential_scan import CredentialScanSurface, scan_best_effort
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
+from elspeth.web.secrets.ref_policy import plugin_secret_config_paths
 
 if TYPE_CHECKING:
     from elspeth.contracts.composer_state import CompositionJsonObject
@@ -46,7 +45,6 @@ _MODEL_OUTPUT_SURFACES: Final[frozenset[str]] = frozenset(
         "composer_provider_thinking",
         "composer_tool_arguments",
         "composer_tool_batch",
-        "composer_tool_wire",
         "composer_recovery_reply",
     }
 )
@@ -124,6 +122,7 @@ class CredentialMaterialRefused(ComposerAdmissionRefused):
             place=_credential_text_place(surface),
         )
         self.detail = self.copy.detail
+        self.provider_metadata: _AdmittedLLMProviderMetadata | None = None
         super().__init__(self.detail)
 
     @property
@@ -165,17 +164,18 @@ def require_no_credential_material_in_native_thinking(blocks: Sequence[Mapping[s
         text = block["thinking"]
         # The same finding either withholds the block or, when replay needs it
         # whole, refuses the turn.
-        finding = find_credential_material(text, CredentialTraversalPolicy(max_string_bytes=len(text.encode("utf-8"))))
+        policy = CredentialTraversalPolicy(declared_credential_paths=(), max_string_bytes=len(text.encode("utf-8")))
+        finding = find_credential_material(text, policy)
         if finding is not None:
             raise CurrentToolLoopThinkingRefused(finding=finding)
 
 
 def require_no_credential_material(
     value: Any,
+    declared_credential_paths: Collection[tuple[str, ...]],
     *,
     surface: CredentialScanSurface,
     env_ref_names: Collection[str] = frozenset(),
-    additional_credential_fields: Collection[str] = frozenset(),
     max_string_bytes: int = 262_144,
 ) -> None:
     """Refuse one control-plane value that matches a known credential pattern, before side effects."""
@@ -184,7 +184,7 @@ def require_no_credential_material(
         surface=surface,
         policy=CredentialTraversalPolicy(
             env_ref_names=env_ref_names,
-            additional_credential_fields=additional_credential_fields,
+            declared_credential_paths=declared_credential_paths,
             max_string_bytes=max_string_bytes,
         ),
     )
@@ -263,102 +263,21 @@ def require_no_credential_material_in_llm_metadata(
             "finish_reason": finish_reason,
             "provider_served": provider_served,
         },
+        (),
         surface=surface,
     )
-    content_finding = find_credential_material(reasoning_content)
+    content_finding = find_credential_material(reasoning_content, DEFAULT_CREDENTIAL_TRAVERSAL_POLICY)
     if content_finding is not None:
         reasoning_content = None
         withholds.append(ReasoningWithhold(surface, content_finding.category, content_finding.detector_version, "reasoning_content"))
-    details_finding = find_credential_material(_readable_reasoning_details(reasoning_details))
+    details_finding = find_credential_material(_readable_reasoning_details(reasoning_details), DEFAULT_CREDENTIAL_TRAVERSAL_POLICY)
     if details_finding is not None:
         reasoning_details = None
         withholds.append(ReasoningWithhold(surface, details_finding.category, details_finding.detector_version, "reasoning_details"))
     return ReasoningScrubOutcome(reasoning_content, reasoning_details, thinking_blocks, tuple(withholds))
 
 
-def field_mapper_credential_options_projection(options: Any) -> Any:
-    """Scan validated FieldMapper labels as data, retaining every string.
-
-    The detector enforces its resource/content bounds on the candidate before
-    plugin validation. Invalid options retain the ordinary conservative walk.
-    """
-    if (
-        type(options) not in (dict, MappingProxyType)
-        or len(options) > DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_width
-        or "mapping" not in options
-    ):
-        return options
-    mapping = options["mapping"]
-    if (
-        type(mapping) not in (dict, MappingProxyType)
-        or len(mapping) > DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_width
-        or not any(is_secret_field(key) for key in mapping if type(key) is str)
-    ):
-        return options
-    if any(type(key) is not str or type(value) is not str for key, value in mapping.items()):
-        return options
-    projected = dict(options) | {"mapping": [[key, value] for key, value in mapping.items()]}
-    if find_credential_material(projected) is not None:
-        return options
-    from elspeth.plugins.transforms.field_mapper import FieldMapperConfig
-    from elspeth.web.interpretation_state import strip_authoring_options
-
-    try:
-        FieldMapperConfig.model_validate(strip_authoring_options(deep_thaw(options)))
-    except ValidationError:
-        return options
-    return projected
-
-
-def field_mapper_credential_runtime_projection(config: Any) -> Any:
-    """Project only serialized runtime transform options for credential scans."""
-    if type(config) is not dict or "transforms" not in config or type(config["transforms"]) is not list:
-        return config
-    try:
-        _validate_json_structure(config, label="credential runtime field-domain projection")
-    except ValueError:
-        return config
-    transforms = []
-    for transform in config["transforms"]:
-        if type(transform) is dict and "plugin" in transform and transform["plugin"] == "field_mapper" and "options" in transform:
-            transforms.append(transform | {"options": field_mapper_credential_options_projection(transform["options"])})
-        else:
-            transforms.append(transform)
-    return config | {"transforms": transforms}
-
-
-def _credential_node_projection(value: Any, *, splice: bool = False) -> Any:
-    if (
-        type(value) is not dict
-        or len(value) > DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_width
-        or "plugin" not in value
-        or value["plugin"] != "field_mapper"
-    ):
-        return value
-    if not splice and ("node_type" not in value or value["node_type"] != "transform"):
-        return value
-    if "options" not in value:
-        return value
-    return value | {"options": field_mapper_credential_options_projection(value["options"])}
-
-
-def credential_state_for_tool_batch(state: CompositionState | None, tool_names: Sequence[str]) -> CompositionState | None:
-    """Withhold stale identity whenever a batch might replace its nodes."""
-    from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
-    from elspeth.web.composer.tools.declarations import ToolKind
-
-    discovery_kinds = {ToolKind.DISCOVERY, ToolKind.BLOB_DISCOVERY, ToolKind.SECRET_DISCOVERY}
-    for name in tool_names:
-        if name in {"patch_node_options", "set_metadata"}:
-            continue
-        if name not in _DECLARATIONS_BY_NAME or _DECLARATIONS_BY_NAME[name].kind not in discovery_kinds:
-            return None
-    return state
-
-
-def credential_material_tool_arguments_projection(
-    tool_name: str, arguments: Any, *, credential_state: CompositionState | None = None
-) -> Any:
+def credential_material_tool_arguments_projection(tool_name: str, arguments: Any) -> Any:
     """Project data-plane blob bodies out of a tool admission scan.
 
     Blob bytes remain governed by the data-plane policy. Their surrounding
@@ -370,45 +289,6 @@ def credential_material_tool_arguments_projection(
     projected = dict(arguments)
     if tool_name == "change_substring":
         return _change_substring_credential_projection(projected)
-    if tool_name in {"upsert_node", "splice_transform", "patch_node_options"}:
-        try:
-            _validate_json_structure(projected, label="credential field-domain projection")
-        except ValueError:
-            return projected
-    if tool_name == "upsert_node":
-        return _credential_node_projection(projected)
-    if tool_name == "splice_transform" and "node" in projected:
-        projected["node"] = _credential_node_projection(projected["node"], splice=True)
-        return projected
-    if tool_name == "patch_node_options" and credential_state is not None:
-        from elspeth.web.composer.state import CompositionState
-
-        if type(credential_state) is not CompositionState:
-            raise TypeError("Credential patch admission requires an owned state")
-        if len(credential_state.nodes) > DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_width:
-            return projected
-        node_id = projected["node_id"] if "node_id" in projected else None
-        patch = projected["patch"] if "patch" in projected else None
-        if type(node_id) is not str or type(patch) is not dict:
-            return projected
-        matches = [node for node in credential_state.nodes if node.id == node_id]
-        if len(matches) != 1 or matches[0].node_type != "transform" or matches[0].plugin != "field_mapper":
-            return projected
-        serialized_nodes = credential_state.to_dict()["nodes"]
-        # ``to_dict`` writes options only through the JSON-object projection,
-        # which refuses anything that is not a text-keyed object.
-        stored: CompositionJsonObject = next(node["options"] for node in serialized_nodes if node["id"] == node_id)
-        merged = dict(stored)
-        for key, value in patch.items():
-            if value is None:
-                if key in merged:
-                    del merged[key]
-            else:
-                merged[key] = value
-        mapped = field_mapper_credential_options_projection(merged)
-        if mapped is not merged and "mapping" in patch:
-            projected["patch"] = patch | {"mapping": mapped["mapping"]}
-        return projected
     if tool_name == "wire_secret_ref" and "option_key" in projected:
         projected["structural_option_name"] = projected.pop("option_key")
         return projected
@@ -438,16 +318,6 @@ def credential_material_tool_arguments_projection(
             pipeline["source"] = project_source(pipeline["source"])
         if "sources" in pipeline and type(pipeline["sources"]) is dict:
             pipeline["sources"] = {name: project_source(source) for name, source in pipeline["sources"].items()}
-        try:
-            _validate_json_structure(pipeline, label="credential field-domain projection")
-        except ValueError:
-            return pipeline
-        if (
-            "nodes" in pipeline
-            and type(pipeline["nodes"]) is list
-            and len(pipeline["nodes"]) <= DEFAULT_CREDENTIAL_TRAVERSAL_POLICY.max_width
-        ):
-            pipeline["nodes"] = [_credential_node_projection(node) for node in pipeline["nodes"]]
         return pipeline
 
     if "pipeline" in projected:
@@ -508,13 +378,25 @@ def require_no_credential_material_for_tool(
     arguments: Any,
     *,
     surface: CredentialScanSurface,
-    credential_state: CompositionState | None = None,
 ) -> None:
-    """Apply the control-plane detector to one semantic tool invocation."""
+    """Apply the control-plane detector to one semantic tool invocation.
+
+    A secret option of a plugin holds a reference, never a literal. Only exact
+    places declared by the tool and selected plugin schemas count.
+    """
+    arguments = deep_thaw(arguments) if type(arguments) is MappingProxyType else arguments
     require_no_credential_material(
-        credential_material_tool_arguments_projection(tool_name, arguments, credential_state=credential_state),
+        credential_material_tool_arguments_projection(tool_name, arguments),
+        (),
         surface=surface,
     )
+    for name, value in secret_option_literals(tool_name, arguments):
+        require_no_credential_material(
+            {name: value},
+            ((name,),),
+            surface=surface,
+            env_ref_names=exact_env_ref_names(value),
+        )
 
 
 def require_no_credential_material_in_tool_wire(
@@ -522,7 +404,6 @@ def require_no_credential_material_in_tool_wire(
     raw_arguments: Any,
     *,
     surface: CredentialScanSurface,
-    credential_state: CompositionState | None = None,
 ) -> None:
     """Scan one provider tool-argument wire value before audit or dispatch.
 
@@ -536,38 +417,41 @@ def require_no_credential_material_in_tool_wire(
     raw_size = len(raw_arguments.encode("utf-8", errors="replace"))
     if raw_size > JSON_MAX_TOTAL_UTF8_BYTES:
         return
-    repeated: list[JsonValue] = []
+    repeated: list[tuple[str, JsonValue]] = []
     decoded = _decode_bounded_tool_wire(raw_arguments, repeated)
     if decoded is _MALFORMED_TOOL_WIRE:
         require_no_credential_material(
             raw_arguments,
+            (),
             surface=surface,
             max_string_bytes=JSON_MAX_TOTAL_UTF8_BYTES,
         )
         return
-    require_no_credential_material_for_tool(tool_name, decoded, surface=surface, credential_state=credential_state)
-    for member in repeated:
-        require_no_credential_material(member, surface=surface)
+    require_no_credential_material_for_tool(tool_name, decoded, surface=surface)
+    for name, earlier in repeated:
+        require_no_credential_material({name: earlier}, (), surface=surface)
 
 
-def _decode_bounded_tool_wire(raw_arguments: str, repeated: list[JsonValue]) -> Any:
+def _decode_bounded_tool_wire(raw_arguments: str, repeated: list[tuple[str, JsonValue]]) -> Any:
     """Return a decoded value or an explicit malformed-wire sentinel.
 
     An object that repeats a member name keeps the last of them; each earlier
-    one is added to ``repeated`` as an object of its own.
+    one is added to ``repeated`` with its name.
     """
 
     def last_members(pairs: list[tuple[str, JsonValue]]) -> dict[str, JsonValue]:
         members: dict[str, JsonValue] = {}
         for name, value in pairs:
             if name in members:
-                repeated.append({name: members[name]})
+                repeated.append((name, members[name]))
             members[name] = value
         return members
 
     try:
-        return bounded_json_loads(raw_arguments, label="composer tool arguments", object_pairs_hook=last_members)
-    except (json.JSONDecodeError, JsonBoundaryError, TypeError, ValueError):
+        decoded = json.loads(raw_arguments, object_pairs_hook=last_members)
+        require_bounded_depth(decoded, label="composer tool arguments")
+        return decoded
+    except (ValueError, RecursionError, TypeError):
         return _MALFORMED_TOOL_WIRE
 
 
@@ -577,42 +461,34 @@ def require_no_credential_material_in_state(
     surface: CredentialScanSurface,
     env_ref_names: Collection[str] = frozenset(),
 ) -> None:
-    """Reject credential material across one owned composition state.
-
-    The whole-state walk catches credential shapes under ordinary keys and
-    every heuristic credential field. Component walks add the small,
-    plugin-owned field vocabulary whose names are structurally ordinary (the
-    database sink's ``url`` is the current example). Exact references from the
-    caller's secret inventory remain admissible in both passes.
-    """
+    """Reject recognized formats and exact selected-plugin credential paths in one owned state."""
     serialized = state.to_dict()
     require_no_credential_material(
         credential_material_tool_arguments_projection("set_pipeline", serialized),
+        (),
         surface=surface,
         env_ref_names=env_ref_names,
     )
     for source in state.sources.values():
         require_no_credential_material(
             source.options,
+            plugin_secret_config_paths("source", source.plugin),
             surface=surface,
             env_ref_names=env_ref_names,
-            additional_credential_fields=allowed_secret_ref_fields("source", source.plugin),
         )
-    for index, node in enumerate(state.nodes):
+    for node in state.nodes:
         if node.plugin is None:
             continue
         require_no_credential_material(
-            field_mapper_credential_options_projection(serialized["nodes"][index]["options"])
-            if node.node_type == "transform" and node.plugin == "field_mapper"
-            else node.options,
+            node.options,
+            plugin_secret_config_paths("transform", node.plugin),
             surface=surface,
             env_ref_names=env_ref_names,
-            additional_credential_fields=allowed_secret_ref_fields("transform", node.plugin),
         )
     for output in state.outputs:
         require_no_credential_material(
             output.options,
+            plugin_secret_config_paths("sink", output.plugin),
             surface=surface,
             env_ref_names=env_ref_names,
-            additional_credential_fields=allowed_secret_ref_fields("sink", output.plugin),
         )

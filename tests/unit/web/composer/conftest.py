@@ -658,10 +658,9 @@ class _FakeComposeLLM:
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: CompositionState | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
-        del provider_custody, credential_state, prompt_guard_evidence
+        del provider_custody, prompt_guard_evidence
         return self.take_response()
 
     def take_response(self) -> _AdmittedLLMCompletion:

@@ -168,15 +168,11 @@ async def test_the_local_server_never_stores_a_secret_name_as_environment_text(
 
     for answer in answers:
         assert "${" not in answer
-        if field == "trigger_url_secret":
-            # The MCP error names the fixed suffix, without copying a caller-supplied field or value.
-            assert 'secret value in a field ending in "_secret"' in answer
-            assert "It was stopped. Please remove the key and try again." in answer
-        else:
-            refusal = json.loads(answer)
-            assert refusal["success"] is False
-            message = refusal["validation"]["errors"][0]["message"]
-            assert "main:url" in message and "{secret_ref: NAME}" in message
+        refusal = json.loads(answer)
+        assert refusal["success"] is False
+        message = refusal["validation"]["errors"][0]["message"]
+        assert f"main:{'auth.' if field == 'trigger_url_secret' else ''}{field}" in message
+        assert "{secret_ref: NAME}" in message
     state = await _call(server, "get_pipeline_state", {})
     assert "${" not in json.dumps(state)
     assert "ANY_NAME" in json.dumps(state)

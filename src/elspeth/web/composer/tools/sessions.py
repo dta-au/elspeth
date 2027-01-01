@@ -33,6 +33,7 @@ from elspeth.core.blobs_inline import BLOB_INLINE_AGGREGATE_BYTE_CAP
 from elspeth.core.canonical import stable_hash
 from elspeth.web.blobs.protocol import BlobQuotaExceededError
 from elspeth.web.composer.authority_hashing import composer_authority_hash
+from elspeth.web.composer.error_codes import missing_plugin_error_code
 from elspeth.web.composer.graph_recovery import component_name_clashes, dangling_edge_ids, qualify_editable_checkpoint
 from elspeth.web.composer.inline_prompt_limit import inline_prompt_refusal_message, new_long_inline_prompt
 from elspeth.web.composer.path_canonicalization import canonical_sink_local_paths
@@ -1826,6 +1827,16 @@ def _build_set_pipeline_candidate(
         if review_parse_error is not None:
             _record_component_rejection(
                 _failure_result(state, review_parse_error, error_code="interpretation_requirements_invalid", rejected_component=node_ref)
+            )
+            continue
+        if node_type in ("transform", "aggregation", "collector") and node_plugin is None:
+            _record_component_rejection(
+                _failure_result(
+                    state,
+                    f"Node '{node_id}': {node_type} plugin is required.",
+                    error_code=missing_plugin_error_code(node_type),
+                    rejected_component=node_ref,
+                )
             )
             continue
         credential_error = _candidate_credential_wiring_contract_failure(

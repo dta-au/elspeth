@@ -138,7 +138,7 @@ def _admitted_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _app_with_envelope_options(execution_fixture: ExecutionTestCustody, options: dict[str, str | dict[str, str]]) -> FastAPI:
-    pipeline_yaml = yaml.safe_dump({"source": {"plugin": "null", "on_success": "out", "options": options}})
+    pipeline_yaml = yaml.safe_dump({"source": {"plugin": "azure_blob", "on_success": "out", "options": options}})
     app = _app_with_real_execution(execution_fixture, pipeline_yaml=pipeline_yaml)
     app.state.session_service.get_current_state.return_value = _composition_state_record(
         session_id=app.state.execute_session_id, state_id=uuid4()
@@ -152,8 +152,8 @@ def _app_with_envelope_options(execution_fixture: ExecutionTestCustody, options:
     ("option", "value", "reason"),
     [
         pytest.param(
-            "api_key",
-            "synthetic-credential-sentinel",
+            "sas_token",
+            "invented-plain-value",
             "literal_credential_not_durable",
             id="literal-credential",
         ),

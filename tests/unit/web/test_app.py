@@ -1766,21 +1766,26 @@ class TestExecutionWiring:
         app = create_app(
             _settings(
                 tmp_path,
+                plugin_allowlist=("source:azure_blob",),
                 secret_wiring_allowlist=(
                     {
                         "secret": "OPENROUTER_API_KEY",
                         "component_type": "source",
-                        "plugin": "csv",
-                        "option_key": "api_key",
+                        "plugin": "azure_blob",
+                        "option_key": "sas_token",
+                        "origin": "https://tools.blob.core.windows.net",
                     },
                 ),
             )
         )
         state = CompositionState(
             source=SourceSpec(
-                plugin="csv",
+                plugin="azure_blob",
                 on_success="primary",
-                options={"api_key": {"secret_ref": "OPENROUTER_API_KEY"}},
+                options={
+                    "account_url": "https://tools.blob.core.windows.net",
+                    "sas_token": {"secret_ref": "OPENROUTER_API_KEY"},
+                },
                 on_validation_failure="discard",
             ),
             nodes=(),
@@ -1804,12 +1809,15 @@ class TestExecutionWiring:
     def test_session_runtime_preflight_keeps_empty_secret_wiring_allowlist_fail_closed(self, tmp_path, monkeypatch) -> None:
         monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "test-session-runtime-preflight-fingerprint")
         monkeypatch.setenv("OPENROUTER_API_KEY", "test-session-runtime-preflight-secret")
-        app = create_app(_settings(tmp_path))
+        app = create_app(_settings(tmp_path, plugin_allowlist=("source:azure_blob",)))
         state = CompositionState(
             source=SourceSpec(
-                plugin="csv",
+                plugin="azure_blob",
                 on_success="primary",
-                options={"api_key": {"secret_ref": "OPENROUTER_API_KEY"}},
+                options={
+                    "account_url": "https://tools.blob.core.windows.net",
+                    "sas_token": {"secret_ref": "OPENROUTER_API_KEY"},
+                },
                 on_validation_failure="discard",
             ),
             nodes=(),

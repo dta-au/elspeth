@@ -84,6 +84,10 @@ stays in the commit history.
   instructions for connecting a file. Signing out removes it. Nothing is sent by itself.
 - If a service repeats the exact key that was sent (16 bytes or more), ELSPETH
   replaces it before it records the answer. All other text stays as it is.
+- During ordinary Composer planning, editing and the staged-review reply, if a
+  model's answer holds a secret key, ELSPETH discards it and asks once more. An
+  advisor checkpoint treats that answer as unusable within its existing two
+  attempts; an advisor hint returns no guidance.
 - **An empty field no longer costs the row at a safety check.** An empty text,
   a missing value (null), a number or a true/false value in a checked field is
   recorded as "nothing to check", with the field's name. Text inside a named
@@ -102,6 +106,8 @@ stays in the commit history.
   including when you import YAML. It shows how many rows or lines each file
   contains, or says if it cannot count them. Your uploads need no file review.
   Prompt cards also show line counts so you can check the saved instructions.
+- The Composer no longer takes a column or field for a secret because of its name.
+- Composer model-call progress uses one status line for every request.
 - `resume` accepts environment variables and their defaults in the audit database address.
 - If a write to a database output fails, the error names the cause without the
   row's values.

@@ -320,7 +320,6 @@ async def test_invalid_json_arg_error_sends_replayable_tool_call_history(
             tools: Any,
             *,
             provider_custody: object | None = None,
-            credential_state: object | None = None,
             prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             self.requests.append(deepcopy(messages))

@@ -14,6 +14,8 @@ from elspeth.web.composer import tool_batch
 from elspeth.web.composer._compose_loop_carriers import _AdvisorCallSuccess, _AdvisorProviderFailure
 from elspeth.web.composer.advisor_abandonment import AdvisorAbandonmentContextUnavailable, build_abandonment_review
 from elspeth.web.composer.tools.sessions import RequestAdvisorHintArgumentsModel
+from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
+from tests.unit.web.composer import test_advisor_checkpoint as checkpoint_tests
 from tests.unit.web.composer._helpers import (
     _clean_advisor_checkpoint,
     _composer_service_with_session,
@@ -22,6 +24,14 @@ from tests.unit.web.composer._helpers import (
     _make_settings,
     _mock_catalog,
 )
+from tests.unit.web.composer.test_advisor_checkpoint import (
+    _AsyncRecorder,
+    _checkpoint_reply,
+    _fenced_session,
+    make_recorder,
+)
+
+make_service = checkpoint_tests.make_service
 
 
 @pytest.mark.asyncio
@@ -40,6 +50,70 @@ async def test_unavailable_abandonment_context_names_the_caught_exception(monkey
 
     assert type(result) is _AdvisorProviderFailure
     assert result.error_class == type(failure).__name__
+
+
+@pytest.mark.asyncio
+async def test_advisor_answer_credential_refusal_is_an_unusable_provider_answer(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        require_no_credential_material("ghp_" + "a" * 36, (), surface="composer_advisor_response")
+
+    result = await _advisor_outcome(monkeypatch, failure=caught.value)
+
+    assert type(result) is _AdvisorProviderFailure
+    assert result.error_class == "CredentialMaterialRefused"
+
+
+@pytest.mark.asyncio
+async def test_advisor_tool_propagates_a_refusal_of_elspeths_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        require_no_credential_material("ghp_" + "a" * 36, (), surface="composer_provider_request")
+
+    with pytest.raises(CredentialMaterialRefused) as propagated:
+        await _advisor_outcome(monkeypatch, failure=caught.value)
+
+    assert propagated.value is caught.value
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_is_clean", [True, False], ids=["second-clean", "second-refused"])
+async def test_checkpoint_uses_only_its_existing_two_attempts_for_a_refused_advisor_answer(
+    second_is_clean: bool, make_service: Any
+) -> None:
+    service = make_service()
+    state = _empty_state()
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        require_no_credential_material("ghp_" + "a" * 36, (), surface="composer_advisor_response")
+
+    def answers(*_args: Any, **_kwargs: Any) -> tuple[str, dict[str, Any]]:
+        if fake.await_count == 1 or not second_is_clean:
+            raise caught.value
+        return _checkpoint_reply(), {}
+
+    fake = _AsyncRecorder(side_effect=answers)
+    service._advisor_checkpoint._call_advisor_with_audit = fake
+    verdict = await service._advisor_checkpoint._run_advisor_checkpoint(
+        phase="early", state=state, **_fenced_session(service), recorder=make_recorder()
+    )
+
+    assert fake.await_count == 2
+    assert verdict.ok is second_is_clean
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_propagates_a_refusal_of_elspeths_request(make_service: Any) -> None:
+    service = make_service()
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        require_no_credential_material("ghp_" + "a" * 36, (), surface="composer_provider_request")
+
+    fake = _AsyncRecorder(side_effect=caught.value)
+    service._advisor_checkpoint._call_advisor_with_audit = fake
+    with pytest.raises(CredentialMaterialRefused) as propagated:
+        await service._advisor_checkpoint._run_advisor_checkpoint(
+            phase="early", state=_empty_state(), **_fenced_session(service), recorder=make_recorder()
+        )
+
+    assert propagated.value is caught.value
+    assert fake.await_count == 1
 
 
 @pytest.mark.asyncio

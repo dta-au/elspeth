@@ -225,13 +225,13 @@ def test_scoped_secret_marker_rejects_miswired_owned_resolver_loudly() -> None:
 
 
 def test_scoped_secret_marker_accepts_owned_nominal_resolver() -> None:
-    state = _state(source=_source({"api_key": {"secret_ref": "API_KEY", "secret_scope": "server"}}))
+    state = _state(source=_source({"api_key": {"secret_ref": "API_KEY", "secret_scope": "server"}}, plugin="llm"))
 
     result = validate_secret_evidence(
         _policy(state),
         secret_service=_OwnedScopedSecretService(frozenset({"API_KEY"})),
         user_id="alice",
-        secret_wiring_policy=_authorizing_policy("API_KEY", "source", "csv", "api_key"),
+        secret_wiring_policy=_authorizing_policy("API_KEY", "source", "llm", "api_key"),
     )
 
     assert isinstance(result, PhaseReport)
@@ -297,7 +297,7 @@ def test_authoring_policy_source_component_ids(source_name: str, component_id: s
     # The source map admits text keys even if Stage 1 would reject the name's
     # spelling. Policy findings still need the original component identity.
     state = CompositionState(
-        sources={source_name: _source(options)},
+        sources={source_name: _source(options, plugin="csv" if policy_case == "path" else "llm")},
         nodes=(),
         edges=(),
         outputs=(),
@@ -589,13 +589,13 @@ def test_web_resource_phase_accumulates_conversion_and_limit_errors_in_option_or
 
 
 def test_secret_phase_returns_typed_evidence() -> None:
-    state = _state(source=_source({"api_key": {"secret_ref": "API_KEY"}}))
+    state = _state(source=_source({"api_key": {"secret_ref": "API_KEY"}}, plugin="llm"))
 
     result = validate_secret_evidence(
         _policy(state),
         secret_service=_SecretService(frozenset({"API_KEY"})),
         user_id="alice",
-        secret_wiring_policy=_authorizing_policy("API_KEY", "source", "csv", "api_key"),
+        secret_wiring_policy=_authorizing_policy("API_KEY", "source", "llm", "api_key"),
     )
 
     assert isinstance(result, PhaseReport)
@@ -626,7 +626,7 @@ def test_secret_phase_preserves_validated_field_mapper_data_labels() -> None:
 def test_secret_phase_denies_unauthorized_wiring_by_default() -> None:
     """A wired secret with no allowlist rule fails closed — however the
     marker entered the composition (elspeth-f3c1aafd25)."""
-    state = _state(source=_source({"api_key": {"secret_ref": "API_KEY"}}))
+    state = _state(source=_source({"api_key": {"secret_ref": "API_KEY"}}, plugin="llm"))
 
     result = validate_secret_evidence(
         _policy(state),
@@ -645,8 +645,8 @@ def test_secret_phase_denies_near_miss_rule_on_node_and_output() -> None:
     """The rule must match the exact component/plugin/option — near-miss denies."""
     state = _state(
         source=_source({"path": "/data/in.csv"}),
-        nodes=(_node(options={"api_key": {"secret_ref": "API_KEY"}}),),
-        outputs=(_output({"token": {"secret_ref": "SINK_TOKEN"}}),),
+        nodes=(_node(plugin="llm", options={"api_key": {"secret_ref": "API_KEY"}}),),
+        outputs=(_output({"url": {"secret_ref": "SINK_TOKEN"}}, plugin="database"),),
     )
 
     result = validate_secret_evidence(
@@ -654,7 +654,7 @@ def test_secret_phase_denies_near_miss_rule_on_node_and_output() -> None:
         secret_service=_SecretService(frozenset({"API_KEY", "SINK_TOKEN"})),
         user_id="alice",
         # Authorizes the node wiring only — the sink wiring stays denied.
-        secret_wiring_policy=_authorizing_policy("API_KEY", "transform", "value_transform", "api_key"),
+        secret_wiring_policy=_authorizing_policy("API_KEY", "transform", "llm", "api_key"),
     )
 
     assert isinstance(result, PhaseFailure)
@@ -665,9 +665,9 @@ def test_secret_phase_denies_near_miss_rule_on_node_and_output() -> None:
 
 def test_secret_phase_authorizes_exact_rules_across_all_components() -> None:
     state = _state(
-        source=_source({"api_key": {"secret_ref": "SRC_KEY"}}),
-        nodes=(_node(options={"api_key": {"secret_ref": "NODE_KEY"}}),),
-        outputs=(_output({"token": {"secret_ref": "SINK_TOKEN"}}),),
+        source=_source({"api_key": {"secret_ref": "SRC_KEY"}}, plugin="llm"),
+        nodes=(_node(plugin="llm", options={"api_key": {"secret_ref": "NODE_KEY"}}),),
+        outputs=(_output({"url": {"secret_ref": "SINK_TOKEN"}}, plugin="database"),),
     )
 
     result = validate_secret_evidence(
@@ -676,9 +676,9 @@ def test_secret_phase_authorizes_exact_rules_across_all_components() -> None:
         user_id="alice",
         secret_wiring_policy=SecretWiringPolicy(
             rules=(
-                SecretWiringRule(secret="SRC_KEY", component_type="source", plugin="csv", option_key="api_key"),
-                SecretWiringRule(secret="NODE_KEY", component_type="transform", plugin="value_transform", option_key="api_key"),
-                SecretWiringRule(secret="SINK_TOKEN", component_type="sink", plugin="csv", option_key="token"),
+                SecretWiringRule(secret="SRC_KEY", component_type="source", plugin="llm", option_key="api_key"),
+                SecretWiringRule(secret="NODE_KEY", component_type="transform", plugin="llm", option_key="api_key"),
+                SecretWiringRule(secret="SINK_TOKEN", component_type="sink", plugin="database", option_key="url"),
             )
         ),
     )
@@ -857,13 +857,13 @@ def recording_scoped_resolver(monkeypatch: pytest.MonkeyPatch) -> _CallRecording
 def test_scoped_secret_existence_is_answered_from_store_metadata(
     recording_scoped_resolver: _CallRecordingScopedResolver, name: str, scope: SecretScope
 ) -> None:
-    state = _state(source=_source({"api_key": {"secret_ref": name, "secret_scope": scope}}))
+    state = _state(source=_source({"api_key": {"secret_ref": name, "secret_scope": scope}}, plugin="llm"))
 
     result = validate_secret_evidence(
         _policy(state),
         secret_service=recording_scoped_resolver,
         user_id="alice",
-        secret_wiring_policy=_authorizing_policy(name, "source", "csv", "api_key"),
+        secret_wiring_policy=_authorizing_policy(name, "source", "llm", "api_key"),
     )
 
     assert isinstance(result, PhaseReport)
@@ -885,13 +885,13 @@ def test_scoped_secret_existence_is_answered_from_store_metadata(
 def test_missing_scoped_secret_is_refused_by_name(
     recording_scoped_resolver: _CallRecordingScopedResolver, name: str, scope: SecretScope
 ) -> None:
-    state = _state(source=_source({"api_key": {"secret_ref": name, "secret_scope": scope}}))
+    state = _state(source=_source({"api_key": {"secret_ref": name, "secret_scope": scope}}, plugin="llm"))
 
     result = validate_secret_evidence(
         _policy(state),
         secret_service=recording_scoped_resolver,
         user_id="alice",
-        secret_wiring_policy=_authorizing_policy(name, "source", "csv", "api_key"),
+        secret_wiring_policy=_authorizing_policy(name, "source", "llm", "api_key"),
     )
 
     assert isinstance(result, PhaseFailure)

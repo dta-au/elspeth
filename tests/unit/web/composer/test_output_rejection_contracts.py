@@ -24,6 +24,7 @@ from elspeth.web.composer.tools import outputs
 from elspeth.web.composer.tools._common import ToolContext, ToolResult, _validate_sink_path, normalize_tool_result_validation
 from elspeth.web.composer.tools.generation import explain_validation_code
 from elspeth.web.composer.tools.wire_projection import _WIRE_TOOL_DEFS, decode_wire_arguments
+from elspeth.web.credential_guard import CredentialMaterialRefused
 from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
 from tests.helpers.composer_tool_calls import call_declared_tool
@@ -424,10 +425,18 @@ def test_output_credential_refusal_keeps_complete_repair_payload(surface: Surfac
     options = {"url": {"secret_ref": "DB"}, "table": "events", "schema": {"mode": "observed"}}
     state = _saved_state()
     state = replace(state, outputs=(*state.outputs[:-1], replace(state.outputs[-1], plugin="database", options=options)))
+    before = state.to_dict()
     context = _context()
     args = {"sink_name": "main", "patch": {"url": literal}}
     if tool == "set_output":
         args = {"sink_name": "main", "plugin": "database", "options": {**options, "url": literal}, "on_write_failure": "discard"}
+    if surface == "dispatch":
+        with pytest.raises(CredentialMaterialRefused) as caught:
+            _invoke(surface, tool, args, state, context)
+        assert caught.value.surface == "composer_tool_arguments"
+        assert literal not in repr(caught.value.to_payload())
+        assert state.to_dict() == before
+        return
     result = _invoke(surface, tool, args, state, context)
     assert not result.success and result.updated_state is state
     entry = result.validation.errors[0]

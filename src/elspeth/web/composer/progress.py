@@ -538,9 +538,6 @@ async def emit_progress(
 
 def model_call_progress_event(message: str) -> ComposerProgressEvent:
     headline = "I'm asking the model to choose the next safe pipeline update."
-    normalized = message.lower()
-    if "html" in normalized and "json" in normalized:
-        headline = "I'm asking the model to choose an HTML input and JSON output."
     return ComposerProgressEvent(
         phase="calling_model",
         headline=headline,

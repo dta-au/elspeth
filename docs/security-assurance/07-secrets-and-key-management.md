@@ -253,12 +253,10 @@ Further controls on this path:
   Connection string rules omit `origin`. Give the server's AWS role only the
   S3 buckets it needs, because an author of an S3 output chooses the bucket.
 - **Placement is checked.** A marker may sit only in a credential-bearing
-  field. `is_secret_field` in `src/elspeth/core/secrets.py` recognises a
-  closed set of exact names and suffixes, and the database sink additionally
-  recognises its whole-DSN `url` field
+  option at the exact path declared by the selected registered plugin
   (`src/elspeth/web/secrets/ref_policy.py`) [EV-215].
 - **Literal credentials are refused.** A web-authored pipeline with a literal
-  string in one of those recognised fields fails validation as
+  string in one of those declared options fails validation as
   `fabricated_secret` instead of being run [EV-215].
 - **The model sees names only.** The composer's `list_secret_refs`,
   `validate_secret_ref` and `wire_secret_ref` tools return names, scopes and

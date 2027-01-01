@@ -115,7 +115,7 @@ from elspeth.web.paths import (
     session_folder_path,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields
+from elspeth.web.secrets.ref_policy import plugin_secret_config_paths
 from elspeth.web.sessions.converters import preview_stored_graph
 from elspeth.web.sessions.graph_recovery import GraphRecoveryTargetUnavailable, UnreadableCheckpoint, require_editable_stored_graph
 from elspeth.web.sessions.http_group_reduction import (
@@ -906,37 +906,7 @@ def _reject_fabricated_secret_literals(
     secret_service: WebSecretResolver | None,
     user_id: str,
 ) -> None:
-    """Reject literal credential values in pasted YAML before persistence.
-
-    The composer's tool-call surface (``set_source``, ``patch_node_options``,
-    ``set_output``) already rejects a fabricated ("typed the value directly
-    instead of wiring a secret_ref") credential *before* persistence, via
-    ``_credential_wiring_contract_failure`` in ``composer/tools/_common.py``:
-    the mutation handler returns the unchanged state, so the literal is never
-    written into CompositionState. Pasted YAML bypasses those handlers
-    entirely (it reconstructs the state directly from the parsed document),
-    so it has no equivalent gate -- without this check a literal credential
-    would sail straight through ``_state_data_from_composer_state``'s
-    ``persist_invalid`` policy: written to the DB as plaintext and echoed back
-    verbatim in this response's ``sources``/``nodes``/``outputs`` fields,
-    regardless of whether the state is later flagged ``is_valid=False``.
-
-    Checking (and rejecting outright, before any persistence) here is
-    stricter than the tool-call path affords today -- deliberately so, since
-    this is a new, paste-facing entry point. It reuses the same field-name
-    predicate and the same audit-hygiene discipline (name the field, never
-    the value) as the runtime-preflight ``fabricated_secret`` check in
-    ``elspeth.web.execution.validation``, so a legitimately wired
-    ``{secret_ref: NAME}`` marker or declared ``${NAME}`` env-inventory
-    marker is never mistaken for a fabricated literal.
-
-    Beyond the heuristic name/suffix predicate, each component also feeds its
-    plugin-specific credential fields (via ``allowed_secret_ref_fields`` --
-    the database sink's whole-DSN ``url`` being the canonical case) so a
-    pasted DSN with an embedded password is rejected here exactly as the
-    ``set_source``/``set_output`` tool gate rejects it, rather than slipping
-    past the suffix predicate and persisting plaintext.
-    """
+    """Reject literal credential values in pasted YAML before persistence."""
     env_ref_names: frozenset[str] = frozenset()
     if secret_service is not None:
         env_ref_names = frozenset(item.name for item in secret_service.list_refs(user_id))
@@ -945,29 +915,24 @@ def _reject_fabricated_secret_literals(
     for source_name, source in state.sources.items():
         fields = collect_credential_field_violations(
             source.options,
+            plugin_secret_config_paths("source", source.plugin),
             env_ref_names,
-            additional_credential_fields=allowed_secret_ref_fields("source", source.plugin),
         )
         if fields:
             violations[f"source:{source_name}"] = fields
     for node in state.nodes:
-        node_plugin_fields = allowed_secret_ref_fields("transform", node.plugin) if node.plugin is not None else frozenset()
-        from elspeth.web.credential_guard import field_mapper_credential_options_projection
-
         fields = collect_credential_field_violations(
-            field_mapper_credential_options_projection(node.options)
-            if node.node_type == "transform" and node.plugin == "field_mapper"
-            else node.options,
+            node.options,
+            plugin_secret_config_paths("transform", node.plugin) if node.plugin is not None else (),
             env_ref_names,
-            additional_credential_fields=node_plugin_fields,
         )
         if fields:
             violations[f"node:{node.id}"] = fields
     for output in state.outputs:
         fields = collect_credential_field_violations(
             output.options,
+            plugin_secret_config_paths("sink", output.plugin),
             env_ref_names,
-            additional_credential_fields=allowed_secret_ref_fields("sink", output.plugin),
         )
         if fields:
             violations[f"sink:{output.name}"] = fields
@@ -1996,13 +1961,13 @@ async def seed_state_from_runtime_yaml(
                 raise _runtime_yaml_import_error(exc) from exc
             secret_service = request.app.state.scoped_secret_resolver
             env_ref_names = frozenset(item.name for item in secret_service.list_refs(str(user.user_id)))
+            _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
             await run_sync_in_worker(
                 require_no_credential_material_in_state,
                 imported_state,
                 surface="composer_yaml_import",
                 env_ref_names=env_ref_names,
             )
-            _reject_imported_plugin_policy(imported_state, catalog, plugin_snapshot)
             _check_pasted_yaml_reviews(imported_state)
             _reject_imported_protection_route(imported_state, catalog)
             marked, damaged = await run_sync_in_worker(_checked_marker_options, imported_state, body.yaml)

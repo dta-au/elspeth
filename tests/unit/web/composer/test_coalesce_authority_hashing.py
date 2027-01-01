@@ -544,8 +544,19 @@ async def test_planner_argument_error_persists_through_the_compose_loop(
     assert len(private) == 1
     assert private[0].tool_name == "set_pipeline" and private[0].status == "arg_error"
     assert private[0].authority_arguments is not None
-    assert private[0].authority_arguments.content == invocation.authority_arguments_canonical
-    assert private[0].wire_arguments.content == responses[0].choices[0].message.tool_calls[0].function.arguments
+    assert private[0].authority_arguments.content is not None
+    recorded_authority = invocation.authority_arguments_canonical
+    if case == "row_union_int_value":
+        recorded_authority = recorded_authority.replace('["zeta",1]', '["zeta","<number filtered: unsupported at an undeclared place>"]')
+        assert recorded_authority != invocation.authority_arguments_canonical
+    assert private[0].authority_arguments.content == recorded_authority
+    sent_arguments = responses[0].choices[0].message.tool_calls[0].function.arguments
+    assert json.loads(sent_arguments) == {"pipeline": _LOOP_ARGUMENT_ERROR_CASES[case]}
+    wire = private[0].wire_arguments
+    if case == "row_union_int_value":
+        assert (wire.disposition, wire.reasons, wire.content) == ("unavailable", ("unsupported",), None)
+    else:
+        assert (wire.disposition, wire.content) == ("retained", sent_arguments)
     checks = [
         row.tool_calls[0]["check"]
         for row in stored

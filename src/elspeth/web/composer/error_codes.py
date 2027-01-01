@@ -30,6 +30,18 @@ from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.web.plugin_policy.models import PluginUnavailableReason
 
 REQUIRED_CONTROL_COVERAGE_CODE: Final[str] = "required_control_coverage"
+_MISSING_PLUGIN_CODES: Final = MappingProxyType(
+    {
+        "transform": "transform_missing_plugin",
+        "aggregation": "aggregation_missing_plugin",
+        "collector": "collector_missing_plugin",
+    }
+)
+
+
+def missing_plugin_error_code(node_type: str) -> str:
+    """Return the registered code for a plugin-driven node type."""
+    return _MISSING_PLUGIN_CODES[node_type]
 
 
 def required_control_repair(plugin: str | None = None) -> str:

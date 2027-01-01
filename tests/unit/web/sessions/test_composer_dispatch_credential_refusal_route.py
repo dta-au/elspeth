@@ -107,11 +107,9 @@ async def test_a_dispatch_refusal_through_the_route_keeps_the_turn_and_stores_no
 
     monkeypatch.setattr("elspeth.web.composer.provider_gateway.build_prompt_guard_mount", mount)
     monkeypatch.setattr("elspeth.web.composer.service.build_prompt_guard_mount", mount)
-    # The gateway and the tool batch refuse a recognised credential in a model
-    # response before dispatch. Removing those first lines reaches the
-    # dispatcher's own scan with real arguments: the case it exists for.
+    # Remove the gateway admission to reach the dispatcher's own scan with
+    # real arguments.
     monkeypatch.setattr("elspeth.web.composer.provider_gateway.require_no_credential_material_in_tool_wire", lambda *_a, **_k: None)
-    monkeypatch.setattr("elspeth.web.composer.tool_batch.require_no_credential_material_in_tool_wire", lambda *_a, **_k: None)
     app.state.composer_service = ComposerServiceImpl(
         catalog=app.state.catalog_service,
         settings=app.state.settings,
@@ -176,6 +174,10 @@ async def test_a_dispatch_refusal_through_the_route_keeps_the_turn_and_stores_no
     assert status == 422
     assert body["detail"]["failure_code"] == "credential_material_rejected"
     assert body["detail"]["surface"] == "composer_tool_arguments"
+    assert body["detail"]["detail"] == (
+        "The model's answer held something that looks like a secret key, so it was blocked. "
+        "ELSPETH discarded that answer. Please try the request again; if this keeps happening, contact your administrator."
+    )
     assert primary_calls == 1
     # Call 1 ran and its state is durable (also the sweep's positive control).
     assert "composition_states.metadata_" in _rows_containing(engine, _KEPT_NAME)

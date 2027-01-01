@@ -520,6 +520,10 @@ class AdvisorCheckpointOwner:
             raise
         except AdvisorAbandonmentContextUnavailable as exc:
             return _AdvisorProviderFailure(error_class=type(exc).__name__)
+        except CredentialMaterialRefused as exc:
+            if not exc.from_model_output:
+                raise
+            return _AdvisorProviderFailure(error_class=type(exc).__name__)
         except advisor_provider_failure_types() as exc:
             failure = classify_provider_failure(exc)
             if failure is not None and failure.request_rejection is not None:
@@ -816,7 +820,7 @@ class AdvisorCheckpointOwner:
             raise
         except CredentialMaterialRefused as exc:
             status = ComposerLLMCallStatus.MALFORMED_RESPONSE
-            response_metadata = None
+            response_metadata = exc.provider_metadata
             response = None
             error_class = type(exc).__name__
             error_message = "credential_material_rejected"
@@ -1613,7 +1617,12 @@ class AdvisorCheckpointOwner:
             return graph_coverage_withheld()
         char_cap = self._settings.composer_advisor_max_prompt_tokens * _advisor_context.ADVISOR_CHARS_PER_TOKEN
         attempts = 2  # bounded retry; the underlying call wraps its own timeout
-        provider_failures: tuple[type[Exception], ...] = (TimeoutError, ConnectionError, *advisor_provider_failure_types())
+        provider_failures: tuple[type[Exception], ...] = (
+            TimeoutError,
+            ConnectionError,
+            CredentialMaterialRefused,
+            *advisor_provider_failure_types(),
+        )
         last_exc: Exception | None = None
         last_response_unparseable = False
         last_failure_retryable = True
@@ -1766,6 +1775,8 @@ class AdvisorCheckpointOwner:
             except provider_failures as exc:
                 # Only declared provider failures become provider verdicts.
                 # Audit failures and defects in controlled code must propagate.
+                if isinstance(exc, CredentialMaterialRefused) and not exc.from_model_output:
+                    raise
                 call_arguments = arguments
                 format_reprompt_pending = False
                 failure = classify_provider_failure(exc)

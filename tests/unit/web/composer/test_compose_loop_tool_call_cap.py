@@ -349,7 +349,6 @@ async def test_bonus_over_cap_raises_shared_cap_error_before_bonus_dispatch(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return provider_gateway._admit_composer_llm_completion(next(responses))
@@ -402,7 +401,6 @@ async def test_bonus_exactly_at_cap_keeps_generic_composition_exhaustion(
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return provider_gateway._admit_composer_llm_completion(next(responses))

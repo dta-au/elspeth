@@ -1892,7 +1892,6 @@ class TestComposerSingleToolCall:
             _tools: Any,
             *,
             provider_custody: object | None = None,
-            credential_state: object | None = None,
             prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             return responses.pop(0)
@@ -1981,7 +1980,6 @@ class TestComposerSingleToolCall:
             _tools: Any,
             *,
             provider_custody: object | None = None,
-            credential_state: object | None = None,
             prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             return responses.pop(0)
@@ -2898,7 +2896,6 @@ class TestComposerMultiTurnToolCalls:
             tools: list[dict[str, Any]],
             *,
             provider_custody: object | None = None,
-            credential_state: object | None = None,
             prompt_guard_evidence: DetachedPromptGuardEvidence,
         ) -> Any:
             provider_contexts.append([dict(item) for item in messages])

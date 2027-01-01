@@ -47,8 +47,15 @@ def test_no_success_data(contract: MutationResponseContract) -> None:
     ],
 )
 def test_real_repair_is_scoped_to_the_failed_component(contract: MutationResponseContract, kind: str, component_id: str) -> None:
+    plugin_type = {"source": "source", "output": "sink", "node": "transform"}[kind]
+    plugin_name, field = ("database", "url") if kind == "output" else ("llm", "api_key")
     refusal = _saved_graph_credential_wiring_contract_failure(
-        _empty_state(), component_type=kind, component_id=component_id, options={"api_key": "literal-test-value"}
+        _empty_state(),
+        component_type=kind,
+        component_id=component_id,
+        plugin_type=plugin_type,
+        plugin_name=plugin_name,
+        options={field: "literal-test-value"},
     )
     assert refusal is not None and not refusal.success and refusal.data is not None
     repair = contract.admit(success=False, data=refusal.data)

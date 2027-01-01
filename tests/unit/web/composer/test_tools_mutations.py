@@ -39,7 +39,6 @@ from tests.unit.web.composer.test_tools import (
     _VALID_AWS_S3_OPTIONS,
     _VALID_AWS_S3_PROFILE_OPTIONS,
     _assert_aws_s3_endpoint_url_rejected,
-    _assert_credential_material_refusal,
     _aws_s3_output_state,
     _aws_s3_source_state,
     _blob_operation,
@@ -1211,14 +1210,14 @@ class TestSetSource:
     def test_set_source_rejects_literal_credential_value_without_mutating_state(self) -> None:
         """The outer credential boundary refuses before source mutation."""
         state = _empty_state()
-        catalog = _mock_catalog()
+        catalog = create_catalog_service()
         literal = "literal-source-key-for-test"
 
         with pytest.raises(CredentialMaterialRefused) as caught:
             execute_tool(
                 "set_source",
                 {
-                    "plugin": "csv",
+                    "plugin": "llm",
                     "on_success": "t1",
                     "options": {"path": "/data/in.csv", "api_key": literal},
                     "on_validation_failure": "quarantine",
@@ -1227,7 +1226,7 @@ class TestSetSource:
                 catalog,
             )
 
-        _assert_credential_material_refusal(caught.value, literal_value=literal)
+        assert literal not in str(caught.value.to_payload())
         assert "source" not in state.sources
 
 
@@ -2888,28 +2887,26 @@ class TestSetOutput:
         catalog = _mock_catalog()
         literal_url = "postgresql://db.example.invalid/elspeth"
 
-        result = execute_tool(
-            "set_output",
-            {
-                "sink_name": "main",
-                "plugin": "database",
-                "options": {
-                    "url": literal_url,
-                    "table": "events",
-                    "schema": {"mode": "observed"},
+        with pytest.raises(CredentialMaterialRefused) as caught:
+            execute_tool(
+                "set_output",
+                {
+                    "sink_name": "main",
+                    "plugin": "database",
+                    "options": {
+                        "url": literal_url,
+                        "table": "events",
+                        "schema": {"mode": "observed"},
+                    },
+                    "on_write_failure": "discard",
                 },
-                "on_write_failure": "discard",
-            },
-            state,
-            catalog,
-        )
+                state,
+                catalog,
+            )
 
-        assert result.success is False
-        assert result.updated_state is state
-        assert result.data is not None
-        assert "main:url" in result.data["credential_fields"]
-        assert literal_url not in repr(result.to_dict())
-        assert "secret_ref" in result.validation.errors[0].message
+        assert caught.value.surface == "composer_tool_arguments"
+        assert literal_url not in repr(caught.value.to_payload())
+        assert state == _empty_state()
 
 
 class TestRemoveOutput:
@@ -3287,8 +3284,11 @@ class TestPatchSourceOptions:
 
     def test_patch_source_options_rejects_literal_credential_value_without_mutating_state(self) -> None:
         state = self._state_with_source({"path": "/a"})
+        source = _default_source(state)
+        assert source is not None
+        state = replace(state, sources={"source": replace(source, plugin="llm")})
         before = state.to_dict()
-        catalog = _mock_catalog()
+        catalog = create_catalog_service()
         literal = "literal-source-key-for-test"
 
         with pytest.raises(CredentialMaterialRefused) as caught:
@@ -3299,7 +3299,7 @@ class TestPatchSourceOptions:
                 catalog,
             )
 
-        _assert_credential_material_refusal(caught.value, literal_value=literal)
+        assert literal not in str(caught.value.to_payload())
         assert state.to_dict() == before
 
     def test_patch_source_options_deletes_key(self) -> None:
@@ -3634,6 +3634,7 @@ class TestPatchNodeOptions:
 
     def test_patch_node_options_rejects_literal_credential_value_without_mutating_state(self) -> None:
         state = self._state_with_node({"schema": {"mode": "observed"}})
+        state = replace(state, nodes=(replace(state.nodes[0], plugin="llm"),))
         before = state.to_dict()
         catalog = _mock_catalog()
         literal = "literal-node-key-for-test"
@@ -3646,7 +3647,7 @@ class TestPatchNodeOptions:
                 catalog,
             )
 
-        _assert_credential_material_refusal(caught.value, literal_value=literal)
+        assert literal not in str(caught.value.to_payload())
         assert state.to_dict() == before
 
     def test_patch_node_options_rejects_on_error_with_routing_tool_guidance(self) -> None:
@@ -3778,6 +3779,7 @@ class TestPatchOutputOptions:
 
     def test_patch_output_options_rejects_literal_credential_value_without_mutating_state(self) -> None:
         state = self._state_with_output({"path": "/old.csv"})
+        state = replace(state, outputs=(replace(state.outputs[0], plugin="database"),))
         before = state.to_dict()
         catalog = _mock_catalog()
         literal = "literal-output-password-for-test"
@@ -3785,12 +3787,12 @@ class TestPatchOutputOptions:
         with pytest.raises(CredentialMaterialRefused) as caught:
             execute_tool(
                 "patch_output_options",
-                {"sink_name": "main", "patch": {"password": literal}},
+                {"sink_name": "main", "patch": {"url": literal}},
                 state,
                 catalog,
             )
 
-        _assert_credential_material_refusal(caught.value, literal_value=literal)
+        assert literal not in str(caught.value.to_payload())
         assert state.to_dict() == before
 
     def test_patch_output_options_unknown_sink_fails(self) -> None:
@@ -4304,7 +4306,7 @@ class TestTransformProviderConfigPathSecurity:
                 plugin_snapshot=view.snapshot,
             )
 
-        _assert_credential_material_refusal(caught.value, literal_value=literal)
+        assert literal not in str(caught.value.to_payload())
         assert state.nodes == ()
 
     def test_the_private_option_cases_above_cover_the_whole_private_set(self) -> None:
@@ -4497,6 +4499,8 @@ class TestCredentialRejectionAdvertisesInlineForm:
             state,
             component_id="my_llm",
             component_type="transform",
+            plugin_type="transform",
+            plugin_name="llm",
             options={"api_key": "literal-secret"},
         )
         assert result is not None
@@ -4521,6 +4525,8 @@ class TestCredentialRejectionAdvertisesInlineForm:
             state,
             component_id="my_llm",
             component_type="transform",
+            plugin_type="transform",
+            plugin_name="llm",
             options={"api_key": "literal-secret"},
         )
         assert result is not None
@@ -4553,6 +4559,8 @@ class TestCredentialRejectionAdvertisesInlineForm:
             state,
             component_id="my_llm",
             component_type="transform",
+            plugin_type="transform",
+            plugin_name="llm",
             options={"api_key": "literal-secret"},
         )
         assert result is not None
@@ -4565,13 +4573,15 @@ class TestCredentialRejectionAdvertisesInlineForm:
         state = _empty_state()
         result = _credential_wiring_contract_failure(
             state,
-            component_id="db",
-            component_type="sink",
-            options={"api_key": "literal-1", "password": "literal-2"},
+            component_id="bedrock",
+            component_type="transform",
+            plugin_type="transform",
+            plugin_name="llm",
+            options={"aws_access_key_id": "literal-1", "aws_secret_access_key": "literal-2"},
         )
         assert result is not None
         example = result.data["repair"]["inline_form"]["example_options"]
-        assert set(example.keys()) == {"api_key", "password"}
+        assert set(example.keys()) == {"aws_access_key_id", "aws_secret_access_key"}
         assert all(v == {"secret_ref": "<NAME>"} for v in example.values())
 
 

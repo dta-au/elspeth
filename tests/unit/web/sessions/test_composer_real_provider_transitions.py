@@ -583,7 +583,6 @@ async def test_transition_instrument_rejects_primary_provider_bypass(tmp_path: P
         tools: object,
         *,
         provider_custody: ProviderCallCustody | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         nonlocal calls
@@ -594,7 +593,6 @@ async def test_transition_instrument_rejects_primary_provider_bypass(tmp_path: P
                 messages,
                 tools,
                 provider_custody=provider_custody,
-                credential_state=credential_state,
                 prompt_guard_evidence=prompt_guard_evidence,
             )
         # First transition dispatches normally. Counterfeit the second path

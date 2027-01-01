@@ -201,8 +201,8 @@ async def test_ordinary_recovery_context_reaches_credential_and_prompt_guards(in
     scanned = []
     scan = provider_gateway.require_no_credential_material
 
-    def observe_scan(value, **kwargs):
-        scan(value, **kwargs)
+    def observe_scan(value, declared_credential_paths, **kwargs):
+        scan(value, declared_credential_paths, **kwargs)
         if kwargs["surface"] == "composer_provider_request":
             scanned.append(value)
 

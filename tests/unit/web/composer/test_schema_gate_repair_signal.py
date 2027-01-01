@@ -129,7 +129,6 @@ class _RecordingComposeLLM(_FakeComposeLLM):
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         self.requests.append(json.dumps(_messages))

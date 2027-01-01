@@ -662,7 +662,7 @@ async def test_flat_mcp_refuses_malformed_plugin_with_value_free_audit_and_no_st
     }
     assert synthetic not in response.root.content[0].text
     if credential:
-        assert 'field "api_key"' in response.root.content[0].text
+        assert 'text starting with "sk-" (API key)' in response.root.content[0].text
     else:
         assert "api_key" not in response.root.content[0].text
     assert synthetic not in repr(invocation)

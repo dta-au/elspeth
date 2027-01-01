@@ -142,8 +142,12 @@ def _seed(client: Any, options: dict[str, Any], *, misplaced_aggregation: bool =
         ),
     ],
 )
-def test_validate_and_export_refuse_input_without_server_error(browser: SyncASGITestClient, options: dict[str, Any], valid: bool) -> None:
-    session_id, state_id = _seed(browser, options)
+def test_validate_and_export_refuse_input_without_server_error(
+    browser: SyncASGITestClient, monkeypatch: pytest.MonkeyPatch, options: dict[str, Any], valid: bool
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-test-key")
+    monkeypatch.setenv("DB_URL", options["url"])
+    session_id, state_id = _seed(browser, {**options, "url": {"secret_ref": "DB_URL"}})
     validation = browser.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
     assert validation.status_code == 200
     payload = validation.json()
@@ -154,8 +158,15 @@ def test_validate_and_export_refuse_input_without_server_error(browser: SyncASGI
     assert export.status_code == (200 if valid else 409)
 
 
-def test_validate_and_export_refuse_unsupported_database_driver(browser: SyncASGITestClient) -> None:
-    session_id, state_id = _seed(browser, {"url": "foo://u@h/db", "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER})
+def test_validate_refuses_an_unsupported_database_driver_and_export_keeps_only_the_secret_name(
+    browser: SyncASGITestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-test-key")
+    monkeypatch.setenv("DB_URL", "foo://u@h/db")
+    session_id, state_id = _seed(
+        browser,
+        {"url": {"secret_ref": "DB_URL"}, "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER},
+    )
     validation = browser.post(f"/api/sessions/{session_id}/validate", params={"state_id": str(state_id)})
     assert validation.status_code == 200
     payload = validation.json()
@@ -169,13 +180,19 @@ def test_validate_and_export_refuse_unsupported_database_driver(browser: SyncASG
         error["component_type"] == "sink" and error["component_id"] == "database" and "unsupported_driver" in error["message"]
         for error in payload["errors"]
     )
-    assert browser.get(f"/api/sessions/{session_id}/state/yaml").status_code == 409
+    # The export knows the secret's name, never its value, so it can't judge the driver.
+    export = browser.get(f"/api/sessions/{session_id}/state/yaml")
+    assert export.status_code == 200
+    assert "DB_URL" in export.text
+    assert "foo://" not in export.text
 
 
-def test_validate_misplaced_aggregation_returns_attributed_refusal(browser: SyncASGITestClient) -> None:
+def test_validate_misplaced_aggregation_returns_attributed_refusal(browser: SyncASGITestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("ELSPETH_FINGERPRINT_KEY", "synthetic-test-key")
+    monkeypatch.setenv("DB_URL", "postgresql://app@db.example.invalid:5432/elspeth")
     session_id, state_id = _seed(
         browser,
-        {"url": "postgresql://app@db.example.invalid:5432/elspeth", "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER},
+        {"url": {"secret_ref": "DB_URL"}, "table": "records", "schema": _SCHEMA, "effect_ledger": _LEDGER},
         misplaced_aggregation=True,
     )
 

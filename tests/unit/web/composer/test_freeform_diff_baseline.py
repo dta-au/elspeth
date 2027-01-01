@@ -12,7 +12,7 @@ from uuid import UUID
 import pytest
 
 from elspeth.contracts.composer_progress import ComposerProgressEvent
-from elspeth.contracts.credential_material import find_credential_material
+from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY, find_credential_material
 from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
@@ -497,7 +497,7 @@ async def test_accepted_baseline_is_not_rescanned_for_the_diff(
     poisoned_version = (await sessions.get_state(poisoned_id)).version
     clean, current_id = await save_working_state(clean)
     # Control: the accepted baseline really is credential-shaped.
-    assert find_credential_material(poisoned.to_dict()) is not None
+    assert find_credential_material(poisoned.to_dict(), DEFAULT_CREDENTIAL_TRAVERSAL_POLICY) is not None
     events: list[ComposerProgressEvent] = []
 
     async def progress(event: ComposerProgressEvent) -> None:
@@ -598,23 +598,11 @@ async def test_baseline_lookup_follows_response_scan_and_audit(
     sessions = service._require_sessions_service()
     lookup = AsyncMock(spec=sessions.get_last_validated_state, side_effect=ValueError("baseline lookup failed"))
     monkeypatch.setattr(sessions, "get_last_validated_state", lookup)
-    completion = _admit_composer_llm_completion(
-        _make_llm_response(
-            content="Inspecting changes.",
-            tool_calls=[_call("diff_pipeline", {}, "diff_lookup_failure")],
-        )
+    response = _make_llm_response(
+        content=("sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20) if credential_in_response else "Inspecting changes.",
+        tool_calls=[_call("diff_pipeline", {}, "diff_lookup_failure")],
     )
-    if credential_in_response:
-        # Exercise the batch guard for an internal already-admitted completion.
-        completion = replace(
-            completion,
-            message=replace(
-                completion.message,
-                content="sk-" + "a" * 20 + "T3Bl" + "bkFJ" + "A" * 20,
-            ),
-        )
-    with patch.object(service._provider_gateway, "_call_llm", new_callable=AsyncMock) as provider:
-        provider.return_value = completion
+    with patch("litellm.acompletion", return_value=response):
         if credential_in_response:
             with pytest.raises(CredentialMaterialRefused):
                 await service.compose("Inspect changes.", [], _stage1_valid_preview_state(), session_id=session_id)

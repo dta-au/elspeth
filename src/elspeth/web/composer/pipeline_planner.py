@@ -72,6 +72,7 @@ from elspeth.contracts.composer_progress import ComposerProgressSink, ProviderSi
 from elspeth.contracts.composer_provider_request import FunctionTool, ProviderAssistantMessage, ProviderMessage, ProviderToolCall
 from elspeth.contracts.composer_result_origin import ToolResultOrigin, ToolResultVariant
 from elspeth.contracts.composer_state import CompositionStatePayload
+from elspeth.contracts.credential_material import MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE
 from elspeth.contracts.errors import AuditIntegrityError, FrameworkBugError
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.hashing import canonical_json as _primitive_canonical_json
@@ -245,6 +246,7 @@ from elspeth.web.composer.state import (
     route_destination_facts,
 )
 from elspeth.web.composer.tool_admission import AdmissionCapture, admit_intercepted
+from elspeth.web.composer.tool_argument_schemas import ENVELOPE_KEY
 from elspeth.web.composer.tool_error_payloads import argument_refusal_body
 from elspeth.web.composer.tool_offer import TOOL_NOT_OFFERED_CODE, ToolOffer
 from elspeth.web.composer.tools._common import (
@@ -289,6 +291,7 @@ from elspeth.web.composer.visible_tool_event import VisibleToolEvent
 from elspeth.web.coordination.contracts import SessionOperationFenceLost
 from elspeth.web.credential_guard import (
     CredentialMaterialRefused,
+    CurrentToolLoopThinkingRefused,
     require_no_credential_material,
     require_no_credential_material_for_tool,
     require_no_credential_material_in_tool_wire,
@@ -1887,10 +1890,8 @@ def planner_terminal_tool_definition(
             ),
             "parameters": {
                 "type": "object",
-                "properties": {
-                    "pipeline": canonical_set_pipeline_schema(),
-                },
-                "required": ["pipeline"],
+                "properties": {ENVELOPE_KEY: canonical_set_pipeline_schema()},
+                "required": [ENVELOPE_KEY],
                 "additionalProperties": False,
             },
         },
@@ -2128,7 +2129,7 @@ def _parse_response_tool_calls(
     if type(content) is str and not is_utf8_encodable(content):
         raise _unusable_response_error("The model returned an incomplete Unicode character.", INCOMPLETE_ANSWER_NOTICE)
     if content is not None:
-        require_no_credential_material(content, surface="composer_planner_response")
+        require_no_credential_material(content, (), surface="composer_planner_response")
     raw_calls = _provider_field(message, "tool_calls")
     if type(raw_calls) not in {list, tuple} or not raw_calls:
         content = _provider_field(message, "content")
@@ -2169,6 +2170,7 @@ def _parse_response_tool_calls(
             raise _planner_error("planner tool call metadata is malformed", code=ComposerPlannerCode.MALFORMED_RESPONSE)
         require_no_credential_material(
             {"tool_call_id": call_id, "tool_name": name},
+            (),
             surface="composer_planner_response",
         )
         if call_id in seen_call_ids:
@@ -4019,6 +4021,7 @@ async def _plan_pipeline_inner(
         ),
         _planner_request_message(provider_request, current_state),
     ]
+    transient_request_messages: list[ComposerMessage] = []
     transcript_owner.begin_messages(messages)
     # The owned conversation context rendered in the request message, which
     # the context budget labels and re-renders without shed history. The
@@ -4038,6 +4041,7 @@ async def _plan_pipeline_inner(
     composition_turns = 0
     repair_count = 0
     response_rerequests = 0
+    credential_rerequested = False
     argument_retry = AntiAnchorTracker()
     argument_failure_repair_count = repair_count
     last_argument_failure: tuple[str, str] | None = None
@@ -4118,7 +4122,7 @@ async def _plan_pipeline_inner(
         from elspeth.web.composer.hint_projection import project_request_messages
 
         request_messages = project_request_messages(
-            messages,
+            [*messages, *transient_request_messages],
             frozenset(tool["function"]["name"] for tool in active_tools),
         )
         budget_messages, context_budget = _fit_planner_context_budget(
@@ -4587,6 +4591,7 @@ async def _plan_pipeline_inner(
                         started_ns=started_ns,
                         temperature=model_config.temperature,
                         seed=model_config.seed,
+                        response_metadata=exc.provider_metadata,
                         error_class=type(exc).__name__,
                         error_message="credential_material_rejected",
                         max_completion_tokens_requested=budget_policy.max_completion_tokens,
@@ -4602,6 +4607,8 @@ async def _plan_pipeline_inner(
                             received_diagnostics, physical_call_id=refused_call.call_id, refusal_code="credential_material_rejected"
                         ),
                     )
+                    unknown_cost_calls += int(refused_call.provider_cost is None)
+                    total_cost += Decimal(str(refused_call.provider_cost or 0))
                     _assert_planner_call_matches_manifest(refused_call, manifest, recorder)
                     record_response_call(refused_call, "credential_material_rejected")
                 begin_response_attempt(refused_call)
@@ -4710,13 +4717,18 @@ async def _plan_pipeline_inner(
                 refused_call = replace(
                     call,
                     status=ComposerLLMCallStatus.MALFORMED_RESPONSE,
+                    model_returned=None,
+                    finish_reason=None,
+                    provider_request_id=None,
                     reasoning_content=None,
                     reasoning_details=None,
                     thinking_blocks=None,
+                    provider_served=None,
+                    reasoning_withholds=(),
                     error_class=type(exc).__name__,
                     error_message="credential_material_rejected",
                 )
-                record_response_with_transcript(refused_call, "credential_material_rejected")
+                record_response_call(refused_call, "credential_material_rejected")
                 begin_response_attempt(refused_call)
                 raise
             except PipelinePlannerError as exc:
@@ -4834,26 +4846,29 @@ async def _plan_pipeline_inner(
         reasoning_effort: str | None = None,
         attempt_phase_hint: ComposerPlannerAttemptPhase = ComposerPlannerAttemptPhase.RESPONSE,
     ) -> _PlannerModelReply:
-        if provider_owner is None:
-            result = await call_model_legacy(
-                model_override=model_override,
-                tools_override=tools_override,
-                allow_text_reply=allow_text_reply,
-                reasoning_effort=reasoning_effort,
-                attempt_phase_hint=attempt_phase_hint,
-            )
-        else:
-            provider_custody = _new_planner_custody(provider_owner)
-            async with provider_call_scope(provider_custody):
-                with required_provider_audit_scope(provider_custody):
-                    result = await call_model_body(
-                        model_override=model_override,
-                        tools_override=tools_override,
-                        allow_text_reply=allow_text_reply,
-                        reasoning_effort=reasoning_effort,
-                        attempt_phase_hint=attempt_phase_hint,
-                        provider_custody=provider_custody,
-                    )
+        try:
+            if provider_owner is None:
+                result = await call_model_legacy(
+                    model_override=model_override,
+                    tools_override=tools_override,
+                    allow_text_reply=allow_text_reply,
+                    reasoning_effort=reasoning_effort,
+                    attempt_phase_hint=attempt_phase_hint,
+                )
+            else:
+                provider_custody = _new_planner_custody(provider_owner)
+                async with provider_call_scope(provider_custody):
+                    with required_provider_audit_scope(provider_custody):
+                        result = await call_model_body(
+                            model_override=model_override,
+                            tools_override=tools_override,
+                            allow_text_reply=allow_text_reply,
+                            reasoning_effort=reasoning_effort,
+                            attempt_phase_hint=attempt_phase_hint,
+                            provider_custody=provider_custody,
+                        )
+        finally:
+            transient_request_messages.clear()
         # Body success is insufficient: owned settlement must have unwound.
         delivered = result.audit.status is ComposerLLMCallStatus.SUCCESS
         if turn_evidence is not None and result.delivery is not None:
@@ -4989,6 +5004,22 @@ async def _plan_pipeline_inner(
                 )
             if reply.protocol_refusal is not None:
                 raise reply.protocol_refusal
+        except CurrentToolLoopThinkingRefused:
+            raise
+        except CredentialMaterialRefused as exc:
+            if not exc.from_model_output:
+                raise
+            if is_hatch_turn or credential_rerequested:
+                raise
+            credential_rerequested = True
+            trail.finish_attempt(
+                ComposerPlannerAttemptPhase.RESPONSE,
+                ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE,
+                planner_code=ComposerPlannerCode.MALFORMED_RESPONSE,
+                led_to=ComposerPlannerAttemptLedTo.CONTINUE,
+            )
+            transient_request_messages.append(UserMessage(MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE))
+            continue
         except PipelinePlannerError as exc:
             if exc.code == ComposerPlannerCode.TIMEOUT.value and _planner_deadline_time() >= deadline:
                 # A spent operation budget takes precedence over the hatch's

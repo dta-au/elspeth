@@ -296,7 +296,7 @@ async def test_required_graph_larger_than_optional_allowance_reaches_advisor_com
         assert verdict.publication_verdict == "ADMIT" and verdict.publication_binding == review.binding
 
 
-def test_projection_redacts_credentials_and_preserves_authored_locations_and_csv_headers() -> None:
+def test_projection_redacts_declared_credentials_and_preserves_ordinary_names_and_locations() -> None:
     state = _graph()
     source = state.sources["source"]
     state = replace(
@@ -304,22 +304,28 @@ def test_projection_redacts_credentials_and_preserves_authored_locations_and_csv
         sources={
             "source": replace(source, options={**source.options, "api_key": "DO_NOT_PUBLISH_SECRET", "path": "AUTHORED_SOURCE_LOCATION"})
         },
+        nodes=(
+            replace(state.nodes[0], plugin="llm", options={**state.nodes[0].options, "api_key": "DECLARED_CREDENTIAL"}),
+            *state.nodes[1:],
+        ),
         outputs=(
             *state.outputs,
             OutputSpec(
-                name="http_result",
-                plugin="http",
+                name="csv_result",
+                plugin="csv",
                 on_write_failure="discard",
-                options={"headers": {"Authorization": "DO_NOT_PUBLISH_HEADER"}},
+                options={"headers": {"field_11": "DO_NOT_PUBLISH_HEADER"}},
             ),
         ),
     )
     arguments = _owner()._build_checkpoint_arguments(phase="end", state=state)
     message = build_advisor_user_message(arguments)
-    assert "DO_NOT_PUBLISH" not in message
+    assert "DO_NOT_PUBLISH_SECRET" in message
+    assert "DO_NOT_PUBLISH_HEADER" in message
+    assert "DECLARED_CREDENTIAL" not in message
     assert "api_key" in message and "path" in message
     assert "AUTHORED_SOURCE_LOCATION" in message
-    assert "http_result" in message
+    assert "csv_result" in message
     assert "Column 11" in message
     parts = advisor_user_content_parts(arguments)
     assert "".join(part.text for part in parts) == message
@@ -525,6 +531,7 @@ def test_graph_redacts_nested_credentials_preserving_ordinary_values_and_blob_id
     state = _graph()
     source = state.sources["source"]
     options = {
+        "api_key": "PRIVATE_DECLARED_CANARY",
         "profile": {"label": "ORDINARY_PROFILE_CANARY", "authorization": "PRIVATE_HEADER_CANARY"},
         "lookup": {"ordinary": "ORDINARY_LOOKUP_CANARY", "api_key": "PRIVATE_LOOKUP_CANARY"},
         "prompt_template": ("Review {{ row.field_01 }}. " + "x " * 600 + f" sk-{'p' * 20}T3BlbkFJ{'P' * 20} END_PROMPT_CANARY"),
@@ -538,14 +545,22 @@ def test_graph_redacts_nested_credentials_preserving_ordinary_values_and_blob_id
     )
     arguments = _owner()._build_checkpoint_arguments(phase="end", state=state)
     message = build_advisor_user_message(arguments)
-    assert "PRIVATE_" not in message and "p" * 30 not in message
-    for marker in ("ORDINARY_PROFILE_CANARY", "ORDINARY_LOOKUP_CANARY", "END_PROMPT_CANARY", "12345678-1234-1234-1234-123456789012"):
+    assert "PRIVATE_DECLARED_CANARY" not in message and "p" * 30 not in message
+    for marker in (
+        "ORDINARY_PROFILE_CANARY",
+        "ORDINARY_LOOKUP_CANARY",
+        "PRIVATE_HEADER_CANARY",
+        "PRIVATE_LOOKUP_CANARY",
+        "END_PROMPT_CANARY",
+        "12345678-1234-1234-1234-123456789012",
+    ):
         assert marker in message, marker
+    assert "PRIVATE_INTERNAL_PATH" not in message
     assert "redacted" in message
     parts = advisor_user_content_parts(arguments)
     assert "".join(part.text for part in parts) == message
     inspection = "\n".join(part.inspection_text or part.text for part in parts)
-    assert "PRIVATE_" not in inspection and "p" * 30 not in inspection
+    assert "PRIVATE_DECLARED_CANARY" not in inspection and "p" * 30 not in inspection
     assert all(part.trust is None for part in parts)
 
 
@@ -701,7 +716,12 @@ def test_malformed_query_entries_and_bindings_remain_visible_for_review(shape: s
 
 @pytest.mark.parametrize("surface", ["mapping", "field_mapping", "headers", "schema-malformed", "schema-unknown"])
 def test_special_option_interpretation_retains_complete_authored_values(surface: str) -> None:
-    value = {"authored_option": ["MALFORMED_OPTION_CANARY"], "api_key": "PRIVATE_OPTION_CANARY"}
+    recognized = "sk-" + "r" * 20 + "T3Bl" + "bkFJ" + "R" * 20
+    value = {
+        "authored_option": ["MALFORMED_OPTION_CANARY"],
+        "api_key": "PRIVATE_OPTION_CANARY",
+        "recognized_value": recognized,
+    }
     state = _graph()
     if surface == "field_mapping":
         state = replace(state, sources={"source": replace(state.sources["source"], options={surface: value})})
@@ -715,7 +735,8 @@ def test_special_option_interpretation_retains_complete_authored_values(surface:
     arguments = _owner(allowance=1)._build_checkpoint_arguments(phase="end", state=state)
     message = build_advisor_user_message(arguments)
     assert "MALFORMED_OPTION_CANARY" in message
-    assert "PRIVATE_OPTION_CANARY" not in message
+    assert "PRIVATE_OPTION_CANARY" in message
+    assert recognized not in message
     parts = advisor_user_content_parts(arguments)
     assert "".join(part.text for part in parts) == message
     assert all(part.trust is None for part in parts)

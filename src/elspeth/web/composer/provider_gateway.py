@@ -64,12 +64,10 @@ from elspeth.web.composer.provider_quota import (
 )
 from elspeth.web.composer.provider_request_kwargs import ProviderRequestKwargs, ProviderRequestOptions
 from elspeth.web.composer.reasoning import apply_reasoning_kwargs
-from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tool_offer import ToolOffer
 from elspeth.web.composer.tools.wire_projection import wire_tool_definitions
 from elspeth.web.credential_guard import (
     CredentialMaterialRefused,
-    credential_state_for_tool_batch,
     require_no_credential_material,
     require_no_credential_material_in_llm_metadata,
     require_no_credential_material_in_tool_wire,
@@ -289,19 +287,33 @@ def _require_no_credential_material_in_completion_fields(
     thinking_replay_required: bool | None = None,
 ) -> _AdmittedLLMProviderMetadata:
     """Guard the normalized provider fields that can be audited or replayed."""
-    scrub = require_no_credential_material_in_llm_metadata(
-        content=content,
-        tool_calls=tool_calls,
-        reasoning_content=provider_metadata.reasoning_content,
-        reasoning_details=provider_metadata.reasoning_details,
-        thinking_blocks=provider_metadata.thinking_blocks,
-        model_returned=provider_metadata.model_returned,
-        provider_request_id=provider_metadata.provider_request_id,
-        finish_reason=provider_metadata.finish_reason,
-        provider_served=provider_metadata.provider_served,
-        surface=surface,
-        thinking_replay_required=thinking_replay_required,
-    )
+    try:
+        scrub = require_no_credential_material_in_llm_metadata(
+            content=content,
+            tool_calls=tool_calls,
+            reasoning_content=provider_metadata.reasoning_content,
+            reasoning_details=provider_metadata.reasoning_details,
+            thinking_blocks=provider_metadata.thinking_blocks,
+            model_returned=provider_metadata.model_returned,
+            provider_request_id=provider_metadata.provider_request_id,
+            finish_reason=provider_metadata.finish_reason,
+            provider_served=provider_metadata.provider_served,
+            surface=surface,
+            thinking_replay_required=thinking_replay_required,
+        )
+    except CredentialMaterialRefused as exc:
+        exc.provider_metadata = replace(
+            provider_metadata,
+            model_returned=None,
+            finish_reason=None,
+            provider_request_id=None,
+            reasoning_content=None,
+            reasoning_details=None,
+            thinking_blocks=None,
+            provider_served=None,
+            reasoning_withholds=(),
+        )
+        raise
     return scrub.apply(provider_metadata)
 
 
@@ -583,6 +595,7 @@ async def _litellm_acompletion(
     for credential_message in credential_messages:
         require_no_credential_material(
             credential_message,
+            (),
             surface="composer_provider_request",
             # 2 MiB covers a maximum-size runtime YAML import (524,288 characters,
             # MAX_RUNTIME_YAML_IMPORT_CHARS) at 4 UTF-8 bytes per character. A
@@ -677,7 +690,6 @@ class ProviderGateway:
         tools: list[FunctionTool],
         *,
         provider_custody: ProviderCallCustody | None = None,
-        credential_state: CompositionState | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         """Call LiteLLM and return only the admitted, owned completion."""
@@ -733,15 +745,11 @@ class ProviderGateway:
             response,
             pricing_model=self._settings.composer_pricing_model or self._model,
         )
-        batch_credential_state = credential_state_for_tool_batch(
-            credential_state, tuple(call.function.name for call in completion.tool_batch.calls)
-        )
         for call in completion.tool_batch.calls:
             require_no_credential_material_in_tool_wire(
                 call.function.name,
                 call.function.arguments,
                 surface="composer_provider_response",
-                credential_state=batch_credential_state,
             )
         completion = _require_no_credential_material_in_completion(
             completion,
@@ -865,7 +873,6 @@ class ProviderGateway:
         timeout: float,
         recorder: BufferingRecorder | None,
         provider_custody: ProviderCallCustody | None = None,
-        credential_state: CompositionState | None = None,
         context_budget: ComposerContextBudgetRecord | None = None,
     ) -> _AdmittedLLMCompletion:
         """Call the primary model once and record the exact marked request.
@@ -899,7 +906,6 @@ class ProviderGateway:
                 transport_messages,
                 wire_tools,
                 provider_custody=provider_custody,
-                credential_state=credential_state,
                 prompt_guard_evidence=evidence,
             )
             completion = await asyncio.wait_for(completion_call, timeout=timeout)
@@ -994,6 +1000,7 @@ class ProviderGateway:
         except CredentialMaterialRefused as exc:
             failure_to_capture = exc
             status = ComposerLLMCallStatus.MALFORMED_RESPONSE
+            response_metadata = exc.provider_metadata
             error_class = type(exc).__name__
             error_message = "credential_material_rejected"
             attach_llm_calls(exc, recorder)
@@ -1184,6 +1191,7 @@ class ProviderGateway:
         except CredentialMaterialRefused as exc:
             failure_to_capture = exc
             status = ComposerLLMCallStatus.MALFORMED_RESPONSE
+            response_metadata = exc.provider_metadata
             error_class = type(exc).__name__
             error_message = "credential_material_rejected"
             attach_llm_calls(exc, recorder)
@@ -1237,12 +1245,9 @@ class ProviderGateway:
         *,
         timeout: float,
         recorder: BufferingRecorder | None,
-        credential_state: CompositionState | None = None,
         context_budget: ComposerContextBudgetRecord | None = None,
     ) -> _AdmittedLLMCompletion:
-        return await self._call_llm_with_audit_body(
-            messages, tools, timeout=timeout, recorder=recorder, credential_state=credential_state, context_budget=context_budget
-        )
+        return await self._call_llm_with_audit_body(messages, tools, timeout=timeout, recorder=recorder, context_budget=context_budget)
 
     async def _call_llm_with_audit(
         self,
@@ -1252,12 +1257,11 @@ class ProviderGateway:
         timeout: float,
         recorder: BufferingRecorder | None,
         provider_custody: ProviderCallCustody | None = None,
-        credential_state: CompositionState | None = None,
         context_budget: ComposerContextBudgetRecord | None = None,
     ) -> _AdmittedLLMCompletion:
         if provider_custody is None:
             return await self._call_llm_with_audit_legacy(
-                messages, tools, timeout=timeout, recorder=recorder, credential_state=credential_state, context_budget=context_budget
+                messages, tools, timeout=timeout, recorder=recorder, context_budget=context_budget
             )
         async with provider_call_scope(provider_custody):
             return await self._call_llm_with_audit_body(
@@ -1266,7 +1270,6 @@ class ProviderGateway:
                 timeout=timeout,
                 recorder=recorder,
                 provider_custody=provider_custody,
-                credential_state=credential_state,
                 context_budget=context_budget,
             )
 

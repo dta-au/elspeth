@@ -33,18 +33,41 @@ from tests.unit.web.composer.test_private_evidence_persistence import private_wr
 private_writer = _private_writer
 
 
-def _messages(arguments: str = '{ "component": "summary" }', result: str = '{ "success": true }') -> list[dict[str, object]]:
+def _messages(
+    arguments: str = '{ "component": "summary" }', result: str = '{ "success": true }', tool_name: str = "get_pipeline_state"
+) -> list[dict[str, object]]:
     return [
         {"role": "system", "content": [{"type": "text", "text": "Input data: ordinary text.", "cache_control": {"type": "ephemeral"}}]},
         {"role": "user", "content": "Inspect the current pipeline."},
         {
             "role": "assistant",
             "content": None,
-            "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": "get_pipeline_state", "arguments": arguments}}],
+            "tool_calls": [{"id": "call-1", "type": "function", "function": {"name": tool_name, "arguments": arguments}}],
         },
         {"role": "tool", "tool_call_id": "call-1", "content": result},
         {"role": "user", "content": "Transient validation feedback: inspect required input."},
     ]
+
+
+def _field_mapper_arguments(mapping: dict[str, str]) -> str:
+    return json.dumps(
+        {
+            "id": "n",
+            "node_type": "transform",
+            "plugin": "field_mapper",
+            "input": "rows",
+            "on_success": "main",
+            "on_error": "discard",
+            "options": {"mapping": mapping, "schema": {"mode": "observed"}},
+        }
+    )
+
+
+def _field_mapper_arguments_wire(mapping: str) -> str:
+    return (
+        '{"id":"n","node_type":"transform","plugin":"field_mapper","input":"rows",'
+        '"on_success":"main","on_error":"discard","options":{"mapping":' + mapping + ',"schema":{"mode":"observed"}}}'
+    )
 
 
 def _tools() -> list[dict[str, object]]:
@@ -85,23 +108,35 @@ def test_tools_absence_and_empty_are_distinct(tools) -> None:
 
 
 @pytest.mark.parametrize(
-    "arguments,result,reason",
+    ("arguments", "result", "tool_name"),
     [
-        ('{"password":"synthetic-private-value"}', "{}", "credential_field"),
-        ('{"pass\\u0077ord":"synthetic-private-value"}', "{}", "credential_field"),
-        ('{"note":"https://synthetic-user:synthetic-pass@example.invalid"}', "{}", "recognized_credential"),
-        ("{}", '{"api_key":"synthetic-private-value"}', "credential_field"),
+        (_field_mapper_arguments({"password": "AKIAABCDEFGHIJKLMNOP"}), "{}", "upsert_node"),  # secret-scan: allow-this-line
+        (
+            _field_mapper_arguments_wire('{"pass\\u0077ord":"AKIAABCDEFGHIJKLMNOP"}'),  # secret-scan: allow-this-line
+            "{}",
+            "upsert_node",
+        ),
+        (_field_mapper_arguments({"note": "https://synthetic-user:synthetic-pass@example.invalid"}), "{}", "upsert_node"),
+        ("{}", '{"api_key":"AKIAABCDEFGHIJKLMNOP"}', "get_pipeline_state"),  # secret-scan: allow-this-line
     ],
 )
-def test_recognized_material_filters_only_the_encoded_slot(arguments: str, result: str, reason: str) -> None:
-    context = capture_provider_context(messages=_messages(arguments, result), tools=_tools())
+def test_recognized_material_filters_only_the_encoded_slot(arguments: str, result: str, tool_name: str) -> None:
+    context = capture_provider_context(messages=_messages(arguments, result, tool_name), tools=_tools())
     assert context.disposition == "filtered"
-    assert context.reasons == (reason,)
+    assert context.reasons == ("recognized_credential",)
     assert context.canonical is not None
     payload = json.loads(context.canonical)
     assert len(payload["messages"]) == len(_messages())
     assert payload["tools"] == _tools()
-    assert "synthetic-private-value" not in repr(context)
+    assert "AKIAABCDEFGHIJKLMNOP" not in repr(context)  # secret-scan: allow-this-line
+
+
+@pytest.mark.parametrize("name", ("password", "api_key", "token_count", "monkey_key"))
+def test_ordinary_values_are_not_classified_by_mapping_name(name: str) -> None:
+    arguments = _field_mapper_arguments({name: "synthetic-private-value"})
+    context = capture_provider_context(messages=_messages(arguments, "{}", "upsert_node"), tools=_tools())
+    assert context.disposition == "retained"
+    assert json.loads(context.canonical)["messages"][2]["tool_calls"][0]["function"]["arguments"] == arguments
 
 
 @pytest.mark.parametrize(
@@ -177,7 +212,18 @@ def test_recognized_credential_text_and_declared_plugin_slots_are_withheld() -> 
 
 
 def test_managed_reference_is_not_treated_as_a_literal_credential() -> None:
-    context = capture_provider_context(messages=_messages('{"api_key":{"secret_ref":"managed_key"}}'), tools=None)
+    arguments = json.dumps(
+        {
+            "id": "classifier",
+            "node_type": "transform",
+            "plugin": "llm",
+            "input": "rows",
+            "on_success": "output",
+            "on_error": "discard",
+            "options": {"api_key": {"secret_ref": "managed_key"}},
+        }
+    )
+    context = capture_provider_context(messages=_messages(arguments, tool_name="upsert_node"), tools=None)
     assert context.disposition == "retained"
 
 
@@ -269,6 +315,30 @@ async def test_unavailable_context_persists_no_unsafe_content_or_digest(private_
 
 
 @pytest.mark.asyncio
+async def test_unsupported_filtered_context_persists_its_projected_content(private_writer) -> None:
+    from elspeth.web.composer.audit_storage import private_diagnostic_drafts
+    from elspeth.web.composer.diagnostic_evidence import ComposerDiagnosticEvidence
+
+    context = capture_provider_context(
+        messages=_messages('{"node_id":"node","patch":{},"outside":"not disclosed"}', tool_name="patch_node_options"),
+        tools=None,
+    )
+    assert context.disposition == "filtered" and context.reasons == ("unsupported",)
+    call = replace(_make_call(), private_request=context)
+    sessions, session, operation, _ = private_writer
+    drafts = private_diagnostic_drafts(call, context=operation)
+    await sessions.add_messages_atomic(
+        session.id, drafts, writer_principal="compose_loop", session_operation_context=operation, audit_only=True
+    )
+
+    (row,) = await sessions.get_messages(session.id, limit=None)
+    evidence = ComposerDiagnosticEvidence.from_envelope(row.tool_calls[0], expected_session_id=str(session.id))
+    assert evidence.arguments.disposition == "filtered"
+    assert evidence.arguments.reasons == ("unsupported",)
+    assert evidence.arguments.content == context.canonical
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("violation", ["replay", "epoch", "role"])
 async def test_provider_context_keeps_existing_replay_and_fence_checks(private_writer, violation) -> None:
     from elspeth.contracts.errors import AuditIntegrityError
@@ -314,7 +384,6 @@ async def test_gateway_terminal_paths_keep_the_preawait_context(tmp_path, monkey
         *,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
     ):
         assert wire_messages == expected
         assert prompt_guard_evidence.for_transport(wire_messages) == expected
@@ -497,7 +566,7 @@ def test_explicitly_owned_reference_is_not_scanned_but_unmarked_message_is() -> 
 )
 def test_only_explicitly_owned_graph_and_catalog_results_skip_scanning(tool_name: str, expected_disposition: str) -> None:
     arguments = '{"_elspeth_no_arguments":true}'
-    result = '{"api_key":"synthetic-private-value"}'
+    result = '{"api_key":"AKIAABCDEFGHIJKLMNOP"}'  # secret-scan: allow-this-line
     records = (
         AssistantMessage(None, (ToolCallRecord("call-1", tool_name, arguments),)),
         ToolResultMessage(

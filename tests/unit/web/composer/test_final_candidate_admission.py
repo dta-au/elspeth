@@ -104,15 +104,15 @@ async def _compose(service: ComposerServiceImpl, session_id: str, script: _Draft
     assert qualify_editable_checkpoint(initial).eligible
     # Observe the provisional state while keeping actual provider admission,
     # audit and settlement. Only the SDK response is scripted.
-    call = service._provider_gateway._call_llm
+    call = service._call_llm_before_deadline
 
     async def observe(*args: Any, **kwargs: Any) -> _AdmittedLLMCompletion:
-        state = kwargs["credential_state"]
+        state = args[2]
         assert isinstance(state, CompositionState)
         script.states.append(state)
         return await call(*args, **kwargs)
 
-    monkeypatch.setattr(service._provider_gateway, "_call_llm", observe)
+    monkeypatch.setattr(service, "_call_llm_before_deadline", observe)
     monkeypatch.setattr(litellm, "acompletion", script.complete)
     return await service.compose("Edit the draft.", [], initial, session_id=session_id)
 

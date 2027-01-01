@@ -332,25 +332,11 @@ def is_wired_secret_value(value: Any, env_ref_names: Collection[str] = frozenset
 
 def collect_credential_field_violations(
     options: Any,
+    declared_credential_paths: Collection[tuple[str, ...]],
     env_ref_names: Collection[str] = frozenset(),
-    *,
-    additional_credential_fields: Collection[str] = frozenset(),
 ) -> list[str]:
-    """Return credential-bearing field names that contain literal strings.
-
-    The returned list intentionally names fields only, never values. It uses
-    the same field-name predicate as runtime fingerprinting, and treats only
-    deferred-secret markers as provisioned. Missing, empty, ``None``, and
-    non-string values are left for plugin config validation to classify.
-    Callers may pass plugin-specific exact field names, such as the database
-    sink's whole-DSN ``url`` field.
-    """
-    credential_exact = frozenset(field.lower() for field in additional_credential_fields)
-    return _collect_credential_field_violations(
-        options,
-        env_ref_names,
-        credential_exact,
-    )
+    """Return declared credential paths containing literal strings, naming paths only and never values."""
+    return _collect_credential_field_violations(options, env_ref_names, frozenset(declared_credential_paths), ())
 
 
 @trust_boundary(
@@ -370,43 +356,42 @@ def collect_credential_field_violations(
 def _collect_credential_field_violations(
     options: Any,
     env_ref_names: Collection[str],
-    additional_credential_fields: Collection[str],
+    declared_credential_paths: Collection[tuple[str, ...]],
+    path: tuple[str, ...],
 ) -> list[str]:
     violations: list[str] = []
     if isinstance(options, Mapping):
         if is_secret_ref_marker(options):
             return violations
         for key, value in options.items():
-            if isinstance(key, str) and _field_allows_secret_ref(key, additional_credential_fields):
+            child_path = (*path, key) if isinstance(key, str) else path
+            if () in declared_credential_paths or child_path in declared_credential_paths:
                 if is_wired_secret_value(value, env_ref_names):
                     continue
                 if value is None or value == "":
                     continue
                 if isinstance(value, str):
-                    violations.append(key)
+                    violations.append(".".join(child_path))
                     continue
                 continue
-            violations.extend(_collect_credential_field_violations(value, env_ref_names, additional_credential_fields))
+            violations.extend(_collect_credential_field_violations(value, env_ref_names, declared_credential_paths, child_path))
     elif isinstance(options, (list, tuple)):
         for item in options:
-            violations.extend(_collect_credential_field_violations(item, env_ref_names, additional_credential_fields))
+            violations.extend(_collect_credential_field_violations(item, env_ref_names, declared_credential_paths, path))
     return violations
 
 
 def collect_disallowed_secret_ref_markers(
     options: Any,
+    declared_credential_paths: Collection[tuple[str, ...]],
     env_ref_names: Collection[str] = frozenset(),
     *,
-    additional_allowed_fields: Collection[str] = frozenset(),
     emitted_option_values: Iterable[EmittedOptionValue],
 ) -> list[SecretRefPlacementViolation]:
     """Return secret-ref markers placed outside credential-bearing fields.
 
     The returned objects name field paths and secret names only. They never
-    include secret values. A marker is allowed when its immediate containing
-    field is credential-bearing according to ``is_secret_field`` or is listed in
-    ``additional_allowed_fields`` by the caller for plugin-specific credentials
-    such as the database sink's whole-DSN ``url`` field.
+    include secret values. A marker is allowed only at a complete path declared by the selected plugin.
 
     A marker is never allowed inside an option the plugin declares as written
     to output, whatever its own key is. ``emitted_option_values`` holds the
@@ -416,19 +401,17 @@ def collect_disallowed_secret_ref_markers(
     only for a plugin that declares no emitted options: a transform without a
     config model can still declare output-naming entries.
     """
-    allowed_exact = frozenset(field.lower() for field in additional_allowed_fields)
+    allowed_paths = frozenset(declared_credential_paths)
     # DERIVED from the single marker-walk authority; the placement decision
     # is a filter over its sites, never a second traversal.
     violations = [
-        SecretRefPlacementViolation(field_path=site.field_path, secret_name=site.secret_name)
-        for site in collect_secret_ref_marker_sites(options, env_ref_names)
-        if not _field_allows_secret_ref(site.field_name, allowed_exact)
+        SecretRefPlacementViolation(field_path=reference.field_path, secret_name=reference.secret_name)
+        for reference in collect_option_secret_references(options, env_ref_names)
+        if reference.option_path not in allowed_paths
     ]
     # Each emitted option's value is walked by the same site walker. A site
-    # whose own key is not credential-shaped is already refused above under
-    # the whole-options walk, so only the sites the key rule admitted are
-    # added. A site at the option itself is judged by the key it was written
-    # under. An option declared through more than one union member is walked
+    # that the plugin doesn't declare as a credential is already refused above,
+    # so only the declared ones are added. An option declared through more than one union member is walked
     # once per member, so repeated refusals are dropped.
     emitted_violations = [
         SecretRefPlacementViolation(
@@ -437,15 +420,12 @@ def collect_disallowed_secret_ref_markers(
             emitted_reason=entry.reason,
         )
         for entry in emitted_option_values
-        for site in collect_secret_ref_marker_sites(entry.value, env_ref_names)
-        if _field_allows_secret_ref(site.field_name or entry.authored_key, allowed_exact)
+        for reference in collect_option_secret_references(entry.value, env_ref_names)
+        if (*entry.authored_path, *reference.option_path) in allowed_paths
+        for site in (reference.marker_site(),)
     ]
     violations.extend(dict.fromkeys(emitted_violations))
     return violations
-
-
-def _field_allows_secret_ref(field_name: str, additional_allowed_fields: Collection[str]) -> bool:
-    return is_secret_field(field_name) or field_name.lower() in additional_allowed_fields
 
 
 def collect_secret_ref_marker_sites(

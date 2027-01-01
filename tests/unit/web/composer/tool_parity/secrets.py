@@ -17,16 +17,24 @@ from tests.unit.web.composer.tool_parity import Admission, ExpectedOutcome, Tool
 
 def _secret_context(_request: pytest.FixtureRequest) -> tuple[CompositionState, ToolContext]:
     source = SourceSpec(
-        plugin="csv",
+        plugin="azure_blob",
         on_success="rows",
-        options={"path": "input.csv", "schema": {"mode": "observed"}},
+        options={"schema": {"mode": "observed"}},
         on_validation_failure="discard",
     )
     return _empty_state().with_named_source("source", source), _trained_context(
         secret_service=_ReferenceInventory(),
         user_id="test-user",
         secret_wiring_policy=SecretWiringPolicy(
-            rules=(SecretWiringRule(secret="ROUTE_REF", component_type="source", plugin="csv", option_key="api_key"),)
+            rules=(
+                SecretWiringRule(
+                    secret="ROUTE_REF",
+                    component_type="source",
+                    plugin="azure_blob",
+                    option_key="sas_token",
+                    origin="https://parity.blob.core.windows.net",
+                ),
+            )
         ),
     )
 
@@ -56,7 +64,7 @@ FIXTURES: tuple[ToolParityFixture, ...] = (
     ),
     _fixture(
         "wire_secret_ref",
-        {"name": "ROUTE_REF", "target": "source", "option_key": "api_key"},
+        {"name": "ROUTE_REF", "target": "source", "option_key": "sas_token"},
         discovery=False,
         expectation="object conforming to _WireSecretRefArgumentsModel",
     ),

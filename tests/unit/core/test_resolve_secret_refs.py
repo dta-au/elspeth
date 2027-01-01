@@ -101,12 +101,12 @@ def test_aws_access_key_id_is_a_credential_field() -> None:
 
 def test_literal_aws_access_key_id_is_rejected_as_credential() -> None:
     options = {"aws_access_key_id": "literal-access-key-id"}
-    assert collect_credential_field_violations(options) == ["aws_access_key_id"]
+    assert collect_credential_field_violations(options, (("aws_access_key_id",),)) == ["aws_access_key_id"]
 
 
 def test_secret_ref_is_allowed_in_aws_access_key_id() -> None:
     options = {"aws_access_key_id": {"secret_ref": "AWS_ACCESS_KEY_ID"}}
-    assert collect_disallowed_secret_ref_markers(options, emitted_option_values=()) == []
+    assert collect_disallowed_secret_ref_markers(options, (("aws_access_key_id",),), emitted_option_values=()) == []
 
 
 def _require_emitted_option_records() -> None:
@@ -119,9 +119,9 @@ def test_secret_ref_at_emitted_option_with_credential_name_is_refused_once() -> 
     _require_emitted_option_records()
     marker = {"secret_ref": "AWS_ACCESS_KEY_ID"}
     entry = emitted_option_contract.EmittedOptionValue(
-        path="api_key", authored_key="api_key", value=marker, reason="this value is written to output"
+        path="api_key", authored_path=("api_key",), value=marker, reason="this value is written to output"
     )
-    violations = collect_disallowed_secret_ref_markers({"api_key": marker}, emitted_option_values=(entry,))
+    violations = collect_disallowed_secret_ref_markers({"api_key": marker}, (("api_key",),), emitted_option_values=(entry,))
     assert [(item.field_path, item.secret_name, item.emitted_reason) for item in violations] == [
         ("api_key", "AWS_ACCESS_KEY_ID", "this value is written to output")
     ]
@@ -156,31 +156,31 @@ class _UnionEmitted(BaseModel):
     x: _LabelA | _LabelB
 
 
-def _placement(model: type[BaseModel], options: dict[str, object]) -> list[tuple[str, str, str | None]]:
+def _placement(model: type[BaseModel], options: dict[str, object], *declared: tuple[str, ...]) -> list[tuple[str, str, str | None]]:
     _require_emitted_option_records()
     entries = tuple(emitted_option_contract.emitted_option_entries(model, options))
-    violations = collect_disallowed_secret_ref_markers(options, emitted_option_values=entries)
+    violations = collect_disallowed_secret_ref_markers(options, declared, emitted_option_values=entries)
     return [(item.field_path, item.secret_name, item.emitted_reason) for item in violations]
 
 
 def test_aliased_emitted_option_written_by_its_field_name_is_refused() -> None:
     options: dict[str, object] = {"secret_key": {"secret_ref": "K"}}
-    assert _placement(_AliasedEmitted, options) == [("label", "K", _EMITTED_REASON)]
+    assert _placement(_AliasedEmitted, options, ("secret_key",)) == [("label", "K", _EMITTED_REASON)]
 
 
-def test_control_aliased_emitted_option_written_by_its_alias_keeps_the_key_refusal() -> None:
+def test_control_an_emitted_option_that_is_no_declared_credential_has_the_ordinary_refusal() -> None:
     options: dict[str, object] = {"label": {"secret_ref": "K"}}
     assert _placement(_AliasedEmitted, options) == [("label", "K", None)]
 
 
 def test_emitted_option_with_a_dotted_alias_is_refused() -> None:
     options: dict[str, object] = {"out.data_key": {"secret_ref": "K"}}
-    assert _placement(_DottedAliasEmitted, options) == [("out.data_key", "K", _EMITTED_REASON)]
+    assert _placement(_DottedAliasEmitted, options, ("out.data_key",)) == [("out.data_key", "K", _EMITTED_REASON)]
 
 
 def test_emitted_option_declared_in_two_union_members_is_refused_once() -> None:
     options: dict[str, object] = {"x": {"label": {"api_key": {"secret_ref": "K"}}}}
-    assert _placement(_UnionEmitted, options) == [("x.label.api_key", "K", _EMITTED_REASON)]
+    assert _placement(_UnionEmitted, options, ("x", "label", "api_key")) == [("x.label.api_key", "K", _EMITTED_REASON)]
 
 
 _NAMING_REASON = "this option names a field the plugin writes"
@@ -202,10 +202,12 @@ class _NamingThenNested(BaseModel):
     z_inner: _InnerEmitted
 
 
-def _entries(model: type[BaseModel] | None, value: object, declarations: dict[str, str] | None) -> list[tuple[str, str, object, str]]:
+def _entries(
+    model: type[BaseModel] | None, value: object, declarations: dict[str, str] | None
+) -> list[tuple[str, tuple[str | int, ...], object, str]]:
     _require_emitted_option_records()
     return [
-        (entry.path, entry.authored_key, entry.value, entry.reason)
+        (entry.path, entry.authored_path, entry.value, entry.reason)
         for entry in emitted_option_contract.emitted_option_entries(model, value, top_level_declarations=declarations)
     ]
 
@@ -213,26 +215,26 @@ def _entries(model: type[BaseModel] | None, value: object, declarations: dict[st
 def test_top_level_declarations_follow_the_model_entries() -> None:
     options: dict[str, object] = {"a_naming": "n", "z_declared": "d"}
     assert _entries(_NamingFirst, options, {"a_naming": _NAMING_REASON}) == [
-        ("z_declared", "z_declared", "d", _EMITTED_REASON),
-        ("a_naming", "a_naming", "n", _NAMING_REASON),
+        ("z_declared", ("z_declared",), "d", _EMITTED_REASON),
+        ("a_naming", ("a_naming",), "n", _NAMING_REASON),
     ]
 
 
 def test_top_level_declarations_follow_nested_model_entries() -> None:
     options: dict[str, object] = {"a_naming": "n", "z_inner": {"label": "l"}}
     assert _entries(_NamingThenNested, options, {"a_naming": _NAMING_REASON}) == [
-        ("z_inner.label", "label", "l", _EMITTED_REASON),
-        ("a_naming", "a_naming", "n", _NAMING_REASON),
+        ("z_inner.label", ("z_inner", "label"), "l", _EMITTED_REASON),
+        ("a_naming", ("a_naming",), "n", _NAMING_REASON),
     ]
 
 
 def test_a_top_level_declaration_the_model_already_declares_keeps_the_model_reason() -> None:
     options: dict[str, object] = {"z_declared": "d"}
-    assert _entries(_NamingFirst, options, {"z_declared": _NAMING_REASON}) == [("z_declared", "z_declared", "d", _EMITTED_REASON)]
+    assert _entries(_NamingFirst, options, {"z_declared": _NAMING_REASON}) == [("z_declared", ("z_declared",), "d", _EMITTED_REASON)]
 
 
 def test_top_level_declarations_apply_without_a_config_model() -> None:
-    assert _entries(None, {"naming": "n"}, {"naming": _NAMING_REASON}) == [("naming", "naming", "n", _NAMING_REASON)]
+    assert _entries(None, {"naming": "n"}, {"naming": _NAMING_REASON}) == [("naming", ("naming",), "n", _NAMING_REASON)]
 
 
 @pytest.mark.parametrize(

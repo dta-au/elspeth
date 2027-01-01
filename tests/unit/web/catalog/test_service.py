@@ -270,8 +270,7 @@ class TestListSinks:
 
     def test_dataverse_alternate_key_not_a_secret_requirement(self, catalog: CatalogServiceImpl) -> None:
         """Regression (elspeth-61f2c0732e): ``alternate_key`` is a required
-        *structural* field (the upsert routing column name) — the bare ``_key``
-        suffix heuristic must not advertise it as a required wired secret."""
+        structural field and has no plugin secret declaration."""
         sinks = catalog.list_sinks()
         dataverse = next(s for s in sinks if s.name == "dataverse")
 

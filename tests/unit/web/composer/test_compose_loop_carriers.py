@@ -23,7 +23,7 @@ from elspeth.web.composer._compose_loop_carriers import (
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
 from elspeth.web.composer.protocol import ComposerConvergenceError
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion, _MalformedLLMResponseError, composer_loop_tool_definitions
-from elspeth.web.composer.service import ComposerServiceImpl, _ContextBudgetFrame
+from elspeth.web.composer.service import ComposerServiceImpl, _ContextBudgetFrame, _PrimaryRerequestState
 from elspeth.web.composer.state import CompositionState
 from elspeth.web.composer.tools._common import ToolResult
 from tests.helpers.tool_calls import admit_stand_in
@@ -250,6 +250,7 @@ async def test_model_turn_admits_one_snapshot_and_discards_raw_provider_objects(
             failed_turn=None,
             budget_frame=budget_frame,
             session_id=None,
+            rerequest_state=_PrimaryRerequestState(),
         )
 
         assert provider_response.choices_reads == 1
@@ -343,6 +344,7 @@ async def test_malformed_model_turn_retains_only_admitted_provider_facts() -> No
             failed_turn=None,
             budget_frame=budget_frame,
             session_id=None,
+            rerequest_state=_PrimaryRerequestState(),
         )
 
     assert not hasattr(exc_info.value, "response")

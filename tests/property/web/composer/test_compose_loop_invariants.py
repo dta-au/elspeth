@@ -123,7 +123,6 @@ class _ReplayLLM:
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         assert self._responses, "No further primary response is supplied by this trace"
@@ -141,7 +140,6 @@ class _BlockingLLM:
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
         self.entered.set()

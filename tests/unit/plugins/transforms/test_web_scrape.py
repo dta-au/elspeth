@@ -323,7 +323,7 @@ def test_web_scrape_auth_secret_ref_preflight_and_literal_policy() -> None:
         collect_disallowed_secret_ref_markers,
         redact_secret_refs_for_validation,
     )
-    from elspeth.web.secrets.ref_policy import emitted_option_values_for_secret_placement
+    from elspeth.web.secrets.ref_policy import emitted_option_values_for_secret_placement, plugin_secret_config_paths
 
     options = _make_basic_transform_options()
     options["auth"] = {
@@ -332,10 +332,12 @@ def test_web_scrape_auth_secret_ref_preflight_and_literal_policy() -> None:
         "credential": {"secret_ref": "WEB_SEARCH_TOKEN"},
     }
     options["http"]["allowed_origins"] = ["https://example.com"]
-    assert collect_credential_field_violations(options) == []
+    paths = plugin_secret_config_paths("transform", "web_scrape")
+    assert collect_credential_field_violations(options, paths) == []
     assert (
         collect_disallowed_secret_ref_markers(
             options,
+            paths,
             emitted_option_values=emitted_option_values_for_secret_placement("transform", "web_scrape", options),
         )
         == []
@@ -346,7 +348,7 @@ def test_web_scrape_auth_secret_ref_preflight_and_literal_policy() -> None:
     with pytest.raises(PluginConfigError, match="response evidence is secret safe"):
         WebScrapeTransform(redacted)
     options["auth"]["credential"] = "literal-token"
-    assert collect_credential_field_violations(options) == ["credential"]
+    assert collect_credential_field_violations(options, paths) == ["auth.credential"]
 
 
 def test_web_scrape_basic_auth_accepts_printable_password_space() -> None:

@@ -87,6 +87,7 @@ from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry
 from elspeth.web.plugin_policy.validation import PolicyValidationStage, validate_plugin_policy
 from elspeth.web.secrets.ref_policy import (
     allowed_secret_ref_fields_text,
+    plugin_secret_config_paths,
 )
 from elspeth.web.secrets.service import ScopedSecretResolver
 from elspeth.web.secrets.wiring_policy import SecretWiringPolicy
@@ -880,24 +881,21 @@ def validate_secret_evidence(
     for source_name, source in state.sources.items():
         source_component = _source_policy_component_id(source_name)
         all_refs.extend(_collect_secret_refs(source.options, env_ref_names))
-        fabricated = collect_credential_field_violations(source.options, env_ref_names)
+        fabricated = collect_credential_field_violations(source.options, plugin_secret_config_paths("source", source.plugin), env_ref_names)
         if fabricated:
             fabricated_components.append((source_component, "source", fabricated))
     for node in state.nodes:
         all_refs.extend(_collect_secret_refs(node.options, env_ref_names))
-        from elspeth.web.credential_guard import field_mapper_credential_options_projection
-
         fabricated = collect_credential_field_violations(
-            field_mapper_credential_options_projection(node.options)
-            if node.node_type == "transform" and node.plugin == "field_mapper"
-            else node.options,
+            node.options,
+            plugin_secret_config_paths("transform", node.plugin) if node.plugin is not None else (),
             env_ref_names,
         )
         if fabricated:
             fabricated_components.append((node.id, "transform", fabricated))
     for output in state.outputs:
         all_refs.extend(_collect_secret_refs(output.options, env_ref_names))
-        fabricated = collect_credential_field_violations(output.options, env_ref_names)
+        fabricated = collect_credential_field_violations(output.options, plugin_secret_config_paths("sink", output.plugin), env_ref_names)
         if fabricated:
             fabricated_components.append((output.name, "sink", fabricated))
     if without_service:

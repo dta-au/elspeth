@@ -28,6 +28,7 @@ from sqlalchemy.pool import StaticPool
 from elspeth.contracts.composer_llm_audit import ComposerLLMCallStatus, ComposerLLMRequestByteSplit
 from elspeth.contracts.composer_messages import ToolResultMessage
 from elspeth.contracts.composer_progress import ComposerProgressEvent
+from elspeth.contracts.credential_material import MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE
 from elspeth.web.composer import no_tool_policy
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.context_budget import ContextBudgetRefusal
@@ -45,6 +46,7 @@ from elspeth.web.composer.service import (
     _context_budget_component_bytes,
     _reply_stage_messages,
 )
+from elspeth.web.credential_guard import CredentialMaterialRefused, require_no_credential_material
 from elspeth.web.sessions.engine import create_session_engine
 from elspeth.web.sessions.models import chat_messages_table, sessions_table
 from elspeth.web.sessions.schema import initialize_session_schema
@@ -107,6 +109,12 @@ _REPLY_PROSE = "A fork suits independent personas; distinct answer columns prese
 
 def _is_reply_stage(tools: list[dict[str, Any]]) -> bool:
     return {tool["function"]["name"] for tool in tools} == _REPLY_TOOLS
+
+
+def _refused_model_answer() -> CredentialMaterialRefused:
+    with pytest.raises(CredentialMaterialRefused) as caught:
+        require_no_credential_material("ghp_" + "a" * 36, (), surface="composer_provider_response")
+    return caught.value
 
 
 class _Turn:
@@ -448,6 +456,109 @@ async def test_reply_stage_non_size_rejection_is_not_resent(
 
     assert turn.reply_stage_calls() == 1
     assert no_tool_policy._REVIEW_REPLY_UNAVAILABLE_NOTICE in result.assistant_message
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second_is_clean", [True, False], ids=["repair", "second-refusal"])
+async def test_reply_stage_uses_the_turns_one_credential_repeat_and_no_more(
+    tmp_path: Path, sessions: SessionServiceImpl, monkeypatch: pytest.MonkeyPatch, second_is_clean: bool
+) -> None:
+    turn = _Turn(tmp_path, sessions, monkeypatch)
+    scripted = turn.llm
+    reply_requests: list[list[dict[str, Any]]] = []
+
+    async def _reply(messages: list[dict[str, Any]], tools: list[dict[str, Any]], **kwargs: Any) -> Any:
+        if not _is_reply_stage(tools):
+            return await scripted(messages, tools, **kwargs)
+        reply_requests.append(messages)
+        if len(reply_requests) == 1 or not second_is_clean:
+            scripted.messages.append(messages)
+            scripted.tools.append(tools)
+            raise _refused_model_answer()
+        return await scripted(messages, tools, **kwargs)
+
+    monkeypatch.setattr(turn, "llm", _CallableLLM(_reply, scripted))
+    result = await turn.run()
+
+    assert turn.reply_stage_calls() == 2
+    assert [json.dumps(request).count(MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE) for request in reply_requests] == [0, 1]
+    if second_is_clean:
+        assert _REPLY_PROSE in result.assistant_message
+    else:
+        assert no_tool_policy._REVIEW_REPLY_UNAVAILABLE_NOTICE in result.assistant_message
+
+
+@pytest.mark.asyncio
+async def test_reply_repeat_after_a_size_resend_keeps_history_shed(
+    tmp_path: Path, sessions: SessionServiceImpl, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turn = _Turn(tmp_path, sessions, monkeypatch)
+    turn.history = _history()
+    scripted = turn.llm
+    reply_requests: list[list[dict[str, Any]]] = []
+
+    async def _reply(messages: list[dict[str, Any]], tools: list[dict[str, Any]], **kwargs: Any) -> Any:
+        if not _is_reply_stage(tools):
+            return await scripted(messages, tools, **kwargs)
+        reply_requests.append(messages)
+        if len(reply_requests) == 1:
+            scripted.messages.append(messages)
+            scripted.tools.append(tools)
+            raise _BadRequestLLMError("LLM request rejected") from _too_long()
+        if len(reply_requests) == 2:
+            scripted.messages.append(messages)
+            scripted.tools.append(tools)
+            raise _refused_model_answer()
+        return await scripted(messages, tools, **kwargs)
+
+    monkeypatch.setattr(turn, "llm", _CallableLLM(_reply, scripted))
+    result = await turn.run()
+
+    assert _REPLY_PROSE in result.assistant_message
+    assert turn.reply_stage_calls() == 3
+    assert [_history_in({"messages": request}) for request in reply_requests] == [[row.content for row in turn.history], [], []]
+    assert [json.dumps(request).count(MODEL_CREDENTIAL_REFUSAL_REREQUEST_NOTICE) for request in reply_requests] == [0, 0, 1]
+
+
+@pytest.mark.asyncio
+async def test_context_refusal_while_preparing_a_size_resend_is_stored(
+    tmp_path: Path, sessions: SessionServiceImpl, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    turn = _Turn(tmp_path, sessions, monkeypatch)
+    turn.history = _history()
+    composer = turn.composer
+    decide = composer._shed_to_context_budget
+    reply_preparations = 0
+    scripted = turn.llm
+
+    def _decide(**kwargs: Any) -> Any:
+        nonlocal reply_preparations
+        if not _is_reply_stage(kwargs["tools"]):
+            return decide(**kwargs)
+        reply_preparations += 1
+        if reply_preparations == 1:
+            return decide(**kwargs)
+        raise composer._context_budget_refusal(
+            ContextBudgetRefusal(ceiling="tokens", estimated_tokens=10**9, request_bytes=10**9),
+            {"latest_tool_round": 10**9},
+            kwargs["refusal_scope"],
+        )
+
+    async def _reply(messages: list[dict[str, Any]], tools: list[dict[str, Any]], **kwargs: Any) -> Any:
+        if _is_reply_stage(tools):
+            scripted.messages.append(messages)
+            scripted.tools.append(tools)
+            raise _BadRequestLLMError("LLM request rejected") from _too_long()
+        return await scripted(messages, tools, **kwargs)
+
+    monkeypatch.setattr(composer, "_shed_to_context_budget", _decide)
+    monkeypatch.setattr(turn, "llm", _CallableLLM(_reply, scripted))
+    result = await turn.run()
+
+    assert reply_preparations == 2, reply_preparations
+    assert turn.reply_stage_calls() == 1
+    assert no_tool_policy._REVIEW_REPLY_CONTEXT_BUDGET_NOTICE in result.assistant_message
+    assert len(turn.refusal_records()) == 1
 
 
 @pytest.mark.asyncio

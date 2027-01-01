@@ -121,7 +121,7 @@ def _mock_catalog() -> MagicMock:
     ]
     catalog.list_transforms.return_value = [
         PluginSummary(name=name, description=name, plugin_type="transform", config_fields=[])
-        for name in ("field_mapper", "llm", "passthrough", "web_scrape")
+        for name in ("batch_stats", "field_mapper", "llm", "passthrough", "web_scrape")
     ]
     catalog.list_sinks.return_value = [
         PluginSummary(name=name, description=name, plugin_type="sink", config_fields=[]) for name in ("csv", "json")
@@ -1797,10 +1797,11 @@ class TestSetPipelineRowUnion:
             {
                 "id": "aggregation_node",
                 "node_type": "aggregation",
-                "plugin": None,
+                "plugin": "batch_stats",
                 "input": "rows",
                 "on_success": "aggregated",
                 "on_error": "discard",
+                "options": {"schema": {"mode": "observed"}, "value_field": "value"},
                 "timeout_seconds": 30,
             },
             {

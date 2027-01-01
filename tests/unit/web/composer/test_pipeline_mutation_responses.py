@@ -87,7 +87,12 @@ def test_pipeline_blob_receipts_require_lowercase_sha256(key: str, digest: str |
 @pytest.mark.parametrize("withheld", [0, 2])
 def test_credential_repair_can_accompany_truncation(withheld: int) -> None:
     rejection = _candidate_credential_wiring_contract_failure(
-        _empty_state(), component_id="source:orders", component_type="source", options={"api_key": "literal-for-test"}
+        _empty_state(),
+        component_id="source:orders",
+        component_type="source",
+        plugin_type="source",
+        plugin_name="llm",
+        options={"api_key": "literal-for-test"},
     )
     assert rejection is not None and not rejection.success
     result = _merged_component_rejection_result((rejection,), components_withheld=withheld)

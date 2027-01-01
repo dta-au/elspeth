@@ -29,7 +29,7 @@ from elspeth.web.dependencies import create_catalog_service
 from elspeth.web.plugin_policy.compiler import compile_web_plugin_policy
 from elspeth.web.plugin_policy.models import PluginId
 from elspeth.web.plugin_policy.profiles import OperatorProfileRegistry, RuntimeWebPluginConfig
-from elspeth.web.secrets.ref_policy import allowed_secret_ref_fields, emitted_option_values_for_secret_placement
+from elspeth.web.secrets.ref_policy import emitted_option_values_for_secret_placement, plugin_secret_config_paths
 from tests.fixtures.catalog_reference import (
     BuiltinReference,
     assert_reference_tags,
@@ -223,11 +223,11 @@ def _composer_hints(name: str) -> str:
 
 def _assert_example_credentials_are_safe(reference: BuiltinReference) -> None:
     options = _options(reference)
-    additional_fields = allowed_secret_ref_fields("transform", reference.plugin_cls.name)
-    assert not collect_credential_field_violations(options, additional_credential_fields=additional_fields)
+    additional_fields = plugin_secret_config_paths("transform", reference.plugin_cls.name)
+    assert not collect_credential_field_violations(options, additional_fields)
     assert not collect_disallowed_secret_ref_markers(
         options,
-        additional_allowed_fields=additional_fields,
+        additional_fields,
         emitted_option_values=emitted_option_values_for_secret_placement("transform", reference.plugin_cls.name, options),
     )
 

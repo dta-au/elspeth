@@ -66,7 +66,6 @@ async def test_proposal_cap_after_a_discovery_turn_reports_turns_used_and_failed
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> Any:
         return responses.pop(0)

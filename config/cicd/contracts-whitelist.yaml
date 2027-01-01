@@ -876,9 +876,6 @@ allowed_dict_patterns:
   # and discovery tool descriptors. They are
   # allowlisted here so the stricter import index can land without rewriting
   # web source in the checker bugfix.
-  - "src/elspeth/web/catalog/service.py:CatalogServiceImpl._secret_requirements:schema"
-  - "src/elspeth/web/catalog/schema_parse.py:required_secret_fields_from_json_schema:schema"
-  - "src/elspeth/web/catalog/schema_parse.py:common_required_secret_fields_from_discriminated:schema"
   - "src/elspeth/web/execution/diagnostics.py:llm_safe_diagnostics_snapshot:return"
   - "src/elspeth/web/composer/tools/_dispatch.py:_closed_root_schema:return"
   # Current branch reconciliation: intentional heterogeneous telemetry,

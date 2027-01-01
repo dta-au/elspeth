@@ -117,8 +117,32 @@ def _invalid_source_options_set_pipeline(catalog: CatalogService) -> dict[str, A
     return payload
 
 
+def test_set_pipeline_refuses_a_pluginless_transform_at_the_mutation_boundary() -> None:
+    result = execute_tool(
+        "set_pipeline",
+        {
+            "source": {
+                "plugin": "csv",
+                "on_success": "rows",
+                "options": {"path": "input.csv", "schema": {"mode": "observed"}},
+                "on_validation_failure": "discard",
+            },
+            "nodes": [{"id": "step", "node_type": "transform", "input": "rows", "on_success": "done", "on_error": "discard"}],
+            "edges": [],
+            "outputs": [],
+        },
+        _empty_state(),
+        _mock_catalog(),
+    )
+
+    error = next(entry for entry in result.validation.errors if entry.rejected_component == "node:step")
+    assert result.success is False
+    assert error.error_code == "transform_missing_plugin"
+    assert result.updated_state.version == 1
+
+
 @pytest.mark.asyncio
-async def test_mcp_clear_source_can_explain_the_pluginless_transform_error(tmp_path: Path) -> None:
+async def test_mcp_upsert_can_explain_the_pluginless_transform_error(tmp_path: Path) -> None:
     server = create_server(create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
     opened = await _call_handler(server.request_handlers, "new_session", {"name": "Validation guidance"})
     assert json.loads(opened.root.content[0].text)["success"]
@@ -127,11 +151,11 @@ async def test_mcp_clear_source_can_explain_the_pluginless_transform_error(tmp_p
         "upsert_node",
         {"id": "pluginless", "node_type": "transform", "input": "rows", "on_success": "out", "on_error": "discard"},
     )
-    assert json.loads(upserted.root.content[0].text)["success"]
-    cleared = await _call_handler(server.request_handlers, "clear_source", {})
-    rejection = json.loads(cleared.root.content[0].text)
+    rejection = json.loads(upserted.root.content[0].text)
     assert rejection["success"] is False
-    code = next(entry["error_code"] for entry in rejection["validation"]["errors"] if entry["component"] == "node:pluginless")
+    error = next(entry for entry in rejection["validation"]["errors"] if entry.get("rejected_component") == "node:pluginless")
+    assert error["component"] == "rejected_mutation"
+    code = error["error_code"]
     assert code == "transform_missing_plugin"
     guidance = rejection["validation_guidance"]
     assert code not in guidance["codes"]
@@ -142,6 +166,32 @@ async def test_mcp_clear_source_can_explain_the_pluginless_transform_error(tmp_p
     data = json.loads(explained.root.content[0].text)["data"]
     assert data.get("error_code") == code, data["explanation"]
     assert "transform" in data["explanation"].lower() and "plugin" in data["explanation"].lower()
+
+
+@pytest.mark.asyncio
+async def test_mcp_clear_source_can_explain_the_resulting_transform_error(tmp_path: Path) -> None:
+    server = create_server(create_catalog_service(), tmp_path, runtime_preflight=None, runtime_preflight_settings_hash=None)
+    await _call_handler(server.request_handlers, "new_session", {"name": "Validation guidance"})
+    upserted = await _call_handler(
+        server.request_handlers,
+        "upsert_node",
+        {
+            "id": "step",
+            "node_type": "transform",
+            "plugin": "passthrough",
+            "input": "rows",
+            "on_success": "out",
+            "on_error": "discard",
+            "options": {"schema": {"mode": "observed"}},
+        },
+    )
+    assert json.loads(upserted.root.content[0].text)["success"]
+    cleared = await _call_handler(server.request_handlers, "clear_source", {})
+    rejection = json.loads(cleared.root.content[0].text)
+    code = next(entry["error_code"] for entry in rejection["validation"]["errors"] if entry["component"] == "node:step")
+    assert code in rejection["validation_guidance"]["codes"]
+    explained = await _call_handler(server.request_handlers, "explain_validation_error", {"error_text": code})
+    assert json.loads(explained.root.content[0].text)["data"]["error_code"] == code
 
 
 def test_every_code_emitted_by_guidance_has_a_named_explanation() -> None:

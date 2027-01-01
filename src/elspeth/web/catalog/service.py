@@ -12,7 +12,6 @@ from pydantic import BaseModel, JsonValue
 from elspeth.contracts.enums import AuditCharacteristic, DerivedAuditCharacteristics, Determinism
 from elspeth.contracts.plugin_assistance import ComposerHint
 from elspeth.contracts.plugin_protocols import SinkProtocol, SourceProtocol, TransformProtocol
-from elspeth.core.secrets import is_secret_field
 from elspeth.plugins.infrastructure.discovery import get_plugin_description
 from elspeth.plugins.infrastructure.manager import PluginManager, PluginNotFoundError
 from elspeth.web.catalog.knob_schema import (
@@ -32,9 +31,6 @@ from elspeth.web.catalog.schema_parse import (
 )
 from elspeth.web.catalog.schema_parse import (
     SchemaProperty as _SchemaProperty,
-)
-from elspeth.web.catalog.schema_parse import (
-    required_secret_fields_from_json_schema,
 )
 from elspeth.web.catalog.schemas import (
     AggregationOutputMode,
@@ -60,10 +56,8 @@ _VALID_TYPES = frozenset({"source", "transform", "sink"})
 _DECLARED_INPUT_FIELDS_OPTION = "required_input_fields"
 
 
-# The typed JSON-Schema views (_SchemaProperty/_SchemaObject/_OneOfEntry) and
-# the required-secret-field derivation live in
-# elspeth.web.catalog.schema_parse, shared with the composer discovery
-# availability gates so both surfaces reify plugin schemas identically.
+# The typed JSON-Schema views (_SchemaProperty/_SchemaObject/_OneOfEntry) live
+# in elspeth.web.catalog.schema_parse, shared with the operator profiles.
 
 
 # Map Determinism enum values to the AuditCharacteristic flag they
@@ -316,11 +310,7 @@ class CatalogServiceImpl:
             knob_schema=cast(dict[str, JsonValue], knob_schema),
             usage_when_not_to_use=plugin_cls.usage_when_not_to_use,
             composer_hints=self._discovery_composer_hints(plugin_cls),
-            secret_requirements=self._secret_requirements(
-                plugin_cls,
-                schema=json_schema,
-                declared_secret_paths=self._secret_path_cache[(plugin_type, name)],
-            ),
+            secret_requirements=self._secret_requirements(plugin_cls, self._secret_path_cache[(plugin_type, name)]),
             web_config_authority=plugin_cls.web_config_authority,
             policy_capabilities=tuple(sorted(plugin_cls.policy_capabilities)),
             aggregation_output_modes=self._aggregation_output_modes(plugin_cls, plugin_type),
@@ -448,12 +438,7 @@ class CatalogServiceImpl:
             policy_capabilities=tuple(sorted(plugin_cls.policy_capabilities)),
             audit_characteristics=audit_characteristics,
             composer_hints=self._discovery_composer_hints(plugin_cls),
-            secret_requirements=self._secret_requirements(
-                plugin_cls,
-                schema=schema,
-                declared_secret_paths=self._secret_path_cache[(plugin_type, name)],
-                config_fields=config_fields,
-            ),
+            secret_requirements=self._secret_requirements(plugin_cls, self._secret_path_cache[(plugin_type, name)]),
         )
 
     def _catalog_schema(self, plugin_cls: PluginClass, plugin_type: PluginKind) -> dict[str, Any]:
@@ -527,36 +512,19 @@ class CatalogServiceImpl:
         ]
 
     def _secret_requirements(
-        self,
-        plugin_cls: PluginClass,
-        *,
-        schema: dict[str, Any],
-        declared_secret_paths: frozenset[tuple[str, ...]],
-        config_fields: Sequence[ConfigFieldSummary] | None = None,
+        self, plugin_cls: PluginClass, declared_secret_paths: frozenset[tuple[str, ...]]
     ) -> tuple[PluginSecretRequirement, ...]:
-        """Return composer discovery secret requirements for a plugin.
+        """Return the saved secrets a plugin cannot work without, as the plugin itself names them.
 
-        Plugin-declared requirements carry canonical inventory names. Schema
-        fallback covers ordinary required credential fields, but leaves
-        candidates empty because a JSON schema field name does not identify the
-        operator's chosen secret-reference name.
+        A secret option without such a name takes any secret of the user.
+        Whether one is there shows when the option is wired.
         """
-        declared_secret_fields = {path[0] for path in declared_secret_paths if len(path) == 1}
-        if not set(plugin_cls.discovery_secret_requirements) <= declared_secret_fields:
+        if not {(name,) for name in plugin_cls.discovery_secret_requirements} <= declared_secret_paths:
             raise TypeError(f"{plugin_cls.name} discovery secret requirements must be declared secret config paths")
-        declared = tuple(
+        return tuple(
             PluginSecretRequirement(field=field_name, candidates=tuple(candidates))
             for field_name, candidates in plugin_cls.discovery_secret_requirements.items()
         )
-        declared_fields = {req.field for req in declared}
-        if config_fields is None:
-            required_secret_fields = required_secret_fields_from_json_schema(schema)
-        else:
-            required_secret_fields = tuple(field.name for field in config_fields if field.required and is_secret_field(field.name))
-        inferred = tuple(
-            PluginSecretRequirement(field=field_name) for field_name in required_secret_fields if field_name not in declared_fields
-        )
-        return (*declared, *inferred)
 
     def _fields_from_discriminated(self, schema: dict[str, Any]) -> list[ConfigFieldSummary]:
         """Union fields across ``$defs`` variants referenced by ``oneOf``.

@@ -116,6 +116,19 @@ class _RealRig:
         finally:
             self.computes.calls = before
 
+    def with_database_url(self, url: object) -> CompositionState:
+        output = self.state.outputs[0]
+        return replace(
+            self.state,
+            outputs=(
+                replace(
+                    output,
+                    plugin="database",
+                    options={"url": url, "table": "results", "schema": {"mode": "observed"}},
+                ),
+            ),
+        )
+
     def with_sink_options(self, **options: object) -> CompositionState:
         output = self.state.outputs[0]
         return replace(self.state, outputs=(replace(output, options={**dict(output.options), **options}),))
@@ -273,7 +286,7 @@ async def test_the_rig_state_is_valid_and_its_verdict_is_reused(real: _RealRig) 
 
 
 async def test_a_secret_created_between_two_preflights_is_seen(real: _RealRig) -> None:
-    state = real.with_sink_options(api_key="${SINK_KEY}")
+    state = real.with_database_url("${SINK_KEY}")
     first = await real.cached(state)
     assert first.is_valid is False
     assert any("literal value" in message for message in _error_messages(first))  # the fabricated-credential verdict
@@ -287,7 +300,7 @@ async def test_a_secret_created_between_two_preflights_is_seen(real: _RealRig) -
 
 
 async def test_a_secret_deleted_between_two_preflights_is_seen(real: _RealRig) -> None:
-    state = real.with_sink_options(api_key="${SINK_KEY}")
+    state = real.with_database_url("${SINK_KEY}")
     real.create_secret("SINK_KEY")
     first = await real.cached(state)
 
@@ -439,7 +452,7 @@ async def test_a_row_change_seen_only_by_the_content_read_is_not_stored(real: _R
 async def test_the_policy_view_verdict_does_not_depend_on_sink_paths_or_secrets(real: _RealRig) -> None:
     catalog = CatalogServiceImpl(get_shared_plugin_manager())
     memo = PolicyCatalogView.for_trained_operator(catalog, real.snapshot, validation_memo_enabled=True)
-    state = real.with_sink_options(api_key="${SINK_KEY}")
+    state = real.with_database_url("${SINK_KEY}")
     first = memo.validate_composition_state(state)
 
     (real.outputs_dir / "results.jsonl").symlink_to(real.outside_dir / "results.jsonl")

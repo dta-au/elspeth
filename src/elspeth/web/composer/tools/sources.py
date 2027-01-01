@@ -2459,7 +2459,7 @@ def _execute_inspect_source(
         "url_candidate_count": None if bound_answer is not None and warning is not None else len(facts.url_candidates),
     }
     try:
-        require_no_credential_material(facts_payload, surface="composer_source_inspection")
+        require_no_credential_material(facts_payload, (), surface="composer_source_inspection")
     except CredentialMaterialRefused as exc:
         return _failure_result(
             state,

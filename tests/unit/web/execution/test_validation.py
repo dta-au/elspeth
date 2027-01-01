@@ -4649,6 +4649,7 @@ class TestValidatePipelineSecretRefs:
         )
         state = _make_state(
             source_options={"api_key": {"secret_ref": "ORG_KEY", "secret_scope": "org"}},
+            source_plugin="llm",
         )
 
         result = validate_pipeline_for_trained_operator(
@@ -4666,6 +4667,7 @@ class TestValidatePipelineSecretRefs:
         """Validation fails when secret refs can't be resolved."""
         state = _make_state(
             source_options={"api_key": {"secret_ref": "MISSING_KEY"}},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -4693,8 +4695,8 @@ class TestValidatePipelineSecretRefs:
         state = CompositionState(
             source=None,
             sources={
-                "orders": _make_source({"api_key": {"secret_ref": "ORDERS_KEY"}}),
-                "refunds": _make_source({"api_key": {"secret_ref": "MISSING_REFUNDS_KEY"}}),
+                "orders": _make_source({"api_key": {"secret_ref": "ORDERS_KEY"}}, plugin="llm"),
+                "refunds": _make_source({"api_key": {"secret_ref": "MISSING_REFUNDS_KEY"}}, plugin="llm"),
             },
             nodes=(),
             edges=(),
@@ -4723,6 +4725,7 @@ class TestValidatePipelineSecretRefs:
         """Validation passes when all secret refs are resolvable."""
         state = _make_state(
             source_options={"api_key": {"secret_ref": "MY_KEY"}},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -4737,7 +4740,7 @@ class TestValidatePipelineSecretRefs:
                 mock_yaml_gen,
                 secret_service=secret_svc,
                 user_id="user-1",
-                secret_wiring_policy=_wiring_rules(("MY_KEY", "source", "csv", "api_key")),
+                secret_wiring_policy=_wiring_rules(("MY_KEY", "source", "llm", "api_key")),
             )
 
         secret_check = next(c for c in result.checks if c.name == "secret_refs")
@@ -4771,6 +4774,7 @@ class TestValidatePipelineSecretRefs:
         """Without secret_service, the check is skipped (passed=True)."""
         state = _make_state(
             source_options={"api_key": {"secret_ref": "KEY"}},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -4789,7 +4793,7 @@ class TestValidatePipelineSecretRefs:
         """Secret refs in node options are found and validated."""
         state = _make_state(
             source_options={},
-            nodes=(_make_node(options={"token": {"secret_ref": "NODE_TOKEN"}}),),
+            nodes=(_make_node(plugin="llm", options={"api_key": {"secret_ref": "NODE_TOKEN"}}),),
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -4810,7 +4814,7 @@ class TestValidatePipelineSecretRefs:
         """Secret refs in output options are found and validated."""
         state = _make_state(
             source_options={},
-            outputs=(_make_output(options={"password": {"secret_ref": "DB_PASS"}}),),
+            outputs=(_make_output(plugin="database", options={"url": {"secret_ref": "DB_PASS"}}),),
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -4832,8 +4836,9 @@ class TestValidatePipelineSecretRefs:
         state = _make_state(
             source_options={
                 "api_key": {"secret_ref": "REF_A"},
-                "token": {"secret_ref": "REF_B"},
+                "tracing": {"secret_key": {"secret_ref": "REF_B"}},
             },
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -4846,8 +4851,8 @@ class TestValidatePipelineSecretRefs:
             secret_service=secret_svc,
             user_id="user-1",
             secret_wiring_policy=_wiring_rules(
-                ("REF_A", "source", "csv", "api_key"),
-                ("REF_B", "source", "csv", "token"),
+                ("REF_A", "source", "llm", "api_key"),
+                ("REF_B", "source", "llm", "tracing.secret_key"),
             ),
         )
 
@@ -4860,6 +4865,7 @@ class TestValidatePipelineSecretRefs:
         """Known web secret names must not bypass preflight via ${VAR} syntax."""
         state = _make_state(
             source_options={"api_key": "${OPENROUTER_API_KEY}"},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -4884,17 +4890,7 @@ class TestValidatePipelineSecretRefs:
 
 
 class TestValidatePipelineFabricatedCredentials:
-    """Issue elspeth-72d1dccd44 / S1A regression: literal placeholder strings in
-    credential-bearing fields must be rejected by the secret_refs check.
-
-    The runtime treats fields like ``api_key`` / ``password`` / ``*_token`` as
-    credential-bearing (see ``elspeth.core.secrets.is_secret_field``). The
-    composer's ``secret_refs`` validator must enforce the same contract: such
-    fields hold a wired ``{secret_ref: ...}`` marker, an inventory env-marker,
-    or are absent — never a literal placeholder string.
-
-    Source: docs/composer/evidence/composer-llm-eval-2026-05-01.md S1A architectural finding #3.
-    """
+    """Literal values at plugin-declared credential paths fail the secret_refs check."""
 
     _PLACEHOLDER = "WILL_BE_WIRED_FROM_OPENROUTER_API_KEY"
     _TEXTRACT_ACCESS_ID = "TEXTRACT_LITERAL_ACCESS_ID"  # secret-scan: allow-this-line
@@ -4922,11 +4918,12 @@ class TestValidatePipelineFabricatedCredentials:
             source_options={},
             nodes=(
                 _make_node(
+                    plugin="llm",
                     options={
                         "provider": "openrouter",
                         "model": "openai/gpt-4.1-nano",
                         "api_key": self._PLACEHOLDER,
-                    }
+                    },
                 ),
             ),
         )
@@ -4962,6 +4959,7 @@ class TestValidatePipelineFabricatedCredentials:
         """Same defect on a source plugin's credential field."""
         state = _make_state(
             source_options={"api_key": "PLACEHOLDER_TOKEN"},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -4981,11 +4979,10 @@ class TestValidatePipelineFabricatedCredentials:
         assert any(e.component_id == "source" and e.component_type == "source" for e in api_key_errors)
         self._assert_value_redacted(result, value="PLACEHOLDER_TOKEN")
 
-    def test_literal_placeholder_in_sink_password_rejected(self) -> None:
-        """Suffix-matched secret field (``password``) on a sink."""
+    def test_literal_placeholder_in_declared_database_url_rejected(self) -> None:
         state = _make_state(
             source_options={},
-            outputs=(_make_output(options={"password": "fake-pwd"}, name="db_sink"),),
+            outputs=(_make_output(options={"url": "fake-dsn"}, name="db_sink", plugin="database"),),
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -5001,17 +4998,17 @@ class TestValidatePipelineFabricatedCredentials:
 
         assert result.is_valid is False
         assert _check(result, "secret_refs").passed is False
-        sink_errors = [e for e in result.errors if "password" in e.message]
+        sink_errors = [e for e in result.errors if "url" in e.message]
         assert any(e.component_id == "db_sink" and e.component_type == "sink" for e in sink_errors)
-        self._assert_value_redacted(result, value="fake-pwd")
+        self._assert_value_redacted(result, value="fake-dsn")
 
-    def test_suffix_match_field_rejected(self) -> None:
-        """Suffix heuristic: ``custom_token`` ends with ``_token`` — credential."""
+    def test_undeclared_suffix_name_is_not_a_secret_ref_finding(self) -> None:
         state = _make_state(
             source_options={"custom_token": "literal-token-string"},
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
+        mock_yaml_gen.generate_yaml.return_value = generate_yaml(state)
         secret_svc = FakeSecretService(available_refs=set())
 
         result = validate_pipeline_for_trained_operator(
@@ -5022,16 +5019,13 @@ class TestValidatePipelineFabricatedCredentials:
             user_id="user-1",
         )
 
-        assert result.is_valid is False
-        assert _check(result, "secret_refs").passed is False
-        assert any("custom_token" in e.message for e in result.errors)
-        self._assert_value_redacted(result, value="literal-token-string")
+        assert _check(result, "secret_refs").passed is True
 
     def test_nested_credential_field_rejected(self) -> None:
-        """Walk recurses into nested option dicts — a credential anywhere is a
-        credential."""
+        """A nested declaration keeps its complete path."""
         state = _make_state(
-            source_options={"auth": {"api_key": "BOGUS"}},
+            source_options={"tracing": {"secret_key": "BOGUS"}},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -5047,7 +5041,7 @@ class TestValidatePipelineFabricatedCredentials:
 
         assert result.is_valid is False
         assert _check(result, "secret_refs").passed is False
-        assert any("api_key" in e.message for e in result.errors)
+        assert any("tracing.secret_key" in e.message for e in result.errors)
         self._assert_value_redacted(result, value="BOGUS")
 
     def test_env_marker_outside_inventory_rejected(self) -> None:
@@ -5057,6 +5051,7 @@ class TestValidatePipelineFabricatedCredentials:
         """
         state = _make_state(
             source_options={"api_key": "${SOME_UNREGISTERED_NAME}"},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -5082,6 +5077,7 @@ class TestValidatePipelineFabricatedCredentials:
         """Positive control: ``{"secret_ref": NAME}`` is the wired shape."""
         state = _make_state(
             source_options={"api_key": {"secret_ref": "REAL_KEY"}},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -5096,7 +5092,7 @@ class TestValidatePipelineFabricatedCredentials:
                 mock_yaml_gen,
                 secret_service=secret_svc,
                 user_id="user-1",
-                secret_wiring_policy=_wiring_rules(("REAL_KEY", "source", "csv", "api_key")),
+                secret_wiring_policy=_wiring_rules(("REAL_KEY", "source", "llm", "api_key")),
             )
 
         assert _check(result, "secret_refs").passed is True
@@ -5229,7 +5225,7 @@ class TestValidatePipelineFabricatedCredentials:
         assert errors
         assert any(e.component_id == "test_node" and e.component_type == "transform" for e in errors)
         assert any("credential-bearing fields" in e.message for e in errors)
-        assert any("api_key" in e.message for e in errors)
+        assert any("auth.credential" in e.message for e in errors)
         mock_yaml_gen.generate_yaml.assert_not_called()
 
     def test_database_sink_url_secret_ref_passes(self) -> None:
@@ -5270,6 +5266,7 @@ class TestValidatePipelineFabricatedCredentials:
         """Positive control: ``${NAME}`` with NAME in inventory is wired."""
         state = _make_state(
             source_options={"api_key": "${OPENROUTER_API_KEY}"},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -5287,7 +5284,7 @@ class TestValidatePipelineFabricatedCredentials:
                 mock_yaml_gen,
                 secret_service=secret_svc,
                 user_id="user-1",
-                secret_wiring_policy=_wiring_rules(("OPENROUTER_API_KEY", "source", "csv", "api_key")),
+                secret_wiring_policy=_wiring_rules(("OPENROUTER_API_KEY", "source", "llm", "api_key")),
             )
 
         assert _check(result, "secret_refs").passed is True
@@ -5297,6 +5294,7 @@ class TestValidatePipelineFabricatedCredentials:
         load decides whether the field is required."""
         state = _make_state(
             source_options={"api_key": ""},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -5449,6 +5447,7 @@ class TestReservedNameSecretRefPreflight:
 
         state = _make_state(
             source_options={"api_key": {"secret_ref": "ELSPETH_FINGERPRINT_KEY"}},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -5490,6 +5489,7 @@ class TestSecretRefResolutionBeforeSettingsLoad:
         """When secrets are present, validation resolves them in-memory."""
         state = _make_state(
             source_options={"api_key": {"secret_ref": "MY_KEY"}},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -5511,7 +5511,7 @@ class TestSecretRefResolutionBeforeSettingsLoad:
             mock_yaml_gen,
             secret_service=secret_svc,
             user_id="user-1",
-            secret_wiring_policy=_wiring_rules(("MY_KEY", "source", "csv", "api_key")),
+            secret_wiring_policy=_wiring_rules(("MY_KEY", "source", "llm", "api_key")),
         )
 
         # In-memory dict loader was used after secret resolution; resolved
@@ -5535,6 +5535,7 @@ class TestSecretRefResolutionBeforeSettingsLoad:
         """Exact ${NAME} markers for known secrets use resolver, not blind env expansion."""
         state = _make_state(
             source_options={"api_key": "${OPENROUTER_API_KEY}"},
+            source_plugin="llm",
         )
         settings = _make_settings()
         mock_yaml_gen = MagicMock(spec=YamlGenerator)
@@ -5554,7 +5555,7 @@ class TestSecretRefResolutionBeforeSettingsLoad:
             mock_yaml_gen,
             secret_service=secret_svc,
             user_id="user-1",
-            secret_wiring_policy=_wiring_rules(("OPENROUTER_API_KEY", "source", "csv", "api_key")),
+            secret_wiring_policy=_wiring_rules(("OPENROUTER_API_KEY", "source", "llm", "api_key")),
         )
 
         mock_load_config.assert_called_once()

@@ -21,7 +21,7 @@ from enum import Enum
 from typing import TYPE_CHECKING, Any
 
 from elspeth import __version__ as _elspeth_version
-from elspeth.contracts.credential_material import find_credential_material
+from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY, find_credential_material
 from elspeth.contracts.events import RunStarted
 
 if TYPE_CHECKING:
@@ -177,7 +177,7 @@ def _safe_otlp_attribute_value(value: Any) -> bool:
             and all(ch.isprintable() for ch in value)
             and "://" not in value
             and not value.startswith(("/", "\\"))
-            and find_credential_material(value) is None
+            and find_credential_material(value, DEFAULT_CREDENTIAL_TRAVERSAL_POLICY) is None
         )
     if isinstance(value, list):
         return len(value) <= 32 and all(_safe_otlp_attribute_value(item) for item in value)

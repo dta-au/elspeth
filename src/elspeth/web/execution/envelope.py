@@ -50,9 +50,11 @@ from elspeth.core.secrets import (
     resolve_secret_refs,
 )
 from elspeth.plugins.sources.blob_rows import BlobRowsEntry
+from elspeth.web.execution._validation_materialization import _runtime_config_plugin_nodes
 from elspeth.web.execution.protocol import FrozenRunSettings
 from elspeth.web.execution.retained_inputs import RetainedInputUnavailable, RetainedRunInput, verify_retained_input
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot, PluginId, PluginUnavailableReason
+from elspeth.web.secrets.ref_policy import plugin_secret_config_paths
 
 if TYPE_CHECKING:
     from elspeth.core.security.secret_audit import SecretAccessRecorder
@@ -398,8 +400,6 @@ def capture_execution_envelope(
     # (audit-safe) document holds only the author's sites; the operator
     # profile's sites exist only in the executable document.
     authored_sites = None if sites is None else AdmittedSecretSites(tuple(site for site in sites.sites if site.origin == "authored"))
-    from elspeth.web.credential_guard import field_mapper_credential_runtime_projection
-
     for config, config_sites in ((executable, sites), (audit_safe, authored_sites)):
         try:
             # A separate copy: ``executable`` itself must keep each admitted
@@ -409,8 +409,9 @@ def capture_execution_envelope(
                 replace_at_admitted_sites(checked, config_sites, _exact_env_reference_as_marker)
         except AdmittedSecretSiteMismatch:
             raise ExecutionEnvelopeRefused(EnvelopeRecoveryReason.INVALID_ENVELOPE) from None
-        if collect_credential_field_violations(field_mapper_credential_runtime_projection(checked)):
-            raise LiteralCredentialEnvelopeRefused()
+        for node in _runtime_config_plugin_nodes(checked, sources_and_sinks=True):
+            if collect_credential_field_violations(node.options, plugin_secret_config_paths(node.plugin_type, node.plugin)):
+                raise LiteralCredentialEnvelopeRefused()
         _validate_environment_refs(checked)
     recording = _RecordingResolver(resolver)
     if sites is not None:

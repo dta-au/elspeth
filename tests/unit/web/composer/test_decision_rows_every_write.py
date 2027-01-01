@@ -84,10 +84,22 @@ def custody(tmp_path: Path) -> Iterator[dict[str, Any]]:
             "session_operation_context": operation,
             "secret_service": tools.TestSecretTools()._mock_secret_service(),
             "secret_wiring_policy": SecretWiringPolicy(
-                rules=tuple(
-                    rule
-                    for component, plugin in (("transform", "llm"), ("source", "csv"), ("sink", "json"))
-                    for rule in tools._wiring_policy(SECRET, component, plugin, "api_key").rules
+                rules=(
+                    *tools._wiring_policy(SECRET, "transform", "llm", "api_key").rules,
+                    *tools._wiring_policy(
+                        SECRET,
+                        "source",
+                        "azure_blob",
+                        "sas_token",
+                        origin="https://decisions.blob.core.windows.net",
+                    ).rules,
+                    *tools._wiring_policy(
+                        SECRET,
+                        "sink",
+                        "azure_blob",
+                        "sas_token",
+                        origin="https://decisions.blob.core.windows.net",
+                    ).rules,
                 )
             ),
             "user_id": "test-user",
@@ -170,8 +182,11 @@ WRITES: dict[str, tuple[str, dict[str, Any]]] = {
     "set_source_from_blobs": ("set_source_from_blobs", {"blob_ids": [BLOB_UUID], **FROM_FILE}),
     "wire_blob_inline_ref": ("wire_blob_inline_ref", {"blob_id": BLOB_UUID, "field_path": "node:model.options.prompt_template"}),
     "wire_secret_ref": ("wire_secret_ref", {"name": SECRET, "target": "node", "target_id": "model", "option_key": "api_key"}),
-    "wire_secret_ref_source": ("wire_secret_ref", {"name": SECRET, "target": "source", "option_key": "api_key"}),
-    "wire_secret_ref_output": ("wire_secret_ref", {"name": SECRET, "target": "output", "target_id": "main", "option_key": "api_key"}),
+    "wire_secret_ref_source": ("wire_secret_ref", {"name": SECRET, "target": "source", "option_key": "sas_token"}),
+    "wire_secret_ref_output": (
+        "wire_secret_ref",
+        {"name": SECRET, "target": "output", "target_id": "main", "option_key": "sas_token"},
+    ),
 }
 # These change no step and no source option, so they have no decision to keep.
 WRITES_WITHOUT_A_DECISION = {
@@ -198,6 +213,26 @@ def test_every_write_owes_the_decisions_the_turn_began_with(custody: dict[str, A
     """The decided gate was replaced earlier in the turn; whatever is written next, its decision is owed."""
     start = _decided(_graph(_gate()), "g", GATE_CONDITION_AUTHORED_USER_TERM, accepted=True)
     now = _graph(replace(_gate(), condition=LOWER))
+    if way == "wire_secret_ref_source":
+        start_source = start.sources["source"]
+        now_source = now.sources["source"]
+        start = replace(
+            start,
+            sources={"source": replace(start_source, plugin="azure_blob", options={"schema": {"mode": "observed"}})},
+        )
+        now = replace(
+            now,
+            sources={"source": replace(now_source, plugin="azure_blob", options={"schema": {"mode": "observed"}})},
+        )
+    elif way == "wire_secret_ref_output":
+        start = replace(
+            start,
+            outputs=(replace(start.outputs[0], plugin="azure_blob", options={"schema": {"mode": "observed"}}),),
+        )
+        now = replace(
+            now,
+            outputs=(replace(now.outputs[0], plugin="azure_blob", options={"schema": {"mode": "observed"}}),),
+        )
     name, arguments = WRITES[way]
 
     result = _write(custody, name, arguments, now, baseline=start, baseline_kind="request_start")

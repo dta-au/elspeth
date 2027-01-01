@@ -521,7 +521,11 @@ def assert_planner_meaning(run: PlannerExecution) -> None:
         assert type(step) is PlannerStep
         inv = step.invocation
         assert inv.tool_name == _GRAMMAR and inv.tool_call_id == f"call_{index}" and inv.cache_hit is False
-        assert step.received == json.dumps(raw) and inv.version_before == step.before.version
+        assert inv.version_before == step.before.version
+        if case == "text-marker":
+            assert json.loads(step.received) == {"_elspeth_no_arguments": "<text filtered: unsupported at an undeclared place>"}
+        else:
+            assert step.received == json.dumps(raw)
         refused = index == 0 and case in {"extra", "root-repair", *_MARKERS}
         assert step.wire.strict_stamp is (True if strict else None)
         assert step.wire.wire_conformant is (not refused)

@@ -429,13 +429,13 @@ class TestStructuralFieldExemptions:
     def test_structural_literal_is_not_a_credential_violation(self) -> None:
         """The reported repro: literal structural values must not be flagged
         as fabricated credentials by the shared collector."""
-        assert collect_credential_field_violations({"data_key": "results"}) == []
-        assert collect_credential_field_violations({"alternate_key": "crabc_code"}) == []
+        assert collect_credential_field_violations({"data_key": "results"}, ()) == []
+        assert collect_credential_field_violations({"alternate_key": "crabc_code"}, ()) == []
 
     def test_credential_literal_still_a_violation(self) -> None:
         """Positive control: a literal in a true credential field still trips."""
-        assert collect_credential_field_violations({"api_key": "sk-live-1234"}) == ["api_key"]
-        assert collect_credential_field_violations({"secret_key": "sk-lf-1234"}) == ["secret_key"]
+        assert collect_credential_field_violations({"api_key": "sk-live-1234"}, (("api_key",),)) == ["api_key"]
+        assert collect_credential_field_violations({"secret_key": "sk-lf-1234"}, (("secret_key",),)) == ["secret_key"]
 
 
 # =============================================================================

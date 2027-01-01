@@ -55,7 +55,7 @@ from elspeth.contracts.composer_llm_audit import (
 from elspeth.contracts.composer_messages import ComposerMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_provider_context import PrivateProviderContext
 from elspeth.contracts.composer_provider_request import FunctionTool
-from elspeth.contracts.credential_material import find_credential_material
+from elspeth.contracts.credential_material import DEFAULT_CREDENTIAL_TRAVERSAL_POLICY, find_credential_material
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.provider_rejection import ReasonSource
 from elspeth.contracts.token_usage import TokenUsage
@@ -657,13 +657,15 @@ def _safe_llm_error_message(error_message: str | None) -> str | None:
     if not raw_message:
         return error_message
 
-    raw_finding = find_credential_material(raw_message)
+    raw_finding = find_credential_material(raw_message, DEFAULT_CREDENTIAL_TRAVERSAL_POLICY)
     redacted_message = _redact_sensitive_content(raw_message)
 
     # Non-token findings need whole-detail redaction before substitution can
     # erase the syntax that identified them (notably a database URL's @).
     # Token shapes retain surrounding diagnostic text after substitution.
-    if (raw_finding is not None and raw_finding.category != "token_shape") or find_credential_material(redacted_message) is not None:
+    if (raw_finding is not None and raw_finding.category != "token_shape") or find_credential_material(
+        redacted_message, DEFAULT_CREDENTIAL_TRAVERSAL_POLICY
+    ) is not None:
         return _append_llm_error_hash(_LLM_ERROR_REDACTED_DETAIL, raw_message=raw_message)
 
     if redacted_message != raw_message or len(redacted_message) > _LLM_ERROR_MESSAGE_MAX_CHARS:

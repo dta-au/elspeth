@@ -31,7 +31,9 @@ from elspeth.contracts.prompt_guard import DetachedPromptGuardEvidence
 from elspeth.web.composer import tool_batch as tool_batch_module
 from elspeth.web.composer._compose_loop_carriers import _AdmittedLLMCompletion
 from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
+from elspeth.web.composer.inline_content import INLINE_CONTENT_MARKER
 from elspeth.web.composer.protocol import ComposerRuntimePreflightError
+from elspeth.web.composer.provider_context import capture_provider_context
 from elspeth.web.composer.provider_gateway import _admit_composer_llm_completion
 from elspeth.web.sessions.models import chat_messages_table
 from tests.unit.web.composer._helpers import (
@@ -52,6 +54,8 @@ class _ScriptedProvider:
     def __init__(self, *completions: _AdmittedLLMCompletion) -> None:
         self._completions = list(completions)
         self.requests: list[list[dict[str, Any]]] = []
+        self.tools: list[Any] = []
+        self.evidence: list[DetachedPromptGuardEvidence] = []
 
     async def __call__(
         self,
@@ -59,11 +63,12 @@ class _ScriptedProvider:
         _tools: Any,
         *,
         provider_custody: object | None = None,
-        credential_state: object | None = None,
         prompt_guard_evidence: DetachedPromptGuardEvidence,
     ) -> _AdmittedLLMCompletion:
-        del provider_custody, credential_state, prompt_guard_evidence
+        del provider_custody
         self.requests.append(deepcopy(list(messages)))
+        self.tools.append(_tools)
+        self.evidence.append(prompt_guard_evidence)
         if not self._completions:
             return _admit_composer_llm_completion(_make_llm_response(content="Done."))
         return self._completions.pop(0)
@@ -104,6 +109,7 @@ _EVERY_EXIT_BATCH: tuple[tuple[str, str, str], ...] = (
     ("call_not_an_object", "get_pipeline_state", "[1, 2]"),
     ("call_missing_required", "set_metadata", "{}"),
     ("call_non_finite", "set_metadata", '{"patch": {"name": NaN}}'),
+    ("call_undeclared", "set_metadata", '{"patch":{"name":"ordinary"},"foreign":"writer-census-value"}'),
     ("call_unknown_tool", "no_such_tool", "{}"),
     ("call_discovery", "list_sources", "{}"),
     ("call_discovery_again", "list_sources", "{}"),
@@ -138,6 +144,7 @@ async def test_every_tool_call_gets_one_invocation_and_one_reply_in_call_order(t
     # directly after the assistant message that made them.
     assert len(provider.requests) >= 2
     next_request = provider.requests[1]
+    assert "writer-census-value" in json.dumps(next_request)
     assistant_index = next(
         index for index, message in enumerate(next_request) if message["role"] == "assistant" and message.get("tool_calls")
     )
@@ -149,6 +156,7 @@ async def test_every_tool_call_gets_one_invocation_and_one_reply_in_call_order(t
     # Stored transcript: the same one-reply-per-call shape is what a later turn reads back.
     sessions = service._require_sessions_service()
     with sessions._engine.connect() as conn:
+        assert "writer-census-value" not in repr(conn.execute(select(chat_messages_table)).all())
         stored_tool_rows = list(
             conn.execute(
                 select(chat_messages_table.c.tool_call_id)
@@ -158,6 +166,58 @@ async def test_every_tool_call_gets_one_invocation_and_one_reply_in_call_order(t
             ).scalars()
         )
     assert [tool_call_id for tool_call_id in stored_tool_rows if tool_call_id in set(call_ids)] == call_ids
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("with_inline", [False, True], ids=["ordinary", "with-inline-custody"])
+async def test_an_undeclared_value_in_a_replayed_call_is_sent_but_not_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, with_inline: bool
+) -> None:
+    monkeypatch.setattr(AdvisorCheckpointOwner, "_run_advisor_checkpoint", _clean_advisor_checkpoint)
+    service, session_id = _composer_service_with_session(_mock_catalog(), _make_settings(data_dir=tmp_path))
+    marker = "undeclared-model-value"
+    pipeline: dict[str, Any] = {
+        "source": {
+            "plugin": "csv",
+            "on_success": "rows",
+            "options": {"path": "input.csv", "schema": {"mode": "observed"}},
+            "on_validation_failure": "discard",
+        },
+        "nodes": [],
+        "edges": [],
+        "outputs": [],
+        "unexpected": {"value": marker},
+    }
+    inline = "inline-model-value"
+    if with_inline:
+        pipeline["source"]["inline_blob"] = {"filename": "input.csv", "content": inline}
+    sent = json.dumps({"pipeline": pipeline}, separators=(",", ":"))
+    provider = _ScriptedProvider(_raw_batch(("call_pipeline", "set_pipeline", sent)))
+
+    with patch.object(service._provider_gateway, "_call_llm", new=provider):
+        await service.compose("Build the pipeline", [], _stage1_valid_preview_state(), session_id=session_id)
+
+    assert len(provider.requests) >= 2
+    replayed = next(
+        call["function"]["arguments"]
+        for message in provider.requests[1]
+        for call in message.get("tool_calls", ())
+        if call["id"] == "call_pipeline"
+    )
+    expected_pipeline = deepcopy(pipeline)
+    if with_inline:
+        expected_pipeline["source"]["inline_blob"] = INLINE_CONTENT_MARKER
+    expected_sent = json.dumps({"pipeline": expected_pipeline}, separators=(",", ":"))
+    assert replayed == expected_sent
+    assert marker in replayed
+    assert inline not in replayed
+    recorded_request = capture_provider_context(messages=provider.requests[1], tools=provider.tools[1], evidence=provider.evidence[1])
+    assert recorded_request.canonical is not None
+    assert marker not in recorded_request.canonical
+    assert "unsupported at an undeclared place" in recorded_request.canonical
+    sessions = service._require_sessions_service()
+    with sessions._engine.connect() as conn:
+        assert marker not in repr(conn.execute(select(chat_messages_table)).all())
 
 
 @pytest.mark.asyncio

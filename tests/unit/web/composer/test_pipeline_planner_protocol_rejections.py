@@ -415,7 +415,7 @@ _SYNTHETIC_CREDENTIAL = "ghp_" + "a" * 36
 
 def _credential_refusal(surface: CredentialScanSurface) -> CredentialMaterialRefused:
     with pytest.raises(CredentialMaterialRefused) as caught:
-        require_no_credential_material(_SYNTHETIC_CREDENTIAL, surface=surface)
+        require_no_credential_material(_SYNTHETIC_CREDENTIAL, (), surface=surface)
     return caught.value
 
 
@@ -456,7 +456,8 @@ async def test_recovery_parser_credential_refusal_escapes_planner(tmp_path: Path
 @pytest.mark.asyncio
 async def test_credential_bearing_recovery_control_refused_as_planner_response(tmp_path: Path, tool_context: ToolContext) -> None:
     """The planner-response scan refuses the control before recovery parsing."""
-    completion = _ScriptedCompletion(_credential_bearing_recovery_reply())
+    refused = _credential_bearing_recovery_reply()
+    completion = _ScriptedCompletion(refused, refused)
     recorder = BufferingRecorder()
 
     with pytest.raises(CredentialMaterialRefused) as caught:
@@ -465,12 +466,16 @@ async def test_credential_bearing_recovery_control_refused_as_planner_response(t
     assert caught.type is CredentialMaterialRefused
     assert caught.value.surface == "composer_planner_response"
     assert caught.value.from_model_output is True
-    assert len(completion.requests) == 1
+    assert len(completion.requests) == 2
     assert recorder.invocations == ()
-    (attempt,) = recorder.planner_attempts
-    assert attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
-    assert attempt.outcome is ComposerPlannerAttemptOutcome.INTERNAL_ERROR
-    assert attempt.planner_code is None
+    first_attempt, second_attempt = recorder.planner_attempts
+    assert first_attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
+    assert first_attempt.outcome is ComposerPlannerAttemptOutcome.MALFORMED_RESPONSE
+    assert first_attempt.planner_code is ComposerPlannerCode.MALFORMED_RESPONSE
+    assert first_attempt.led_to is ComposerPlannerAttemptLedTo.CONTINUE
+    assert second_attempt.phase is ComposerPlannerAttemptPhase.RESPONSE
+    assert second_attempt.outcome is ComposerPlannerAttemptOutcome.INTERNAL_ERROR
+    assert second_attempt.planner_code is None
 
 
 @pytest.mark.asyncio
@@ -1226,7 +1231,8 @@ async def test_at_cap_tool_call_parse_failure_keeps_visible_reply_and_repairs(tm
         (reply,) = (event for event in events if event.get("provider_call_id") == first_call.call_id)
         assert reply["admission"] == "received_unadmitted"
         (tool_call,) = reply["tool_calls"]
-        assert tool_call["received_arguments"] == _PARTIAL_PROPOSAL_ARGUMENTS
+        assert tool_call["received_arguments"] is None
+        assert tool_call["received_arguments_gap"] == "received_arguments_malformed_json"
 
 
 @pytest.mark.asyncio

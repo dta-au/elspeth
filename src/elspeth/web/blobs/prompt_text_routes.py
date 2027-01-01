@@ -167,7 +167,7 @@ def create_prompt_text_router() -> APIRouter:
             # Best effort, on arrival: user-typed text is refused when it matches a
             # credential format. The bound equals the file cap above, so every text
             # that reaches here is scanned whole; a scan limit never refuses a save.
-            require_no_credential_material(body.content, surface="prompt_file_text", max_string_bytes=_MAX_PROMPT_FILE_BYTES)
+            require_no_credential_material(body.content, (), surface="prompt_file_text", max_string_bytes=_MAX_PROMPT_FILE_BYTES)
             old_bytes = await blob_service.read_blob_content(blob_id, session_operation_context=lease.context)
             try:
                 old_bytes.decode("utf-8")
