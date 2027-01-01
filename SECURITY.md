@@ -35,6 +35,10 @@ Include:
 
 ## Handling Expectations
 
+We acknowledge private reports within two business days and record an initial
+assessment within one business day for credible critical reports or five
+business days for other reports.
+
 Security reports are triaged according to the highest credible impact:
 
 - audit-integrity, secret-disclosure, authentication, authorisation,

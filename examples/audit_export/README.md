@@ -46,16 +46,6 @@ deterministic projection per record type.
 
 ### Schema Compatibility Error
 
-If you see an error like:
-
-> SchemaCompatibilityError: Landscape database schema is outdated
-
-This means you have an old `audit.db` from a previous version. Fix by deleting it
-together with its payload folder:
-
-```bash
-rm examples/audit_export/runs/audit.db
-rm -rf examples/audit_export/runs/payloads
-```
-
-Then re-run the example.
+If Landscape refuses the database, keep the audit export, database and payloads
+with the application that wrote them. Use [a fresh checkout](../README.md#resetting-examples)
+for the new release.

@@ -14,6 +14,8 @@ Resume a pipeline that crashed or was interrupted.
 
 ## Prerequisites
 
+[Confirm the audit database](database-maintenance.md#assess-current-state) before using the example path `runs/audit.db`. The CLI default is `data/audit.db`.
+
 - Access to the original Landscape database with its `checkpoints` table
 - Access to the configuration file used for the original run
 - The original payload store, including any sealed source snapshot and row
@@ -93,7 +95,7 @@ Find the run ID of the failed run:
 
 ```bash
 # List recent runs and their status
-sqlite3 runs/audit.db "
+sqlite3 -readonly runs/audit.db "
   SELECT run_id, status, started_at, completed_at,
          (SELECT COUNT(*) FROM rows WHERE rows.run_id = runs.run_id) as source_rows
   FROM runs
@@ -112,7 +114,7 @@ a new run.
 Verify checkpoints exist for the run:
 
 ```bash
-sqlite3 runs/audit.db "
+sqlite3 -readonly runs/audit.db "
   SELECT checkpoint_id, sequence_number, created_at
   FROM checkpoints
   WHERE run_id = '<RUN_ID>'
@@ -149,10 +151,10 @@ After the run completes:
 
 ```bash
 # Check run status
-sqlite3 runs/audit.db "SELECT status, completed_at FROM runs WHERE run_id = '<RUN_ID>';"
+sqlite3 -readonly runs/audit.db "SELECT status, completed_at FROM runs WHERE run_id = '<RUN_ID>';"
 
 # Verify row and terminal-token counts
-sqlite3 runs/audit.db "
+sqlite3 -readonly runs/audit.db "
   SELECT
     (SELECT COUNT(*) FROM rows WHERE run_id = '<RUN_ID>') as source_rows,
     (SELECT COUNT(*) FROM token_outcomes WHERE run_id = '<RUN_ID>' AND completed = 1) as terminal_tokens;
@@ -204,7 +206,7 @@ The run ID doesn't exist in the audit database:
 
 ```bash
 # List all run IDs
-sqlite3 runs/audit.db "SELECT run_id FROM runs;"
+sqlite3 -readonly runs/audit.db "SELECT run_id FROM runs;"
 ```
 
 ### "Run has no resume baseline"

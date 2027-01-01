@@ -66,6 +66,11 @@ and is judged correctly, at no cost. It does not measure a model.
 
 ## Before you start
 
+With `--execute`, edits and cleanup send chat and pipeline context to the
+configured model provider at the provider account’s expense. Check the budget
+and use approved test data. Keep session records and local results private
+(`umask 077`). Planning and dry runs make no paid calls.
+
 - The server must offer the plugins the plan adds. For new components named
   in applicable edits' expectations, the battery checks `GET /api/catalog/policy`
   before any paid call. It refuses to start if one of those plugins is missing.

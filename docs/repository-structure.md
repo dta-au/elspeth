@@ -66,7 +66,8 @@ source tree.
 | You are adding… | Put it in… |
 | --- | --- |
 | A new CI policy / allowlist / rule config | `config/cicd/<policy>/` |
-| The runnable logic for a CI check | `scripts/cicd/` |
+| A static analysis rule | `elspeth-lints/src/elspeth_lints/rules/` ([author guide](elspeth-lints/rule-author-guide.md)) |
+| Other CI support code | `scripts/cicd/` |
 | A GitHub Actions workflow | `.github/workflows/` |
 | A general dev/repo automation script | `scripts/` (or the matching `scripts/<area>/`) |
 | A build that renders a distributable PDF/artifact | `tools/<artifact>/` |
@@ -93,7 +94,8 @@ either has a stated boundary (✓) or a flagged problem (⚠, see
 
 - `.github/workflows/` — **when** CI runs (triggers, job orchestration).
 - `config/cicd/` — **what** is enforced (declarative policy cells, allowlists, defaults).
-- `scripts/cicd/` — **how** a check executes (the runnable analysis logic).
+- `elspeth-lints/` — source analysis rules and their runner.
+- `scripts/cicd/` — other CI support code.
 
 ### scripts/ vs tools/
 

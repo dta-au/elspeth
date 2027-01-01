@@ -1,10 +1,14 @@
 # ELSPETH PDF Pipeline
 
-The repository supplies the PDF builders but neither set of Markdown sources.
-Run the commands from `tools/pdf/` after supplying the relevant pack.
+The Architecture Pack and project control sources are unpublished. Supply
+them before running their builders from `tools/pdf/`.
+
+The remote desktop API source ships here. From the repository root, with Node 24,
+the frontend packages and Chromium installed, run `node tools/pdf/desktop-api/build.mjs`.
 
 | Set | Driver | Output |
 |-----|--------|--------|
+| Remote desktop API (0.8.20) | `desktop-api/build.mjs` | PDF and text beside the [source](../../docs/reference/remote-desktop-api/0.8.20/remote-desktop-api.md) |
 | Architecture Pack | `build-arch-pack.sh` | one bound volume, `out/elspeth-arch-pack.pdf` |
 | Project control set | `build-control-pack.sh` | one PDF per document, written beside its source markdown in `docs/project-control/` |
 

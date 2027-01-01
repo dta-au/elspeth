@@ -195,6 +195,12 @@ analysis tools retain their ordinary repository connection behavior. Normal
 live snapshots/read locks and bounded read contention are accepted; `READ ONLY`
 is additional write protection.
 
+**Not yet met in 0.8.22:** A query can return the first page without telling you that more rows matched.
+
+Count matches with `COUNT(*)` first. `query` returns at most 1,000 rows by
+default and accepts no higher `limit`. For more, use a stable, unique `ORDER BY`
+and page with `LIMIT` and `OFFSET` against an unchanged dataset.
+
 The MCP `query` tool executes in a fresh disposable Linux process. It admits
 one query per server with no queue: 1 MiB request, 8 MiB complete JSON response,
 1 GiB process address space and 30 seconds including cancellation/cleanup.

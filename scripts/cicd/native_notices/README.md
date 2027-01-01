@@ -10,10 +10,11 @@ The separately shipped tokenizers licence remains in `deploy/third-party-licence
 
 1. Inspect the installed environment **after** the final dependency sync in
    the builder. Use each image's own Python on Linux x86_64 and aarch64.
-   From the builder directory containing `compiled_notices/`, the following
-   prints the candidate wheel profiles for that platform. Use
-   `/venv/bin/python` for the gateway. Keep the inventory check in the
-   final Dockerfile.
+   To inspect a changed wheel before the catalogue check, make a local copy of
+   the Dockerfile ending just before the `compiled_notices.generate` step.
+   Build that copy with the normal build context. In `/build` in the resulting
+   inspection image, use the command below (`/venv/bin/python` for the gateway).
+   Keep the release Dockerfiles intact and rebuild both with the check enabled.
 
    ```bash
    /opt/venv/bin/python -B - <<'PY'

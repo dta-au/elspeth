@@ -74,6 +74,8 @@ ELSPETH pipelines process rows through a DAG of transforms (sources → transfor
 - Every external call (request hash, response hash, latency)
 - Every token's terminal outcome
 
+> 2027-01-01 — For the current invariant see the [complete token state diagram](../../contracts/system-operations.md#complete-token-state-diagram). The architecture headings and table mentioned here and under Implementation Status are historical.
+
 **Auditability requirements, as worded in CLAUDE.md at the time of this decision.**
 The live homes are ARCHITECTURE.md §Design Principles (auditability) and
 docs/contracts/system-operations.md §Complete Token State Diagram (which states
@@ -311,6 +313,8 @@ class TransformActor:
    - Plugin-level concurrency is sufficient
 
 ## Related Decisions
+
+> 2027-01-01 — Both lists below date from 2026-02-02. The requirements matrix is retired. Current sources are the [orchestrator](../../../src/elspeth/engine/orchestrator/), [pool executor](../../../src/elspeth/plugins/infrastructure/pooling/executor.py) and [concurrency settings](../../../src/elspeth/core/config.py).
 
 - **Requirements PRD-005:** Marked as DIVERGED in `docs/architecture/requirements.md`
 - **LND-011:** `node_states` table design assumes sequential recording

@@ -35,20 +35,21 @@ The pipeline automatically:
 
 ## Prerequisites
 
-Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
-
-```bash
-export OPENROUTER_API_KEY="your-openrouter-api-key"
-```
+Follow [Quick Start](../README.md#quick-start) for the `llm` and `mcp` extras and [OpenRouter setup](../README.md#openrouter-llm-real-api--requires-openrouter_api_key) for paid calls.
 
 ## Running the Example
 
 ```bash
-# Execute the pipeline
-uv run elspeth run -s examples/schema_contracts_llm_assessment/settings.yaml --execute
+umask 077
+elspeth run -s examples/schema_contracts_llm_assessment/settings.yaml --execute
+```
 
-# Inspect the audit trail
-uv run elspeth-mcp --database sqlite:///examples/schema_contracts_llm_assessment/runs/audit.db
+With the `mcp` extra from [Quick Start](../README.md#quick-start), configure an
+[MCP client](../../docs/guides/landscape-mcp-analysis.md) to launch this command.
+Ask the client to call the tools below.
+
+```bash
+elspeth-mcp --database sqlite:///examples/schema_contracts_llm_assessment/runs/audit.db
 ```
 
 ## MCP Analysis: Tracing Field Provenance

@@ -9,13 +9,15 @@ Live validation is an explicit operator opt-in. Automatic push and pull-request
 CI does not run this corpus or supply it with provider credentials. The CLI,
 corpus and offline tests remain available for prompt or model changes.
 
-The command below makes paid OpenRouter calls using the operator's
-`OPENROUTER_API_KEY`. Run it only when the credential owner authorizes that
-validation; there is no automatic retry or provider fallback from CI.
+With operator approval, use the operator’s Codex account for read-only review
+of the corpus and source. Confirm the material and account budget first.
+OpenRouter is a separately authorised, paid alternative limited to the supplied
+excerpts. It uses the operator’s `OPENROUTER_API_KEY`. Automatic CI never
+retries a live validation or switches to another provider.
 
 ```bash
 PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli \
-  check-judge-quality \
+  check-judge-quality --judge-transport codex-cli --judge-tools readonly \
   --corpus config/cicd/judge-quality-corpus/v1.jsonl \
   --min-accuracy 0.90
 ```

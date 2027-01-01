@@ -153,6 +153,8 @@ that basis, and that judgement is affirmed here.
   back-linked to this ADR, turning their inline rationales into a
   traceable decision.
 
+> 2027-01-01 — The four entries mentioned here and in the follow-up were removed with the separate fallbacks.
+
 ### Negative Consequences
 
 - **The post-purge ambiguity remains open.** When a `repr_hash` fallback

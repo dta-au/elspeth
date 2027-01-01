@@ -7,6 +7,10 @@ The package contains the shared CLI shell, registry, AST walker,
 protocol/finding models, allowlist loader, and the migrated built-in rules that
 back the current static-analysis gates.
 
+`check` runs locally. `justify`, `reaudit` and `check-judge-quality` can send
+source excerpts and review material to the configured model provider and incur
+charges on its account. Confirm approval and budget first. Signing is for the maintainer.
+
 ## Built-In Rule Coverage
 
 The built-in registry currently covers:
@@ -37,8 +41,8 @@ ELSPETH_JUDGE_METADATA_SIGNATURE_VERIFY_MODE=shape-only-when-key-missing \
   uv run elspeth-lints check --rules all --root src/elspeth --repo-root .
 ```
 
-Shape-only verification cannot detect forged judge metadata, so a keyless run
-is a diagnostic: signed allowlist clearance needs an operator run with the key.
+Known trust-tier findings can give exit 1. [Compare before and after](../CONTRIBUTING.md#gate-trust-tier-lint-corpus).
+This diagnostic cannot establish signature clearance. The operator verifies signatures.
 
 For a smaller local smoke check, pass changed files explicitly:
 

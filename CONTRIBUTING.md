@@ -209,8 +209,9 @@ for every plugin. Read `_declared_input_schema` and run a positive control.
 and `AnnAssign` at module, class or function scope, wrappers and unions
 included), also behind a module-level alias or with `Any`/`object` inside a
 wider value type — against `config/cicd/soft-mapping-census.yaml`. It runs inside
-`scripts/check_contracts.py`, so the pre-commit `Check Contracts` hook and
-CI's `Enforce contract alignment` step both enforce it. The exact counting
+`scripts/check_contracts.py`, so CI enforces it in `Enforce contract alignment`.
+The local `Check Contracts` hook runs only for [its listed inputs](.pre-commit-config.yaml)
+and skips the census increase check. Run the command below for other source edits. The exact counting
 rule is `CENSUS_METHOD` in that script and is emitted verbatim into the pin.
 Use the same base CI uses for branch pushes.
 The contracts check refuses to run without a base choice, and `--no-census-base`

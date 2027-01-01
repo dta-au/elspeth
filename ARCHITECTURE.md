@@ -319,7 +319,7 @@ for current platform status, limitations, and runbooks.
 ## Further reading
 
 - [Architecture decision records](docs/architecture/adr/README.md)
-- [Engine and subsystem map](docs/architecture/subsystems.md)
+- [Code boundaries](#code-boundaries)
 - [Plugin author guide](PLUGIN.md)
 - [Configuration reference](docs/reference/configuration.md)
 - [Deployment security assurance](docs/security-assurance/README.md)

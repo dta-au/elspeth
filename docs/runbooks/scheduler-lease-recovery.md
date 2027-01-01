@@ -119,7 +119,7 @@ The run waits for at most 285 s for an output write that a worker which may have
 ```
 
 In N>1, `recover_expired_leases` is **leader-only and epoch-fenced**
-(`scheduler/leases.py:560`, reached through the `scheduler_repository.py:374`
+(`scheduler/leases.py`, reached through the `scheduler_repository.py`
 facade): only the elected leader reaps, which gives
 every attempt rotation a single attributable author and avoids an
 O(workers²) sweep storm.
@@ -615,7 +615,7 @@ elspeth resume <RUN_ID> --execute
 ```
 
 The first durable act of `resume()` is the seat-acquisition CAS
-(`acquire_run_leadership`, `resume.py:868`), in one `BEGIN IMMEDIATE`
+(`acquire_run_leadership`, `resume.py`), in one `BEGIN IMMEDIATE`
 transaction:
 
 - the seat CAS bumps `leader_epoch` and installs the new leader;
@@ -669,7 +669,7 @@ first durable act is a write that the frozen holder is blocking.
 write lock until it is released or the command is stopped. It logs the
 wait again about once a minute. Stopping before takeover exits with code 3.
 If a coordination write reaches its lock timeout, **`WriteLockHeldError`**
-(`contracts/errors.py:1458`) begins:
+(`contracts/errors.py`) begins:
 
 ```
 The audit database write lock prevented a coordination write for run '<RUN_ID>'.
@@ -743,9 +743,9 @@ read its exit code and the ledger:
 
 - **Finalize-departure** — the run reached a terminal state and the follower
   departed cleanly: `run_workers.status='departed'`, `worker_depart` event,
-  CLI **exit 0** (`cli.py:5210–5231`). Expected; no action.
+  CLI **exit 0** (`cli.py`). Expected; no action.
 - **Eviction while still RUNNING** — the follower was CAS-evicted mid-run:
-  `RunWorkerEvictedError`, CLI **exit 3** (`cli.py:5110–5113`). The follower
+  `RunWorkerEvictedError`, CLI **exit 3** (`cli.py`). The follower
   abandoned in-flight work without emitting (the lease-lost discipline). Its
   identity is spent; re-admit a fresh one if you want the capacity back.
 - **An error in a row** — a step raised an unexpected error in the follower:
@@ -826,15 +826,15 @@ departure failure on its own line. Tier-1 errors exit with code 4.
 A **filesystem-writability preflight runs first** (before the registry is
 touched): the follower verifies write access to the DB file, its directory,
 and any `-wal`/`-shm` sidecars. A failure raises `JoinRefusedError` naming the
-path and the required permission (`contracts/errors.py:1379`,
-`cli.py:4980`). See the [shared group setup](#shared-group--group-writable-state-dir--umask)
+path and the required permission (`contracts/errors.py`,
+`cli.py`). See the [shared group setup](#shared-group--group-writable-state-dir--umask)
 below.
 
 **Exit codes:** 0 = clean departure (the message names the terminal status
 or says the run is no longer recorded); 1 = admission refusal, setup or
 payload error, including `RunTakenOverError`; 2 = `FollowerSeatDeadError`
 (check resume eligibility); 3 = `RunWorkerEvictedError` or SIGINT;
-4 = Tier-1 or unexpected error (`cli.py:5110–5277`).
+4 = Tier-1 or unexpected error (`cli.py`).
 
 ---
 
@@ -850,7 +850,7 @@ the engine assumes them and will fail (sometimes loudly, sometimes as
 The run-liveness window must be sized against worst-case **write-lock
 occupancy**, not against the longest LLM call (that is the whole point of the
 separate heartbeat thread — a slow LLM call does not make a worker look dead).
-The rule (`contracts/coordination.py:56–67`):
+The rule (`contracts/coordination.py`):
 
 ```
 run_liveness_window  >=  4 × (run_heartbeat_seconds + busy_timeout)
@@ -860,7 +860,7 @@ run_liveness_window  >=  4 × (run_heartbeat_seconds + busy_timeout)
 - `run_heartbeat_seconds = 15` and `run_liveness_window = 80` are the defaults
   (engine parameters, not YAML settings).
 - `busy_timeout` is the probe-pinned SQLite setting, **5000 ms**
-  (`database.py:134`) — a polling retry with **no fairness guarantee**.
+  (`database.py`) — a polling retry with **no fairness guarantee**.
 - The seat expires **80 s after the last renewal**. Takeover requires the
   deadline to have passed.
 
@@ -925,7 +925,7 @@ the follower **fails at first write — or worse, hits
 
 `elspeth join`'s filesystem preflight catches most of this at admission and
 refuses with `JoinRefusedError` naming the path and permission
-(`contracts/errors.py:1379`). Practical setup:
+(`contracts/errors.py`). Practical setup:
 
 ```bash
 chgrp <shared-group> <state-dir> <state-dir>/audit.db    # shared group
@@ -944,7 +944,7 @@ ELSPETH creates private files there and refuses a group-writable payload root.
 
 SQLCipher is structurally SQLite (ADR-030; design §0). If the audit DB is
 encrypted, **every follower must hold the passphrase**
-(`cli.py:4854–4862`, ADR-030 D6). Without it the follower cannot open the DB
+(`cli.py`, ADR-030 D6). Without it the follower cannot open the DB
 and fails immediately. Provision the passphrase to every pack member the same
 way you provision it to the leader (e.g. the same Key Vault reference in each
 worker's settings/environment).
@@ -970,7 +970,7 @@ What skew still affects is **forensics, not correctness**. Some `run_coordinatio
 
 **`sink_effect_attempts` has no such sequence column.** Its primary key is a
 hash, both readers order by `started_at`
-(`sink_effect_lifecycle.py:848`, `sink_effect_diagnostics.py:59`), and attempts
+(`sink_effect_lifecycle.py`, `sink_effect_diagnostics.py`), and attempts
 change hands between workers whenever a lease is taken over. Skew can therefore
 misorder attempts *across generations* when you reconstruct a sink-effect
 timeline. Order by `generation` first and then by `started_at`, as in

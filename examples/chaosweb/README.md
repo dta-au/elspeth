@@ -17,6 +17,8 @@ source ─(urls)─> scraper ─┬─(scraped)─> [content_check] ─┬─ ou
 
 ## Running
 
+Follow [Quick Start](../README.md#quick-start) for the `dev` and `mcp` extras. Activate the environment in both terminals.
+
 **Terminal 1** — Start the ChaosWeb server:
 
 ```bash
@@ -68,7 +70,7 @@ After running, explore the audit trail:
 elspeth explain --run latest --database examples/chaosweb/runs/audit.db
 ```
 
-Or start the MCP analysis server:
+Or configure an [MCP client](../../docs/guides/landscape-mcp-analysis.md) to launch the server:
 
 ```bash
 elspeth-mcp --database sqlite:///examples/chaosweb/runs/audit.db

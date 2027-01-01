@@ -38,5 +38,6 @@ What is here is maintained in full and unsanitised, but it is not published in
 the repository: `.gitignore` excludes everything in this folder except this
 README, so a clone contains only this note.
 
-To read these documents, ask the project maintainer through the channels in
-[SUPPORT.md](../../SUPPORT.md).
+To request a document, open a GitHub issue labelled as a question and name
+the document. The maintainer decides what can be shared. Keep sensitive
+details out of public issues. See [Support](../../SUPPORT.md).

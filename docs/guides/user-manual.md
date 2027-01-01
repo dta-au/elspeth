@@ -508,6 +508,10 @@ including POST, even if an answer arrived before shutdown. See the
 [resume runbook](../runbooks/resume-failed-run.md#opt-in-source-snapshots)
 for the retention requirements and refusal cases.
 
+JSON arrays, `document`, `aws_s3` and `azure_blob` outputs prevent resume.
+Choose JSONL, CSV or a database if you need to resume. [Check eligibility and
+uncertain writes](../runbooks/resume-failed-run.md) before continuing.
+
 ### Check Resume Status
 
 ```bash
@@ -1066,13 +1070,10 @@ For comprehensive troubleshooting, see the [Troubleshooting Guide](troubleshooti
 
 ### Quick Fixes
 
-**"ELSPETH_FINGERPRINT_KEY is not set"** — Load the saved key or generate one for a new installation.
-```bash
-export ELSPETH_FINGERPRINT_KEY="$(openssl rand -hex 32)"
-```
-
-Persist the generated production fingerprint key in the deployment secret
-manager; changing it breaks credential correlation across audit records.
+**"ELSPETH_FINGERPRINT_KEY is not set"** — Load the saved [fingerprint key](../reference/environment-variables.md#elspeth_fingerprint_key).
+For a new installation, generate it once with `openssl rand -hex 32` and
+keep it in your secret store. Changing the key changes the fingerprint of
+the same credential across audit records.
 
 **"Unknown plugin: xyz"** - Check available plugins with `elspeth plugins list` (names are case-sensitive).
 

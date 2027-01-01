@@ -21,13 +21,19 @@ npm --prefix src/elspeth/web/frontend run build
 
 ## Configure and start
 
-In the same shell that will start the server, set local-only secrets and the
-Composer limits required by the web settings contract:
+For a new installation, generate the two local signing keys once. Keep
+both values private and save them for subsequent starts.
+
+```bash
+export ELSPETH_WEB__SECRET_KEY="$(openssl rand -hex 32)"
+export ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY="$(openssl rand -base64 32)"
+```
+
+On restart, export the saved values. In the same shell, prepare the data
+directories and set the Composer limits.
 
 ```bash
 mkdir -p data/blobs data/outputs
-export ELSPETH_WEB__SECRET_KEY="$(openssl rand -hex 32)"
-export ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY="$(openssl rand -base64 32)"
 export ELSPETH_WEB__COMPOSER_MAX_COMPOSITION_TURNS=15
 export ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS=200000  # set to your model gateway's prompt-token limit
 export ELSPETH_WEB__COMPOSER_MAX_DISCOVERY_TURNS=10
