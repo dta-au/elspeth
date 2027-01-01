@@ -39,13 +39,14 @@ Each query also adds `<query>_llm_response`, `<query>_llm_response_usage` and `<
 
 ## Running
 
-Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
+Install the `llm` extra via [Quick Start](../README.md#quick-start). Load
+`AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_KEY`, `AZURE_OPENAI_DEPLOYMENT` and a
+stable [fingerprint key](../../docs/reference/environment-variables.md#elspeth_fingerprint_key) from your secret store. Your subscription pays
+for sending the case data to Azure OpenAI.
 
 ```bash
-# Set Azure OpenAI credentials
-export AZURE_OPENAI_ENDPOINT="https://your-resource.openai.azure.com"
-export AZURE_OPENAI_KEY="your-api-key"
-export AZURE_OPENAI_DEPLOYMENT="gpt-4o"
+umask 077
+: "${ELSPETH_FINGERPRINT_KEY:?load the saved key}"
 
 # Run the pipeline
 uv run elspeth run -s examples/multi_query_assessment/settings.yaml --execute

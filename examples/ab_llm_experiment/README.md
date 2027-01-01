@@ -39,6 +39,9 @@ deploy.
 
 ## Running
 
+Use a [fresh disposable checkout](../README.md#quick-start). The launcher clears
+the audit databases, payloads and results for `ab_llm_experiment`.
+
 ```bash
 ./examples/ab_llm_experiment/run.sh
 ```
@@ -170,7 +173,9 @@ builder rejects it at build time.
 
 ## Moving This To A Real Provider
 
-Point both arms at a real endpoint and drop the mock:
+For direct runs load `OPENROUTER_API_KEY` and a stable `ELSPETH_FINGERPRINT_KEY`
+from your secret store. Both arms send case data to OpenRouter and the model
+provider at your account’s expense. Replace the mock in each arm:
 
 ```yaml
 options:

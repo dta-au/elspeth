@@ -38,29 +38,8 @@ This guide covers common errors and their solutions when running ELSPETH pipelin
 
 **Solution:**
 
-For a new installation, generate a fingerprint key. For an existing installation, load the saved key.
-```bash
-export ELSPETH_FINGERPRINT_KEY="$(openssl rand -hex 32)"
-```
-
-Persist the generated value in your approved secret store. For local
-development, an untracked `.env` in the folder you start from can hold the
-locally generated value:
-```bash
-ELSPETH_FINGERPRINT_KEY=fake_replace_with_generated_value_for_docs_only
-```
-
-**Docker:**
-```bash
-docker run --rm \
-  -v "$(pwd)/config:/app/config:ro" \
-  -v "$(pwd)/input:/app/input:ro" \
-  -v "$(pwd)/output:/app/output" \
-  -v "$(pwd)/data:/app/data" \
-  -e ELSPETH_FINGERPRINT_KEY="${ELSPETH_FINGERPRINT_KEY:?generate and export the fingerprint key}" \
-  ghcr.io/dta-au/elspeth:${IMAGE_TAG:?set IMAGE_TAG to an exact published tag} \
-  run --settings /app/config/pipeline.yaml --execute
-```
+Load the saved [fingerprint key](../reference/environment-variables.md#elspeth_fingerprint_key).
+For containers, follow the [Docker guide](docker.md).
 
 ---
 
@@ -372,28 +351,29 @@ uv sync --frozen --extra llm --extra tracing-langfuse
 
 **Error:** Pod keeps restarting due to failed liveness probe.
 
-**Cause:** Health check requires database connection that's not ready at startup.
-
-**Solution:**
-
-For the web server, use separate readiness and liveness probes with appropriate delays:
+The server can take 150 seconds to answer its first health check. Allow that
+long before starting the readiness and liveness probes.
 
 ```yaml
+startupProbe:
+  httpGet:
+    path: /api/health
+    port: 8451
+  periodSeconds: 15
+  failureThreshold: 11
 readinessProbe:
   httpGet:
     path: /api/ready
     port: 8451
-  initialDelaySeconds: 10
   periodSeconds: 5
 livenessProbe:
   httpGet:
     path: /api/health
     port: 8451
-  initialDelaySeconds: 30
   periodSeconds: 30
 ```
 
-The readiness probe prevents traffic before the app is ready. The liveness probe restarts stuck containers but gives more time for initial startup.
+Readiness controls traffic. Liveness restarts a stuck container after startup.
 
 ---
 

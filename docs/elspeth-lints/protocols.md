@@ -58,7 +58,7 @@ loader:
 
 ## Allowlist Schema
 
-Exact allowlist entries accept both the legacy fields and the protocol fields:
+Use `expires_at` on exact entries:
 
 ```yaml
 allow_hits:
@@ -67,13 +67,10 @@ allow_hits:
     reason: existing migrated finding
     safety: reviewed before migration
     expires_at: 2099-01-01
-    file_fingerprint: sha256:source
-    ast_path: Module.body[0].body[0]
 ```
 
-`expires` remains accepted for compatibility with existing
-`scripts/cicd/_framework/allowlist.py` data. New entries should use
-`expires_at`.
+Let `elspeth-lints justify` write the judge and source binding fields together.
+For `per_file_rules` use `expires` with `pattern`, `rules`, `reason` and `max_hits`.
 
 ## CLI Contract
 

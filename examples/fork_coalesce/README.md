@@ -187,7 +187,7 @@ The audit record intentionally omits collision values, value hashes, and Python
 types. Branch/field/winner provenance remains available without making low-entropy
 values recoverable by enumerating their hashes.
 
-Open the audit database with the Landscape MCP server:
+Install the `mcp` extra and configure an [MCP client](../../docs/guides/landscape-mcp-analysis.md) to launch the server:
 ```bash
 elspeth-mcp --database sqlite:///examples/fork_coalesce/runs/union_last_wins.db
 ```

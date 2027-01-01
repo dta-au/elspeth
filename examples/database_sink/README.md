@@ -16,12 +16,16 @@ source ─(validated)─> [value_gate] ─┬─ SQLite database (amount >= 5000
 The `database` sink is a durable, exactly-once publisher. It **appends** to a
 target table you own and records every committed batch in a target-side
 `_elspeth_*` **effect ledger**, so a resumed run never republishes rows it
-already wrote. Because that ledger is an operational asset, the sink **never
+already wrote. A new run on the same input appends those rows again.
+Because that ledger is an operational asset, the sink **never
 creates it (or the target table) for you** — you provision both once, up front.
 `seed.py` is that provisioning step for this example; in production the
 equivalent DDL is part of your deployment.
 
 ## Running
+
+Use a [fresh disposable checkout](../README.md#quick-start). The launcher clears
+the target, audit database, payloads and CSV for `database_sink`.
 
 ```bash
 ./examples/database_sink/run.sh
@@ -100,15 +104,11 @@ sinks:
 Exactly-once markers are transactional, so the effect ledger is supported on
 **SQLite** and **PostgreSQL**:
 
-```yaml
-# SQLite (no server needed) — this example
-url: sqlite:///examples/database_sink/output/deals.db
-
-# PostgreSQL (the production path) — set `url` to your postgresql:// DSN,
-# provision the target + `_elspeth_*` ledger, and grant the runtime identity
-# SELECT + INSERT on the ledger
-url: postgresql://…
-```
+For SQLite use the URL in [the example](settings.yaml). For PostgreSQL, provision
+the target and ledger first. Grant the runtime role `INSERT` on the target and
+`SELECT` and `INSERT` on the ledger. Load `DEALS_DATABASE_URL` and a stable
+`ELSPETH_FINGERPRINT_KEY` from your secret store. In the sink options use
+`url: ${DEALS_DATABASE_URL}`.
 
 ## Key Concepts
 

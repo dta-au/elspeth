@@ -130,7 +130,10 @@ call.
 
 ## Validation and source hashes
 
-Use the reusable assertions in `tests/fixtures/catalog_reference.py`.
+For a new plugin, update `EXPECTED_BUILTIN_IDENTITIES` and the measured counts
+in `tests/unit/plugins/test_catalog_reference_content.py`. That registry check
+validates operator profiles against their own schema. For other examples,
+use the reusable assertions in `tests/fixtures/catalog_reference.py`.
 `parse_and_validate_example` parses through `load_bounded_pipeline_yaml`,
 requires the declaring plugin exactly once in the correct section, and calls
 the class's `get_config_model(options)` followed by
@@ -159,7 +162,8 @@ PY
 Run the focused helper and family tests while authoring:
 
 ```bash
-PYTHONPATH=src .venv/bin/pytest \
+PYTHONPATH=src:elspeth-lints/src .venv/bin/python -m pytest -n 0 \
+  tests/unit/plugins/test_catalog_reference_content.py \
   tests/unit/plugins/test_catalog_reference_testkit.py \
   tests/unit/plugins/*/test_*_catalogue_metadata.py -q
 ```

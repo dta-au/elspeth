@@ -126,6 +126,8 @@ Triage-SQL signatures introduced by this ADR:
 - aggregate child filter:
   `json_extract(error_data, '$.context.violations[*].exception_type')`
 
+> 2027-01-01 — In SQLite replace the wildcard filter above with `SELECT DISTINCT n.state_id FROM node_states AS n, json_each(n.error_json, '$.context.violations') AS v WHERE json_extract(v.value, '$.exception_type') = 'DeclaredOutputFieldsViolation'`.
+
 ## Scrubber-audit
 
 Payload keys are structural only:

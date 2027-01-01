@@ -92,6 +92,8 @@ class TransformSettings(BaseModel):
 
 ### Named Connections Replace Positional Ordering
 
+> 2027-01-01 — These examples illustrate wiring only. Use named `sources`, give each transform a `name`, and set `on_error` on transforms and gates. Boolean gates need both `"true"` and `"false"` routes, even when both fork. See [current syntax](../../reference/configuration.md).
+
 Connections are named strings that link one node's output to another node's input. They are **edge labels** in the DAG.
 
 ```yaml
@@ -216,6 +218,8 @@ YAML order still matches topological order by convention, but the processor no l
 
 ## Original implementation record — the plan below is complete
 
+> 2027-01-01 — This covers graph wiring. The proposed `elspeth scaffold` command remains deferred.
+
 This decision shipped. `TransformSettings` in `src/elspeth/core/config.py`
 declares `name`, `input` and `on_success` as required fields with no defaults,
 and the header records commits `00d3c6bae` and `074e15e87` as its decision
@@ -269,6 +273,8 @@ Clarifications table and the 2026-02-10 Design Decisions — remain binding.
 ## Risks
 
 ### R1: Configuration verbosity (MEDIUM)
+
+> 2027-01-01 — Write `input` and `on_success` by hand. The proposed scaffold command remains deferred.
 
 A 3-transform linear pipeline goes from 0 wiring lines to 6 (3 `input:` + 3 `on_success:`). Mitigated by scaffold tooling (`elspeth scaffold`). Verbosity is the feature for an auditability framework — the YAML is the auditable artifact.
 

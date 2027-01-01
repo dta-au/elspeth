@@ -23,6 +23,10 @@ See [Backup and Recovery](backup-and-recovery.md) for backup commands.
 
 ## Assess Current State
 
+Confirm `landscape.url` and the run ID first. Substitute the configured SQLite
+path for `runs/audit.db` throughout. The CLI default is `data/audit.db`.
+Use read-only access for inspection. Stop if the file is missing.
+
 SQLite database size:
 
 ```bash
@@ -32,7 +36,7 @@ ls -lh runs/audit.db
 Core row counts:
 
 ```bash
-sqlite3 runs/audit.db "
+sqlite3 -readonly runs/audit.db "
   SELECT 'runs' AS table_name, COUNT(*) AS row_count FROM runs
   UNION ALL SELECT 'rows', COUNT(*) FROM rows
   UNION ALL SELECT 'tokens', COUNT(*) FROM tokens
@@ -46,7 +50,7 @@ sqlite3 runs/audit.db "
 Runs by date:
 
 ```bash
-sqlite3 runs/audit.db "
+sqlite3 -readonly runs/audit.db "
   SELECT DATE(started_at) AS run_date, COUNT(*) AS run_count
   FROM runs
   GROUP BY DATE(started_at)
@@ -159,7 +163,10 @@ For Web, follow the [managed systemd procedure](../../deploy/linux-systemd/READM
 instead of running CLI enrollment. For a CLI-only installation, follow these steps.
 
 1. Prepare pipeline settings with an explicit `landscape.url`. For PostgreSQL
-   also set `landscape.backend: postgresql`. Use a separate empty or absent
+   also set `landscape.backend: postgresql`. Only `sslmode`, `sslrootcert` and
+   `connect_timeout` are accepted as PostgreSQL query parameters. Omit query
+   parameters for SQLite and use a disk path without the `file:` prefix.
+   Use a separate empty or absent
    `payload_store.base_path` with `payload_store.backend: filesystem` and
    `shared: false`. SQLite files and sidecars must be absent. Ensure the
    operator can read and sync each ancestor directory.
@@ -200,7 +207,7 @@ Run these after supported maintenance operations.
 SQLite:
 
 ```bash
-sqlite3 runs/audit.db "PRAGMA integrity_check;"
+sqlite3 -readonly runs/audit.db "PRAGMA integrity_check;"
 sqlite3 runs/audit.db "VACUUM;"
 sqlite3 runs/audit.db "ANALYZE;"
 ```
@@ -254,7 +261,7 @@ and document the limitation rather than migrating it silently.
 | Check database size | Weekly | `ls -lh runs/audit.db` |
 | Check row counts | Weekly | Core row-count SQL above |
 | Check payload store size | Monthly | `du -sh .elspeth/payloads` |
-| SQLite integrity check | Before/after maintenance | `sqlite3 runs/audit.db "PRAGMA integrity_check;"` |
+| SQLite integrity check | Before/after maintenance | `sqlite3 -readonly runs/audit.db "PRAGMA integrity_check;"` |
 | SQLite vacuum/analyze | After supported deletion | `sqlite3 runs/audit.db "VACUUM; ANALYZE;"` |
 
 ## Troubleshooting

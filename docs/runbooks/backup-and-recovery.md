@@ -210,17 +210,32 @@ system.
 A Web deployment can have separate Landscape and Sessions PostgreSQL URLs.
 Set `LANDSCAPE_DATABASE_URL` and, for Web, `SESSION_DATABASE_URL` to the
 resolved connection details in libpq format (`postgresql://`, without a
-SQLAlchemy driver suffix). Use a new private backup directory:
+SQLAlchemy driver suffix). Omit passwords from both URLs. Set `PGPASSFILE`
+to the approved password file (mode `0600`). Stop writers and use a fresh directory:
 
 ```bash
 set -euo pipefail
+umask 077
+case "$PROFILE" in
+  cli|web-local|web-external) ;;
+  *) exit 1 ;;
+esac
 BACKUP_DIR=/backups/elspeth/20261001T020000Z
 mkdir -m 0700 "$BACKUP_DIR"
 pg_dump --format=custom --dbname="$LANDSCAPE_DATABASE_URL" --file="$BACKUP_DIR/landscape.dump"
 if [[ "$PROFILE" != cli ]]; then
   pg_dump --format=custom --dbname="$SESSION_DATABASE_URL" --file="$BACKUP_DIR/sessions.dump"
 fi
+if [[ "$PROFILE" == web-local ]]; then
+  sqlite3 -readonly "${DATA_DIR:?}/auth.db" ".backup '$BACKUP_DIR/auth.db'"
+  integrity=$(sqlite3 -readonly "$BACKUP_DIR/auth.db" 'PRAGMA integrity_check;')
+  [[ "$integrity" == ok ]]
+fi
 ```
+
+For local sign-in, include `auth.db` even with managed snapshots. While offline,
+[restore only the `auth.db` member](#restore-sqlite-safely) from the same recovery
+point as the PostgreSQL databases and files. Verify sign-in before reopening.
 
 Use managed-service snapshots or WAL/PITR when they are the deployment's
 recovery authority. Restore logical dumps only into freshly prepared targets,

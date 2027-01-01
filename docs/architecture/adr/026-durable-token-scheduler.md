@@ -76,6 +76,8 @@ discharges that obligation.
 
 ### What the scheduler primitive looks like
 
+> 2027-01-01 — The locations and sizes below are historical. `TokenSchedulerRepository` delegates to the [scheduler package](../../../src/elspeth/core/landscape/scheduler/). See the [drain loop](../../../src/elspeth/engine/scheduler_drain.py) for worker execution.
+
 - **Table:** `token_work_items` (declared in
   `core/landscape/schema.py` as `token_work_items_table`).
 - **Repository:** `TokenSchedulerRepository` at
@@ -872,6 +874,8 @@ for the move.
   single-worker. CAS already handles the multi-worker
   case correctly; the question is comment hygiene, not
   correctness. Re-read alongside G27.
+> 2027-01-01 — The purge command below removes neither scheduler rows nor payload files.
+
 - **Retention of terminalized scheduler rows.** Today
   `TERMINAL` and `FAILED` rows remain forever (with
   scrubbed payloads). A purge cadence aligned with the

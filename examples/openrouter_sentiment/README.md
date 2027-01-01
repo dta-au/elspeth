@@ -11,13 +11,7 @@ This example demonstrates using ELSPETH with the unified `llm` transform (provid
 
 ## Prerequisites
 
-Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
-
-1. Get an OpenRouter API key from https://openrouter.ai/
-2. Set the environment variable:
-   ```bash
-   export OPENROUTER_API_KEY="your-api-key-here"
-   ```
+Follow the [OpenRouter setup](../README.md#openrouter-llm-real-api--requires-openrouter_api_key) before sending feedback for paid analysis.
 
 ## Running the example
 
@@ -63,13 +57,7 @@ Landscape records the template and variables hashes in the audit trail.
 
 ## Changing the model
 
-Edit `settings.yaml` and change the `model` field. Popular options:
-- `openai/gpt-4o-mini` - Fast, cheap, good for demos
-- `anthropic/claude-haiku-4.5` - Fast, cheap Anthropic option
-- `anthropic/claude-3-sonnet` - Better quality, moderate cost
-- `openai/gpt-4o` - High quality, higher cost
-
-See https://openrouter.ai/models for all available models.
+Both settings files use `openai/gpt-4o-mini`. Use a model in ELSPETH’s built-in catalogue. Check the [model list and prices](https://openrouter.ai/models) before changing `model`.
 
 **Comparison of execution modes:**
 

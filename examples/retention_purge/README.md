@@ -2,7 +2,8 @@
 
 Run a five-row document classification pipeline, check the cleanup refusal
 and inspect a retained row. Run these commands from the repository root.
-Payload cleanup will follow in a separate change.
+**Not yet met in 0.8.22:** Payload cleanup is planned and files still accumulate.
+Do not delete them by hand. See [payload retention](../../docs/runbooks/database-maintenance.md#payload-retention).
 
 ## Running
 

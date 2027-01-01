@@ -131,7 +131,11 @@ SELECT cs.id, cs.session_id, cs.version
    AND cm.role = 'tool'
  WHERE cs.provenance = 'tool_call'
    AND cs.version > 0
-   AND cm.id IS NULL;
+   AND cm.id IS NULL
+   AND NOT EXISTS (
+       SELECT 1 FROM composition_proposals p
+        WHERE p.session_id = cs.session_id AND p.committed_state_id = cs.id
+   );
 
 -- Duplicate tool-call ids in one session.
 SELECT session_id, tool_call_id, COUNT(*) AS count

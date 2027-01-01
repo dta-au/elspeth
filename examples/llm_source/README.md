@@ -10,13 +10,8 @@ llm source (one prompt) ──> result (one row)
 
 ## Prerequisites
 
-Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
-
-Create an OpenRouter API key and expose it to ELSPETH:
-
-```bash
-export OPENROUTER_API_KEY="your-key-from-openrouter.ai"
-```
+Follow the [OpenRouter setup](../README.md#openrouter-llm-real-api--requires-openrouter_api_key).
+The prompt goes to OpenRouter and the model provider at your account’s expense.
 
 ## Validate Without Calling OpenRouter
 
@@ -29,11 +24,11 @@ elspeth validate --settings examples/llm_source/settings.yaml
 
 ## Run
 
-The pipeline makes exactly one OpenRouter request. The shell timeout is a
-cost-control guard for the example:
+Check the account budget first. Retries can add charges.
 
 ```bash
-timeout 30 elspeth run --settings examples/llm_source/settings.yaml --execute
+umask 077
+elspeth run --settings examples/llm_source/settings.yaml --execute
 ```
 
 The successful request writes one row to

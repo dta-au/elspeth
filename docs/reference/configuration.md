@@ -465,8 +465,8 @@ consulted.
 |-------|------|----------|---------|-------------|
 | `auth_provider` | string | No | `"local"` | `local`, `entra`, `google`, `oidc`, or `vanguard`. Selects the profile that decides every other rule in this section |
 | `registration_mode` | string | No | `"open"` | `open`, `email_verified`, or `closed`. Governs **local** self-registration only. Under any identity provider it is accepted and inert: an SSO first login is always pending an administrator regardless of this value |
-| `workflow_governance` | string | No | `"off"` | `off` or `on`. Declares the workflow-governance mode for later approval, review, and library authorities. With `on`, readiness refuses local authentication with `registration_mode: open` (R11) and requires a valid `compartment_id`. The configured value remains `on` when readiness fails |
-| `dev_admin_user` | string | `local` only | - | Names the one local-auth user granted the in-app user-management surface (`/api/auth/admin/users`). Unset removes that surface entirely. Setting it under any identity provider refuses at load: `dev_admin_user requires auth_provider=local; IdP deployments must not carry it`. A blank value is refused too |
+| `workflow_governance` | string | No | `"off"` | `off` or `on`. See [run approval and readiness requirements](environment-variables.md#elspeth_web__workflow_governance). |
+| `dev_admin_user` | string | `local` only | - | Allows one named local user to manage local accounts (`/api/auth/admin/users`). Active administrators retain access when unset. Setting it under any identity provider refuses at load: `dev_admin_user requires auth_provider=local; IdP deployments must not carry it`. A blank value is refused too |
 
 `registration_mode: email_verified` on a non-local host (anything other than
 `127.0.0.1`, `localhost` or `::1`) additionally requires a publicly reachable
@@ -558,8 +558,7 @@ provider cannot be reached, the process exits with `FATAL: SSO discovery
 failed`.
 
 **What skipping discovery costs, and why these are not for permanent use.**
-The exact-issuer check lives inside the discovery path: it is the comparison
-that produces `discovery document failed the exact issuer check`. With the
+Discovery checks the exact issuer [at startup](../guides/identity-providers.md#the-task-starts-and-immediately-exits). With the
 trio configured, the provider's document is never fetched, so that check never
 runs, and the origin policy is the only remaining tie between the configured
 issuer and the endpoints in use. Second, `sso_jwks_uri` becomes a fixed
@@ -1176,6 +1175,9 @@ For local file sinks (`csv`, `json`, `text`), `options.collision_policy` can mak
 | `auto_increment` | `mode: write` | Pick a free sibling path such as `results-1.json` |
 | `append_or_create` | `mode: append` | Append to an existing output or create it if missing |
 
+Without `collision_policy`, `mode: write` replaces an existing file. Choose
+`fail_if_exists` or `auto_increment` to preserve earlier results.
+
 **One path for two outputs.** Two outputs of one run may name the same local
 file only if each uses `append_or_create` (all rows in one file) or
 `auto_increment` (one numbered file each). Appending also needs one file format
@@ -1236,7 +1238,7 @@ from the ordinary AWS default credential chain, so on ECS you grant the task
 role access to the target prefix rather than configuring keys. The sink calls
 `HeadObject` before `PutObject` — to reconcile an existing object against the
 run's write plan — so the identity needs `s3:GetObject` as well as
-`s3:PutObject` on the key it writes.
+`s3:PutObject` on the key it writes and `s3:ListBucket` on the bucket to distinguish an absent object.
 
 ```yaml
 sinks:
@@ -3815,7 +3817,8 @@ sources:
       path: data/prompts.csv
       on_validation_failure: discard
       schema:
-        mode: observed
+        mode: flexible
+        fields: ["text: str"]
 
 transforms:
   # First LLM transform
@@ -4434,6 +4437,9 @@ gates:
 
 ## Complete Example
 
+Load `OTEL_TOKEN` and the [fingerprint key](environment-variables.md#elspeth_fingerprint_key)
+from your secret store. This example sends telemetry to a local collector on port 4317.
+
 ```yaml
 # Sources - where data comes from (one or more named sources)
 sources:
@@ -4457,6 +4463,7 @@ sinks:
     on_write_failure: discard
     options:
       path: output/normal.csv
+      collision_policy: fail_if_exists
       schema:
         mode: observed
 
@@ -4465,6 +4472,7 @@ sinks:
     on_write_failure: discard
     options:
       path: output/high_values.csv
+      collision_policy: fail_if_exists
       schema:
         mode: observed
 
@@ -4473,6 +4481,7 @@ sinks:
     on_write_failure: discard
     options:
       path: output/quarantine.csv
+      collision_policy: fail_if_exists
       schema:
         mode: observed
 

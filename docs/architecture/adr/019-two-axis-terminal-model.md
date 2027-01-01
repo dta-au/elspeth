@@ -436,6 +436,8 @@ in-place audit-store migration; no Alembic path for this ADR.
 > disagreeing, leaving `failure_indicator` unset for runs with discarded
 > rows. ADR-019 reconciles both layers.
 >
+> **2027-01-01 —** To drop rows successfully, route them to `discard` at a gate (`SUCCESS`, `GATE_DISCARDED`). Disregard the no-op sink advice below.
+>
 > **Operator action required:** if your pipeline uses discard as silent
 > housekeeping (rows you intend to drop without affecting run status),
 > reconfigure to route those rows to a no-op success sink. If you are

@@ -119,6 +119,8 @@ Registry freezes at bootstrap; orchestrator asserts equality between the registe
 
 ### Neutral
 
+> 2027-01-01 — In SQLite, read `$.context.exception_type` from `node_states.error_json`. For aggregate triage use `WHERE json_extract(error_json, '$.context.is_aggregate') = 1` throughout this record.
+
 - `PassThroughContractViolation` continues to exist as a dedicated subclass with its 9-key payload; it co-exists with the generic `DeclarationContractViolation` to preserve triage SQL that filters on `exception_type = 'PassThroughContractViolation'`. New contracts may reuse the generic form or introduce their own subclass.
 - Reversibility: the framework is additive — removing it would require unpicking all decorator usages and re-introducing the hand-written `TIER_1_ERRORS` tuple. Non-trivial but not destructive. Review date 2026-10-19 is the formal reversibility checkpoint.
 

@@ -27,10 +27,11 @@ elspeth run --settings examples/checkpoint_resume/settings.yaml --execute
 ### Step 1: Start a run and interrupt it
 
 ```bash
-# Start the pipeline
+umask 077
 elspeth run --settings examples/checkpoint_resume/settings.yaml --execute
 
-# Press Ctrl-C while it's running to pause the run
+# Press Ctrl-C once as soon as [PROCESS] Processing appears. These 20 rows finish quickly.
+# An earlier interrupt can stop startup before there is a run to resume.
 # The pipeline will: write the finished rows, write a checkpoint, mark the run INTERRUPTED
 # A second Ctrl-C can end a lock wait or interrupt shutdown
 ```

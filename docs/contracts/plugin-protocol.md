@@ -219,11 +219,10 @@ sources or from a CSV document in `blob_csv_expand`.
 - If you're tempted to add `try/except` around your own logic, you have a bug to fix
 - If a transform receives a wrong type, fix the upstream plugin or schema, never the value: do not coerce it. Reject that row by RETURNING an error. Never raise a bare `TypeError` (or any exception the engine does not convert): it escapes `process()` and aborts the whole run instead of routing one row ([ADR-008](../architecture/adr/008-runtime-contract-cross-check.md) §"TIER_1 registration is load-bearing"). `tests/unit/plugins/test_process_path_type_error_gate.py` refuses an explicit `raise TypeError` that a plugin class's own `process` reaches through its methods, same-module bases and module functions. It does not follow composed helper objects or code in another module, and it does not root a class that inherits `process` from another module, so passing it does not prove a transform cannot abort ([CONTRIBUTING](../../CONTRIBUTING.md#gate-no-bare-typeerror-on-a-plugin-process-path) lists its blind spots).
 
-### 4. Forced Pass for Lifecycle Hooks
+### 4. Lifecycle Hooks
 
-All lifecycle hooks are REQUIRED in the protocol, even if implementation is `pass`.
-
-**Why:** The audit trail records every lifecycle event. Even an empty `on_start()` produces an audit record: "plugin started at timestamp X". This is defensible under audit.
+Inherit the base hooks unless the plugin needs setup or cleanup. An empty
+`on_start()` override skips the base setup.
 
 For plugins whose `on_start()` succeeded, the engine calls `on_complete()` during cleanup even on error, then `close()`. Overrides must call `super().on_start(ctx)` and `super().on_complete(ctx)` respectively. Resume and replay skip source lifecycle hooks, and only live runs start sinks.
 
@@ -363,7 +362,7 @@ def close(self) -> None:
     """
 ```
 
-#### Required Lifecycle Hooks
+#### Lifecycle Hooks
 
 ```python
 def on_start(self, ctx: LifecycleContext) -> None:
@@ -869,7 +868,7 @@ def close(self) -> None:
     """Release resources."""
 ```
 
-#### Required Lifecycle Hooks
+#### Lifecycle Hooks
 
 ```python
 def runtime_preflight(self, ctx: LifecycleContext) -> None:
@@ -1092,19 +1091,17 @@ def close(self) -> None:
     """
 ```
 
-`write()` and `flush()` remain on the base compatibility interface for plugin
-construction and older tests. They are not the production publication path and
-do not provide recovery authority. Pipeline preflight rejects a sink unless its
-class declares the exact `sink-effect-v1` version, a non-empty exact frozenset
-of modes, the required input kind, and callable implementations of all four
-effect methods. Third-party sinks fail closed until they implement that whole
-contract.
+`BaseSink` also requires `write(rows, ctx)` and `flush()`. Refuse direct
+publication in `write()`. `flush()` can do nothing if effect commit owns all
+handles. Publish through the four effect methods. Preflight checks those
+methods, the exact `sink-effect-v1` version, a nonempty `frozenset` of modes
+and the required input kind.
 
 `SinkEffectInputKind.PIPELINE_MEMBERS` carries ordered pipeline rows.
 `SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT` carries a restricted, sealed audit
 snapshot reader. An adapter must declare each kind it actually supports.
 
-#### Required Lifecycle Hooks
+#### Lifecycle Hooks
 
 ```python
 def on_start(self, ctx: LifecycleContext) -> None:
@@ -1373,10 +1370,7 @@ gates:
 # Multiple conditions
 "row['status'] == 'active' and row['balance'] > 0"
 
-# Field existence check
-"'optional_field' in row"
-
-# Null handling
+# Check for a non-null value
 "row.get('nullable_field') is not None"
 ```
 

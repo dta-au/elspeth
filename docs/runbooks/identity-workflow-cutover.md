@@ -192,8 +192,22 @@ Verify subjects with the new provider. For ordinary local sign-in, create missin
    `POST /api/auth/admin/identities` with `provider`, `subject`, `username`,
    `organisation_id` when it is not empty, `role: "none"` and a note. Record the
    new `identity.identity_id` next to the old ID. Do not admit pending, disabled or
-   service identities this way. A local account in a copied `auth.db` also needs
-   this step: its password alone does not admit it.
+   service identities this way.
+
+   Use the signed-in administrator’s bearer token (`POST /api/auth/login` for
+   local sign-in). In a separate private directory for each person, set `umask 077`. Have your
+   secret store supply `admin.header` containing `Authorization: Bearer <token>`.
+   Set `ORIGIN` to the trusted HTTPS service origin. Prepare `person.json` with
+   the verified fields above, for example `{"provider":"local","subject":"alex","username":"alex","role":"none","note":"Approved admission"}`.
+
+   ```bash
+   umask 077
+   curl --proto '=https' --fail-with-body --silent --show-error --header @admin.header --json @person.json \
+     --output admission.json "${ORIGIN:?set the HTTPS origin}/api/auth/admin/identities"
+   ```
+
+   Check the response before the next person. You can also use **People & access**
+   for roles and approvers in steps 3 and 4.
 
    If the call answers `identity_already_exists`, verify the provider and subject.
    Record an existing active identity. Only for a match in

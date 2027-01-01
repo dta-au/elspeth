@@ -155,12 +155,7 @@ Use printable ASCII strings for values, with spaces only inside the string.
 If `headers` is omitted, null or empty, the OpenTelemetry SDK checks
 `OTEL_EXPORTER_OTLP_TRACES_HEADERS` first, then `OTEL_EXPORTER_OTLP_HEADERS`.
 
-**Required dependency:**
-```bash
-uv sync --frozen
-```
-
-The OTLP exporter is a locked base dependency; no ad-hoc package install is
+The OTLP exporter is a locked base dependency. No extra package is
 required.
 
 **Span mapping:**
@@ -245,7 +240,7 @@ telemetry:
 
 **Required dependency:**
 ```bash
-uv sync --frozen --extra azure
+uv sync --frozen --inexact --extra azure
 ```
 
 **Azure-specific features:**

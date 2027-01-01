@@ -3,6 +3,9 @@
 **Status:** Accepted
 **Implementation:** commit `0769a69c6`
 **Date:** 2026-02-09
+
+> 2027-01-01 — [ADR-005](005-adr-declarative-dag-wiring.md) supersedes the examples and validation plan. Every transform declares `name`, `input`, `on_success` and `on_error` alongside `options`. See [current syntax](../../reference/configuration.md).
+
 **Decision Makers:** ELSPETH maintainer
 **Review evidence:** Three-lens advisory design review; required clarifications are incorporated below
 
@@ -313,6 +316,8 @@ Per the No Legacy Code Policy (CONTRIBUTING.md §Code Standards), whose compensa
 
 ## Future Extensions (Deferred)
 
+> 2027-01-01 — `elspeth scaffold` remains deferred. Write the routes in YAML.
+
 - **Mid-chain `on_success` ("circuit breaker")** — allow a mid-chain transform to declare `on_success`, making it structurally terminal. Requires dead-code detection (unreachable downstream transforms) and reachability validation. Deferred to a separate ADR.
 - **`elspeth scaffold` command** — generate YAML templates with `on_success` pre-wired to reduce configuration friction.
 
@@ -397,6 +402,8 @@ ambiguous, while post-split data has distinct `"routed"` and
 operator action: delete/recreate stale runtime state at upgrade, or preserve
 legacy evidence only with date/commit-context qualification and an accepted
 audit limitation.
+
+> 2027-01-01 — Disregard the deletion instruction. Keep the database and files unchanged with their application and start with empty stores. See [historical evidence](../../runbooks/database-maintenance.md#historical-semantic-boundary).
 
 **Producer-site discrimination record.** The project-wide rule for encoding
 producer-known terminal circumstances as `RowOutcome` variants, plus the

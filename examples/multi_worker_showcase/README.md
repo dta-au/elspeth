@@ -36,6 +36,10 @@ items; those committed children are what the followers can claim.
 
 ## Running
 
+Use Linux with `/proc`, `sqlite3`, `curl` and port 8199 free. [Install the repository environment](../README.md#quick-start) with the `dev` extra first.
+Choose one command per disposable checkout. Each launch clears the audit database,
+payloads and results for `multi_worker_showcase`.
+
 ```bash
 ./examples/multi_worker_showcase/run.sh           # leader + 3 followers (4-way)
 WORKERS=1 ./examples/multi_worker_showcase/run.sh  # smaller swarm for quick dev

@@ -6,18 +6,29 @@ pipeline entry points are listed below and in each example's README.
 
 ## Quick Start
 
-```bash
-# Standard case: run from the repository root
-elspeth run --settings examples/<name>/settings.yaml --execute
+Use a fresh disposable checkout. Some launchers clear earlier results. From the
+repository root, install Python 3.14, `uv` and the `sqlite3` command-line tool.
+The `dev` extra includes the local ChaosLLM and ChaosWeb servers.
 
-# Explore the audit trail using the URL configured by that example
-elspeth explain --run latest --database examples/<name>/runs/audit.db
+```bash
+umask 077
+uv sync --frozen --all-extras
+source .venv/bin/activate
+elspeth run --settings examples/threshold_gate/settings.yaml --execute
+ROW_ID=$(sqlite3 -readonly examples/threshold_gate/runs/audit.db "SELECT row_id FROM rows WHERE run_id = (SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1) AND row_index = 1")
+elspeth explain --run latest --database examples/threshold_gate/runs/audit.db --row "$ROW_ID" --no-tui
 ```
+
+Before a live example, check where data goes and who pays below. Keep output
+and audit copies private. Load credentials from your approved secret store.
 
 Some examples need setup or use multiple configurations:
 
 | Example | Canonical entry point |
 |---------|-----------------------|
+| `ab_llm_experiment`, `chaosllm_endurance`, `chaosllm_sentiment`, `document_review_panel`, `llm_ordered_chain`, `reference_join_fork_llm` | `./examples/<name>/run.sh` starts the local server |
+| `rate_limited_llm`, `chaosweb` | Start the server first as described in the example |
+| `threshold_gate_container` | Follow its Docker instructions |
 | `database_sink` | `./examples/database_sink/run.sh` |
 | `blob_transforms` (offline) | `./examples/blob_transforms/run.sh` |
 | `pdf_rasterize` | `./examples/pdf_rasterize/run.sh` |
@@ -101,11 +112,9 @@ New in 0.6.0: examples that demonstrate concurrent in-process token scheduling
 
 ### OpenRouter LLM (real API — requires `OPENROUTER_API_KEY`)
 
-These examples call the real OpenRouter API. Set `ELSPETH_FINGERPRINT_KEY` for audit fingerprints and export your API key:
-
-```bash
-export OPENROUTER_API_KEY="your-key-from-openrouter.ai"
-```
+Row data goes to OpenRouter and the model provider at your account’s expense.
+Load `OPENROUTER_API_KEY` and a stable `ELSPETH_FINGERPRINT_KEY`.
+The multi-query stress example schedules 5,000 queries before retries.
 
 | Example | What It Demonstrates |
 |---------|---------------------|
@@ -117,15 +126,22 @@ export OPENROUTER_API_KEY="your-key-from-openrouter.ai"
 
 ### Azure (requires Azure credentials)
 
+Azure charges your subscription for service use. Review which files, rows and prompts go to each service before running.
+
 | Example | What It Demonstrates |
 |---------|---------------------|
 | [`azure_openai_sentiment`](azure_openai_sentiment/) | Azure OpenAI endpoint (sequential and pooled) |
 | [`azure_blob_sentiment`](azure_blob_sentiment/) | Azure Blob Storage source with LLM processing |
 | [`azure_keyvault_secrets`](azure_keyvault_secrets/) | Secret resolution from Azure Key Vault |
 | [`multi_query_assessment`](multi_query_assessment/) | Azure-backed multi-query assessment matrix |
-| [`power_automate`](power_automate/) | HTTP-triggered paginated source and inspectable member sink, with secret-backed callbacks and durable delivery reconciliation |
+
+### Power Automate
+
+[Power Automate](power_automate/) uses two flow trigger URLs for live reads and writes. Start with its credential-free check.
 
 ### AWS (requires AWS credentials)
+
+Document contents go to Amazon Textract. Your AWS account pays for analysis.
 
 | Example | What It Demonstrates |
 |---------|---------------------|
@@ -181,21 +197,9 @@ Some examples deliberately exercise failure accounting:
 
 ## Resetting examples
 
-Examples write a local audit trail to a database under their own `runs/`
-folder, usually `runs/audit.db`, and the payloads of that database to a folder
-beside it. An example with one folder for each variant names them
-`runs_<variant>/`. The two belong together: ELSPETH refuses a payload folder with
-another database, so each settings file names its own `payload_store.base_path`
-and a database is deleted together with its payload folder. ELSPETH is pre-1.0 and
-does not migrate audit databases in place, so re-running an example after
-upgrading ELSPETH can fail with `SchemaCompatibilityError`. Clear the
-accumulated artifacts with:
-
-```bash
-./examples/reset.sh
-```
-
-A fresh checkout has no such artifacts and needs no reset.
+Use a fresh checkout for a fresh run. Keep each database, its journal, payloads
+and outputs unchanged with the application that wrote them. `examples/reset.sh`
+clears audit records across **all** examples, including variant folders.
 
 ---
 

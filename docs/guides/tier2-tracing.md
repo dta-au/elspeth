@@ -484,10 +484,9 @@ Azure Monitor already configured — skipping duplicate initialization
 .venv/bin/python -c "from azure.monitor.opentelemetry import configure_azure_monitor"
 ```
 
-**Check connection string format:**
+**Check that the secret store supplied the connection string**
 ```bash
-# Should start with "InstrumentationKey=" or "IngestionEndpoint="
-echo $APPLICATIONINSIGHTS_CONNECTION_STRING
+: "${APPLICATIONINSIGHTS_CONNECTION_STRING:?load the connection string}"
 ```
 
 ### Traces Not Correlating with Landscape
