@@ -459,6 +459,23 @@ function unavailable(message: string): RenderedSurface {
 
 const UNAVAILABLE_MESSAGE = "This prompt review cannot be shown. Reload the session to see the current review.";
 
+/** Count the instruction text in each slot, excluding the card's headings and file labels. */
+export function promptLineCounts(snapshot: PromptReviewSnapshotResponse) {
+  const files = new Map(snapshot.bindings.map((b) => [b.field_path, b]));
+  return promptFileSlots(snapshot.authored_surface).flatMap(({ fieldPath, value, queryName }) => {
+    const file = files.get(fieldPath);
+    const text = file?.text ?? value;
+    if (typeof text !== "string") return [];
+    const lines = text.split(/\r\n?|\n/);
+    const count = lines.length - Number(lines[lines.length - 1] === "");
+    const size = count + (count === 1 ? " line" : " lines");
+    const saved = file?.created_by === "assistant" && file.creation_modality === "verbatim";
+    const label = file?.filename ?? queryName ?? (fieldPath === "system_prompt" ? "System prompt" : "Prompt");
+    const summary = saved ? `The LLM saved this instruction from your message. It has ${size}. Check that nothing is missing.` : size;
+    return [{ fieldPath, label, summary, saved }];
+  });
+}
+
 /** Wording only. The stack has no prompt snapshot and cannot attribute its text. */
 export function reviewAuthor(
   event: InterpretationEvent,

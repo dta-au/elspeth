@@ -36,6 +36,7 @@ import {
   PROMPT_REQUEST_HEADING,
   USED_WITHOUT_REVIEW,
   promptReviewDisplay,
+  promptLineCounts,
   reviewAuthor,
   promptSlotDefinitionLabel,
   promptSlotLabel,
@@ -593,6 +594,9 @@ export function AcknowledgementCard({
     stepTitle ?? defaultStepTitle(stepLabel),
     author,
   );
+  const counts = requiresPromptView && promptReviewAvailable && promptReview.status === "ready" && promptReview.snapshot.is_live_review
+    ? promptLineCounts(promptReview.snapshot) : [];
+  const savedInstruction = counts.length === 1 && counts[0].saved;
   const cardLine = decisionMatter !== null
     ? "This is how the step stands in the pipeline now."
     : presentation.line;
@@ -874,7 +878,10 @@ export function AcknowledgementCard({
       </h3>
 
       <div className="ack-card-main">
-        <p className="ack-card-line">{cardLine}</p>
+        <p className="ack-card-line">{savedInstruction ? counts[0].summary : cardLine}</p>
+        {!savedInstruction && counts.map(({ fieldPath, label, summary }) => (
+          <p className="ack-card-prompt-file" key={fieldPath}>{label}: {summary}</p>
+        ))}
         {/* Always mounted for a prompt card so a changed-snapshot notice is
             announced when it appears (a live region inserted with its text
             already inside is not reliably read). The replacement text is

@@ -5,9 +5,9 @@
 // The card's standing line is "The LLM wrote the instruction for this step."
 // That is false when the whole reviewed prompt is files a user supplied. The
 // wording follows the server's stored review snapshot, and only that: the
-// prompt slots are all file bindings, and every binding is user-supplied,
-// which means the PAIR `created_by == "user"` and a creation modality that is
-// not LLM-authored. Mixed and uncertain instructions name no author.
+// prompt slots are all file bindings, and every binding is user-supplied.
+// A file the assistant saved verbatim has its own line count and wording.
+// Mixed instructions identify individual files without naming an overall author.
 // Until the snapshot has loaded, and when it cannot be loaded, the card names
 // no author at all. The wording is presentation only: the view gate and what
 // Approve sends are pinned unchanged here.
@@ -247,13 +247,49 @@ describe("prompt card wording — only name a known author", () => {
     vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(reviewed);
     await renderSettled();
     expectStandingWording();
+    expect(document.body).toHaveTextContent("1 line");
+    expect(document.body).not.toHaveTextContent("saved this instruction");
   });
 
   it.each([
-    [
-      "a file the assistant created from the user's words (assistant, verbatim)",
-      snapshot({ prompt_template: marker("a1") }, [binding("prompt_template", "a1", "assistant", "verbatim")]),
-    ],
+    ["one\ntwo\nthree\nfour\nfive\nsix", "6 lines"],
+    ["one\r\ntwo\r\n\r\nfour\rfive\nsix\n", "6 lines"],
+    ["one\u2028two\fthree\n", "1 line"],
+    [Array.from({ length: 10 }, (_, i) => String(i)).join("\n"), "10 lines"],
+  ])("counts the exact instruction saved from the message: %s", async (text, size) => {
+    const file = { ...binding("prompt_template", "a1", "assistant", "verbatim"), text };
+    vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(snapshot({ prompt_template: marker("a1") }, [file]));
+    await renderSettled();
+    expect(cardLine()).toBe(`The LLM saved this instruction from your message. It has ${size}. Check that nothing is missing.`);
+    expect(document.body).not.toHaveTextContent("The LLM wrote");
+    expect(document.body).not.toHaveTextContent("supplied by a user");
+    expect(screen.getByRole("button", { name: /approve the llm prompt template/i })).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it.each([
+    ["prompt_template", { prompt_template: marker("a1"), system_prompt: "Guide" }],
+    ["system_prompt", { prompt_template: "Guide", system_prompt: marker("a1") }],
+    ["queries.q.template", { queries: { q: { template: marker("a1") } }, system_prompt: "Guide" }],
+    ["queries.0.template", { queries: [{ name: "q", template: marker("a1") }], system_prompt: "Guide" }],
+  ] as const)("counts each file separately in a mixed instruction at %s", async (path, surface) => {
+    const file = { ...binding(path, "a1", "assistant", "verbatim"), text: "One\nTwo" };
+    vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(snapshot(surface, [file]));
+    await renderSettled();
+    expect(cardLine()).toBe(NEUTRAL_LINE);
+    expect(document.body).toHaveTextContent("a1.txt: The LLM saved this instruction from your message. It has 2 lines. Check that nothing is missing.");
+    expect(document.body).toHaveTextContent("1 line");
+  });
+
+  it.each(["user", "assistant"])("names no message for a stale %s file", async (creator) => {
+    vi.mocked(api.getPromptReviewSnapshot).mockResolvedValue(
+      snapshot({ prompt_template: marker("a1") }, [binding("prompt_template", "a1", creator, "verbatim")], { is_live_review: false }),
+    );
+    await renderSettled();
+    expectNoAttribution();
+    expect(document.body).not.toHaveTextContent("saved this instruction");
+  });
+
+  it.each([
     [
       "a user-owned file the LLM generated and the user amended (user, llm_generated_then_amended)",
       snapshot({ prompt_template: marker("u1") }, [binding("prompt_template", "u1", "user", "llm_generated_then_amended")]),
