@@ -535,7 +535,9 @@ identity:
 
 ### 5.4 ELSPETH project-operations custody record
 
-**Not yet met in 0.8.22:** The operator must supply current custody evidence for all release environments.
+The public record below is dated 2026-09-23. Later checks are kept in the
+repository administration record. A release that relies on the custody claim
+needs a current check covering every release environment.
 
 The project queried GitHub on 2026-09-23. After the
 operator removed the judge-metadata HMAC key from repository Actions secrets,

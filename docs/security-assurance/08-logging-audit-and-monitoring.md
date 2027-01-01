@@ -157,7 +157,7 @@ How the product records them in the 0.8.22 source [EV-303] [EV-304]
   event carries the acting identity,
   and `on_behalf_of` and `console_request_id` so that a change made through a
   service identity names the person who asked.
-  **Not yet met in 0.8.22:** Service identities remain reserved for future use ([06 § 5.1](06-identity-and-access.md#51-inside-the-application)).
+  Service identities are reserved and cannot sign in to 0.8.22 ([06 § 5.1](06-identity-and-access.md#51-inside-the-application)).
 - A disabled identity is kept, not deleted, so it keeps anchoring its audit
   history.
 
