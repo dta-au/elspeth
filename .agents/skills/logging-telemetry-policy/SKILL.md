@@ -70,6 +70,16 @@ Everything that goes to telemetry should also go to audit, unless it lacks proba
 | **Stored payloads** | `payload_missing`, `payload_damaged` | Recorded in `run_coordination_events` once per run, file and kind |
 | **Infrastructure lifecycle** | Plugin initialised, config loaded, provider connected, model selected | Establishes what the system state was when decisions were made — "which model was active?" is a valid audit question |
 
+## Operators Without Audit Access
+
+From 1.0.0 on, operators have no routine access to the audit record. Design for that now:
+
+- An operator must be able to see that a run is healthy, stuck or failed, and what to do next, from telemetry and the operator commands alone.
+- Telemetry and logs carry identifiers, status and counts. They do not carry row content, prompts or replies to people who may not read the audit record.
+- A runbook for operators does not start with a query on the audit database.
+
+A status can go to both channels. The audit trail is the record, and telemetry is how the operator sees it.
+
 ## The Primacy Test
 
 Audit always fires first, synchronously. Telemetry fires second, asynchronously. Logs fire only when the other two can't.
