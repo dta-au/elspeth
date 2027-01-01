@@ -68,9 +68,10 @@ stays in the commit history.
     row. Branches of a fork, a coalesce or a row union may keep it.
 12. More faults are found before a run starts, so a pipeline that started
     before can be refused now: an error output that requires a column its rows
-    don't have, a text column where a step needs a number, a wrong type in an
-    optional field that every row carries, and an expression that reads a
-    column no row can have. The message names the step and the column.
+    don't have, or is `fixed` and its rows carry a column it doesn't list; a
+    text column where a step needs a number; a wrong type in an optional field
+    that every row carries; and an expression that reads a column no row can
+    have. The message names the step and the column.
 
 ### Fixed
 

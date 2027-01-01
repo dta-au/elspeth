@@ -492,8 +492,9 @@ _TEXT = {
     "another field converted": _step("type_coerce", {"conversions": [{"field": "id", "to": "int"}]}),
 }
 #: A gate is judged by the values of the file, so a step that writes new ones leaves it unjudged.
-#: A step that requires a number after a declared text is refused earlier, when the graph is built.
+#: A step or output that takes a number after a text that always arrives is refused earlier, when the graph is built.
 _TEXT_WRITTEN_ANEW = {"converted to text": _coerce("str"), "set to a text": _written("'z'")}
+_REFUSED_WITH_THE_GRAPH = [("converted to text", "step"), *(("set to a text", kind) for kind in ("step", "step?", "output?"))]
 
 
 @pytest.mark.integration
@@ -505,7 +506,7 @@ _TEXT_WRITTEN_ANEW = {"converted to text": _coerce("str"), "set to a text": _wri
         pytest.param(step, consumer, id=f"{name}, {consumer}")
         for name, step in _TEXT_WRITTEN_ANEW.items()
         for consumer in _CONSUMERS
-        if consumer not in ("gate", "step")
+        if consumer != "gate" and (name, consumer) not in _REFUSED_WITH_THE_GRAPH
     ],
 )
 async def test_text_that_reaches_a_step_that_needs_a_number_is_refused(tmp_path: Path, step: NodeSpec | None, consumer: str) -> None:
@@ -521,6 +522,23 @@ async def test_text_that_reaches_a_step_that_needs_a_number_is_refused(tmp_path:
         outcome = await validate_and_run(unchecked, _AMOUNTS, nodes=nodes, output_names=("matched",), output_schema=schema)
     assert outcome.run is not None and outcome.run["status"] in ("failed", "completed_with_failures"), outcome.run
     assert not outcome.outputs.get("matched")
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("name", "consumer"), _REFUSED_WITH_THE_GRAPH)
+async def test_a_text_that_always_arrives_is_refused_where_a_number_is_taken(tmp_path: Path, name: str, consumer: str) -> None:
+    """An optional number may be missing, but it is never a text, so every row would fail."""
+    node, schema, _ = _consumer(consumer, "copied")
+    outcome = await validate_and_run(
+        tmp_path, _AMOUNTS, nodes=(_TEXT_WRITTEN_ANEW[name], node), output_names=("matched",), output_schema=schema
+    )
+
+    assert (outcome.validation["is_valid"], outcome.blocking_codes, outcome.execute_status) == (False, [None], 422), outcome.validation
+    (refusal,) = [check for check in outcome.validation["checks"] if check["name"] == "graph_structure"]
+    assert not refusal["passed"]
+    assert "declares 'amount' as int" in refusal["detail"] and "rows provably arrive typed str" in refusal["detail"]
+    assert outcome.run is None
 
 
 @pytest.mark.integration

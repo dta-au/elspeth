@@ -117,17 +117,35 @@ def test_step_failures_keep_added_fields(tmp_path: Path, reverse: bool, mode: st
     assert [(row["name"], row["x__fallback"]) for row in rows] == expected
 
 
-@pytest.mark.parametrize("mode", ["fixed", "flexible"])
-def test_step_failures_respect_declared_columns(tmp_path: Path, mode: str) -> None:
-    schema = f'{{mode: {mode}, fields: ["id: int", "name: str"]}}'
-    settings = _settings(tmp_path, "0,A\n2,B\n0,C\n", steps=_STEPS, schema=schema)
+_TWO_COLUMNS = 'fields: ["id: int", "name: str"]'
+
+
+def test_a_flexible_error_output_adds_the_columns_of_the_failed_rows(tmp_path: Path) -> None:
+    settings = _settings(tmp_path, "0,A\n2,B\n0,C\n", steps=_STEPS, schema=f"{{mode: flexible, {_TWO_COLUMNS}}}")
     result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute"])
     assert result.exit_code == 2, (result.output, result.exception)
-    rows = _read(tmp_path)
-    if mode == "fixed":
-        assert rows == [{"id": "0", "name": "A"}, {"id": "0", "name": "C"}]
-    else:
-        assert [(row["name"], row["x__fallback"]) for row in rows] == [("A", ""), ("B", "5"), ("C", "")]
+    assert [(row["name"], row["x__fallback"]) for row in _read(tmp_path)] == [("A", ""), ("B", "5"), ("C", "")]
+
+
+def test_a_fixed_error_output_is_refused_when_its_rows_carry_another_column(tmp_path: Path) -> None:
+    """Every row that fails in the second step already has the column of the first one."""
+    settings = _settings(tmp_path, "0,A\n2,B\n0,C\n", steps=_STEPS, schema=f"{{mode: fixed, {_TWO_COLUMNS}}}")
+    result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute"])
+    assert result.exit_code == 1, (result.output, result.exception)
+    assert "on the error route from 'transform_convert_" in result.output
+    assert "Extra fields forbidden by consumer: x__fallback" in result.output
+    assert not (tmp_path / "aux.csv").exists()
+    assert not (tmp_path / "out.csv").exists()
+
+
+def test_a_fixed_error_output_takes_the_rows_that_fit(tmp_path: Path) -> None:
+    """A row that fails in the first step arrives as it entered, without the column the step would add."""
+    steps = _STEPS.replace("on_success: out\n    on_error: aux", "on_success: out\n    on_error: discard")
+    assert steps.count("on_error: aux") == 1
+    settings = _settings(tmp_path, "0,A\n2,7\n0,C\n", steps=steps, schema=f"{{mode: fixed, {_TWO_COLUMNS}}}")
+    result = CliRunner().invoke(app, ["run", "--settings", str(settings), "--execute"])
+    assert result.exit_code == 1, (result.output, result.exception)
+    assert _read(tmp_path) == [{"id": "0", "name": "A"}, {"id": "0", "name": "C"}]
 
 
 def test_normal_rows_cannot_borrow_failure_columns(tmp_path: Path) -> None:

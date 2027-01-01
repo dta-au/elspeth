@@ -30,7 +30,7 @@ from typer.testing import CliRunner
 
 import elspeth.contracts.errors as contract_errors
 from elspeth.cli import _close_orchestrator_resources, app, bootstrap_and_run
-from elspeth.contracts import RunStatus
+from elspeth.contracts import RunMode, RunStatus
 from elspeth.contracts.run_result import RunResult
 from elspeth.core.dag import ExecutionGraph
 from elspeth.core.landscape import LandscapeDB
@@ -109,6 +109,7 @@ def _interactive_config() -> SimpleNamespace:
     from elspeth.core.config import PayloadStoreSettings
 
     return SimpleNamespace(
+        run_mode=RunMode.LIVE,
         landscape=SimpleNamespace(
             url="sqlite:///audit.db",
             dump_to_jsonl=False,
@@ -125,7 +126,7 @@ def _interactive_config() -> SimpleNamespace:
 @contextmanager
 def _patched_interactive_execution(db: object, run_result: object | BaseException):
     ctx = SimpleNamespace(
-        pipeline_config=SimpleNamespace(),
+        pipeline_config=SimpleNamespace(sinks={}),
         orchestrator=_FakeOrchestrator(run_result),
     )
 
@@ -135,6 +136,7 @@ def _patched_interactive_execution(db: object, run_result: object | BaseExceptio
         patch("elspeth.cli.open_run_store", new=lambda _db, config: _FakePayloadStore(config.payload_store.base_path)),
         patch("elspeth.cli._orchestrator_context", new=lambda *_args, **_kwargs: _FakeContextManager(ctx)),
         patch("elspeth.plugins.infrastructure.runtime_factory.make_sink_factory", new=lambda _config: object()),
+        patch("elspeth.core.landscape.factory.RecorderFactory.read_only", return_value=SimpleNamespace(run_status_projection=object())),
         patch(
             "elspeth.plugins.transforms.llm.model_catalog.read_openrouter_catalog_snapshot_id",
             new=lambda: ("sha256", "test"),

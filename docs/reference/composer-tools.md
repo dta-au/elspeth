@@ -108,7 +108,7 @@ does not claim complete graph coverage.
 For a node, use `/input` or `/options/system_prompt`; for an output, use
 `/options/<key>`. Use `/sources/<name>/on_success` for a source. A source-only read with one source also accepts `/on_success`.
 Full inspection includes `sources`, `nodes`, `edges`, `outputs`, `metadata` and `inspection`.
-Exact authoring arguments omit `inspection` and use `source` or `sources`. A blob binding requires a sole source named `source` for exact authoring arguments. If unavailable, read the component by ID. Call `preview_pipeline`
+Exact authoring arguments omit `inspection` and use `source` or `sources`. They name each input's `blob_id` when it is bound to one file. If exact arguments are unavailable (`round_trip_unavailable`), read the component by ID. Call `preview_pipeline`
 to inspect validation when state inspection diagnostics exceed the budget.
 
 ---
@@ -575,7 +575,7 @@ To repair a gate with `upsert_node`, keep its ID, type, input, condition, routes
 | Parameter | Type | Required | Description |
 |-----------|------|----------|-------------|
 | `source` | object | One of `source`, `sources` | `{plugin, on_success, on_validation_failure, options?, description?, blob_id?, inline_blob?}`; full replacement requires an explicit nonempty failure choice. |
-| `sources` | object | One of `source`, `sources` | Named sources, `{name: {plugin, on_success, on_validation_failure, options?, description?}}`, for a pipeline with more than one source. `blob_id` and `inline_blob` are not accepted here. |
+| `sources` | object | One of `source`, `sources` | Named sources, `{name: {plugin, on_success, on_validation_failure, options?, description?, blob_id?}}`, for a pipeline with more than one source. Each source may name its own uploaded file with `blob_id`. `inline_blob` is accepted only in `source`. |
 | `nodes` | array | **Yes** | Array of `transform`, `gate`, `aggregation`, `coalesce`, `row_union`, `queue`, or `collector` node specs: `[{id, input, plugin?, node_type, options?, on_success?, on_error?, condition?, routes?, fork_to?, branches?, policy?, merge?, timeout_seconds?, trigger?, output_mode?, expected_output_count?, scope_name?, scope_opener?, scope_policy?, description?}]` |
 | `edges` | array | **Yes** | Array of edge specs: `[{id, from_node, to_node, edge_type, label?}]` |
 | `outputs` | array | **Yes** | Array of output specs with required explicit `on_write_failure`: `[{sink_name, plugin, on_write_failure, options?, description?}]`. |
