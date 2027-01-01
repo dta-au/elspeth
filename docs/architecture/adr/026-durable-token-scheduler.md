@@ -874,13 +874,14 @@ for the move.
   single-worker. CAS already handles the multi-worker
   case correctly; the question is comment hygiene, not
   correctness. Re-read alongside G27.
-> 2027-01-01 — The purge command below removes neither scheduler rows nor payload files.
-
 - **Retention of terminalized scheduler rows.** Today
   `TERMINAL` and `FAILED` rows remain forever (with
   scrubbed payloads). A purge cadence aligned with the
   existing `elspeth purge --retention-days N` CLI
   command is a follow-up; ticket not yet filed.
+
+  > 2027-01-01 — The purge command above removes neither scheduler rows nor payload files.
+
 - **Coalesce cursor representation in `token_work_items`.**
   The branch carries `coalesce_node_id` and `coalesce_name`
   on every row; whether the coalesce *state* (which fork

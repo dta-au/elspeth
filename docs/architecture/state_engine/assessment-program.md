@@ -365,12 +365,16 @@ this path only when an assessment has a v1 manifest and recorded hashes:
    worktree-local environment. Never use the primary checkout's editable
    installation for a historical rerun.
 3. Reconstruct a recorded behavioral overlay, if any, and verify its digest.
-4. Before executing, check environment and reproduction prerequisites. Redirect
+4. Compare the environment with the recorded one. Meet the package’s
+   prerequisites, such as a quiet host for contention-sensitive probes. Redirect
    `--junitxml`, `--state-engine-profile-report`, stdout and stderr to a fresh
-   `reruns/<timestamp>/` outside the repository. Preserve selectors and behaviour.
+   `reruns/<timestamp>/` outside the repository. The recorded paths hold the
+   evidence. Reusing them would overwrite it.
 5. Apply each record's `safe_environment`, timeout, and relative working
-   directory. Treat historical tracker/index captures as evidence and new live
-   state as a separate observation.
+   directory. Run the recorded commands exactly, changing only those output
+   paths. Keep every selector and behavioural option. Treat historical
+   tracker/index captures as evidence and new live state as a separate
+   observation.
 6. Compare deterministic artifacts by hash and logs/JUnit by declared semantic
    fields. Write a divergence report without modifying the original assessment
    or retained artifacts.

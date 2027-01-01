@@ -546,7 +546,6 @@ elspeth resume run-abc123 --execute --settings settings.yaml --database ./runs/a
 elspeth resume run-abc123 --execute --format json
 ```
 
-
 Resume mode:
 
 - Uses stored row payloads and, when enabled and sealed, the source snapshot;
@@ -1072,6 +1071,9 @@ For comprehensive troubleshooting, see the [Troubleshooting Guide](troubleshooti
 ### Quick Fixes
 
 **"ELSPETH_FINGERPRINT_KEY is not set"** — Load the saved [fingerprint key](../reference/environment-variables.md#elspeth_fingerprint_key).
+For a new installation, generate it once with `openssl rand -hex 32` and
+keep it in your secret store. Changing the key changes the fingerprint of
+the same credential across audit records.
 
 **"Unknown plugin: xyz"** - Check available plugins with `elspeth plugins list` (names are case-sensitive).
 

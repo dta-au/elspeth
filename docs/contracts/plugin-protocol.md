@@ -221,8 +221,13 @@ sources or from a CSV document in `blob_csv_expand`.
 
 ### 4. Lifecycle Hooks
 
-Inherit the base hooks unless the plugin needs setup or cleanup. An empty
-`on_start()` override skips the base setup.
+The protocol requires all lifecycle hooks. Inherit the base hooks unless
+the plugin needs setup or cleanup. An empty `on_start()` override skips
+the base setup.
+
+**Not yet met in 0.8.22:** The audit trail records every lifecycle event. Even an empty `on_start()` produces an audit record: "plugin started at timestamp X". This is defensible under audit.
+
+Today the engine calls the hooks without writing a separate audit record for each call.
 
 For plugins whose `on_start()` succeeded, the engine calls `on_complete()` during cleanup even on error, then `close()`. Overrides must call `super().on_start(ctx)` and `super().on_complete(ctx)` respectively. Resume and replay skip source lifecycle hooks, and only live runs start sinks.
 
@@ -1093,9 +1098,11 @@ def close(self) -> None:
 
 `BaseSink` also requires `write(rows, ctx)` and `flush()`. Refuse direct
 publication in `write()`. `flush()` can do nothing if effect commit owns all
-handles. Publish through the four effect methods. Preflight checks those
-methods, the exact `sink-effect-v1` version, a nonempty `frozenset` of modes
-and the required input kind.
+handles. Neither method establishes whether a write succeeded during recovery.
+Publish and reconcile through the four effect methods. Preflight refuses a sink
+unless all four methods are callable and its class declares the exact
+`sink-effect-v1` version, a nonempty `frozenset` of modes and the required
+input kind.
 
 `SinkEffectInputKind.PIPELINE_MEMBERS` carries ordered pipeline rows.
 `SinkEffectInputKind.AUDIT_EXPORT_SNAPSHOT` carries a restricted, sealed audit

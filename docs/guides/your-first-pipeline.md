@@ -310,8 +310,11 @@ The FastAPI app serves the built React bundle from
 
 ### Step 3: Create a Local Demo User
 
-In a fresh checkout, supply two new signing keys from your secret store.
-Keep the same keys for subsequent starts. Run the commands from the repository root:
+For a new installation, generate each key once. Use `openssl rand -hex 32`
+for `ELSPETH_WEB__SECRET_KEY` and `openssl rand -base64 32` for
+`ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY`. Save both values privately and
+export them in the shell that will start Web. Reuse them on every restart.
+Run these commands from the repository root.
 
 ```bash
 umask 077
@@ -329,8 +332,14 @@ elspeth composer users add demo \
   --email demo@example.com
 ```
 
-Choose a private password at the prompt. [Bootstrap a separate administrator](../runbooks/identity-workflow-cutover.md#admit-people-again-in-the-new-store)
-in the same data directory. Keep these keys and accounts for this demo only.
+Choose a private password at the prompt. For the first administrator, create
+a separate local account with its own password and grant it the admin role.
+Keep these keys and accounts for this demo only.
+
+```bash
+elspeth composer users add admin1 --display-name "Administrator" --email admin1@example.com
+elspeth composer users bootstrap-admin local admin1 --note "First administrator" --data-dir data
+```
 
 ### Step 4: Start the Web App
 
@@ -338,7 +347,7 @@ in the same data directory. Keep these keys and accounts for this demo only.
 elspeth web --host 127.0.0.1 --port 8451
 ```
 
-Open <http://127.0.0.1:8451> as administrator. In **People & access**, admit
+Open <http://127.0.0.1:8451> and sign in as `admin1`. In **People & access**, admit
 `demo` with the `user` role. Sign out and sign in as `demo`.
 
 ### Step 5: Create a Browser-Authored Version
@@ -565,7 +574,6 @@ cat output/high_values.csv
 the second transaction in the latest run with SQLite in the container:
 
 ```bash
-umask 077
 ROW_ID=$(docker run --rm --entrypoint python -v "$(pwd)/data:/app/data" \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG} -c '
 import sqlite3

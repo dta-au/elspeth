@@ -66,7 +66,6 @@ owner-only Docker environment file named by `WEB_ENV_FILE`. The durable Composer
 The declared ceiling is six minutes; any proxy in front must support that ceiling:
 
 ```bash
-umask 077
 : "${ELSPETH_WEB__SECRET_KEY:?load the saved key}"
 : "${ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY:?load the saved key}"
 docker run --rm --name elspeth-web \
@@ -97,9 +96,18 @@ terminal, check readiness with:
 curl -fsS http://127.0.0.1:8451/api/ready
 ```
 
-[Bootstrap the first administrator and admit a pipeline user](../runbooks/identity-workflow-cutover.md#admit-people-again-in-the-new-store)
-against the same stores. For local sign-in use `local` and the account name as
-subject, running the commands inside the container with `--data-dir /app/data`.
+For a new installation with local sign-in, create the first administrator
+in the running container. Choose a private password at the prompt.
+
+```bash
+docker exec -it elspeth-web elspeth composer users add admin1 \
+  --display-name "Administrator" --email admin1@example.com --data-dir /app/data
+docker exec elspeth-web elspeth composer users bootstrap-admin local admin1 \
+  --note "First administrator" --data-dir /app/data
+```
+
+Sign in as `admin1`. In **People & access**, create a separate local account
+and admit it with the `user` role to build and run pipelines.
 
 Reuse both keys across restarts. Rotating `ELSPETH_WEB__SECRET_KEY` invalidates
 sessions; rotating `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` invalidates
@@ -153,7 +161,6 @@ Load both keys from the secret store. A live OpenRouter pipeline sends row
 content to OpenRouter and the model provider at your account’s expense.
 
 ```bash
-umask 077
 docker run --rm \
   -e DATABASE_URL="sqlite:////app/data/audit.db" \
   -e OPENROUTER_API_KEY \
@@ -217,7 +224,6 @@ docker run --rm \
 Set `ROW_ID` to a Landscape row ID from the latest run, for example:
 
 ```bash
-umask 077
 ROW_ID=$(docker run --rm --entrypoint python -v "$(pwd)/data:/app/data" \
   ghcr.io/dta-au/elspeth:${IMAGE_TAG} -c '
 import sqlite3
@@ -679,10 +685,10 @@ For general ELSPETH troubleshooting (API errors, configuration issues, etc.), se
 **Cause:** Missing required environment variable.
 
 **Fix:** Load the original `ELSPETH_FINGERPRINT_KEY` from your secret store.
-For a new installation, generate and save it once. Keep it for every run and resume.
+For a new installation, generate it once with `openssl rand -hex 32` and
+save it for every run and resume. Export it before starting the container.
 
 ```bash
-umask 077
 : "${ELSPETH_FINGERPRINT_KEY:?load the saved key}"
 : "${IMAGE_TAG:?set the confirmed published image tag}"
 docker run --rm \

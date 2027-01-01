@@ -24,7 +24,8 @@ elspeth validate --settings examples/llm_source/settings.yaml
 
 ## Run
 
-Check the account budget first. Retries can add charges.
+Check the account budget first. The source sends one prompt with
+at most three attempts by default. Retries can add charges.
 
 ```bash
 umask 077

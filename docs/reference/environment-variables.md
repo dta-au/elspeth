@@ -56,8 +56,11 @@ By default, ELSPETH will refuse to run without this key if your config contains 
 The same holds for a fixed web address with a credential in its query, such as `?api_key=...`, `?sig=...`, `?jwt=...` or the `?code=...` of an Azure function, in the `url` of `web_scrape` or `blob_fetch`.
 If a row supplies the address or a redirect leads to it, a missing key fails only that row. The reason names the variable and omits the address.
 
-Generate 32 random bytes once in your secret store. Load the same hex-encoded
-value as `ELSPETH_FINGERPRINT_KEY` for each run, resume and verification.
+For a new installation, generate the key once with `openssl rand -hex 32`.
+Save it in your secret store before the first run. For local development,
+an untracked `.env` in the directory where you start the CLI can hold a
+separate development key. Load the same value as `ELSPETH_FINGERPRINT_KEY`
+for each run, resume and verification in that environment.
 
 With a fingerprint key, the id of a step and the configuration hashes of a run
 are made from the options of the step, with a fingerprint in the place of each
@@ -135,9 +138,11 @@ query, or fragment.
 
 Set `on` to enable review and the library. Every run then needs approval of
 that exact pipeline version by an approver other than its author. Otherwise
-start returns HTTP 409. For readiness set `ELSPETH_WEB__COMPARTMENT_ID` to a
-nonblank marking. With local sign-in also set `ELSPETH_WEB__REGISTRATION_MODE`
-to `closed` or `email_verified`.
+start returns HTTP 409. With governance on, `/api/ready` reports not ready
+until you set `ELSPETH_WEB__COMPARTMENT_ID` and, for local sign-in, set
+`ELSPETH_WEB__REGISTRATION_MODE` to `closed` or `email_verified`.
+A failed readiness check leaves governance on. Settings validation rejects
+a blank compartment marking.
 
 ---
 
@@ -181,8 +186,8 @@ a target.
 | `ELSPETH_WEB__LANDSCAPE_URL` | Landscape database URL. Keep it distinct from the session database. |
 | `ELSPETH_WEB__DATA_DIR` | Persistent application data directory. |
 | `ELSPETH_WEB__PAYLOAD_STORE_PATH` | Persistent payload directory. Payload persistence is separate from database persistence. |
-| `ELSPETH_WEB__SECRET_KEY` | Required session-token signing secret. Generate at least 32 random bytes and keep the value stable across restarts. |
-| `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` | Required base64-encoded shareable-link signing key. Generate 32 random bytes in your secret store and reuse the encoded value across restarts. |
+| `ELSPETH_WEB__SECRET_KEY` | Required session-token signing secret. Generate at least 32 random bytes once with `openssl rand -hex 32`. Save it in your secret store and reuse it across restarts. |
+| `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` | Required base64-encoded shareable-link signing key. Generate once with `openssl rand -base64 32`. Save it in your secret store and reuse it across restarts. |
 | `ELSPETH_WEB__SECRET_WIRING_ALLOWLIST` | JSON array of allowed destinations. The default `[]` permits none. For example `[{"secret":"OPENROUTER_API_KEY","component_type":"transform","plugin":"llm","option_key":"api_key"}]`. Azure Blob SAS and service-principal rules require `secret` and `origin`; managed-identity rules use `option_key: "use_managed_identity"`, omit `secret`, and require `origin`. |
 | `ELSPETH_WEB__COMPOSER_MAX_COMPOSITION_TURNS` | Required positive maximum for Composer build/revision turns. The standalone Docker example uses `15`. |
 | `ELSPETH_WEB__COMPOSER_CONTEXT_MAX_PROMPT_TOKENS` | Required positive prompt-token limit of the model gateway in front of the Composer. There is no default; the server will not start without it. To keep its conservative token estimate under this limit, the Composer leaves out history: earlier turns of the conversation only, never the turn in progress. This applies to compose-loop, planner and advisor requests. A request still over the estimate once no history is left to leave out is sent and recorded as over the estimate (`over_estimate`); the estimate never stops a request. For compose-loop and planner requests only `COMPOSER_PLANNER_MAX_REQUEST_BYTES` refuses one. The advisor leaves out earlier turns by age (see "Advisor input allowance" below for its other bounds) and does not use the shed marks or the byte maximum. When the provider or gateway rejects a compose-loop, planner, optional reply or advisor review request as over the model's context limit, or a provider or proxy refuses it with HTTP 413, the request is sent once more with every earlier turn left out; it is never resent unchanged. On the direct Anthropic route a 413 is not recognised and stays an ordinary rejected request. A context-limit rejection is recognised from a structured code in the provider's error, from the client library's context-window exception (which the library assigns on some routes by matching the provider's message), or from a fixed list of gateway wordings; one recognised by none of these fails as an ordinary provider error. If the resend is rejected too: a compose-loop or planner turn is refused as too large (as it is when there was no earlier turn to leave out), the optional reply is reported unavailable as before, and the advisor review is recorded as a rejected request. The standalone Docker example uses `200000` as a placeholder; set your gateway's actual limit. |
@@ -201,7 +206,11 @@ without query options. Use distinct files for sessions, Landscape and local
 authentication. Symlink targets and hard links to another store are refused.
 
 For `aws-ecs`, both PostgreSQL URLs require `sslmode=verify-full` and
-`sslrootcert=/etc/elspeth/rds/global-bundle.pem`. Set `ELSPETH_WEB__OPERATOR_TELEMETRY=aws-otlp`
+`sslrootcert=/etc/elspeth/rds/global-bundle.pem`. Startup and
+`elspeth doctor aws-ecs` refuse missing or different values for either
+setting before opening a database connection.
+
+Set `ELSPETH_WEB__OPERATOR_TELEMETRY=aws-otlp`
 and supply the six corresponding settings with prefix `ELSPETH_WEB__OPERATOR_TELEMETRY_`
 and suffixes `ENVIRONMENT`, `RELEASE`, `ECS_CLUSTER`, `ECS_SERVICE`,
 `TASK_DEFINITION_FAMILY` and `TASK_DEFINITION_REVISION`.
@@ -1124,6 +1133,9 @@ Used by the `azure_prompt_shield` transform plugin.
 |----------|---------|
 | `AZURE_DOCUMENT_INTELLIGENCE_KEY` | API key for Azure AI Document Intelligence |
 
+For `azure_document_intelligence`, set `options.api_key` to
+`${AZURE_DOCUMENT_INTELLIGENCE_KEY}` and supply the resource URL explicitly
+in `options.endpoint`.
 
 ### Azure Content Understanding
 
@@ -1131,6 +1143,9 @@ Used by the `azure_prompt_shield` transform plugin.
 |----------|---------|
 | `AZURE_CONTENT_UNDERSTANDING_KEY` | API key for the Azure AI Foundry / AI Services resource that hosts Content Understanding |
 
+For `azure_content_understanding`, set `options.api_key` to
+`${AZURE_CONTENT_UNDERSTANDING_KEY}` and supply the resource URL explicitly
+in `options.endpoint`.
 
 ### Azure Blob Storage
 

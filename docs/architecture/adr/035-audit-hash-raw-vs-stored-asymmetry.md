@@ -147,13 +147,13 @@ that basis, and that judgement is affirmed here.
 - An auditor following the `validation_errors` → `rows` link and seeing
   two different hashes for one row has a recorded explanation: one
   fingerprints the raw input, the other the stored row.
-> 2027-01-01 — The four entries mentioned here and in the follow-up were removed with the separate fallbacks.
-
 - The four signed cicd-judge allowlist entries in
   `config/cicd/enforce_tier_model/core.yaml` (the `create_row`,
   `record_validation_error`, and transform-errors fallbacks) can be
   back-linked to this ADR, turning their inline rationales into a
   traceable decision.
+
+> 2027-01-01 — The four entries mentioned here and in the follow-up were removed with the separate fallbacks.
 
 ### Negative Consequences
 

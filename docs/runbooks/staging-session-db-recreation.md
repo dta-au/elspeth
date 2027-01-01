@@ -68,16 +68,29 @@ This does not authorize schema repair, restamping, migration, or cleanup.
 Read-only probes must observe committed WAL content: do not use `immutable=1`
 for a live store, because a main-file-only observation can miss that content.
 
-Keep the original `auth.db` with its application. Set up local accounts in the new installation.
+Local sign-in checks the schema of `auth.db` independently and refuses
+an unsupported store without changing it. Keep the original `auth.db`
+with its application. Set up local accounts in the new installation.
 
 ### Current Procedure
 
 1. Identify the configured session and Landscape targets without printing
    credentials. Preserve existing stores and their sidecars; do not run any
    historical reset procedure.
+   Check `ELSPETH_WEB__SESSION_DB_URL` and `ELSPETH_WEB__LANDSCAPE_URL`
+   separately. If unset, their respective defaults are `sessions.db` and
+   `runs/audit.db` under `ELSPETH_WEB__DATA_DIR` (by default `data` in the
+   service’s working directory).
 2. Finish interrupted runs and export pipelines with the original installation
    before shutdown. Stop all clients and back up both databases, payloads,
    change journals and Web data together. Keep them with the old application.
+   The Sessions database contains any saved user secrets. Anyone with a copy
+   and the matching `secret_key` can decrypt them. Restrict access to the
+   database, its sidecars and its backups. Decide how long to keep the
+   backups and whether to use a new `secret_key` for the new installation.
+   If the installation has admitted users, follow the
+   [identity export steps](identity-workflow-cutover.md#export-the-people-from-the-stopped-old-store)
+   while it is stopped.
    Use Sessions 89 and Landscape 59 on fresh targets.
    Choose a new Web data directory and a separate empty or absent payload
    directory per Landscape. For [managed SQLite](../../deploy/linux-systemd/README.md)
@@ -85,6 +98,8 @@ Keep the original `auth.db` with its application. Set up local accounts in the n
    For external PostgreSQL [initialize the schemas and run the runtime doctor](../../CHANGELOG.md#web-and-composer).
 3. After separately authorized initialization of new targets or successful
    admission of existing compatible stores, verify their schema identities.
+   A fresh Sessions store has no admissions. After verification,
+   [admit people in the new store](identity-workflow-cutover.md#admit-people-again-in-the-new-store).
    For existing SQLite files, use read-only probes so an incorrect path cannot
    create a database:
 
@@ -96,9 +111,25 @@ sqlite3 -readonly "$LANDSCAPE_PATH" 'PRAGMA user_version;'  # expect 59 (== SQLI
 These epoch probes supplement exact shape admission; they do not replace it.
 Record the session-epoch-89/Landscape-epoch-59 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
-After separately authorized startup, a fresh test session can complete the
-freeform Build step, run the pipeline, and inspect its recorded audit story.
-Do not reset an existing user's tutorial or data to perform this verification.
+After authorized startup, test sign-in and permission to make chargeable
+calls separately. Check that required user secrets have been
+re-entered. With a fresh test account, complete the tutorial’s freeform Build step,
+run the pipeline, inspect its recorded audit story and finish the tutorial.
+Check that the pipeline opens in Composer. Do not reset an existing user's
+tutorial or data to perform this verification. If verification fails, keep
+traffic stopped and preserve the stores and logs for diagnosis.
+
+### Daily token limits
+
+Check the active policies for the person and the container.
+`quota_default_tokens_per_day` requires a personal policy and
+`quota_container_tokens_per_day` requires a container policy when set.
+Explicit policies apply even without startup defaults. A missing required policy refuses
+chargeable work with `quota_policy_missing`. For each UTC day, ELSPETH sums
+reported prompt and completion tokens. Open calls add nothing until settlement.
+Missing counts stay unknown in the ledger and add nothing to the total.
+Once either total reaches its limit, ELSPETH refuses new chargeable work
+with `quota_exceeded`.
 
 ### What the derived keys change across this boundary
 

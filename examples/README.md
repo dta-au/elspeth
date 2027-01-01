@@ -113,7 +113,10 @@ New in 0.6.0: examples that demonstrate concurrent in-process token scheduling
 ### OpenRouter LLM (real API — requires `OPENROUTER_API_KEY`)
 
 Row data goes to OpenRouter and the model provider at your account’s expense.
-Load `OPENROUTER_API_KEY` and a stable `ELSPETH_FINGERPRINT_KEY`.
+Obtain an [OpenRouter API key](https://openrouter.ai/keys) and export it
+as `OPENROUTER_API_KEY`. Load the saved `ELSPETH_FINGERPRINT_KEY` for audit fingerprints.
+For a new installation, generate the [fingerprint key](../docs/reference/environment-variables.md#elspeth_fingerprint_key)
+once with `openssl rand -hex 32` and keep it in your secret store for reuse.
 The multi-query stress example schedules 5,000 queries before retries.
 
 | Example | What It Demonstrates |
@@ -137,7 +140,9 @@ Azure charges your subscription for service use. Review which files, rows and pr
 
 ### Power Automate
 
-[Power Automate](power_automate/) uses two flow trigger URLs for live reads and writes. Start with its credential-free check.
+[Power Automate](power_automate/) uses two secret flow trigger URLs.
+The source reads a snapshot in pages. The sink checks the status of each
+delivery by ID when reconciling writes. Start with the credential-free check.
 
 ### AWS (requires AWS credentials)
 
@@ -196,6 +201,11 @@ Some examples deliberately exercise failure accounting:
 | ChaosLLM / ChaosWeb realistic fault profiles | Stochastic `COMPLETED`, `PARTIAL`, or preflight failure depending on injected faults; verify every ingested row reached a result or error sink |
 
 ## Resetting examples
+
+Check `landscape.url` and `payload_store.base_path` in the selected settings.
+For example, `threshold_gate` keeps `audit.db` and `payloads/` together in
+`runs/`. Some variants use `runs_<variant>/`. ELSPETH refuses a payload
+directory that belongs to another audit database.
 
 Use a fresh checkout for a fresh run. Keep each database, its journal, payloads
 and outputs unchanged with the application that wrote them. `examples/reset.sh`

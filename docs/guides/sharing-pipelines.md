@@ -32,8 +32,9 @@ ELSPETH 0.8.22 refuses links from earlier releases.
 
 ### Required: `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY`
 
-Generate 32 random bytes once in your secret store. Supply their base64 encoding
-through this environment variable on every web replica.
+Web refuses to start without this key. Generate it once with
+`openssl rand -base64 32` and keep the 44-character result in your secret
+store. Supply the same encoded value on every Web replica and restart.
 
 The key must:
 
@@ -239,7 +240,7 @@ requires a signed-in user and an active grant.
 
 **Procedure:**
 
-1. Generate a replacement in the secret store.
+1. Have the secret store capture a replacement with `openssl rand -base64 32`.
 2. Update `ELSPETH_WEB__SHAREABLE_LINK_SIGNING_KEY` on every replica.
 3. **Restart the web service.** The service will load the new key and
    reject every outstanding token immediately.

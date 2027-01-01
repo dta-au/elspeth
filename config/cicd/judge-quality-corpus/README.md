@@ -11,7 +11,9 @@ corpus and offline tests remain available for prompt or model changes.
 
 With operator approval, use the operator’s Codex account for read-only review
 of the corpus and source. Confirm the material and account budget first.
-OpenRouter is a separately authorised, paid alternative limited to the supplied excerpts.
+OpenRouter is a separately authorised, paid alternative limited to the supplied
+excerpts. It uses the operator’s `OPENROUTER_API_KEY`. Automatic CI never
+retries a live validation or switches to another provider.
 
 ```bash
 PYTHONPATH=elspeth-lints/src uv run python -m elspeth_lints.core.cli \

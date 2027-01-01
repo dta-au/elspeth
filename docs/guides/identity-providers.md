@@ -43,6 +43,7 @@ Use **local authentication** when:
 - The deployment is a single-operator instance where a directory would be
   ceremony rather than control.
 
+Local authentication is fully supported.
 Only local authentication accepts `dev_admin_user`. It lets one named user
 manage local accounts. Active administrators retain that access without it.
 
@@ -444,7 +445,8 @@ elspeth composer users bootstrap-admin "$ELSPETH_WEB__AUTH_PROVIDER" "$SUBJECT" 
 The command creates or binds the identity row, activates it, grants a
 deployment-wide `admin` and records the
 activation in Landscape. Supply both quota flags to set the initial allowance.
-The command does not read the web quota defaults itself. An administrator
+The command does not read the web quota defaults or require a seed entry
+in the deployment configuration. An administrator
 cannot also hold `user`. In **People & access**, admit a separate account with
 the `user` role to build and run pipelines.
 
@@ -657,12 +659,30 @@ Check the startup log for settings and discovery errors.
 
 ### Sign-in fails in the browser
 
-| Symptom | Cause |
-| ------- | ----- |
-| `/api/auth/sso/start` returns 404, and no sign-in button appears | `auth_provider=local`. The single sign-on routes do not exist on a local deployment. |
-| The sign-in page shows `Single sign-on is not configured on this deployment` instead of a sign-in button | No start URL was published for the selected provider. A provider whose single sign-on runtime cannot be built refuses to start — the log names `<provider> is not wired for single sign-on: missing <settings>` — so this banner should not appear on a deployment that is serving at all. |
-| The provider refuses before ELSPETH is reached, citing the redirect URI | The registered URI must match `public_base_url` without a trailing slash plus `/api/auth/sso/callback`. |
-| `Single sign-on failed. Please try again.` | Start again in the same browser with cookies enabled. If the problem persists, ask the administrator to check the provider configuration and [admission](#admitting-the-first-person). |
+If the browser says `Single sign-on failed. Please try again.`, start again
+in the same browser with cookies enabled. For failures during the provider
+callback or sign-in completion, check `failure_category` on the `auth_failure`
+event in the
+[authentication audit record](../security-assurance/06-identity-and-access.md#16-recording-authentication-events)
+in Landscape’s `auth_events` table.
+
+| Condition | Administrator action |
+| --------- | -------------------- |
+| `/api/auth/sso/start` returns 404, and no sign-in button appears | Check `auth_provider`. Local sign-in has no single sign-on routes. |
+| The sign-in page shows `Single sign-on is not configured on this deployment` instead of a sign-in button | Check `sso_start_url` in `/api/auth/config`. The banner means the provider has no published start URL. An incomplete provider setup normally stops startup, so check the log for `<provider> is not wired for single sign-on: missing <settings>`. |
+| The provider refuses before ELSPETH is reached, citing the redirect URI | Register `public_base_url` without a trailing slash plus `/api/auth/sso/callback`. |
+| First sign-in without prior admission or an applicable administrator seed | The account stays pending until an administrator activates it. Verify the person and choose **Approve access** in **People & access**. If there is no administrator, see [Admitting the first person](#admitting-the-first-person). |
+| Disabled account | Check the reason in the audit history. Confirm the person still needs access before choosing **Enable access**. |
+| The provider reports a different email address for the same subject | ELSPETH refuses sign-in and automatically disables the account (`rebound`). Verify the change with the provider before re-enabling the account, which accepts the new address as the baseline. For the last active human administrator, ELSPETH refuses sign-in but leaves the account active. |
+| Entra tenant check failed | Check that the token includes `tid` and that it matches `entra_tenant_id`. Ask the person to use the configured directory. |
+| Google domain or email check failed | Check that the person uses a Workspace account in `google_hosted_domain` with a verified email address. Personal accounts, other domains and unverified addresses are refused. |
+| Provider reports an error | Check the provider’s sign-in log and the application registration, including the redirect URI. |
+| Provider unavailable | Check service status and connectivity from the Web host to the provider, then retry when service returns. |
+| Sign-in handoff failed | The handoff code is short-lived and single-use. Ask the person to start again in the same browser with cookies enabled. If the problem persists, check the provider configuration and [admission](#admitting-the-first-person). |
+
+For API admission, page through `GET /api/auth/admin/identities?access_state=pending`
+with `limit` and `offset`. For each approved person, send `role` and `note`
+to `POST /api/auth/admin/identities/{identity_id}/activate`.
 
 ### If you are upgrading
 

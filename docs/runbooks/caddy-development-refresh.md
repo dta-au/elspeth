@@ -68,6 +68,9 @@ the backend healthy while the SPA returns an error.
 
 ## 3. Restart the backend
 
+After editing the bundled Composer skill text, restart `elspeth-web.service`.
+The process caches the text, so a reload is insufficient.
+
 The development unit is operator-local and host-specific. Compare it with the
 installed unit before restart:
 
@@ -127,6 +130,10 @@ Success requires:
 - the public health and readiness probes return HTTP 200;
 - the SPA root is readable through both paths; and
 - a browser reload shows no new console or failed-asset errors.
+
+If the Composer skill changed, start a fresh session with approved test
+data and check that the assistant follows the new guidance. This sends
+the prompt to the configured model provider and can incur charges.
 
 ## Troubleshooting
 

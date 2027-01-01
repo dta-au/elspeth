@@ -39,7 +39,10 @@ This guide covers common errors and their solutions when running ELSPETH pipelin
 **Solution:**
 
 Load the saved [fingerprint key](../reference/environment-variables.md#elspeth_fingerprint_key).
-For containers, follow the [Docker guide](docker.md).
+For a new installation, generate it once with `openssl rand -hex 32` and
+save it before the first run. For local development, keep the value in an
+untracked `.env` in the directory where you start the CLI. For containers,
+follow the [Docker instructions](docker.md#secrets-not-fingerprinted).
 
 ---
 
