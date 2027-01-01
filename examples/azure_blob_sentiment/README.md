@@ -278,9 +278,9 @@ Available variables:
 Content Safety and Prompt Shield should support pooled execution.
 **Not yet met in 0.8.22:** Both checks use the settings in [settings.yaml](settings.yaml) and reject `pool_size`, so set it only on the LLM step.
 
-Both checks use the same deployment credentials. The pooled LLM step uses
-additive increase and multiplicative decrease (AIMD) to back off on rate
-limits and gradually increase throughput again.
+Both checks use the same deployment credentials. On the LLM step, `pool_size`
+sets how many questions about one row are asked at the same time. This example
+asks one question per row, so it makes no difference here.
 
 ```yaml
 - plugin: azure_content_safety
