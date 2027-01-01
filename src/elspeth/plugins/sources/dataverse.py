@@ -1026,7 +1026,8 @@ class DataverseSource(BaseSource):
                 page_iterator = self._client.paginate_fetchxml(entity_set_name, self._fetch_xml, annotations=annotations)
 
             for received_page in page_iterator:
-                page = received_page.for_source_read(require_odata_link=self._entity is not None)
+                wants_more = self._top is None or source_row_index + len(received_page.rows) < self._top
+                page = received_page.for_source_read(require_odata_link=self._entity is not None and wants_more)
                 # Record successful page fetch — use the actual URL from the
                 # response DTO, not the rebuilt initial URL. For pages 2+, the
                 # actual URL is the nextLink from the previous page.

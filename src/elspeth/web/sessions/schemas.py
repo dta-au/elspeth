@@ -119,7 +119,9 @@ class _SessionOperationRequest(BaseModel):
 
 
 def _require_visible_content(value: str, *, field_label: str) -> str:
-    """Reject strings that contain no visible characters."""
+    """Reject strings that cannot be stored or contain no visible characters."""
+    if "\x00" in value:
+        raise ValueError(f"{field_label} must not contain NUL (U+0000). Remove it and send again.")
     if not has_visible_content(value):
         raise ValueError(f"{field_label} must contain at least one visible character")
     return value
@@ -195,8 +197,6 @@ class SendMessageRequest(_SessionOperationRequest):
     @field_validator("content")
     @classmethod
     def _validate_content(cls, value: str) -> str:
-        if "\x00" in value:
-            raise ValueError("Remove NUL (U+0000) from your message and send it again.")
         return _require_visible_content(value, field_label="Message content")
 
 

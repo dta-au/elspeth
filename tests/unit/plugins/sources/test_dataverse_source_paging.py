@@ -141,3 +141,15 @@ def test_odata_continuation_error_belongs_to_the_page_that_promised_more() -> No
     assert second["request_data"]["url"] == fingerprint_url(second_url)
     assert second["error"]["status_code"] == 200
     assert second["error"]["reason"] == "protocol_violation"
+
+
+@pytest.mark.parametrize("received", [1, 2])
+def test_a_reached_top_needs_no_further_page(received: int) -> None:
+    data = [{"contactid": str(number)} for number in range(received)]
+    with _offline_source(dv._base_config(top=2)) as (rows, _):
+        respx.get(path="/api/data/v9.2/contacts").respond(200, json={"value": data, _MORE: True})
+        if received == 2:
+            assert [row.row for row in rows] == data
+        else:
+            with pytest.raises(DataverseClientError, match="without providing"):
+                list(rows)
