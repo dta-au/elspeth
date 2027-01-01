@@ -86,8 +86,14 @@ in the agents' memory, not here.
 |---|---|---|---|
 | **Maintainer** | The project owner | Direction, the scope of each release, and everything that is hard to undo | |
 | **Integration monitor** | One session for the whole project | The independent view of all lines, the scope, the shared machine, the first point of contact for the maintainer | Ordinary fixes, fix reviews, landings |
-| **Branch lead** | One session for each release line | The plan, triage, briefs, the decisive read of every change, landing, the integration branch and its board | Bulk building. A lead's context is the scarcest resource in its line |
+| **Branch lead** | One session for each release line, always three: a working lead, a planning lead and a collector | The plan, triage, briefs, the decisive read of every change, landing, the integration branch and its board | Bulk building. A lead's context is the scarcest resource in its line |
 | **Builder, bug fixer, reviewer** | Temporary AI agents, started by a branch lead for one piece of work | The brief they were given | Merging, pushing, editing the CHANGELOG, stopping processes, starting more work |
+
+**The three leads.** The working lead builds its release and brings it out. The
+planning lead, one release ahead, supports the working lead and plans its own
+release. The collector, two releases ahead, gathers scope and writes the
+packages, and builds nothing. When a release is out, everybody moves up one
+place and a new collector starts.
 
 Every role except the maintainer's is held by an AI agent. "Independent
 reviewer" in this book means an agent that has not worked on the piece. It

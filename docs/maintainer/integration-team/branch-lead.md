@@ -113,6 +113,28 @@ that the repair is not needed.
 - Count before you start something. At the limit of packages or worktrees, land
   or close one; do not look for a way around the limit.
 
+## The three leads, and if you are the collector
+
+There are always three leads. The working lead builds its release and brings it
+out. The planning lead, one release ahead, supports it and plans its own. The
+collector, two releases ahead, gathers scope and writes the packages.
+
+If you are the collector:
+
+- Take in scope: wishes, finds that the other two releases do not need, and what
+  must be done before the next major version. Each becomes a package on the
+  shelf or joins one that is there. Write the scope and a size, not yet a full
+  design.
+- Build nothing: no product code on a branch, no landing, no wide test run. Read
+  the code as much as you need. Agree a short trial that only settles a size
+  with the monitor first, and throw it away afterwards.
+- Being idle is fine. Do not look for work to fill the time.
+- Propose a small core for your release, with what moves out. The maintainer
+  chooses it and starts the release, and only then does building begin.
+- Give a proven P0 or P1 to the working lead at once.
+- When the line moves up, you become the planning lead. Hand what was not chosen
+  to the new collector through the custody table of each package.
+
 ## Packages
 
 - A decision about a package goes into its `PACK.md` at the moment you take it,

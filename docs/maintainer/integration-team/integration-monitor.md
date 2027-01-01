@@ -97,6 +97,19 @@ Measure each line against its core intent. A package outside it needs a reason:
 a P0 or P1, or code that is open anyway. The maintainer chooses the packages
 that must go in, and a release is judged by whether they are in.
 
+There are always three leads: working, planning and collector
+([roles](../integration-book.md#2-roles-and-decisions)). Hold the line to it:
+
+- When a release is out, everybody moves up one place. If the new collector is
+  missing, tell the maintainer in each report until one is there, and have the
+  handover ready.
+- New scope goes to the collector by default, not into the release being built.
+- The collector builds nothing before the maintainer starts its release. If work
+  starts earlier, hold it. If the maintainer asks for early work there, remind
+  them of this rule in one sentence, say what it takes away from the release
+  being built, and then do what they decide.
+- A quiet collector is not standing still.
+
 | Watch for | Signs |
 |---|---|
 | **Work nobody asked for** | A remark became a work item. A side idea entered this release. A package has no line in the plan |
