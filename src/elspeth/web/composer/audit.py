@@ -55,9 +55,11 @@ from uuid import UUID
 
 import rfc8785
 from pydantic import BaseModel, ValidationError
+from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.composer_admission import AdmittedOperation
 from elspeth.contracts.composer_audit import (
+    DATABASE_FAILURE,
     CanonicalArguments,
     CanonicalValidationCode,
     CanonicalValidationDiagnostic,
@@ -105,6 +107,7 @@ __all__ = [
     "dispatch_with_audit",
     "finish_arg_error",
     "finish_cancelled",
+    "finish_dispatch_failure",
     "finish_plugin_crash",
     "finish_success",
     "interleave_planner_audit_records",
@@ -1181,9 +1184,18 @@ def finish_plugin_crash(
     are already in hand, and writing the record is a single in-memory
     list append.
     """
+    return _finish_exception(audit, exc, ComposerToolStatus.PLUGIN_CRASH)
+
+
+def finish_dispatch_failure(audit: DispatchAudit, *, exc: BaseException) -> ComposerToolInvocation:
+    status = ComposerToolStatus.FAILED if isinstance(exc, OperationalError) else ComposerToolStatus.PLUGIN_CRASH
+    return _finish_exception(audit, exc, status)
+
+
+def _finish_exception(audit: DispatchAudit, exc: BaseException, status: ComposerToolStatus) -> ComposerToolInvocation:
     from elspeth.web.composer.private_diagnostic_facts import capture_failure_facts
 
-    cls_name = type(exc).__name__
+    cls_name, message = DATABASE_FAILURE if status is ComposerToolStatus.FAILED else (type(exc).__name__, type(exc).__name__)
     return ComposerToolInvocation(
         tool_call_id=audit.tool_call_id,
         tool_name=audit.tool_name,
@@ -1191,9 +1203,9 @@ def finish_plugin_crash(
         arguments_hash=audit.arguments_hash,
         result_canonical=None,
         result_hash=None,
-        status=ComposerToolStatus.PLUGIN_CRASH,
+        status=status,
         error_class=cls_name,
-        error_message=cls_name,
+        error_message=message,
         private_failure=capture_failure_facts(exc),
         version_before=audit.version_before,
         version_after=None,
@@ -1310,11 +1322,9 @@ async def dispatch_with_audit[ResultT: AuditedDispatchResult](
         :class:`ComposerToolStatus.PLUGIN_CRASH` before the exception
         propagates. Closes blocker B2 from the panel review (2026-05-04).
 
-    PLUGIN_CRASH (general)
-        ``do_dispatch`` raised any other ``Exception`` subclass. Same
-        pattern: capture in except, record in ``finally``, propagate
-        so the caller's ``except Exception`` block can wrap with
-        :meth:`ComposerPluginCrashError.capture`.
+    FAILED / PLUGIN_CRASH (general)
+        A database interruption records FAILED. Other handler exceptions
+        record PLUGIN_CRASH. Both propagate after recording.
 
     CANCELLED / PLUGIN_CRASH (BaseException)
         ``do_dispatch`` raised an exception that does NOT inherit from
@@ -1398,14 +1408,9 @@ async def dispatch_with_audit[ResultT: AuditedDispatchResult](
             # ``raise`` here exited the compose loop with an unrecorded
             # dispatch — an audit hole on the most invariant-critical
             # class of failure.
-            status = ComposerToolStatus.PLUGIN_CRASH
             crash_exc = narrow_exc
             raise
         except Exception as plugin_exc:
-            # General PLUGIN_CRASH path — caller wraps with
-            # ComposerPluginCrashError.capture(...) which threads the
-            # recorder buffer through to the route handler.
-            status = ComposerToolStatus.PLUGIN_CRASH
             crash_exc = plugin_exc
             raise
 
@@ -1425,7 +1430,9 @@ async def dispatch_with_audit[ResultT: AuditedDispatchResult](
         # handlers above do not catch. We reconstruct the exception via
         # sys.exc_info() and record CANCELLED for coordinator cancellation
         # or PLUGIN_CRASH for other BaseException subclasses before it leaves.
-        if status is None and completed is None:
+        if crash_exc is not None:
+            recorder.record(finish_dispatch_failure(audit, exc=crash_exc))
+        elif status is None and completed is None:
             current_exc = sys.exc_info()[1]
             if current_exc is None:
                 raise RuntimeError("dispatch_with_audit: no completed result or propagating exception")
@@ -1468,10 +1475,6 @@ async def dispatch_with_audit[ResultT: AuditedDispatchResult](
                     error_payload=arg_error_payload,
                 )
             )
-        else:  # ComposerToolStatus.PLUGIN_CRASH (typed handlers)
-            if crash_exc is None:
-                raise RuntimeError("dispatch_with_audit: PLUGIN_CRASH status with no captured exception")
-            recorder.record(finish_plugin_crash(audit, exc=crash_exc))
 
 
 def _result_to_audit_payload(result: AuditedDispatchResult) -> Mapping[str, Any]:

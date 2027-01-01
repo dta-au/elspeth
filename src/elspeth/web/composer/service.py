@@ -3707,6 +3707,7 @@ class ComposerServiceImpl:
                         not _cancellation_requested.is_set()
                         and dispatch_result.advisor_compose_timeout is None
                         and dispatch_result.advisor_failure is None
+                        and dispatch_result.database_failure is None
                     ):
                         try:
                             await self._advisor_checkpoint._maybe_run_early_checkpoint(
@@ -3838,6 +3839,11 @@ class ComposerServiceImpl:
                 for elision_index in sorted(pending_advisor_elision_indices, reverse=True):
                     del llm_messages[elision_index]
                 pending_advisor_elision_indices = []
+            if dispatch.database_failure is not None:
+                failure = dispatch.database_failure
+                if pending_checkpoint_failures:
+                    raise _checkpoint_failure_group(failure, pending_checkpoint_failures, deferred_cancel, recorder)
+                raise ComposerToolFailure(failure, tool_invocations=(), llm_calls=recorder.llm_calls) from failure
             if dispatch.plugin_crash is not None:
                 # Plugin-crash propagation discipline (plan §5.7): the
                 # capture in P3 already snapshotted `state` after every

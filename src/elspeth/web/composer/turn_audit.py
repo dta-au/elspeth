@@ -287,6 +287,7 @@ async def persist_turn_audit(
     )
 
     redacted_assistant_tool_calls: tuple[StoredAssistantToolCall, ...] = ()
+    interrupted = {item.tool_call_id for item in private_invocations if item.database_interrupted}
     for index, tool_outcome in enumerate(tool_outcomes):
         tc = tool_outcome.call
         turn_arguments: TurnCallArguments | NonObjectCallArguments | RawCallText
@@ -317,7 +318,7 @@ async def persist_turn_audit(
         is_arg_error = tool_outcome.error_class is not None and not (crash_pending and index == len(tool_outcomes) - 1)
         if tool_outcome.error_category is ToolArgumentErrorCategory.TOOL_NOT_OFFERED:
             persisted_arguments = RefusedCallArguments()
-        elif is_arg_error:
+        elif is_arg_error and tc.id not in interrupted:
             persisted_arguments = arg_error_arguments(error_class=tool_outcome.error_class, field_count=sent_field_count(turn_arguments))
         elif tc.function.name in MANIFEST:
             try:
@@ -395,6 +396,8 @@ async def persist_turn_audit(
         crashed = crash_pending and index == len(tool_outcomes) - 1 and tool_outcome.error_class is not None
         if tool_outcome.error_class is None:
             display_status = None
+        elif tool_outcome.call.id in interrupted:
+            display_status = ComposerToolStatus.FAILED
         elif crashed:
             display_status = ComposerToolStatus.PLUGIN_CRASH
         else:
@@ -500,6 +503,7 @@ async def persist_turn_audit(
             for invocation in private_invocations
             if invocation.private_failure is not None
         )
+        refused = tuple(item for item in tool_outcomes if item.call.id not in interrupted) if interrupted else tool_outcomes
         checkpoint_sql = checkpoint_projection = None
         if required_work is not None:
             if type(required_work) is not RequiredWorkBinding:
@@ -518,7 +522,7 @@ async def persist_turn_audit(
                     redacted_tool_rows=redacted_tool_rows,
                     private_tool_evidence=tuple(private_tool_evidence),
                     private_tool_failures=private_tool_failures,
-                    rejection_records=build_rejection_records(tool_outcomes),
+                    rejection_records=build_rejection_records(refused),
                     parent_composition_state_id=current_state_id,
                     expected_current_state_id=current_state_id,
                     writer_principal="compose_loop",
@@ -534,7 +538,7 @@ async def persist_turn_audit(
                     redacted_tool_rows=redacted_tool_rows,
                     private_tool_evidence=tuple(private_tool_evidence),
                     private_tool_failures=private_tool_failures,
-                    rejection_records=build_rejection_records(tool_outcomes),
+                    rejection_records=build_rejection_records(refused),
                     parent_composition_state_id=current_state_id,
                     expected_current_state_id=current_state_id,
                     writer_principal="compose_loop",

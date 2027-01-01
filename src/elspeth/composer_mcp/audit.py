@@ -103,7 +103,7 @@ def _sidecar_variants(
     if type(arguments_canonical) is not str or type(arguments_hash) is not str:
         raise AuditIntegrityError("arguments digest pair must contain strings")
     _check_digest("arguments", arguments_canonical, arguments_hash)
-    if result_canonical is not None or result_hash is not None:
+    if status is ComposerToolStatus.FAILED or result_canonical is not None or result_hash is not None:
         if type(result_canonical) is not str or type(result_hash) is not str:
             raise AuditIntegrityError("result digest pair must contain two strings or two nulls")
         _check_digest("result", result_canonical, result_hash)

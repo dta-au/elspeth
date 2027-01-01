@@ -65,6 +65,8 @@ from elspeth.web.execution.schemas import ValidationResult
 from elspeth.web.sessions._persist_payload import AuditOutcome, RedactedToolRow
 
 if TYPE_CHECKING:
+    from sqlalchemy.exc import OperationalError
+
     from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointVerdict
     from elspeth.web.composer.turn_effects import BlobDeliveryAttempt
 
@@ -434,6 +436,7 @@ class _DispatchOutcome:
     # The session head the batch ended on: ``pre_state_id``, unless a review
     # was decided at once. P4 stores the batch on this head.
     current_state_id: str | None
+    database_failure: OperationalError | None = None
 
     def __post_init__(self) -> None:
         # The records in decoded_args_by_call_id hold their own content frozen;

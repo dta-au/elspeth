@@ -1377,6 +1377,8 @@ def _failed_invocation_blocker(invocation: ComposerToolInvocation, facts: _Compl
     if invocation.status is ComposerToolStatus.PLUGIN_CRASH:
         return f"{invocation.tool_name} crashed before a safe mutation completed ({invocation.error_class}: {invocation.error_message})."
     if invocation.status is ComposerToolStatus.FAILED:
+        if invocation.database_interrupted:
+            return f"{invocation.tool_name} could not finish because the database was unavailable."
         if facts is None or facts.refusal_detail is None:
             raise AuditIntegrityError("Failed composer invocation is missing its refusal payload")
         return f"{invocation.tool_name} returned success=false{facts.refusal_detail}"

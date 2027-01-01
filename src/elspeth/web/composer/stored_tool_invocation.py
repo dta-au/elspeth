@@ -13,6 +13,7 @@ from pydantic import JsonValue
 
 from elspeth.contracts.composer_admission import require_admission_reference
 from elspeth.contracts.composer_audit import (
+    DATABASE_FAILURE,
     ComposerToolInvocation,
     ComposerToolStatus,
     PublicResultVariants,
@@ -327,6 +328,7 @@ class ListedToolInvocation:
     tool_name: str
     status: ComposerToolStatus
     version_before: int
+    database_interrupted: bool
     version_after: int | None
     started_at: str
     finished_at: str
@@ -422,12 +424,19 @@ def _parse_fields(payload: Mapping[str, JsonValue], *, source: Literal["stored",
         raise AuditIntegrityError("Historical tool audit field error_category is malformed")
     error_class = nullable("error_class", str)
     error_message = nullable("error_message", str)
+    interrupted = status is ComposerToolStatus.FAILED and result is None
     actor = required("actor", str)
     cache_hit = required("cache_hit", bool)
+    if interrupted and (
+        (error_class, error_message) != DATABASE_FAILURE
+        or (cache_hit, error_category, nullable("version_after", int)) != (False, None, None)
+    ):
+        raise AuditIntegrityError("Historical tool audit has an invalid stored result variant for a database interruption")
     strict_sent = nullable("strict_sent", bool)
     wire_conformant = nullable("wire_conformant", bool)
     if source == "listed":
         return ListedToolInvocation(
+            database_interrupted=interrupted,
             tool_call_id=required("tool_call_id", str),
             tool_name=required("tool_name", str),
             status=status,

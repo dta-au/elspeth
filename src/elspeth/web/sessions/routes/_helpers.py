@@ -567,6 +567,8 @@ def _tool_call_outcome(
     refused = "success" in content and content["success"] is False
     if status is ComposerToolStatus.SUCCESS and refused:
         raise AuditIntegrityError("Tool receipt status contradicts the refusal")
+    if status is ComposerToolStatus.FAILED and receipt is not None and receipt.result_canonical is None:
+        return _ToolCallOutcome(_ToolCallOutcomeKind.FAILED, None)
     if status is ComposerToolStatus.FAILED:
         return _ToolCallOutcome(_ToolCallOutcomeKind.REJECTED, None, _tool_call_rejection(content))
     if "error_class" in content and content["error_class"]:

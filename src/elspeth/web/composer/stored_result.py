@@ -23,9 +23,10 @@ def require_invocation_display(content: str, invocation: StoredToolInvocation) -
             }
         )
     else:
+        substituted = invocation.status in (ComposerToolStatus.SUCCESS, ComposerToolStatus.FAILED)
         expected = canonical_json(
             {
-                "_redaction_status": "failure" if invocation.status is ComposerToolStatus.SUCCESS else invocation.status.value,
+                "_redaction_status": "failure" if substituted else invocation.status.value,
                 "error_class": invocation.error_class,
                 "error_message": invocation.error_message,
             }

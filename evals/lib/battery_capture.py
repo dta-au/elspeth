@@ -361,7 +361,7 @@ def outcomes_for_rows(rows: list[ToolRow]) -> dict[str, str]:
             if status is ComposerToolStatus.CANCELLED:
                 out[row.tool_call_id] = "cancelled"
                 continue
-            if status in _INCOMPLETE_FAILURE_STATUSES:
+            if status in _INCOMPLETE_FAILURE_STATUSES or invocation.database_interrupted:
                 out[row.tool_call_id] = "failed"
                 continue
             if status is ComposerToolStatus.FAILED:

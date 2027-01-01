@@ -142,20 +142,15 @@ class ComposerToolStatus(StrEnum):
     """Outcome of a single composer tool dispatch.
 
     SUCCESS    — the operation completed successfully.
-    FAILED     — the operation completed with a refusal. The result and
-                 its hash are retained, and the revision did not advance.
+    FAILED     — a refusal with a bound result and unchanged revision, or
+                 a database interruption with a cause and no result or final revision.
     ARG_ERROR  — Tier-3 boundary failure. Either ``ToolArgumentError`` was
                  raised by a handler, or pre-dispatch validation rejected
                  the LLM-supplied arguments (JSON decode failure, non-dict
                  arguments, missing schema-required paths).
     CANCELLED  — dispatch was intentionally cancelled by its coordinator.
                  This is a lifecycle outcome, not a plugin defect.
-    PLUGIN_CRASH — any exception class other than ``ToolArgumentError``
-                 escaped the handler. Plugins are system code, so this is
-                 a Tier-1/2 plugin bug (see
-                 docs/guides/data-trust-and-error-handling.md §Plugin Ownership);
-                 the audit record fixes the time and arguments at which
-                 the bug fired.
+    PLUGIN_CRASH — an unexpected handler exception in system code.
     """
 
     SUCCESS = "success"
@@ -165,11 +160,14 @@ class ComposerToolStatus(StrEnum):
     PLUGIN_CRASH = "plugin_crash"
 
 
+DATABASE_FAILURE: Final = ("OperationalError", "database_unavailable")
+
 _DISPLAY_VARIANTS: Final = MappingProxyType(
     {
         (ComposerToolStatus.SUCCESS, True): ToolResultVariant.COMPLETED,
         (ComposerToolStatus.SUCCESS, False): ToolResultVariant.SUBSTITUTION,
         (ComposerToolStatus.FAILED, True): ToolResultVariant.COMPLETED,
+        (ComposerToolStatus.FAILED, False): ToolResultVariant.SUBSTITUTION,
         (ComposerToolStatus.ARG_ERROR, True): ToolResultVariant.ARGUMENT_ERROR,
         (ComposerToolStatus.ARG_ERROR, False): ToolResultVariant.ARGUMENT_ERROR,
         (ComposerToolStatus.CANCELLED, False): ToolResultVariant.SUBSTITUTION,
@@ -402,13 +400,13 @@ class ComposerToolInvocation:
     ``result_canonical`` / ``result_hash``
         Same pair for the dispatch result. ``None`` when the dispatch did
         not complete (``ARG_ERROR`` pre-dispatch sites, ``CANCELLED``,
-        ``PLUGIN_CRASH``).
+        interrupted ``FAILED``, ``PLUGIN_CRASH``).
 
     ``status``
         See :class:`ComposerToolStatus`.
 
     ``error_class`` / ``error_message``
-        Populated on ``ARG_ERROR``, ``CANCELLED``, and ``PLUGIN_CRASH``.
+        Populated on interruptions, ``ARG_ERROR``, ``CANCELLED`` and ``PLUGIN_CRASH``.
         ``error_class`` is the name of the exception class actually raised
         (or constructed) at the recording site, never a hand-written label.
         ``error_message``
@@ -424,7 +422,7 @@ class ComposerToolInvocation:
     ``version_before`` / ``version_after``
         :attr:`CompositionState.version` immediately before and after the
         dispatch. ``version_after is None`` on paths that did not complete
-        (``ARG_ERROR`` pre-dispatch, ``CANCELLED``, ``PLUGIN_CRASH``).
+        (``ARG_ERROR`` pre-dispatch, interrupted ``FAILED``, ``CANCELLED``, ``PLUGIN_CRASH``).
         ``version_after == version_before`` on cache hits and on dispatches
         that did not mutate state.
 
@@ -549,12 +547,19 @@ class ComposerToolInvocation:
         if self.status is ComposerToolStatus.ARG_ERROR and self.error_category is None:
             raise ValueError("ComposerToolInvocation with status ARG_ERROR requires an error_category")
         if self.status is ComposerToolStatus.FAILED:
-            if self.result_canonical is None or self.result_hash is None:
+            if self.database_interrupted and self.result_hash is None and self.private_failure is not None:
+                if (self.error_class, self.error_message) != DATABASE_FAILURE or self.version_after is not None or self.cache_hit:
+                    raise ValueError("Interrupted tool invocation requires a database cause and no final revision")
+            elif self.result_canonical is None or self.result_hash is None:
                 raise ValueError("Failed composer tool invocation requires a result binding")
-            if self.version_after != self.version_before:
+            elif self.version_after != self.version_before:
                 raise ValueError("Failed composer tool invocation must preserve the revision")
         if self.status is not ComposerToolStatus.ARG_ERROR and self.error_category is not None:
             raise ValueError(f"ComposerToolInvocation with status {self.status.value} must not carry an error_category")
+
+    @property
+    def database_interrupted(self) -> bool:
+        return self.status is ComposerToolStatus.FAILED and self.result_canonical is None
 
     def to_dict(self) -> ToolInvocationRecord:
         """JSON-friendly public fields before storage-specific attribution.

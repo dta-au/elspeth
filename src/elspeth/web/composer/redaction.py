@@ -36,7 +36,7 @@ from pydantic import (
 from pydantic.json_schema import SkipJsonSchema
 
 from elspeth.contracts.blobs import BLOB_CREATORS, AllowedMimeType, BlobCreator
-from elspeth.contracts.composer_audit import ToolArgumentErrorCategory
+from elspeth.contracts.composer_audit import DATABASE_FAILURE, ToolArgumentErrorCategory
 from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.errors import AuditIntegrityError
@@ -485,6 +485,8 @@ def redact_failure_response(
     error_message: str | None,
 ) -> FailureResponseProjection:
     """Return one status-specific, value-free failure persistence projection."""
+    if status == "failed":
+        return {"_redaction_status": "failure", "error_class": DATABASE_FAILURE[0], "error_message": DATABASE_FAILURE[1]}
     if status == "cancelled":
         return {
             "_redaction_status": "cancelled",

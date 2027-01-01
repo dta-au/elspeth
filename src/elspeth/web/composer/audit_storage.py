@@ -411,7 +411,9 @@ def _redacted_result_canonical(
 
 
 def _validate_refusal_result(invocation: ComposerToolInvocation) -> None:
-    """Validate a completed refusal before projecting it into either audit view."""
+    """Only a completed refusal has a result to verify."""
+    if invocation.database_interrupted:
+        return
     if invocation.result_canonical is None or invocation.result_hash is None:
         raise AuditIntegrityError("Completed tool refusal is missing its result binding")
     result = RecordedObject.checked(invocation.result_canonical, invocation.result_hash, label="completed tool refusal")
@@ -466,6 +468,7 @@ def redacted_tool_invocation_content_and_record(
             error_message=invocation.error_message,
         )
         if invocation.status in {ComposerToolStatus.PLUGIN_CRASH, ComposerToolStatus.CANCELLED}
+        or invocation.database_interrupted
         or (invocation.status is ComposerToolStatus.SUCCESS and result_canonical is None)
         else None
     )

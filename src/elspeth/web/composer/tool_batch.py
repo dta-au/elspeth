@@ -23,6 +23,7 @@ from uuid import UUID, uuid4
 
 from pydantic import JsonValue
 from pydantic import ValidationError as PydanticValidationError
+from sqlalchemy.exc import OperationalError
 
 from elspeth.contracts.composer_audit import PrivateToolAuthoring, ToolArgumentErrorCategory
 from elspeth.contracts.composer_effect_receipts import ComposerToolCall, ToolEffectBinding
@@ -71,6 +72,7 @@ from elspeth.web.composer.audit import (
     finish_advisor_disposition,
     finish_arg_error,
     finish_cancelled,
+    finish_dispatch_failure,
     finish_plugin_crash,
     finish_success,
     rebind_dispatch_arguments,
@@ -1197,6 +1199,7 @@ async def run_tool_batch(
     # leaves the DB unchanged for the current assistant response.
     tool_outcomes: list[_ToolOutcome] = []
     plugin_crash: _PluginCrash | None = None
+    database_failure: OperationalError | None = None
     advisor_failure: Exception | None = None
     credential_refusal: CredentialMaterialRefused | None = None
     advisor_compose_timeout: Literal["pre_call", "in_flight"] | None = None
@@ -3189,15 +3192,7 @@ async def run_tool_batch(
                 # their own session-level response.
                 raise
             except Exception as tool_exc:
-                # elspeth-9c01c943a5: the session-aware dispatch converts
-                # ToolArgumentError internally, so any exception reaching
-                # here is a plugin/service bug. Without this capture it
-                # escaped run_tool_batch and surfaced as an uncoded 500
-                # with the accumulated turn state silently dropped. Route
-                # it through the same plugin-crash carrier as the sync
-                # path so the turn persists and the route layer answers
-                # with the coded envelope.
-                recorder.record(finish_plugin_crash(audit, exc=tool_exc))
+                recorder.record(finish_dispatch_failure(audit, exc=tool_exc))
                 _append_tool_outcome(
                     response=None,
                     error_class=type(tool_exc).__name__,
@@ -3205,6 +3200,9 @@ async def run_tool_batch(
                     error_message=type(tool_exc).__name__,
                     post_version=state.version,
                 )
+                if isinstance(tool_exc, OperationalError):
+                    database_failure = tool_exc
+                    break
                 plugin_crash = _PluginCrash(
                     error=ComposerPluginCrashError.capture(
                         tool_exc,
@@ -3745,10 +3743,6 @@ async def run_tool_batch(
             credential_refusal = refused
             break
         except Exception as tool_exc:
-            # Plugin-bug path: any exception class OTHER than
-            # ToolArgumentError escaping execute_tool() is a plugin
-            # bug (docs/guides/data-trust-and-error-handling.md
-            # §Plugin Ownership: System Code, Not User Code).
             # Capture the loop-local ``state`` — which has been
             # rebound to result.updated_state on every successful
             # prior iteration — so the route layer can persist the
@@ -3793,6 +3787,9 @@ async def run_tool_batch(
                 error_message=type(tool_exc).__name__,
                 post_version=state.version,
             )
+            if isinstance(tool_exc, OperationalError):
+                database_failure = tool_exc
+                break
             plugin_crash = _PluginCrash(
                 error=ComposerPluginCrashError.capture(
                     tool_exc,
@@ -3958,6 +3955,7 @@ async def run_tool_batch(
         turn_has_discovery=turn_has_discovery,
         all_cache_hits=all_cache_hits,
         plugin_crash=plugin_crash,
+        database_failure=database_failure,
         advisor_failure=advisor_failure,
         credential_refusal=credential_refusal,
         advisor_compose_timeout=advisor_compose_timeout,
@@ -3975,7 +3973,7 @@ def _source_contract_review_candidate(
     state: CompositionState,
     arguments: ReceivedToolArguments,
 ) -> CompositionState | None:
-    """Build the state the exact requested source-contract answer would authorize."""
+    """Build the state once the requested question and every other open source question are answered."""
     try:
         asked = _RequestInterpretationReviewArgumentsModel.model_validate(arguments.to_wire())
     except (PydanticValidationError, ToolArgumentError):
@@ -3992,11 +3990,16 @@ def _source_contract_review_candidate(
     expected_draft = build_source_data_contract_draft(demand, sample_header_for_source(source))
     if asked.llm_draft is not None and asked.llm_draft != expected_draft:
         return None
-    options = stamp_source_options_with_guarantees(source.options, demand)
-    if options is None:
-        return None
     sources = dict(state.sources)
-    sources[source_name] = replace(source, options=options)
+    for name, candidate in state.sources.items():
+        # Another source's open question is no fault of this one: assume its answer too.
+        open_demand = current_source_data_contract_demand(state, name)
+        if not open_demand:
+            continue
+        options = stamp_source_options_with_guarantees(candidate.options, open_demand)
+        if options is None:
+            return None
+        sources[name] = replace(candidate, options=options)
     return replace(state, sources=sources)
 
 
