@@ -1,0 +1,22 @@
+{
+  "release": "0.0.0",
+  "timezone": "AEDT",
+  "written_for": "planned 0, started 0, active 0, holding 0, landed 0, released 0",
+  "headline": "Nothing is planned yet.",
+  "lede": "What this release is for, in one or two sentences.",
+  "note": "How far it is and what is left, in plain words.",
+  "readout": "Point or tab to an aircraft for details. Select it to find its strip.",
+  "moved": {"at": "", "what": ""},
+  "needs": [],
+  "progress": [],
+  "groups": [
+    {"label": "CORE", "title": "Must go in", "text": "The packages that the release is for."},
+    {"label": "REPAIRS", "title": "Repairs", "text": "Faults that are repaired in this release."}
+  ],
+  "packages": [],
+  "repairs": [],
+  "why": [],
+  "moved_out": [],
+  "decisions": {"intro": "No decision is open.", "holding": [], "later": []},
+  "off": []
+}
