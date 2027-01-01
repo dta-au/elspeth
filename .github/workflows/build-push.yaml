@@ -366,7 +366,7 @@ jobs:
           image-ref: ghcr.io/${{ github.repository_owner }}/${{ env.IMAGE_NAME }}@${{ steps.ghcr-push.outputs.digest }}
           format: table
           output: ${{ github.workspace }}/.build-evidence/main-vulnerabilities-ghcr-linux-amd64.txt
-          # Version-scoped, expiring base-image OpenSSL exceptions; see the file
+          # Version-scoped, expiring Debian package exceptions; see the file
           # header. A missing file fails the step (trivy-action exits 1).
           trivyignores: .trivyignore.yaml
           scanners: vuln
