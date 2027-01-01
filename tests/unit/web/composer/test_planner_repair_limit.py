@@ -97,27 +97,28 @@ async def _run(
 
 
 @pytest.mark.asyncio
-async def test_cut_answers_continue_without_spending_repairs(
-    tmp_path: Path, tool_context: ToolContext, request: pytest.FixtureRequest
+@pytest.mark.parametrize("limit", [0, 2])
+@pytest.mark.parametrize("one_too_many", [False, True])
+async def test_cut_answers_have_the_same_exact_limit_but_spend_no_repairs(
+    limit: int, one_too_many: bool, tmp_path: Path, tool_context: ToolContext, request: pytest.FixtureRequest
 ) -> None:
+    cut = limit + one_too_many
     outcome, completion, recorder = await _run(
-        [_cut_off(tmp_path)] * 3,
-        limit=0,
-        then_accept=True,
-        tmp_path=tmp_path,
-        tool_context=tool_context,
-        request=request,
+        [_cut_off(tmp_path)] * cut, limit=limit, then_accept=True, tmp_path=tmp_path, tool_context=tool_context, request=request
     )
 
-    assert type(outcome) is not PipelinePlannerError, outcome
-    assert outcome.proposal.repair_count == 0
-    assert len(completion.requests) == 4
-    assert [attempt.outcome for attempt in recorder.planner_attempts] == [
-        ComposerPlannerAttemptOutcome.TRUNCATED,
-        ComposerPlannerAttemptOutcome.TRUNCATED,
-        ComposerPlannerAttemptOutcome.TRUNCATED,
-        ComposerPlannerAttemptOutcome.ACCEPTED,
-    ]
+    ends = [attempt.outcome for attempt in recorder.planner_attempts]
+    if one_too_many:
+        assert type(outcome) is PipelinePlannerError
+        assert outcome.code == ComposerPlannerCode.RESPONSE_TRUNCATED
+        assert len(completion.requests) == cut
+        assert ends == [ComposerPlannerAttemptOutcome.TRUNCATED] * cut
+        assert recorder.planner_attempts[-1].led_to is ComposerPlannerAttemptLedTo.TERMINAL
+    else:
+        assert type(outcome) is not PipelinePlannerError, outcome
+        assert outcome.proposal.repair_count == 0
+        assert len(completion.requests) == cut + 1
+        assert ends == [*[ComposerPlannerAttemptOutcome.TRUNCATED] * cut, ComposerPlannerAttemptOutcome.ACCEPTED]
 
 
 @pytest.mark.asyncio

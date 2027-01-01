@@ -1397,6 +1397,35 @@ async def test_length_stopped_parseable_calls_are_discarded_before_dispatch(
 
 
 @pytest.mark.asyncio
+async def test_length_stopped_parseable_proposal_never_reaches_the_finalizer_without_repair_budget(
+    tmp_path: Path,
+    tool_context: ToolContext,
+) -> None:
+    completion = _ScriptedCompletion(_length_stopped_tool_response(tmp_path))
+    recorder = BufferingRecorder()
+    finalized: list[object] = []
+
+    def finalize(_before: object, candidate: object) -> None:
+        finalized.append(candidate)
+
+    with pytest.raises(PipelinePlannerError) as caught:
+        await _plan(
+            tmp_path=tmp_path,
+            tool_context=tool_context,
+            completion=completion,
+            recorder=recorder,
+            repair_budget=0,
+            candidate_finalizer=finalize,
+        )
+
+    assert caught.value.code == "response_truncated"
+    assert finalized == []
+    assert len(recorder.llm_calls) == 1
+    assert recorder.invocations == ()
+    assert all(attempt.outcome is not ComposerPlannerAttemptOutcome.ACCEPTED for attempt in recorder.planner_attempts)
+
+
+@pytest.mark.asyncio
 async def test_length_stopped_parseable_proposal_is_discarded_without_spending_repair_budget(
     tmp_path: Path,
     tool_context: ToolContext,
@@ -1416,7 +1445,7 @@ async def test_length_stopped_parseable_proposal_is_discarded_without_spending_r
         tool_context=tool_context,
         completion=completion,
         recorder=recorder,
-        repair_budget=0,
+        repair_budget=1,
         candidate_finalizer=finalize,
     )
 
@@ -1515,7 +1544,7 @@ async def test_reasoning_only_length_stop_does_not_spend_the_shared_repair_budge
             tool_context=tool_context,
             completion=completion,
             recorder=recorder,
-            repair_budget=0,
+            repair_budget=2,
             model_overrides={"timeout_seconds": 300.0},
         )
 

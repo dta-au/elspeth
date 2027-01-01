@@ -199,7 +199,7 @@ async def test_length_stops_settle_each_owned_physical_provider_attempt(
                 model_config=_model(_ScriptedCompletion()),
                 rendered_skill=load_pipeline_capability_core() + "\nOrdinary bounded planner instructions.",
                 repair_budget=1,
-                budget_policy=_budget(max_total_provider_calls=2),
+                budget_policy=_budget(),
                 context_policy=_context_policy(),
                 custody_config=replace(
                     _custody(tmp_path), session_engine=engine, session_operation_context=context, session_operation_authority=authority
@@ -210,7 +210,7 @@ async def test_length_stops_settle_each_owned_physical_provider_attempt(
                 provider_service=service,
                 provider_owner=owner,
             )
-        assert caught.value.code == "provider_calls_exhausted"
+        assert caught.value.code == "response_truncated"
         assert len(physical) == 2
         assert len(recorder.llm_calls) == 2
         assert [call.planner_call_ordinal for call in recorder.llm_calls] == [1, 2]
