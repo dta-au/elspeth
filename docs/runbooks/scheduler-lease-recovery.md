@@ -822,7 +822,7 @@ A **filesystem-writability preflight runs first** (before the registry is
 touched): the follower verifies write access to the DB file, its directory,
 and any `-wal`/`-shm` sidecars. A failure raises `JoinRefusedError` naming the
 path and the required permission (`contracts/errors.py:1379`,
-`cli.py:4980`). See the [shared group setup](#shared-group--group-writable-state-dir--umask)
+`cli.py:4980`). See the [shared group setup](#shared-group--group-writable-state-dir--database-family-mode)
 below.
 
 **Exit codes:** 0 = clean departure (the message names the terminal status
@@ -907,32 +907,39 @@ At N=1, include the original destination when recovering a run so the
 writer can finish delivering any pending batches. See the
 [JSONL settings](../reference/configuration.md#jsonl-change-journal).
 
-### Shared group + group-writable state dir + umask
+### Shared group + group-writable state dir + database-family mode
 
 **Every pack member needs write access to the DB file, its directory, and the
-`-wal`/`-shm` sidecars** — the sidecars are created with the *creating
-process's* umask (ADR-030 D6, §B.1 step 0). The common failure mode is the
-web-hosted-leader + CLI-follower shape: the web service runs under a service
-account while CLI followers run as the operator. Without a shared group and a
-group-writable state directory (or followers running *as* the service user),
-the follower **fails at first write — or worse, hits
-`SQLITE_READONLY_CANTLOCK` on the `-shm` file mid-run**.
+`-wal`/`-shm` sidecars**. New database files start with mode `0600`; newly
+created sidecars take the main database file's mode. When the web service and
+CLI followers run as different accounts, both accounts use a shared group and
+a group-writable state directory.
 
-`elspeth join`'s filesystem preflight catches most of this at admission and
+`elspeth join`'s filesystem preflight verifies these paths at admission and
 refuses with `JoinRefusedError` naming the path and permission
 (`contracts/errors.py:1379`). Practical setup:
 
 ```bash
 chgrp <shared-group> <state-dir> <state-dir>/audit.db    # shared group
-chmod g+rw <state-dir>/audit.db                          # existing file (also any existing sidecars)
+chmod g+rw <state-dir>/audit.db                          # database mode for the shared group
 chmod g+ws <state-dir>                                    # group-writable + setgid
-# both leader and follower processes run with:
-umask 002                                                 # new files group-writable
+# only when rate_limit.persistence_path is shared between different accounts,
+# once the first process has created the file:
+chgrp <shared-group> <rate-limit-database>
+chmod g+rw <rate-limit-database>
 ```
 
-The `setgid` bit (`g+s`) makes new sidecar files inherit the directory's
-group. Verify their permissions. These steps cover SQLite only. Run followers
-as the same account as the leader to use the registered payload folder.
+Run these commands while no process has the database open. If that is not
+possible, apply `chgrp <shared-group>` and `chmod g+rw` to each existing
+`audit.db-wal` and `audit.db-shm` file as well. Changing `audit.db` does not
+change existing sidecars: they keep mode `0600` until they are recreated.
+The `setgid` bit (`g+s`) makes newly created sidecar files inherit the
+directory's group. No umask makes these databases writable for the group:
+SQLite creates the optional cross-process rate-limit database without that
+permission, so change its mode once it exists.
+Verify the database and every existing sidecar. These steps cover SQLite only.
+Run followers as the same account as the leader to use the registered payload
+folder.
 ELSPETH creates private files there and refuses a group-writable payload root.
 
 ### SQLCipher passphrase on every worker

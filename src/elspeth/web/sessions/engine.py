@@ -35,6 +35,7 @@ from elspeth.contracts.database_url import parse_database_url
 from elspeth.contracts.url import require_sqlite_filename
 from elspeth.core.landscape.connection_keepalive import keep_connections_alive
 from elspeth.core.landscape.unanswered import record_write_refusal
+from elspeth.core.sqlite_files import create_private_sqlite_file
 from elspeth.core.sqlite_inspection import static_sqlite_read
 
 _SESSION_WRITE_INTENT_OPTION = "elspeth_session_write_intent"
@@ -191,6 +192,7 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
         # shadowed by a subclass, and the cost is three trivial queries at
         # process start. Removing it "because tests don't need it" would
         # silently weaken production's Tier 1 guarantee, so do not.
+        create_private_sqlite_file(parsed)
         with engine.connect() as conn:
             foreign_keys = conn.execute(text("PRAGMA foreign_keys")).scalar_one()
             journal_mode = conn.execute(text("PRAGMA journal_mode")).scalar_one()

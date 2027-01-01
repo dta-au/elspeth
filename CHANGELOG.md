@@ -40,6 +40,9 @@ stays in the commit history.
        aws_bedrock_prompt_shield: {requests_per_minute: 400}
        aws_bedrock_content_safety: {requests_per_minute: 400}
    ```
+5. New audit, session and output databases can be read and changed only by the
+   account that runs ELSPETH. To give another account access, change the mode
+   of the database file, with its -wal and -shm files.
 
 ### Fixed
 

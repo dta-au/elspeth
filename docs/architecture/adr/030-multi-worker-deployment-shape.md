@@ -192,9 +192,13 @@ process (locks release on process death), documented in the G19 runbook.
 ### D6 — Operator requirements (one host, shared filesystem identity)
 
 All pack members need write access to the DB file, its directory, and the
-`-wal`/`-shm` sidecars (created with the creating process's umask). The
-web-hosted-leader + CLI-follower shape requires a shared group with a
-group-writable state directory, or followers running as the service user;
+`-wal`/`-shm` sidecars. New databases start with mode `0600`; newly created
+sidecars take the main database file's mode and existing sidecars keep their
+mode until recreated. The web-hosted-leader + CLI-follower shape requires a
+shared group with a group-writable state directory, or followers running as
+the service user. No process umask makes these databases group-writable. When
+different accounts share `rate_limit.persistence_path`, give that separate
+database its group and mode once it exists.
 SQLCipher followers must hold the passphrase. `elspeth join` preflights
 writability and refuses actionably. Containerized workers must share the host
 clock. These are runbook-stated operator requirements, not probed invariants.

@@ -16323,7 +16323,9 @@ _NEW_LANDSCAPE_STAMP_SOURCES = {
     # Both constructors and the read-only engine note the driver's code of a refused write, and a failed
     # SQLCipher connect is reported as sqlite3 reports it. No statement, schema entry or guard changed.
     # Locked EMPTY admission and stamping are unchanged.
-    "src/elspeth/core/landscape/database.py": "54c0689f8bd72a707ea032ca515f3df7aabcbb65fe3e92081977c6472b3cc4dd",
+    # Both writable constructors create a missing SQLite file, empty and with its mode, before the first connection.
+    # SQLite created the same empty file there. Locked EMPTY admission and stamping are unchanged.
+    "src/elspeth/core/landscape/database.py": "23261393e982b901262bced3e820b40527565e6b7cd0af0071478715eeb6ca04",
     # PostgreSQL reflects restored varchar arrays with per-literal casts. Empty-target admission and stamping are unchanged.
     "src/elspeth/core/schema_shape.py": "e80e689425be84ff4ab55f28d1b8162b80aab32f61d8c3e3324715634ad74a37",
 }
@@ -18526,7 +18528,9 @@ _REVIEWED_REGISTRY_MODULES = {
     # Both constructors and the read-only engine note the driver's code of a refused write, and a failed
     # SQLCipher connect is reported as sqlite3 reports it. No statement, schema entry or guard changed.
     # Guard installation and order, write intent and clock issuance are unchanged.
-    "src/elspeth/core/landscape/database.py": "7eebf3ee8e6b7a75625763f105f47e260af29a582ae43e26f8dde3c98f8f4a7f",
+    # Both writable constructors create a missing SQLite file with its mode before the first connection.
+    # The import and those two calls are the whole difference. They open no connection and run no statement.
+    "src/elspeth/core/landscape/database.py": "f3509d577553a118ce357e9b144e92b89f79c57ab4de7284f5c85c096e0680b0",
     # ed3327b4… -> the value below: a confirmation read that has an arbitration budget of
     # its own is repeated in a loop inside the confirmation. The guard, the commit route
     # checks, the independent transaction and the required lookup are unchanged, and the

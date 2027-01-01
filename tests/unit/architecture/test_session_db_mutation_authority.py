@@ -5787,7 +5787,8 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         operation="write_connection",
         # PostgreSQL installs keepalives. SQLite uses the typed pool callback and contained PRAGMA probe.
         # Both dialects report a refused write through an error listener; it opens no connection.
-        fingerprint="7ca2763c50e01926",
+        # A missing SQLite file is created with its mode before the probe; that runs no statement.
+        fingerprint="a3a526d83c7624e8",
         ordinal=1,
         authority=None,
         connection_escape=False,

@@ -48,6 +48,7 @@ from elspeth.core.schema_identity import (
     schema_identity_mismatch,
 )
 from elspeth.core.schema_shape import SchemaShapeIssue, collect_metadata_shape_issues, database_target_is_empty
+from elspeth.core.sqlite_files import create_private_sqlite_file
 from elspeth.core.sqlite_inspection import static_sqlite_read
 
 # Tier-1 branded Engine type.
@@ -1550,6 +1551,7 @@ class LandscapeDB:
         # concurrency contract and we MUST refuse to open it.  Skipped for
         # non-SQLite backends (PostgreSQL has no equivalent surface here).
         if self._engine is not None and self.connection_string.startswith("sqlite"):
+            create_private_sqlite_file(parse_database_url(self.connection_string))
             LandscapeDB._verify_sqlite_pragmas(self._engine, self.connection_string)
 
     @staticmethod
@@ -2611,6 +2613,7 @@ class LandscapeDB:
                 cls._configure_sqlite(engine, read_only=read_only)
                 if not read_only:
                     # Tier-1 PRAGMA probe — see _verify_sqlite_pragmas docstring.
+                    create_private_sqlite_file(parse_database_url(url))
                     cls._verify_sqlite_pragmas(engine, url)
 
             journal: LandscapeJournal | None = None

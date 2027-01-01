@@ -1118,6 +1118,8 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("component_digest", "filesystem", "path.open('rb')"),
     ),
     "web/composer/tutorial_service.py": (("_read_audited_artifact_bytes", "filesystem", "resolved.open('rb')"),),
+    # A new SQLite file is allocated exclusively; an existing one is never opened here.
+    "core/sqlite_files.py": (("create_private_sqlite_file", "filesystem", "os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)"),),
     "web/enroll.py": (
         ("", "import", "elspeth.core.payload_ledger.provisioning.provision_payload_root"),
         ("", "import", "elspeth.core.payload_ledger.provisioning.provision_share_root"),
