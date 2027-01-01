@@ -1575,6 +1575,14 @@ def _raw_html_cleanup_requirement(requirements: Sequence[InterpretationRequireme
     return None
 
 
+def is_inferred_raw_html_cleanup(state: CompositionState, site: InterpretationReviewSite) -> bool:
+    """Only an inferred cleanup site lacks a corresponding authored requirement."""
+    if site.kind is not InterpretationKind.PIPELINE_DECISION or not _is_raw_html_cleanup_decision(user_term=site.user_term):
+        return False
+    node = next((node for node in state.nodes if node.id == site.component_id), None)
+    return node is not None and node.plugin == "field_mapper" and _raw_html_cleanup_requirement(_requirements(node.options)) is None
+
+
 def interpretation_sites(
     state: CompositionState,
     *,
@@ -1679,7 +1687,7 @@ def open_decisions(state: CompositionState) -> list[str]:
         InterpretationKind.INVENTED_SOURCE: "check the generated source before import because Composer will not ask again",
         GATE_CONDITION_AUTHORED_USER_TERM: "check the gate condition before import because Composer will not ask again",
         WEB_SCRAPE_HTTP_IDENTITY_USER_TERM: "check the web request identity before import because Composer will not ask again",
-        RAW_HTML_CLEANUP_USER_TERM: "review raw HTML removal in Composer because import can refuse this step",
+        RAW_HTML_CLEANUP_USER_TERM: "ask Composer to prepare the raw HTML removal review after import",
         PROMPT_SHIELD_USER_TERM: "review the prompt shield if asked after import",
     }
     lines = []

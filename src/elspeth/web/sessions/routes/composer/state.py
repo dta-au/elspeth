@@ -1785,6 +1785,7 @@ async def _review_debt_sites_off_loop(
     *,
     request: Request,
     timeout_detail: str,
+    surface_origin: InterpretationSurfaceOrigin | None = None,
 ) -> tuple[InterpretationReviewSite, ...]:
     """Run the pure review-debt check off the event loop, bounded (elspeth-e5a38115a6).
 
@@ -1803,8 +1804,9 @@ async def _review_debt_sites_off_loop(
     from elspeth.web.composer.interpretation_surfacing import unsurfaceable_pending_interpretation_review_sites
 
     try:
+        check = unsurfaceable_pending_interpretation_review_sites
         return await asyncio.wait_for(
-            run_sync_in_worker(unsurfaceable_pending_interpretation_review_sites, state),
+            run_sync_in_worker(check, state) if surface_origin is None else run_sync_in_worker(check, state, surface_origin=surface_origin),
             timeout=request.app.state.settings.composer_runtime_preflight_timeout_seconds,
         )
     except TimeoutError as exc:
@@ -2047,6 +2049,7 @@ async def seed_state_from_runtime_yaml(
                     imported_state,
                     request=request,
                     timeout_detail=_IMPORT_REVIEW_DEBT_TIMEOUT_DETAIL,
+                    surface_origin=InterpretationSurfaceOrigin.YAML_IMPORT,
                 )
             except InterpretationReviewCapacityError as exc:
                 raise HTTPException(

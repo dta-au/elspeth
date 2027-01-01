@@ -33,6 +33,7 @@ from elspeth.web.interpretation_state import (
     InterpretationReviewSite,
     current_source_data_contract_demand,
     interpretation_sites,
+    is_inferred_raw_html_cleanup,
     llm_prompt_review_refusal,
     parse_interpretation_requirements,
     prompt_review_draft_from_options,
@@ -424,8 +425,17 @@ def _site_waits_for_prompt(state: CompositionState, site: InterpretationReviewSi
     )
 
 
+def _review_can_wait(state: CompositionState, site: InterpretationReviewSite, origin: InterpretationSurfaceOrigin | None) -> bool:
+    """Execution YAML omits review drafts. Composer must author the cleanup card before execution."""
+    return _site_waits_for_prompt(state, site) or (
+        origin is InterpretationSurfaceOrigin.YAML_IMPORT and is_inferred_raw_html_cleanup(state, site)
+    )
+
+
 def unsurfaceable_pending_interpretation_review_sites(
     state: CompositionState,
+    *,
+    surface_origin: InterpretationSurfaceOrigin | None = None,
 ) -> tuple[InterpretationReviewSite, ...]:
     """Return execution-blocking review sites the backend cannot eventize.
 
@@ -433,14 +443,14 @@ def unsurfaceable_pending_interpretation_review_sites(
     authority used by :func:`surface_pending_interpretation_reviews_for_state`.
     Paste/import routes use it to reject atomically instead of committing a
     state whose fail-closed execution debt has no consumable review card. A
-    site that only waits for a missing prompt is not one of them: its card
-    follows when the prompt is there (:func:`_site_waits_for_prompt`).
+    site waiting for a missing prompt or for Composer to author an imported
+    cleanup decision remains open until its card can be prepared.
     """
 
     return tuple(
         site
         for site in interpretation_sites(state)
-        if _backend_surface_args_for_site(state, site) is None and not _site_waits_for_prompt(state, site)
+        if _backend_surface_args_for_site(state, site) is None and not _review_can_wait(state, site, surface_origin)
     )
 
 
@@ -476,7 +486,7 @@ def prepare_pending_interpretation_event_drafts_for_state(
     for site in ordered_sites:
         surfaced = _backend_surface_args_for_site(state, site)
         if surfaced is None:
-            if skip_unsurfaceable or _site_waits_for_prompt(state, site):
+            if skip_unsurfaceable or _review_can_wait(state, site, surface_origin):
                 continue
             raise InvariantError("atomic interpretation cohort contains an unsurfaceable pending site")
         affected_node_id, user_term, llm_draft = surfaced
