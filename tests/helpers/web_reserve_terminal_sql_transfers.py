@@ -43,7 +43,9 @@ GRAMMARS = {
 # The approval reader takes the event ids a state carries; it only reads, and no statement, lease or lock changed.
 # get_messages can end at a message in the same session. It still reads on its own connection.
 # closed_prompt_file_names reads the file names of closed prompt cards: one select on its own connection, bound to the session.
-NAMESPACE_GRAMMAR = "23c783328d09cb3a1ab0a364d1672745e0ff73448b1fda2bb2db880451942255"
+# planner_proposal_context reads the waiting proposal and the last decision in its own transaction; it writes nothing.
+# resolve_interpretation_event hands the verified draft of a card to a callback; no statement, lease or lock changed.
+NAMESPACE_GRAMMAR = "c6c13681e270d022175fe86ad15dc5737033e3d825b342406b18d56c75c421b9"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

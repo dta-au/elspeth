@@ -562,9 +562,8 @@ def answer(s: Any, n: str, k: str) -> Row:
     if n in (ONE, MANY):
         kept = "Source 'orders' kept its stored options (delimiter, encoding, schema); send options to replace them all."
         description = "Source 'orders' kept its stored description; it may still describe the earlier file."
-        hints = [{"text": text, "requires_tools": []} for text in ([kept, description] if n == ONE else [description])]
-        omitted = "The applied_component echo is omitted for this graph; get_pipeline_state for the component shows what was stored."
-        result["post_call_hints"] = [*hints, {"text": omitted, "requires_tools": ["get_pipeline_state"]}]
+        result["post_call_hints"] = [{"text": text, "requires_tools": []} for text in ([kept, description] if n == ONE else [description])]
+        result["applied_component"] = edits.echo(changed, affected)
     if n in (PROMPT, SECRET):
         echo = edits.echo(changed, affected)
         opts = echo["nodes"][0]["options"]

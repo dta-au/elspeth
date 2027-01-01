@@ -96,6 +96,7 @@ MORE = range(30, 80)
 DATA = FILES | {i: (f"{i}.txt", "text/plain", str(i).encode()) for i in MORE}
 IDS = {i: str(UUID(int=i, version=4)) for i in (*DATA, UNKNOWN)}
 ORIGIN = {i: {"created_by": "pipeline" if i == LINES else "user", "creation_modality": "verbatim"} for i in DATA}
+CREATED = {i: store._MADE + timedelta(seconds=i // 3 - 3 if i < 30 else 1) for i in DATA}
 META_ROWS: dict[int, Row] = {}
 for index, (filename, mime_type, body) in DATA.items():
     pending = index in UNFINISHED
@@ -126,8 +127,7 @@ def seed(engine: Any, root: Path, *, more: bool = False) -> None:
             sid = FOREIGN.get(i, SID)
             name, _, data = DATA[i]
             path = root / "blobs" / sid / f"{IDS[i]}_{name}"
-            stamp = store._MADE + timedelta(seconds=i // 3 - 3 if i < 30 else 1)
-            row = META_ROWS[i] | ORIGIN[i] | {"session_id": sid, "storage_path": str(path), "created_at": stamp}
+            row = META_ROWS[i] | ORIGIN[i] | {"session_id": sid, "storage_path": str(path), "created_at": CREATED[i]}
             if i != ORDERS:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 if i not in UNFINISHED:
@@ -142,8 +142,11 @@ def listing(n: str, offset: int = 0, *, more: bool = False) -> Any:
     ordered = [LARGE, ESCAPED, PNG, PENDING, NOTE, CSV, LINES, *(MORE if more else ()), ORDERS]
     page = [i for i in ordered if n == ALL or i != PENDING][offset : offset + 50]
     if n == ALL:
-        return [{k: v for k, v in META_ROWS[i].items() if k != "content_hash"} | ORIGIN[i] for i in page]
-    return {"blobs": [DESCRIPTORS[i] for i in page]}
+        return [
+            {k: v for k, v in META_ROWS[i].items() if k != "content_hash"} | ORIGIN[i] | {"created_at": CREATED[i].isoformat()}
+            for i in page
+        ]
+    return {"blobs": [DESCRIPTORS[i] | {"created_at": CREATED[i].isoformat()} for i in page]}
 
 
 SUGGESTION = "This is a partial page of a large attachment. If you need the whole file, use read_attachment for complete guarded marked text in one call; it explicitly refuses if the full response cannot fit."
@@ -689,6 +692,7 @@ async def test_examples(catalog: Any, tmp_path: Path, monkeypatch: pytest.Monkey
                     lead = f"the 50 newest of {total} {kind} in this session are shown; {total - 50} older {kind} are not listed."
                 else:
                     lead = f"showing {max(0, min(50, total - pos))} of {total} {kind} at offset {pos}."
+                    lead += f" {total - pos - 50} older {kind} are not listed." if pos + 50 < total else f" 0 older {kind} remain."
                 next_page = f'To see older files, call this same tool with `{{"offset": {pos + 50}}}`.'
                 tail = "Use eligible ready files on other pages by ID. No tool finds a file by name."
                 assert hint.text == f"Incomplete list: {lead} {next_page if pos + 50 < total else 'End of list.'} {tail}"

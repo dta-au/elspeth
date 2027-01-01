@@ -2641,11 +2641,16 @@ class TestValidatePipelineBatchTransformOptions:
         assert "output_mode: transform" in messages
         mock_yaml_gen.generate_yaml.assert_not_called()
 
-    def test_batch_distribution_profile_rejects_string_value_field_before_runtime(self) -> None:
+    def test_batch_distribution_profile_rejects_string_value_field_before_runtime(self, tmp_path: Path) -> None:
+        source_csv = tmp_path / "blobs" / "test-session" / "barriers.csv"
+        source_csv.parent.mkdir(parents=True)
+        source_csv.write_text("community,wave,financial_barrier\nwest,one,2\n", encoding="utf-8")
+        (tmp_path / "outputs").mkdir()
         source = SourceSpec(
             plugin="csv",
             on_success="profile_in",
             options={
+                "path": str(source_csv),
                 "schema": {
                     "mode": "fixed",
                     "fields": [
@@ -2653,7 +2658,7 @@ class TestValidatePipelineBatchTransformOptions:
                         "wave: str",
                         "financial_barrier: str",
                     ],
-                }
+                },
             },
             on_validation_failure="discard",
         )
@@ -2662,6 +2667,8 @@ class TestValidatePipelineBatchTransformOptions:
             node_type="aggregation",
             plugin="batch_distribution_profile",
             input="profile_in",
+            trigger={"count": 2},
+            output_mode="transform",
             on_success="primary",
             on_error="discard",
             options={
@@ -2680,25 +2687,32 @@ class TestValidatePipelineBatchTransformOptions:
             source=source,
             nodes=(profile,),
             edges=(),
-            outputs=(_make_output({"schema": {"mode": "observed"}}),),
+            outputs=(_make_output({"path": "outputs/profile.csv", "schema": {"mode": "observed"}}),),
             metadata=PipelineMetadata(),
             version=1,
         )
-        settings = _make_settings()
-        mock_yaml_gen = MagicMock(spec=YamlGenerator)
-        mock_yaml_gen.generate_yaml.return_value = "source:\n  plugin: csv\n  options: {}\n"
+        (advice,) = [error for error in state.validate().errors if error.error_code == "batch_value_field_not_numeric"]
+        assert advice.component == "node:profile_barriers"
+        assert "batch_distribution_profile.value_field" in advice.message
+        assert "numeric-only" in advice.message and "financial_barrier" in advice.message
+        assert "upstream declares type str" in advice.message and "batch_top_k" in advice.message
 
-        result = validate_pipeline_for_trained_operator(state, settings, mock_yaml_gen)
-
+        settings = _make_settings(data_dir=str(tmp_path))
+        result = validate_pipeline_for_trained_operator(state, settings, yaml_generator_module)
         assert result.is_valid is False
-        assert _check(result, "batch_transform_options").passed is False
-        messages = "\n".join(error.message for error in result.errors)
-        assert "batch_distribution_profile.value_field" in messages
-        assert "numeric-only" in messages
-        assert "financial_barrier" in messages
-        assert "upstream declares type str" in messages
-        assert "batch_top_k" in messages
-        mock_yaml_gen.generate_yaml.assert_not_called()
+        _assert_complete_failure_ledger(result, "graph_structure")
+        (error,) = result.errors
+        assert error.component_id == profile.id
+        assert "profile_barriers" in error.message and "financial_barrier" in error.message
+        assert "consumer requires 'int or float', producer emits 'str'" in error.message
+
+        numeric = replace(
+            source,
+            options={**source.options, "schema": {"mode": "fixed", "fields": ["community: str", "wave: str", "financial_barrier: float"]}},
+        )
+        control = validate_pipeline_for_trained_operator(state.with_source(numeric), settings, yaml_generator_module)
+        assert control.is_valid, control.errors
+        assert _check(control, "schema_compatibility").passed
 
 
 class TestValidatePipelinePendingInterpretationPlaceholders:

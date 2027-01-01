@@ -1,9 +1,14 @@
 {
   "teaching": [
     [
-      "List uploaded/created files (blobs) in this session with metadata: each entry carries `id`, `filename`, `mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`.",
+      "List uploaded/created files (blobs) in this session.",
       "test_paths",
-      "Exact seven fields per file including both origins and pending status"
+      "Session inventory includes pending files and excludes foreign files"
+    ],
+    [
+      "Each entry carries `id`, `filename`, `created_at`, `mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`.",
+      "test_paths",
+      "Exact inventory fields including creation time and both origins"
     ],
     [
       "At most 50 per page, newest first.",
@@ -16,9 +21,9 @@
       "Default first page"
     ],
     [
-      "In `post_call_hints`, `Incomplete list:` gives the next offset or End of list.",
+      "In `post_call_hints`, `Incomplete list:` gives the number of older files and the next offset or End of list.",
       "test_examples",
-      "Exact next offset and end notices"
+      "Exact remaining counts, continuation and end notices"
     ],
     [
       "Use eligible ready files on other pages by ID.",
@@ -112,6 +117,7 @@
               "data": [
                 {
                   "id": "00000000-0000-4000-8000-000000000015",
+                  "created_at": "2026-01-01T00:00:04+00:00",
                   "filename": "large.txt",
                   "mime_type": "text/plain",
                   "size_bytes": 262145,
@@ -121,6 +127,7 @@
                 },
                 {
                   "id": "00000000-0000-4000-8000-000000000014",
+                  "created_at": "2026-01-01T00:00:03+00:00",
                   "filename": "quotes.txt",
                   "mime_type": "text/plain",
                   "size_bytes": 140000,
@@ -130,6 +137,7 @@
                 },
                 {
                   "id": "00000000-0000-4000-8000-00000000000f",
+                  "created_at": "2026-01-01T00:00:02+00:00",
                   "filename": "dot.png",
                   "mime_type": "image/png",
                   "size_bytes": 68,
@@ -139,6 +147,7 @@
                 },
                 {
                   "id": "00000000-0000-4000-8000-000000000010",
+                  "created_at": "2026-01-01T00:00:02+00:00",
                   "filename": "waiting.txt",
                   "mime_type": "text/plain",
                   "size_bytes": 0,
@@ -148,6 +157,7 @@
                 },
                 {
                   "id": "00000000-0000-4000-8000-00000000000c",
+                  "created_at": "2026-01-01T00:00:01+00:00",
                   "filename": "note.txt",
                   "mime_type": "text/plain",
                   "size_bytes": 2880,
@@ -157,6 +167,7 @@
                 },
                 {
                   "id": "00000000-0000-4000-8000-00000000000d",
+                  "created_at": "2026-01-01T00:00:01+00:00",
                   "filename": "case.csv",
                   "mime_type": "text/csv",
                   "size_bytes": 23,
@@ -166,6 +177,7 @@
                 },
                 {
                   "id": "00000000-0000-4000-8000-00000000000e",
+                  "created_at": "2026-01-01T00:00:01+00:00",
                   "filename": "log.jsonl",
                   "mime_type": "application/jsonl",
                   "size_bytes": 39,
@@ -175,6 +187,7 @@
                 },
                 {
                   "id": "00000000-0000-4000-8000-00000000000b",
+                  "created_at": "2026-01-01T00:00:00+00:00",
                   "filename": "orders.csv",
                   "mime_type": "text/csv",
                   "size_bytes": 19,

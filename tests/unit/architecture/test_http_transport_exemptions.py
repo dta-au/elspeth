@@ -487,8 +487,9 @@ _NON_HTTP_TEXT = {
     "elspeth/web/composer/advisor_prompt_files.py": {"self": 3},
     "elspeth/web/composer/call_arguments.py": {"self": 3},
     "elspeth/web/composer/context_budget.py": {"part": 1},
+    "elspeth/web/composer/edit_limits.py": {"p": 1},  # A part of the advisor's summary of the draft.
     "elspeth/web/composer/hint_projection.py": {"hint": 2},
-    "elspeth/web/composer/prompt_guard.py": {"part": 6},
+    "elspeth/web/composer/prompt_guard.py": {"part": 4},
     "elspeth/web/composer/prompt_guard_rendering.py": {"part": 1, "unit": 3},
     "elspeth/web/composer/proposals.py": {"redacted_arguments": 9},
     "elspeth/web/composer/tools/blobs.py": {"hint": 1},

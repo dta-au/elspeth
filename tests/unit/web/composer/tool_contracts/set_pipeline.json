@@ -41,7 +41,7 @@
       "Recorded, not proved"
     ],
     [
-      "Blob bindings need a sole 'source' for this read.",
+      "Keep each input's blob_id.",
       "open",
       "Recorded, not proved"
     ],
@@ -206,7 +206,7 @@
       "Recorded, not proved"
     ],
     [
-      "If you call `create_blob` for source data, your immediate next build/edit action in the same turn is `set_source_from_blob` or `set_pipeline` with `source.blob_id`.",
+      "If you call `create_blob` for source data, your immediate next build/edit action in the same turn is `set_source_from_blob` or `set_pipeline` with `source.blob_id` or `sources.<name>.blob_id`.",
       "open",
       "Recorded, not proved"
     ],
@@ -301,7 +301,12 @@
       "Recorded, not proved"
     ],
     [
-      "Only singular source takes blob_id or inline_blob.",
+      "Each source takes blob_id.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Only singular source takes inline_blob.",
       "open",
       "Recorded, not proved"
     ],
@@ -401,12 +406,27 @@
       "Recorded, not proved"
     ],
     [
-      "Values share source's shape minus blob_id/inline_blob.",
+      "Each may bind its own blob_id.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "null carries NO meaning; every call must supply source or sources as a real object.",
+      "Only source accepts inline_blob.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A null map carries NO meaning; every call must supply source or sources as a real object.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Ready session blob ID as in set_source_from_blob.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Here, null means absent.",
       "open",
       "Recorded, not proved"
     ],
@@ -421,7 +441,12 @@
       "Recorded, not proved"
     ],
     [
-      "Only singular source takes blob_id or inline_blob.",
+      "Each source takes blob_id.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Only singular source takes inline_blob.",
       "open",
       "Recorded, not proved"
     ],

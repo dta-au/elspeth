@@ -238,7 +238,16 @@ async def test_bare_term_refusal_explains_replacement(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_mixed_open_review_refusal_explains_each_repair(tmp_path: Path) -> None:
+@pytest.mark.parametrize("supplied", [False, True], ids=["inferred-cleanup", "cleanup-without-draft"])
+async def test_mixed_open_review_refusal_explains_each_repair(tmp_path: Path, supplied: bool) -> None:
+    from elspeth.contracts.composer_interpretation import InterpretationKind
+    from elspeth.web.composer.tools._common import _pending_interpretation_requirement
+    from elspeth.web.interpretation_state import (
+        RAW_HTML_CLEANUP_USER_TERM,
+        InterpretationReviewPending,
+        materialize_state_for_execution,
+    )
+    from elspeth.web.sessions.converters import state_from_record
     from tests.unit.web.sessions.test_import_source_binding_prompt_file import CSV, SINK_BINDING, _Env
 
     env = _Env(tmp_path)
@@ -272,17 +281,33 @@ async def test_mixed_open_review_refusal_explains_each_repair(tmp_path: Path) ->
         },
         *doc["transforms"],
     ]
+    if supplied:
+        requirement = _pending_interpretation_requirement(
+            requirement_id="cleanup", kind=InterpretationKind.PIPELINE_DECISION, user_term=RAW_HTML_CLEANUP_USER_TERM, draft=""
+        )
+        doc["transforms"][1]["options"]["interpretation_requirements"] = [requirement]
     bindings = {"source_blob_ids": {"source": str(blob.id)}, "sink_path_bindings": SINK_BINDING}
     text = yaml.safe_dump(doc)
     refused = env.import_yaml(sid, {"yaml": text, **bindings})
 
     assert refused.status_code == 400
     detail = refused.json()["detail"]
-    assert "rate_step:vague_term" in detail and "drop:pipeline_decision" in detail
+    assert "rate_step:vague_term" in detail
     assert "Replace {{interpretation:<term>}}" in detail
-    assert "cannot be imported as written" in detail
+    assert await env.service.get_current_state(sid) is None and not await env.pending(sid)
 
     replaced = env.import_yaml(sid, {"yaml": text.replace("{{interpretation:cool}}", "visually appealing"), **bindings})
-    assert replaced.status_code == 400
-    assert "drop:pipeline_decision" in replaced.json()["detail"]
-    assert "cannot be imported as written" in replaced.json()["detail"]
+    if supplied:
+        assert "drop:pipeline_decision" in detail and "cannot be imported as written" in detail
+        assert replaced.status_code == 400
+        assert "drop:pipeline_decision" in replaced.json()["detail"]
+        assert "cannot be imported as written" in replaced.json()["detail"]
+        assert await env.service.get_current_state(sid) is None and not await env.pending(sid)
+    else:
+        assert "drop:pipeline_decision" not in detail
+        assert replaced.status_code == 200, replaced.text
+        saved = await env.service.get_current_state(sid)
+        assert saved is not None
+        blocked = materialize_state_for_execution(state_from_record(saved))
+        assert isinstance(blocked, InterpretationReviewPending)
+        assert any(site.component_id == "drop" and site.user_term == RAW_HTML_CLEANUP_USER_TERM for site in blocked.sites)

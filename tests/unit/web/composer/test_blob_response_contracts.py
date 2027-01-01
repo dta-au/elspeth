@@ -1,4 +1,4 @@
-"""Selected blob contracts retain legacy wire bytes and reject corrupt producers."""
+"""Selected blob contracts preserve wire order and reject corrupt producers."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ from tests.unit.web.composer.tool_parity import ArgumentErrorFields
 _ID = "00000000-0000-4000-8000-000000000001"
 _RECORD = {
     "id": _ID,
+    "created_at": "2026-01-01T00:00:00.123456+00:00",
     "filename": "évidence.csv",
     "mime_type": "text/csv",
     "size_bytes": 8,
@@ -50,8 +51,10 @@ _CONTENT = {
     "next_offset_chars": None,
 }
 _METADATA = {key: _RECORD[key] for key in ("id", "filename", "mime_type", "size_bytes", "content_hash", "status")}
-_INVENTORY = {key: _RECORD[key] for key in ("id", "filename", "mime_type", "size_bytes", "created_by", "creation_modality", "status")}
-_INLINE = {"blob_id": _ID, "mime_type": "text/csv", "size_bytes": 8, "content_hash": "a" * 64, "filename": "évidence.csv"}
+_INVENTORY = {
+    key: _RECORD[key] for key in ("id", "created_at", "filename", "mime_type", "size_bytes", "created_by", "creation_modality", "status")
+}
+_INLINE = {"blob_id": _ID, **{key: _RECORD[key] for key in ("created_at", "mime_type", "size_bytes", "content_hash", "filename")}}
 _CASES = [
     pytest.param(blobs._BLOB_CONTENT_RESPONSE, _CONTENT, id="content"),
     pytest.param(blobs._BLOB_METADATA_RESPONSE, _METADATA, id="metadata"),
@@ -196,6 +199,21 @@ def test_admitted_closed_records_are_immutable(contract: Any, payload: Any) -> N
             owned.blobs = ()
 
 
+@pytest.mark.parametrize("defect", ["missing", "null", "number"])
+def test_file_lists_require_creation_time_as_text(defect: str) -> None:
+    inventory = dict(_INVENTORY)
+    inline = dict(_INLINE)
+    for row in (inventory, inline):
+        if defect == "missing":
+            del row["created_at"]
+        else:
+            row["created_at"] = None if defect == "null" else 42
+    with pytest.raises(FrameworkBugError):
+        blobs._BLOB_INVENTORY_RESPONSE.admit([inventory])
+    with pytest.raises(FrameworkBugError):
+        blobs._COMPOSER_BLOBS_RESPONSE.admit({"blobs": [inline]})
+
+
 def test_descriptor_null_hash_rejects_while_metadata_null_remains_explicit() -> None:
     metadata = {**_METADATA, "content_hash": None, "status": "pending"}
     assert blobs._BLOB_METADATA_RESPONSE.admit(metadata).to_wire() == metadata
@@ -240,10 +258,8 @@ def test_successful_absence_and_duck_serializers_are_not_admitted(contract: Any,
 
 
 @pytest.mark.parametrize("empty", [False, True])
-def test_actual_list_producers_preserve_legacy_roots_and_order(empty: bool) -> None:
-    context = _trained_context(
-        data_dir=Path("/tmp/blob-response"), session_id="response", session_engine=create_session_engine("sqlite://")
-    )
+def test_actual_list_producers_preserve_roots_and_order(empty: bool, tmp_path: Path) -> None:
+    context = _trained_context(data_dir=tmp_path, session_id="response", session_engine=create_session_engine("sqlite://"))
     second = "00000000-0000-4000-8000-000000000002"
     records = () if empty else (dict(_RECORD), {**_RECORD, "id": second, "created_by": "user"})
     inventory = [] if empty else [_INVENTORY, {**_INVENTORY, "id": second, "created_by": "user"}]

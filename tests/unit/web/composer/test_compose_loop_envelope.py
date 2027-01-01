@@ -206,7 +206,11 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # 307,657 -> 308,415), keeping the 323 B headroom: the tool descriptions say
 # what a file inspection and a file read return, and which names are refused.
 # The turn count is unchanged.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 308_738
+# Rebaselined 2027-01-02 by the measured growth of the largest turn (+334 B,
+# 308,415 -> 308,749), keeping the 323 B headroom: every named input has its
+# file ID, and files with the same name are told apart. The turn count is
+# unchanged.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 309_072
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;

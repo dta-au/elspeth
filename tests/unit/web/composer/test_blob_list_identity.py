@@ -94,8 +94,8 @@ async def test_creation_time_reaches_both_model_paths(files, tool):
     rows, hints = listing(env, tool, 0)
     assert not hints and [r[_ID_KEY[tool]] for r in rows] == sorted(str(b.id) for b in blobs)
     for r, b in zip(rows, reversed(blobs), strict=True):
-        assert set(r) == _FIELDS[tool] | {"created_at"}
-        assert datetime.fromisoformat(r["created_at"]) == b.created_at
+        assert set(r) == _FIELDS[tool]
+        assert r["created_at"] == b.created_at.astimezone(UTC).isoformat()
 
 
 @pytest.mark.parametrize("tool", _ID_KEY)

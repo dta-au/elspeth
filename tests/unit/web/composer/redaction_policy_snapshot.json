@@ -75,12 +75,12 @@
     "shape": "declarative"
   },
   "list_blobs": {
-    "hash": "8e4a17b042c66f7ba3c8c3faaefe74301b362580597ed38b395dc48217d4b0ea",
+    "hash": "1946ec336ec95f08d5aabceef7ff56fcc88b136b6a1b60d44ef3b932537a4fec",
     "sensitive_path_count": 0,
     "shape": "declarative"
   },
   "list_composer_blobs": {
-    "hash": "7ce6a96c9484bae7a8e5d55158cf31349517df84e5c86be1299068a8493e1419",
+    "hash": "a65ef7094c57a08b1ab1ea317d89591257d353d05f5c11a85831b9fa11bdf12a",
     "sensitive_path_count": 0,
     "shape": "declarative"
   },
@@ -175,7 +175,7 @@
     "shape": "declarative"
   },
   "set_pipeline": {
-    "hash": "f9933bdb8ed374d3605dcc1bc69f89cd806036f4a6252bfc9490129bdd4ddf81",
+    "hash": "3080e520718e0e6a8bc82346a64af39dead1652f4ede9ab797f9dbaa0d92efdb",
     "sensitive_path_count": 15,
     "shape": "type_driven"
   },

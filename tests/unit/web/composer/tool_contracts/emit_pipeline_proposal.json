@@ -16,6 +16,21 @@
       "Recorded, not proved"
     ],
     [
+      "proposal_context.waiting is proposed, not applied.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "For revisions preserve its file bindings, declared_order and unchanged settings.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "last_decision describes a closed proposal.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
       "Finish any discovery first.",
       "open",
       "Recorded, not proved"
@@ -561,7 +576,12 @@
       "Recorded, not proved"
     ],
     [
-      "Only singular source takes blob_id or inline_blob.",
+      "Each source takes blob_id.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Only singular source takes inline_blob.",
       "open",
       "Recorded, not proved"
     ],
@@ -606,12 +626,27 @@
       "Recorded, not proved"
     ],
     [
-      "Values share source's shape minus blob_id/inline_blob.",
+      "Each may bind its own blob_id.",
       "open",
       "Recorded, not proved"
     ],
     [
-      "null carries NO meaning; every call must supply source or sources as a real object.",
+      "Only source accepts inline_blob.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "A null map carries NO meaning; every call must supply source or sources as a real object.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Ready session blob ID as in set_source_from_blob.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Here, null means absent.",
       "open",
       "Recorded, not proved"
     ],
@@ -661,7 +696,12 @@
       "Recorded, not proved"
     ],
     [
-      "Only singular source takes blob_id or inline_blob.",
+      "Each source takes blob_id.",
+      "open",
+      "Recorded, not proved"
+    ],
+    [
+      "Only singular source takes inline_blob.",
       "open",
       "Recorded, not proved"
     ],

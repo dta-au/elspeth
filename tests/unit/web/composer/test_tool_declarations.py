@@ -561,8 +561,8 @@ class TestStep3DiscoveryTierMigration:
                             "Use 'source' for all sources. Exact node IDs, output names and source names take precedence over full-state aliases. For "
                             "full state omit component, or pass 'full', 'all', 'pipeline', or pass the empty string. Use "
                             "'set_pipeline_arguments' for the flat authoring document; the web set_pipeline call requires {\"pipeline\": "
-                            "<document>}. That document is refused when a source bound with set_source_from_blob is named other than "
-                            "'source' or sits beside other sources; then read the node or output by its id instead. Ordinary inspection "
+                            "<document>}. It includes each input's blob_id when bound to one file. If exact replay is unavailable "
+                            "(round_trip_unavailable), read the node or output by its id instead. Ordinary inspection "
                             "output is diagnostic only."
                         ),
                     },
@@ -947,9 +947,10 @@ class TestStep3BlobDiscoveryTierMigration:
         assert self._get("list_blobs") == {
             "name": "list_blobs",
             "description": (
-                "List uploaded/created files (blobs) in this session with metadata: each entry carries `id`, `filename`, "
+                "List uploaded/created files (blobs) in this session. Each entry carries `id`, `filename`, `created_at`, "
                 "`mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`. At most 50 per page, newest "
-                "first. Start at `offset` 0. In `post_call_hints`, `Incomplete list:` gives the next offset or End of list. "
+                "first. Start at `offset` 0. In `post_call_hints`, `Incomplete list:` gives the number of older files and "
+                "the next offset or End of list. "
                 "Use eligible ready files on other pages by ID. No tool finds a file by name."
             ),
             "parameters": {
@@ -965,9 +966,10 @@ class TestStep3BlobDiscoveryTierMigration:
             "name": "list_composer_blobs",
             "description": (
                 "List ready files. Only text files can be used inline. Returns a `blobs` list whose entries carry only "
-                "`blob_id`, `mime_type`, `size_bytes`, `content_hash`, and `filename`; never content bytes. At most 50 per "
-                "page, newest first. Start at `offset` 0. In `post_call_hints`, `Incomplete list:` gives the next offset or "
-                "End of list. Use eligible ready files on other pages by ID. No tool finds a file by name."
+                "`blob_id`, `mime_type`, `size_bytes`, `content_hash`, `filename`, and `created_at`. Never returns content bytes. "
+                "At most 50 per page, newest first. Start at `offset` 0. In `post_call_hints`, `Incomplete list:` gives the "
+                "number of older files and the next offset or End of list. Use eligible ready files on other pages by ID. "
+                "No tool finds a file by name."
             ),
             "parameters": {
                 "type": "object",

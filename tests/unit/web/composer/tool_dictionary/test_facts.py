@@ -69,8 +69,8 @@ _READS = {
     "get_audit_info": "enabled composer_modifiable summary audit_export_summary",
     "get_plugin_assistance": "plugin_type plugin_name issue_code? summary? suggested_fixes examples examples/*/title examples/*/before? "
     "examples/*/after? composer_hints composer_hints/*/text composer_hints/*/requires_tools",
-    "list_composer_blobs": "blobs blobs/*/blob_id blobs/*/filename blobs/*/mime_type blobs/*/size_bytes blobs/*/content_hash",
-    "list_blobs": "*/id */filename */mime_type */size_bytes */status */created_by */creation_modality",
+    "list_composer_blobs": "blobs blobs/*/blob_id blobs/*/created_at blobs/*/filename blobs/*/mime_type blobs/*/size_bytes blobs/*/content_hash",
+    "list_blobs": "*/id */created_at */filename */mime_type */size_bytes */status */created_by */creation_modality",
     "list_models": "models? count? truncated? providers? total_models? hint?",
     "read_attachment": "blob_id filename mime_type content truncated size_bytes created_by creation_modality content_hash total_chars "
     "start_char end_char next_offset_chars? encoding",

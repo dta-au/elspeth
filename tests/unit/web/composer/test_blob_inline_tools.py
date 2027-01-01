@@ -374,7 +374,8 @@ class TestListComposerBlobs:
         assert result.success is True
         assert list(result.data) == ["blobs"]
         descriptor = result.data["blobs"][0]
-        assert set(descriptor) == {"blob_id", "mime_type", "size_bytes", "content_hash", "filename"}
+        assert set(descriptor) == {"blob_id", "created_at", "mime_type", "size_bytes", "content_hash", "filename"}
+        assert datetime.fromisoformat(descriptor["created_at"]).tzinfo == UTC
         assert descriptor["blob_id"] == create.data["blob_id"]
         assert descriptor["content_hash"] == create.data["content_hash"]
         assert "source_description" not in descriptor

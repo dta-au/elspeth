@@ -220,17 +220,35 @@ def test_a_value_transform_schema_declaration_is_no_longer_inert(tmp_path: Path)
     _assert_routed(tmp_path, result, reason=_READ, literal="Name", canonical="name")
 
 
-def _provisioned_sqlite_target(path: Path) -> str:
+_DATABASE_OPTIONS = {
+    "table": "t",
+    "if_exists": "append",
+    "effect_ledger": {"table": "_elspeth_sink_effects", "permissions": ["select", "insert"]},
+    "schema": {"mode": "flexible", "fields": ["Name: int?"]},
+}
+
+
+def _provisioned_sqlite_target(path: Path, *, name_column: str) -> str:
     """The database sink writes only to a table and effect ledger the operator provisioned."""
     url = f"sqlite:///{path}"
     engine = create_engine(url)
     metadata = MetaData()
-    # The column has the declared spelling, so the check of the target passes and the run reaches the spelling rule.
-    Table("t", metadata, Column("id", Text), Column("Name", Text))
+    Table("t", metadata, Column("id", Text), Column(name_column, Text))
     database_effect_ledger_table(metadata, "_elspeth_sink_effects")
     metadata.create_all(engine)
     engine.dispose()
     return url
+
+
+def test_database_target_missing_the_declared_column_is_refused_before_the_run(tmp_path: Path) -> None:
+    url = _provisioned_sqlite_target(tmp_path / "out.db", name_column="name")
+    sink = {"plugin": "database", "on_write_failure": "discard", "options": {**_DATABASE_OPTIONS, "url": url}}
+    result = _run(_settings(tmp_path, source=_csv_source(tmp_path), out_sink=sink))
+
+    assert result.exit_code == 1, result.output
+    assert "Output 'out': Database target table is missing flexible sink schema columns" in _flat(result.output)
+    assert SENTINEL not in result.output
+    assert not (tmp_path / "audit.db").exists()
 
 
 # The runnable sinks' file suffixes; aws_s3, azure_blob and dataverse cannot
@@ -247,16 +265,7 @@ _SINK_SUFFIX = {"json": "jsonl", "csv": "csv", "text": "txt", "document": "docx"
         pytest.param("csv", {"schema": _OBSERVED, "headers": {"id": "Ident", "Name": "Full"}}, id="csv-custom-headers-key"),
         pytest.param("text", {"schema": _OBSERVED, "field": "Name"}, id="text-field-option"),
         pytest.param("document", {"schema": _OBSERVED, "field": "Name"}, id="document-field-option"),
-        pytest.param(
-            "database",
-            {
-                "table": "t",
-                "if_exists": "append",
-                "effect_ledger": {"table": "_elspeth_sink_effects", "permissions": ["select", "insert"]},
-                "schema": {"mode": "flexible", "fields": ["Name: int?"]},
-            },
-            id="database-schema-field",
-        ),
+        pytest.param("database", _DATABASE_OPTIONS, id="database-schema-field"),
     ],
 )
 def test_a_sink_declaration_by_header_ends_the_run_with_every_token_terminal(
@@ -270,7 +279,7 @@ def test_a_sink_declaration_by_header_ends_the_run_with_every_token_terminal(
     """
     options = dict(options)
     if sink_plugin == "database":
-        options["url"] = _provisioned_sqlite_target(tmp_path / "out.db")
+        options["url"] = _provisioned_sqlite_target(tmp_path / "out.db", name_column="Name")
     else:
         options["path"] = str(tmp_path / f"out.{_SINK_SUFFIX[sink_plugin]}")
     sink = {"plugin": sink_plugin, "on_write_failure": "discard", "options": options}

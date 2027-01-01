@@ -340,13 +340,13 @@ def _apply_taught_fork(state: CompositionState, *, gate_id: str) -> CompositionS
     return state
 
 
-def _fan_out_graph(consumers: list[NodeSpec]) -> CompositionState:
+def _fan_out_graph(consumers: list[NodeSpec], *, fields: tuple[str, ...] = ("text: str",)) -> CompositionState:
     state = CompositionState(source=None, nodes=(), edges=(), outputs=(), metadata=PipelineMetadata(), version=1).with_source(
         SourceSpec(
             plugin="csv",
             on_success=SHARED,
             on_validation_failure="discard",
-            options={"path": "/data/in.csv", "schema": {"mode": "fixed", "fields": ["text: str"]}},
+            options={"path": "/data/in.csv", "schema": {"mode": "fixed", "fields": list(fields)}},
         )
     )
     for node in consumers:
@@ -471,7 +471,7 @@ _AGGREGATION_ALTERNATIVES: dict[str, set[str]] = {
 @pytest.mark.parametrize("alternative", sorted(_AGGREGATION_ALTERNATIVES))
 def test_the_fork_with_an_aggregation_consumer(alternative: str) -> None:
     """One transform and one aggregation share a connection; what validation says after each construction."""
-    state = _fan_out_graph([_passthrough("step_0"), _aggregation("batch_1")])
+    state = _fan_out_graph([_passthrough("step_0"), _aggregation("batch_1")], fields=("text: str", "score: float"))
     before = state.validate()
     assert {entry.error_code for entry in before.errors} == {"duplicate_connection_consumer"}, before.errors
 
@@ -486,6 +486,20 @@ def test_the_fork_with_an_aggregation_consumer(alternative: str) -> None:
     codes = {entry.error_code for entry in state.validate().errors}
     assert refused == []
     assert codes == _AGGREGATION_ALTERNATIVES.get(alternative), (alternative, codes)
+
+
+@pytest.mark.parametrize("alternative", ["aggregation_reads_its_branch", "gate_relay"])
+def test_fork_preserves_the_aggregation_input_requirement(alternative: str) -> None:
+    state = _fan_out_graph([_passthrough("step_0"), _aggregation("batch_1")])
+    for arguments in _aggregation_alternative(alternative, _authoring_nodes(state)):
+        result = execute_tool("upsert_node", arguments, state, _mock_catalog())
+        assert result.success, result.validation.errors
+        state = result.updated_state
+
+    errors = state.validate().errors
+    assert {error.error_code for error in errors} == _AGGREGATION_ALTERNATIVES[alternative] | {"schema_contract_violation"}
+    (missing,) = [error for error in errors if error.error_code == "schema_contract_violation"]
+    assert missing.component == "node:batch_1" and "score" in missing.message
 
 
 # --- One authority: the error names the consumers ------------------------------------------------------------

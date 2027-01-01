@@ -5204,7 +5204,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="BlobServiceImpl.list_blobs._sync",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="4fa518a6c8ccdf63",
+        fingerprint="c1edcd95a27f6660",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5254,7 +5254,7 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         symbol="_header_only_inline_csv_conflict",
         table="<sessions-write-connection>",
         operation="write_connection",
-        fingerprint="bcea16959bfef120",
+        fingerprint="25f7ef341daefdab",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -5900,6 +5900,18 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         table="<sessions-write-connection>",
         operation="write_connection",
         fingerprint="ca8f655fc0ca3318",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
+    # All SELECT, in one read transaction, and the connection stays in the function.
+    # The lifecycle check goes through _is_reviewed_planner_proposal_read_hop.
+    WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl.planner_proposal_context._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="209133029cec68b0",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -7336,6 +7348,14 @@ _STORAGE_READ_HOP_FINGERPRINT = "2a7323eaf645d96a"
 # Creation delegates to a public validator in the same module. Bind both
 # bodies and still require the ordinary strict proof for every connection use.
 _BLOB_CREATION_READ_FINGERPRINT = "69bd1bc6543d0992"
+# The planner's read of the waiting proposal checks the lifecycle before it
+# hands on any content. That check tests the type of its connection and keeps
+# it in the envelope index, which the forwarding proof cannot follow. Reviewed
+# instead: both callees from this one caller, every statement they reach a
+# SELECT, and the index a local of the caller that returns only the authority.
+# The pin binds the caller and all that the two callees reach in their module.
+_PLANNER_PROPOSAL_READ_CALLEES = ("PipelineDispatchEnvelopeIndex", "_verify_pipeline_lifecycle_authority")
+_PLANNER_PROPOSAL_READ_FINGERPRINT = "b15e331f0aefe278"
 # Session settings a probe may set on its own connection (P4-D6 family K):
 # ``SET LOCAL <name> = <literal>`` for a CLOSED set of names, and nothing
 # else. The value is scoped to the current transaction, changes no row and
@@ -11239,6 +11259,8 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             return True
         if self._is_reviewed_storage_read_hop(call, argument):
             return True
+        if self._is_reviewed_planner_proposal_read_hop(call, argument):
+            return True
         callee = self._resolvable_private_callee(call)
         if strict and self.path == "src/elspeth/web/sessions/composer_effect_receipts.py":
             caller = self._enclosing_function(call)
@@ -11292,6 +11314,47 @@ class _ProductionWriterCollector(ast.NodeVisitor):
             and owner._connection_reach_fingerprint(definition) == _STORAGE_READ_HOP_FINGERPRINT
             and owner._connection_uses_are_contained(definition, "connection", depth=0, active=frozenset(), strict=True)
         )
+
+    def _is_reviewed_planner_proposal_read_hop(self, call: ast.Call, argument: ast.Name) -> bool:
+        """Admit the lifecycle check of the planner's read, from its one caller, while all it reaches only reads."""
+        module = "elspeth.web.sessions.proposal_authority"
+        caller = self._enclosing_function(call)
+        if self.path != "src/elspeth/web/sessions/service.py" or caller is None or _symbol(caller) != "_verified_planner_proposal":
+            return False
+        if call.args != [argument] or self._imported_qualified_name(call.func) not in {
+            f"{module}.{name}" for name in _PLANNER_PROPOSAL_READ_CALLEES
+        }:
+            return False
+        owner = self._peer_collector(f"src/{module.replace('.', '/')}.py")
+        if owner is None:
+            return False
+        reached = owner._planner_proposal_read_reach()
+        return self._planner_proposal_read_fingerprint(caller, reached) == _PLANNER_PROPOSAL_READ_FINGERPRINT and all(
+            owner._is_obviously_read_only_statement(node.args[0] if node.args else None, use=node)
+            for definition in reached
+            for node in ast.walk(definition)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _EXECUTE_RECEIVER_METHODS
+        )
+
+    def _planner_proposal_read_reach(self) -> list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]:
+        """Both callees and every definition of their module that they name, transitively, in name order."""
+        definitions = {
+            node.name: node
+            for node in ast.iter_child_nodes(self.tree)
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        }
+        reached: set[str] = set()
+        pending = list(_PLANNER_PROPOSAL_READ_CALLEES)
+        while pending:
+            name = pending.pop()
+            if name not in reached:
+                reached.add(name)
+                pending.extend(node.id for node in ast.walk(definitions[name]) if isinstance(node, ast.Name) and node.id in definitions)
+        return [definitions[name] for name in sorted(reached)]
+
+    @staticmethod
+    def _planner_proposal_read_fingerprint(caller: ast.AST, reached: Sequence[ast.AST]) -> str:
+        return hashlib.sha256("\0".join(stable_ast_dump(node) for node in (caller, *reached)).encode()).hexdigest()[:16]
 
     def _is_reviewed_composer_quota_transfer(self, call: ast.Call, argument: ast.Name) -> bool:
         path = "src/elspeth/web/coordination/rate_limit_authority.py"
@@ -13843,6 +13906,75 @@ def test_composer_quota_transfer_is_exact_and_source_drift_withdraws_containment
     definition.body.append(ast.Expr(value=call))
     _attach_parents(tree)
     assert not collector._is_reviewed_composer_quota_transfer(call, argument)
+
+
+@pytest.mark.parametrize(
+    ("changed", "marker", "replacement", "only_reads"),
+    [
+        (
+            "verifier",
+            "    if terminal_count != 0:\n",
+            "    conn.execute(delete(proposal_events_table))\n    if terminal_count != 0:\n",
+            False,
+        ),
+        (
+            "verifier",
+            "        self._keyed = keyed\n",
+            "        self._keyed = keyed\n        conn.execute(delete(proposal_events_table))\n",
+            False,
+        ),
+        (
+            "verifier",
+            '        raise AuditIntegrityError("pending pipeline proposal must not have a terminal event")\n',
+            "        pass\n",
+            True,
+        ),
+        ("caller", "dispatch_index=index)\n    return authority\n", "dispatch_index=index)\n    return index\n", True),
+    ],
+)
+def test_planner_proposal_read_hop_refuses_a_changed_caller_or_verifier(
+    monkeypatch: pytest.MonkeyPatch, changed: str, marker: str, replacement: str, only_reads: bool
+) -> None:
+    """A new pin admits another read after review, but never a write."""
+    paths = {"caller": "src/elspeth/web/sessions/service.py", "verifier": "src/elspeth/web/sessions/proposal_authority.py"}
+
+    def admissions(texts: dict[str, str], *, rebound: bool, symbol: str = "_verified_planner_proposal") -> list[bool]:
+        peers: dict[str, _ProductionWriterCollector] = {}
+        for role, path in paths.items():
+            tree = ast.parse(texts[role])
+            _attach_parents(tree)
+            peers[path] = _ProductionWriterCollector(path, tree, anchor=_repo_root())
+            peers[path].peers = peers
+        service, verifier = (peers[path] for path in paths.values())
+        calls = [
+            node
+            for node in ast.walk(service.tree)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in _PLANNER_PROPOSAL_READ_CALLEES
+            and _symbol(node).startswith(symbol)
+        ]
+        if rebound:
+            caller = service._enclosing_function(calls[0])
+            assert caller is not None
+            pin = service._planner_proposal_read_fingerprint(caller, verifier._planner_proposal_read_reach())
+            monkeypatch.setattr(sys.modules[__name__], "_PLANNER_PROPOSAL_READ_FINGERPRINT", pin)
+        arguments = [call.args[0] for call in calls]
+        assert arguments and all(isinstance(argument, ast.Name) for argument in arguments)
+        return [
+            service._is_reviewed_planner_proposal_read_hop(call, argument)
+            for call, argument in zip(calls, arguments, strict=True)
+            if isinstance(argument, ast.Name)
+        ]
+
+    sources = {role: (_repo_root() / path).read_text(encoding="utf-8") for role, path in paths.items()}
+    assert admissions(sources, rebound=False) == [True, True]
+    # Every other caller of the two stays outside the grant.
+    assert not any(admissions(sources, rebound=False, symbol="SessionServiceImpl."))
+    assert sources[changed].count(marker) == 1
+    mutated = {**sources, changed: sources[changed].replace(marker, replacement)}
+    assert admissions(mutated, rebound=False) == [False, False]
+    assert admissions(mutated, rebound=True) == [only_reads, only_reads]
 
 
 @pytest.mark.parametrize("effect", ["connection.execute(delete(blobs_table))", "return connection"])

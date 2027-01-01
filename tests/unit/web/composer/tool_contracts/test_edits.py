@@ -938,6 +938,11 @@ def echo(state: CompositionState, affected: list[str]) -> Row:
     def component(x: SourceSpec | NodeSpec | OutputSpec) -> Row:
         base: Row = {"plugin": x.plugin, "options": deep_thaw(x.options), "description": x.description}
         if isinstance(x, SourceSpec):
+            if "blob_ref" in x.options:
+                base["blob_id"] = base["options"].pop("blob_ref")
+                del base["options"]["path"]
+                if "mode" in x.options:
+                    assert base["options"].pop("mode") == "bind_source"
             return dict(base, on_success=x.on_success, on_validation_failure=x.on_validation_failure)
         if isinstance(x, OutputSpec):
             return dict(base, sink_name=x.name, on_write_failure=x.on_write_failure)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -37,8 +38,8 @@ _FLAT = ToolContractDialect.NONE
 _STRICT = ToolContractDialect.OPENAI_STRICT
 _MAX_OFFSET = 2**53 - 1
 _FIELDS = {
-    "list_blobs": {"id", "filename", "mime_type", "size_bytes", "status", "created_by", "creation_modality"},
-    "list_composer_blobs": {"blob_id", "filename", "mime_type", "size_bytes", "content_hash"},
+    "list_blobs": {"id", "created_at", "filename", "mime_type", "size_bytes", "status", "created_by", "creation_modality"},
+    "list_composer_blobs": {"blob_id", "created_at", "filename", "mime_type", "size_bytes", "content_hash"},
 }
 
 
@@ -88,6 +89,7 @@ def _read(
         data = data["blobs"]
     assert type(data) is list and len(data) <= 50
     assert all(set(row) == _FIELDS[tool] for row in data)
+    assert all(datetime.fromisoformat(row["created_at"]).tzinfo == UTC for row in data)
     ids = [row[_ID_KEY[tool]] for row in data]
     if complete:
         assert all("post_call_hints" not in payload for payload in visible)

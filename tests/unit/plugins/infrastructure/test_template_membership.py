@@ -8,6 +8,15 @@ from elspeth.core.templates import extract_jinja2_field_usage, extract_jinja2_fi
 from elspeth.plugins.transforms.llm.base import LLMConfig
 
 
+def _configure(template, declared):
+    return LLMConfig(
+        provider="azure",
+        schema_config=SchemaConfig.from_dict({"mode": "observed"}),
+        prompt_template=template,
+        required_input_fields=declared,
+    )
+
+
 @pytest.mark.parametrize(
     "template,declared,refuse",
     [
@@ -16,7 +25,7 @@ from elspeth.plugins.transforms.llm.base import LLMConfig
         ("{{ 'other' not in row }}", ["text", "tags"], True),
         ("{% set alias = row %}{{ 'other' in alias }}", ["text"], True),
         ("{{ 'other' in row.text }}", ["text"], False),
-        ("{{ 'other' in ['a', 'other'] }}", ["text"], False),
+        ("{{ row.text }} {{ 'other' in ['a', 'other'] }}", ["text"], False),
         ("{{ row.other }}", ["text", "tags"], True),
         ("{{ 'other' in row }}", ["other"], False),
         ("{{ 'other' in row }}", [], False),
@@ -24,21 +33,21 @@ from elspeth.plugins.transforms.llm.base import LLMConfig
     ],
 )
 def test_projection(template, declared, refuse):
-    def configure():
-        return LLMConfig(
-            provider="azure",
-            schema_config=SchemaConfig.from_dict({"mode": "observed"}),
-            prompt_template=template,
-            required_input_fields=declared,
-        )
-
     if refuse:
         with pytest.raises(ValidationError) as failure:
-            configure()
+            _configure(template, declared)
         assert {error["type"] for error in failure.value.errors()} == {"value_error"}
         assert extract_jinja2_field_usage(template).fields == {"other"}
     else:
-        configure()
+        _configure(template, declared)
+
+
+def test_literal_membership_does_not_read_a_declared_row_field():
+    template = "{{ 'other' in ['a', 'other'] }}"
+    assert not extract_jinja2_field_usage(template).fields
+    _configure(template, [])
+    with pytest.raises(ValidationError, match="prompt_template never reads 'row'"):
+        _configure(template, ["text"])
 
 
 @pytest.mark.parametrize("operator", ["in", "not in"])

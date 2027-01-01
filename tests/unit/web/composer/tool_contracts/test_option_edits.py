@@ -101,7 +101,7 @@ BRIDGE = "before-after__splice__inserted"
 REVIEWS = ("inline", "prompt", "incomplete")
 OK = ("same", "edit", "repeat")
 NO_CHANGE = "The pipeline is unchanged; no proposal was submitted for approval."
-NO_ECHO = "The applied_component echo is omitted for this graph; get_pipeline_state for the component shows what was stored."
+RECORDED_BINDING = {"path": "<input>", "blob_ref": "<upload>"}
 
 
 def draft(start: str, *, web: bool = False, edited: bool = False, profiled: bool = False, binding: Row | None = None) -> CompositionState:
@@ -253,7 +253,8 @@ def answer(n: str, start: str, key: str, wire: Row, *, web: bool = False, stage:
         assert wire == replace(metadata_cases.REFUSALS["extra"], error=message, repair=None).body()
         return
     applied = key in ("edit", "repeat") and not stage
-    state = draft(start, edited=applied, web=web, profiled=stage)
+    binding = RECORDED_BINDING if web and start == "named" else None
+    state = draft(start, edited=applied, web=web, profiled=stage, binding=binding)
     assert wire["version"] == state.version
     found = errors(start, key)
     assert wire["validation"]["errors"] == found and wire["validation"]["is_valid"] is (not found)
@@ -303,10 +304,8 @@ def answer(n: str, start: str, key: str, wire: Row, *, web: bool = False, stage:
     else:
         assert "data" not in wire
     if n == SOURCE and web:
-        # Named uploads cannot be represented by the set_pipeline echo.
-        assert "applied_component" not in wire and wire["post_call_hints"] == [NO_ECHO]
-    else:
-        assert wire["applied_component"] == echo
+        assert "post_call_hints" not in wire
+    assert wire["applied_component"] == echo
 
 
 async def approve(s: Any, n: str, start: str, args: Row, wire: Row, proposal_id: str, before: Any, expected: CompositionState) -> Any:
@@ -485,9 +484,11 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
         if stage and key == "same":
             assert recorded["post_call_hints"] == [{"text": NO_CHANGE, "requires_tools": []}]
             recorded = recorded | {"post_call_hints": [NO_CHANGE]}
-        if n == SOURCE and key == "edit" and not stage:
-            assert recorded["post_call_hints"] == [{"text": NO_ECHO, "requires_tools": ["get_pipeline_state"]}]
-            recorded = recorded | {"post_call_hints": [NO_ECHO]}
+        if binding is not None and key == "edit" and not stage:
+            for response in (wire, recorded):
+                source = response["applied_component"]["sources"]["orders"]
+                assert source["blob_id"] == binding["blob_ref"]
+                source["blob_id"] = RECORDED_BINDING["blob_ref"]
         answers = [wire, recorded]
         writes = {
             "chat_messages.added": 6,
@@ -553,7 +554,7 @@ async def web(s: Any, n: str, start: str, path: str, view: Any, patch: pytest.Mo
         for step in steps:
             for side in ("before", "after"):
                 for source in step[side]["sources"].values():
-                    source["options"].update(path="<input>", blob_ref="<upload>")
+                    source["options"].update(RECORDED_BINDING)
     return steps
 
 
@@ -786,7 +787,7 @@ async def test_option(n: str, path: str, tmp_path: Path, monkeypatch: pytest.Mon
             answer(n, start, key, wire, web=path in edit.PROVIDERS)
         if path not in edit.PROVIDERS and n == SOURCE:
             expected = next(step["answer"] for step in recorded if step["case"] == "edit")
-            assert expected.pop("post_call_hints") == [NO_ECHO]
+            assert expected["applied_component"] == edit.echo(draft("named", edited=True, binding=RECORDED_BINDING), ["source:orders"])
             expected["applied_component"] = edit.echo(draft("named", edited=True), ["source:orders"])
         if path not in edit.PROVIDERS and start in REVIEWS:
             # Standalone calls have no card surface. Only the warning, delta and echoed decision differ.

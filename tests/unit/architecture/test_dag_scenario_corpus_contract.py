@@ -1185,7 +1185,7 @@ EXPECTED_EVIDENCE_REGISTRY_SHA256 = "ce864e47072455449fc0498e7f0d5e39bf7f0fe25dd
 # and with it the reopen-resume full history (b5415421... -> 0ce64c06...,
 # measured by the production harness; with the former digest the former value holds).
 # Previous registry pin 5b89a677...
-EXPECTED_CASE_REGISTRY_SHA256 = "196d01e6a70b026f40c77c390645eed551771d8d6fcbc66fe172ba6d3e8aa34a"
+EXPECTED_CASE_REGISTRY_SHA256 = "0b69c72795f87ffe24ec60084964961f2cb3dc4f1fde82276e064f8b006649fb"
 B2_COALESCE_POSITIVE_CASE_IDS = (
     "require-all-union",
     "require-all-nested",

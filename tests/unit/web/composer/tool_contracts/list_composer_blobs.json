@@ -11,9 +11,14 @@
       "recorded, not proved"
     ],
     [
-      "Returns a `blobs` list whose entries carry only `blob_id`, `mime_type`, `size_bytes`, `content_hash`, and `filename`; never content bytes.",
+      "Returns a `blobs` list whose entries carry only `blob_id`, `mime_type`, `size_bytes`, `content_hash`, `filename`, and `created_at`.",
       "test_paths",
-      "Five fields per ready file including the PNG"
+      "Exact ready file fields including creation time and hash"
+    ],
+    [
+      "Never returns content bytes.",
+      "test_paths",
+      "Exact descriptor fields for text files and the PNG"
     ],
     [
       "At most 50 per page, newest first.",
@@ -26,9 +31,9 @@
       "Default first page"
     ],
     [
-      "In `post_call_hints`, `Incomplete list:` gives the next offset or End of list.",
+      "In `post_call_hints`, `Incomplete list:` gives the number of older files and the next offset or End of list.",
       "test_examples",
-      "Exact next offset and end notices"
+      "Exact remaining counts, continuation and end notices"
     ],
     [
       "Use eligible ready files on other pages by ID.",
@@ -108,6 +113,7 @@
                 "blobs": [
                   {
                     "blob_id": "00000000-0000-4000-8000-000000000015",
+                    "created_at": "2026-01-01T00:00:04+00:00",
                     "mime_type": "text/plain",
                     "size_bytes": 262145,
                     "content_hash": "9408817bc040328d1c403ff97e94cea3dfd3a361b2fb7ecc7af75ff3a5157139",
@@ -115,6 +121,7 @@
                   },
                   {
                     "blob_id": "00000000-0000-4000-8000-000000000014",
+                    "created_at": "2026-01-01T00:00:03+00:00",
                     "mime_type": "text/plain",
                     "size_bytes": 140000,
                     "content_hash": "188860cd381f79b6bea4d322ef69bf64d3bafc9cfc220c8a22f31b4cb5ff6a37",
@@ -122,6 +129,7 @@
                   },
                   {
                     "blob_id": "00000000-0000-4000-8000-00000000000f",
+                    "created_at": "2026-01-01T00:00:02+00:00",
                     "mime_type": "image/png",
                     "size_bytes": 68,
                     "content_hash": "431ced6916a2a21a156e38701afe55bbd7f88969fbbfc56d7fe099d47f265460",
@@ -129,6 +137,7 @@
                   },
                   {
                     "blob_id": "00000000-0000-4000-8000-00000000000c",
+                    "created_at": "2026-01-01T00:00:01+00:00",
                     "mime_type": "text/plain",
                     "size_bytes": 2880,
                     "content_hash": "ceae245638e302fe53fad02d3eebaddfe2d851ef10a094b25c54c277c11924bc",
@@ -136,6 +145,7 @@
                   },
                   {
                     "blob_id": "00000000-0000-4000-8000-00000000000d",
+                    "created_at": "2026-01-01T00:00:01+00:00",
                     "mime_type": "text/csv",
                     "size_bytes": 23,
                     "content_hash": "372bbbca3dd8c30273dd8cac28c9263fdf12b585163175e4dcba64b061c68027",
@@ -143,6 +153,7 @@
                   },
                   {
                     "blob_id": "00000000-0000-4000-8000-00000000000e",
+                    "created_at": "2026-01-01T00:00:01+00:00",
                     "mime_type": "application/jsonl",
                     "size_bytes": 39,
                     "content_hash": "bfd562e5bd923f22adf4108ee3efeea933fd5cd2f645ed918fb16ed34242a9e2",
@@ -150,6 +161,7 @@
                   },
                   {
                     "blob_id": "00000000-0000-4000-8000-00000000000b",
+                    "created_at": "2026-01-01T00:00:00+00:00",
                     "mime_type": "text/csv",
                     "size_bytes": 19,
                     "content_hash": "867229bb3d87c3ca60c613b9b290e6e2b5dd751bec31ddf2c8090700cf46687c",
