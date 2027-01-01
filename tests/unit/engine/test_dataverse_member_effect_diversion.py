@@ -386,14 +386,14 @@ def test_dataverse_member_preserves_sends_and_unsent_retries(
         assert sink._client is not None
         sink._client._client.close()
         sink._client._client = httpx.Client(transport=transport)
-        get_headers = sink._client.get_auth_headers
+        get_headers = sink._client._auth_headers
 
-        def get_auth_headers() -> dict[str, str]:
+        def auth_headers() -> Any:
             nonlocal now
             now += 0.5
             return get_headers()
 
-        monkeypatch.setattr(sink._client, "get_auth_headers", get_auth_headers)
+        monkeypatch.setattr(sink._client, "_auth_headers", auth_headers)
         with patch.object(sink._client, "_validate_url_ssrf", side_effect=_make_ssrf_safe):
             coordinator = SinkEffectCoordinator(
                 factory=factory,

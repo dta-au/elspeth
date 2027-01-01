@@ -112,8 +112,8 @@ def test_prompt_shield_hints_give_only_supported_field_repairs() -> None:
     ("second", "reason"),
     [
         (None, "missing_field"),
-        (7, "non_string_field"),
-        ("", "invalid_input"),
+        (b"not-text", "non_string_field"),
+        ({"text": "nested", "raw": b"not-text"}, "non_string_field"),
     ],
 )
 def test_guardrail_validates_every_field_before_any_call(
@@ -140,6 +140,23 @@ def test_guardrail_validates_every_field_before_any_call(
     assert result.reason["reason"] == reason
     assert result.reason["field"] == "second"
     assert calls == []
+
+
+def test_guardrail_checks_the_text_inside_a_configured_object(monkeypatch: pytest.MonkeyPatch) -> None:
+    transform, context = _started_transform(_shield_config(fields=["first", "second"]))
+    calls: list[str] = []
+
+    def apply(_client: BedrockGuardrailsClient, **kwargs: object) -> GuardrailDecision:
+        calls.append(str(kwargs["text"]))
+        return _decision()
+
+    monkeypatch.setattr(BedrockGuardrailsClient, "apply_guardrail", apply)
+
+    result = transform.process(make_pipeline_row({"first": "safe", "second": {"text": "nested"}}), context)
+
+    assert result.status == "success"
+    assert "safe" in calls
+    assert any("nested" in text for text in calls), calls
 
 
 # --- #158: query text admits only the ASCII whitespace the provider pattern admits ---

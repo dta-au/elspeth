@@ -26,6 +26,7 @@ from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.config import RuntimeRetryConfig
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError, RuntimePreflightFailedError
 from elspeth.contracts.generation import ModelCheckRefused
@@ -66,9 +67,10 @@ _WORK_ITEM = Mock(spec=TokenWorkItem)
 
 def test_replay_mode_reaches_gateway_completion_and_readyz_transport() -> None:
     session = SimpleNamespace(mode=RunMode.REPLAY)
+    api_key = "gateway-replay-key-123456"
     provider = GatewayLLMProvider(
         endpoint=_ENDPOINT,
-        api_key="test-key",
+        api_key=api_key,
         contract_major=1,
         required_capabilities=("usage",),
         recorder=FakeAuditRecorder(),
@@ -82,6 +84,7 @@ def test_replay_mode_reaches_gateway_completion_and_readyz_transport() -> None:
         provider._check_readyz(operation_id="op-1", model="standard", coordination_token=_LEADER_TOKEN)
     assert transport.call_args_list[0].kwargs["call_mode_session"] is session
     assert transport.call_args_list[1].kwargs["call_mode_session"] is session
+    assert all(call.kwargs["known_sent_values"].replaced_text(api_key) == REDACTED_CREDENTIAL_TEXT for call in transport.call_args_list)
 
 
 @pytest.mark.parametrize("source_problem", ["missing", "ambiguous"])

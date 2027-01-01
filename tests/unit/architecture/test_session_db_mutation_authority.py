@@ -5788,7 +5788,8 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         # PostgreSQL installs keepalives. SQLite uses the typed pool callback and contained PRAGMA probe.
         # Both dialects report a refused write through an error listener; it opens no connection.
         # A missing SQLite file is created with its mode before the probe; that runs no statement.
-        fingerprint="a3a526d83c7624e8",
+        # A failed statement is reported without its values (hide_parameters).
+        fingerprint="1231aee12e62f5f4",
         ordinal=1,
         authority=None,
         connection_escape=False,
@@ -6225,7 +6226,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "AuditedHTTPClient._execute_request",
         "<sessions-write-connection>",
         "write_connection",
-        "bffb0e940e2134a2",
+        "9ac474a2f20644cc",
         1,
         None,
     ),
@@ -6234,7 +6235,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "AuditedHTTPClient._follow_redirects_safe",
         "<sessions-write-connection>",
         "write_connection",
-        "ec39e7398e16c7e8",
+        "0191179933cbc561",
         1,
         None,
     ),
@@ -6243,7 +6244,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "AuditedHTTPClient.request_ssrf_safe",
         "<sessions-write-connection>",
         "write_connection",
-        "e87631ca1e714a9d",
+        "48b7ff0c3f91bee2",
         1,
         None,
         connection_escape=True,
@@ -6604,7 +6605,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "DatabaseSink.commit_effect",
         "<sessions-write-connection>",
         "write_connection",
-        "f259e8651bc82bb6",
+        "d4aa659b35f97ba7",
         1,
         None,
         # p5-db-chroma (2026-11-15): 941 -> 935, POSITION ONLY (same -6 shift).

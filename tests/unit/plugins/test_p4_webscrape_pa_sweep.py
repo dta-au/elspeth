@@ -151,7 +151,7 @@ def test_164_api_key_custom_header_still_admitted() -> None:
     config = WebScrapeAuthConfig.model_validate(
         {"scheme": "api_key", "origin": "https://api.example.org", "credential": "fake-key", "header_name": "X-Custom-Key"}
     )
-    assert config.header() == ("X-Custom-Key", "fake-key")
+    assert config.header() == ("X-Custom-Key", "fake-key", ("fake-key",))
 
 
 def test_164_basic_credential_without_colon_is_refused() -> None:
@@ -161,4 +161,4 @@ def test_164_basic_credential_without_colon_is_refused() -> None:
 
 def test_164_basic_credential_with_colon_still_encoded() -> None:
     config = WebScrapeAuthConfig.model_validate({"scheme": "basic", "origin": "https://api.example.org", "credential": "user:pass"})
-    assert config.header() == ("Authorization", "Basic dXNlcjpwYXNz")
+    assert config.header() == ("Authorization", "Basic dXNlcjpwYXNz", ("dXNlcjpwYXNz", "user:pass"))

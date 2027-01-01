@@ -17,6 +17,7 @@ from tests.unit.plugins.transforms.aws.test_guardrails_client import (
 )
 
 from elspeth.contracts import Determinism, RunMode, limiter_wait
+from elspeth.contracts.call_mode import CallModeSession
 from elspeth.contracts.config import RuntimeRateLimitConfig
 from elspeth.contracts.errors import AuditIntegrityError, LimiterWaitInterrupted
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability, WebConfigAuthority
@@ -182,7 +183,7 @@ def test_guardrail_waits_between_parts_are_outside_row_and_provider_time(
         now += 0.125
         return guardrail_response(transform._required_filters)
 
-    transform._sdk_client = Mock(apply_guardrail=send)
+    transform._sdk_client = Mock(spec_set=["apply_guardrail", "close"], apply_guardrail=send)
     with (
         closing(RateLimitRegistry(RuntimeRateLimitConfig.from_settings(RateLimitSettings(enabled=enabled)))) as registry,
         closing(transform),
@@ -206,7 +207,7 @@ def test_run_stop_interrupts_a_guardrail_wait_before_dispatch(plugin_type: Bedro
 
     stop = StopOnWait()
     transform = plugin_type(_config(fields=["text"]))
-    sdk = Mock()
+    sdk = Mock(spec_set=["apply_guardrail", "close"])
     sdk.apply_guardrail.return_value = guardrail_response(transform._required_filters)
     transform._sdk_client = sdk
     ctx = make_context(state_id="state-1", landscape=FakeExecution(), **mock_item_audit_authority())
@@ -223,12 +224,12 @@ def test_run_stop_interrupts_a_guardrail_wait_before_dispatch(plugin_type: Bedro
 
 def test_guardrail_verify_admission_precedes_the_token() -> None:
     transform = AWSBedrockPromptShield(_config())
-    sdk = Mock()
+    sdk = Mock(spec_set=["apply_guardrail", "close"])
     transform._sdk_client = sdk
     ctx = make_context(state_id="state-1", landscape=FakeExecution(), **mock_item_audit_authority())
     ctx.run_mode = RunMode.VERIFY
-    ctx.rate_limit_registry = registry = Mock()
-    ctx.call_mode_session = session = Mock(mode=RunMode.VERIFY, source_run_id="source")
+    ctx.rate_limit_registry = registry = Mock(spec_set=RateLimitRegistry)
+    ctx.call_mode_session = session = Mock(spec=CallModeSession, mode=RunMode.VERIFY, source_run_id="source")
     session.admit_verify_call.side_effect = AuditIntegrityError("call refused")
     with closing(transform), pytest.raises(AuditIntegrityError, match="call refused"):
         transform.on_start(ctx)
@@ -501,7 +502,7 @@ def test_prompt_shield_blocks_detect_only_and_intervention(monkeypatch: pytest.M
 
 @pytest.mark.parametrize(
     ("row", "reason"),
-    [({}, "missing_field"), ({"prompt": 7}, "non_string_field")],
+    [({}, "missing_field"), ({"prompt": b"not-text"}, "non_string_field")],
 )
 def test_prompt_shield_fails_closed_before_call_for_invalid_fields(
     monkeypatch: pytest.MonkeyPatch,

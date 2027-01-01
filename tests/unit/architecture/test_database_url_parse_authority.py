@@ -38,7 +38,7 @@ _REVIEWED_CALLS = {
     "plugins/infrastructure/azure_auth.py": ("validate_account_url_https",),
     "plugins/infrastructure/clients/dataverse.py": ("for_source_read", "_https_origin", "__init__", "_validate_url_ssrf"),
     "plugins/infrastructure/clients/http.py": ("_extract_provider",),
-    "plugins/infrastructure/clients/power_automate.py": ("_verify_preflight",),
+    "plugins/infrastructure/clients/power_automate.py": ("_verify_preflight", "post_json"),
     "plugins/infrastructure/clients/retrieval/azure_search.py": ("_verify_preflight_request", "validate_auth"),
     "plugins/infrastructure/power_automate.py": ("_split_https_url",),
     "plugins/llm/config_validation.py": ("normalize_openrouter_base_url",),

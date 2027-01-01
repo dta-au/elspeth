@@ -38,7 +38,7 @@ _INTERPOLATED = {
         _BATCH_CAP,
     ),
     ("src/elspeth/plugins/transforms/batch_duplicate_annotator.py", "BatchDuplicateAnnotator.get_agent_assistance"): (
-        ("MAX_BATCH_ROWS",),
+        ("MAX_BATCH_ROWS", "MAX_BATCH_ROWS"),
         _BATCH_CAP,
     ),
     ("src/elspeth/plugins/transforms/batch_outlier_annotator.py", "BatchOutlierAnnotator.get_agent_assistance"): (

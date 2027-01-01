@@ -236,7 +236,13 @@ class TestDatabaseSink:
 
         engine = create_engine(url, creator=unexpected_connect)
         listeners = tuple(engine.pool.dispatch.connect)
-        monkeypatch.setattr(database_sink, "create_engine", lambda db_url: engine if db_url == engine.url else pytest.fail(str(db_url)))
+
+        def create_postgresql_engine(db_url: object, *, hide_parameters: bool) -> Any:
+            assert db_url == engine.url
+            assert hide_parameters is True
+            return engine
+
+        monkeypatch.setattr(database_sink, "create_engine", create_postgresql_engine)
 
         sink = DatabaseSink({"url": url, "table": "output", "schema": STRICT_SCHEMA})
         try:

@@ -225,7 +225,8 @@ def _provisioned_sqlite_target(path: Path) -> str:
     url = f"sqlite:///{path}"
     engine = create_engine(url)
     metadata = MetaData()
-    Table("t", metadata, Column("id", Text), Column("name", Text))
+    # The column has the declared spelling, so the check of the target passes and the run reaches the spelling rule.
+    Table("t", metadata, Column("id", Text), Column("Name", Text))
     database_effect_ledger_table(metadata, "_elspeth_sink_effects")
     metadata.create_all(engine)
     engine.dispose()

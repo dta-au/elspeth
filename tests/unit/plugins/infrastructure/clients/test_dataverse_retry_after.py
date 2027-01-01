@@ -123,6 +123,21 @@ def _bypass_ssrf_dns() -> Any:
 
 
 class TestClientHonoursRetryAfter:
+    @pytest.mark.parametrize("method", ["GET", "PATCH"])
+    def test_throttle_status_precedes_body_decoding(self, method: str) -> None:
+        event = _RecordingShutdownEvent()
+        busy = [
+            httpx.Response(429, headers={"retry-after": "3", "content-encoding": "gzip"}, stream=httpx.ByteStream(b"not gzip"))
+            for _ in range(2)
+        ]
+        transport = MockTransport([*busy, _make_json_response({"value": [{"id": "1"}]})])
+        client = _client(transport, event)
+        page = client.get_page(_URL) if method == "GET" else client.upsert(_URL, {"fullname": "A"})
+        assert [request.method for request in transport.requests] == [method] * 3
+        assert page.throttle_waits == tuple(event.waits) == (3.0, 3.0)
+        assert [dict(row) for row in page.rows] == [{"id": "1"}]
+        assert all(response.is_closed for response in busy)
+
     def test_429_waits_retry_after_then_resends(self) -> None:
         event = _RecordingShutdownEvent()
         transport = MockTransport([_throttled(429, "7"), _make_json_response({"value": [{"id": "1"}]})])

@@ -297,7 +297,8 @@ def check_reopened(questions: list[str], after: Dispatch) -> None:
 def test_restart_between_compactions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, byte_pressure: bool) -> None:
     """On restart prose stays out between the marks, and user messages return when they fit."""
     # The inspection alone pushes the request above high. With a byte cap it also displaces user messages.
-    options = {"composer_planner_max_request_bytes": 344_500} if byte_pressure else {}
+    # Measured: 344,778 to 347,018 bytes work, and the temporary path stands in the request four times.
+    options = {"composer_planner_max_request_bytes": 346_000} if byte_pressure else {}
     settings = settings_for(tmp_path, monkeypatch, 133_000, **options)
     with chat_server(settings, monkeypatch) as chat:
         chat.warm_up(4, 500)

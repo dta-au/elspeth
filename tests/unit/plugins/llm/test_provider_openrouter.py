@@ -21,6 +21,7 @@ from elspeth.contracts.call_governance import LLMCallGovernance
 from elspeth.contracts.call_mode import ReplayCallEvidence
 from elspeth.contracts.chat_parts import ChatMessage
 from elspeth.contracts.coordination import CoordinationToken, WorkerMembershipToken
+from elspeth.contracts.credential_material import REDACTED_CREDENTIAL_TEXT
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.errors import AuditIntegrityError
 from elspeth.contracts.scheduler import TokenWorkItem
@@ -60,8 +61,9 @@ _WORK_ITEM = Mock(spec=TokenWorkItem)
 
 def test_replay_mode_reaches_openrouter_http_transport() -> None:
     session = SimpleNamespace(mode=RunMode.REPLAY)
+    api_key = "openrouter-replay-key-123456"
     provider = OpenRouterLLMProvider(
-        api_key="test-key",
+        api_key=api_key,
         recorder=FakeAuditRecorder(),
         run_id="run-1",
         telemetry_emit=FakeTelemetryEmit(),
@@ -70,6 +72,7 @@ def test_replay_mode_reaches_openrouter_http_transport() -> None:
     with patch("elspeth.plugins.transforms.llm.providers.openrouter.AuditedHTTPClient") as transport:
         provider._get_http_client(LLMAuditParent.for_operation(operation_id="op-1", coordination_token=_LEADER_TOKEN))
     assert transport.call_args.kwargs["call_mode_session"] is session
+    assert transport.call_args.kwargs["known_sent_values"].replaced_text(api_key) == REDACTED_CREDENTIAL_TEXT
 
 
 @pytest.mark.parametrize("latency,wait", [(None, None), (0.0, 0.0), (125.0, 2500.0)])

@@ -664,16 +664,16 @@ class TestContentSafetyBatchProcessing:
         finally:
             transform.close()
 
-    def test_non_string_configured_field_fails_closed(self, mock_httpx_client: _RecordingHTTPXClient) -> None:
-        """Non-string value in explicitly-configured field fails CLOSED.
+    def test_unreadable_configured_field_fails_closed(self, mock_httpx_client: _RecordingHTTPXClient) -> None:
+        """An unreadable value in an explicitly-configured field fails closed.
 
-        Security transform cannot analyze non-string content. Silently skipping
-        would be a fail-OPEN vulnerability — the field goes unscanned.
+        Plain scalar data has no text to check; bytes are neither plain data nor
+        readable text and cannot be silently skipped.
         """
         from elspeth.plugins.transforms.azure.content_safety import AzureContentSafety
 
-        # Set up mock response for the string field that gets processed
-        # before the non-string field is encountered
+        # This would answer a request; the unreadable later field must prevent
+        # the earlier text from being sent at all.
         mock_response = _create_mock_http_response(
             {
                 "categoriesAnalysis": [
@@ -702,8 +702,7 @@ class TestContentSafetyBatchProcessing:
         transform.connect_output(collector, max_pending=10)
 
         try:
-            # score is an int — configured field with non-string value
-            row_data = {"content": "safe text", "score": 42, "id": 1}
+            row_data = {"content": "safe text", "score": b"not-text", "id": 1}
             row = make_pipeline_row(row_data)
             transform.accept(row, ctx)
             transform.flush_batch_processing(timeout=10.0)
@@ -715,7 +714,7 @@ class TestContentSafetyBatchProcessing:
             assert result.reason is not None
             assert result.reason["reason"] == "non_string_field"
             assert result.reason["field"] == "score"
-            assert result.reason["actual_type"] == "int"
+            assert result.reason["actual_type"] == "bytes"
             assert result.retryable is False
             assert mock_httpx_client.post.call_count == 0
         finally:

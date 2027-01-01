@@ -10,6 +10,7 @@ from hashlib import sha256
 import pytest
 from sqlalchemy import CheckConstraint, Column, Integer, MetaData, Table, Text, create_engine, func, insert, select, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 from tests.fixtures.base_classes import inject_write_failure
 from tests.helpers.postgres_target import postgres_test_target
 
@@ -125,6 +126,47 @@ def test_postgres_marker_rows_and_result_partition_commit_atomically(postgres_ur
         assert conn.scalar(select(func.count()).select_from(target)) == 3
         assert conn.scalar(select(func.count()).select_from(ledger)) == 1
     engine.dispose()
+
+
+@pytest.mark.parametrize("driver", ["psycopg", "psycopg2"])
+def test_deferred_constraint_names_the_commit_failure(postgres_url: str, driver: str) -> None:
+    from uuid import uuid4
+
+    from sqlalchemy import UniqueConstraint
+    from tests.integration.plugins.sinks.test_database_sink_effects import _config, _prepare
+
+    url = make_url(postgres_url).set(drivername=f"postgresql+{driver}").render_as_string(hide_password=False)
+    engine = create_engine(url)
+    metadata = MetaData()
+    suffix = uuid4().hex
+    target = Table(
+        f"deferred_{suffix}",
+        metadata,
+        Column("id", Integer, nullable=False),
+        Column("name", Text, nullable=False),
+        UniqueConstraint("name", name=f"unique_{suffix}", deferrable=True, initially="DEFERRED"),
+    )
+    ledger = database_effect_ledger_table(metadata, f"_elspeth_{suffix}")
+    metadata.create_all(engine)
+    sink = inject_write_failure(
+        DatabaseSink(
+            _config(url, ledger={"table": ledger.name, "schema_version": 1, "permissions": ["select", "insert"]}) | {"table": target.name}
+        )
+    )
+    try:
+        plan = _prepare(sink, ({"id": 1, "name": "INVENTEDVALUE7Q"}, {"id": 2, "name": "INVENTEDVALUE7Q"}))
+        with pytest.raises(IntegrityError) as failure:
+            sink.commit_effect(plan, _CTX)
+        assert "unique_violation (UniqueViolation)" in str(failure.value)
+        assert "INVENTEDVALUE7Q" not in str(failure.value)
+        assert failure.value.__cause__ is None and failure.value.__context__ is None
+        with engine.connect() as conn:
+            assert conn.scalar(select(func.count()).select_from(target)) == 0
+            assert conn.scalar(select(func.count()).select_from(ledger)) == 0
+    finally:
+        sink.close()
+        metadata.drop_all(engine)
+        engine.dispose()
 
 
 _DUPLICATE_EMAIL = "SNTL_PG_DUP_EMAIL@example.com"

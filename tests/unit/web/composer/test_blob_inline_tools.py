@@ -16,6 +16,8 @@ import pytest
 from elspeth.contracts.blobs_inline import is_widened_blob_ref
 from elspeth.contracts.hashing import stable_hash
 from elspeth.contracts.plugin_assistance import ComposerHint
+from elspeth.contracts.plugin_capabilities import PluginCapability
+from elspeth.plugins.transforms.llm import generated_text_output_fields, query_input_fields
 from elspeth.web.catalog.policy_view import PolicyCatalogView
 from elspeth.web.catalog.protocol import CatalogService, PluginKind
 from elspeth.web.catalog.schemas import PluginSchemaInfo, PluginSummary
@@ -37,6 +39,7 @@ from elspeth.web.interpretation_state import (
     materialize_state_for_execution,
     pending_execution_interpretation_sites,
 )
+from elspeth.web.plugin_policy.coverage import control_coverage_findings
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.provider_config_policy import AWS_S3_ENDPOINT_URL_POLICY_ERROR
 from elspeth.web.sessions.engine import create_session_engine
@@ -499,6 +502,64 @@ class TestWireBlobInlineRef:
         assert result.updated_state.outputs[0].options["schema"] == state.outputs[0].options["schema"]
         # The probe's stand-in text never reaches the model-facing result.
         assert "validation-probe" not in json.dumps(result.to_dict(), default=str)
+
+    def test_set_pipeline_then_wire_query_file_keeps_query_metadata(self, blob_env: dict[str, Any], tmp_path: Path) -> None:
+        state = _field_declaring_sink_state(tmp_path)
+        node = state.nodes[0]
+        options = dict(node.options)
+        options.pop("prompt_template")
+        options.pop("response_field")
+        options["queries"] = [
+            {
+                "name": "rate",
+                "input_fields": {"text": "text"},
+                "template": "Rate {{ row.text }}.",
+            }
+        ]
+        output = state.outputs[0]
+        output_options = {**output.options, "schema": {"mode": "flexible", "fields": ["text: str", "rate_llm_response: str"]}}
+        state = replace(state, nodes=(replace(node, options=options),), outputs=(replace(output, options=output_options),))
+        stored = state.to_dict()
+        source = stored["sources"]["source"]
+        source["options"]["path"] = "inputs/input.csv"
+        outputs = [
+            {
+                "sink_name": output["name"],
+                "plugin": output["plugin"],
+                "options": {**output["options"], "path": "outputs/output.jsonl"},
+                "on_write_failure": output["on_write_failure"],
+            }
+            for output in stored["outputs"]
+        ]
+        set_result = execute_tool(
+            "set_pipeline",
+            {"source": source, "nodes": stored["nodes"], "edges": stored["edges"], "outputs": outputs},
+            _empty_state(),
+            _catalog(),
+        )
+        assert set_result.success, set_result.to_dict()
+        blob = _create_blob(blob_env, content="Rate {{ row.text }}.")
+
+        wired = execute_tool(
+            "wire_blob_inline_ref",
+            {"field_path": "node:classify.options.queries.0.template", "blob_id": blob.data["blob_id"]},
+            set_result.updated_state,
+            _catalog(),
+            data_dir=blob_env["data_dir"],
+            session_engine=blob_env["engine"],
+            session_id=blob_env["session_id"],
+            session_operation_context=blob_env["operation"],
+            session_operation_authority=blob_env["authority"],
+        )
+
+        assert wired.success, wired.to_dict()
+        wired_options = wired.updated_state.nodes[0].options
+        assert query_input_fields(wired_options).external == frozenset({"text"})
+        assert generated_text_output_fields(wired_options) == frozenset({"rate_llm_response"})
+        for capability in (PluginCapability.PROMPT_SHIELD, PluginCapability.CONTENT_SAFETY):
+            assert all(
+                finding.reason != "inter_query_control_required" for finding in control_coverage_findings(wired.updated_state, capability)
+            )
 
     @pytest.mark.parametrize("field", ["prompt_template", "system_prompt", "queries.0.template", "queries.q.template"])
     def test_binary_mime_refuses_before_writing_marker(self, blob_env: dict[str, Any], field: str) -> None:

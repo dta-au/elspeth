@@ -75,10 +75,19 @@ class TestAllModeRecordsUnscannedFields:
         assert result.status == "success"
         assert result.success_reason is not None
         warnings = result.success_reason.get("validation_warnings", [])
-        assert any("'count'" in w and "int" in w for w in warnings), warnings
+        assert any("'count'" in warning and "int" in warning for warning in warnings), warnings
         assert any("'payload'" in w and "bytes" in w for w in warnings), warnings
         # The warning names the field and its type, never the row content.
         assert not any("73" in w for w in warnings), warnings
+
+    @pytest.mark.parametrize("value", [{}, [], [1, 2]], ids=("empty-object", "empty-list", "number-list"))
+    def test_keyword_filter_scanned_container_without_text_adds_no_warning(self, value: object) -> None:
+        transform = KeywordFilter({"fields": "all", "blocked_patterns": ["secret"], "schema": {"mode": "observed"}})
+
+        result = transform.process(make_pipeline_row({"name": "ok", "report": value}), make_context())
+
+        assert result.status == "success"
+        assert result.success_reason == {"action": "filtered"}
 
     def test_keyword_filter_all_strings_row_has_no_warning(self) -> None:
         """Negative control: a fully scanned row keeps the plain success_reason."""
@@ -118,7 +127,7 @@ class TestAllModeRecordsUnscannedFields:
         assert result.status == "success"
         assert result.success_reason is not None
         warnings = result.success_reason.get("validation_warnings", [])
-        assert any("'count'" in w and "int" in w for w in warnings), warnings
+        assert "field 'count' not scanned: nothing to check" in warnings
         assert any("'payload'" in w and "bytes" in w for w in warnings), warnings
         # The warning names the field and its type, never the row content.
         assert not any("73" in w for w in warnings), warnings

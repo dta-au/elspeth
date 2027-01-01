@@ -208,7 +208,7 @@ class _TokenFailure(Exception):
     """The sign-in library's own error."""
 
 
-@pytest.mark.parametrize("step", ["get_auth_headers", "_validate_url_ssrf"], ids=["token", "address"])
+@pytest.mark.parametrize("step", ["_auth_headers", "_validate_url_ssrf"], ids=["token", "address"])
 @pytest.mark.parametrize("failure", [_TokenFailure, DataverseClientError, KeyboardInterrupt])
 def test_an_update_that_failed_before_it_was_sent_is_sent_by_the_next_resume(
     setup: RecorderSetup,
