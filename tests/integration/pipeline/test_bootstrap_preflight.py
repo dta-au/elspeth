@@ -56,6 +56,9 @@ class _GraphStub:
     def get_aggregation_id_map(self) -> dict[str, str]:
         return {}
 
+    def get_sink_id_map(self) -> dict[str, str]:
+        return {}
+
 
 class _CloseableDouble:
     def close(self) -> None:
