@@ -10,6 +10,7 @@ signatures.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from itertools import combinations
 from typing import TYPE_CHECKING
@@ -31,6 +32,7 @@ from elspeth.contracts.field_spelling import (
     unreachable_spelled_lookups,
 )
 from elspeth.contracts.schema import SchemaConfig
+from elspeth.contracts.sink_payload import diverted_missing, fallback_missing, sink_payloads
 from elspeth.contracts.types import NodeID
 from elspeth.core.dag.guarantees import (
     DefiniteEmitsCaches,
@@ -1397,9 +1399,9 @@ def validate_sink_required_fields(graph: ExecutionGraph) -> None:
     nested branch keys, select pass-through), and the base-class
     guaranteed_fields recomputation in one place.
 
-    Sink predecessors are visited via .predecessors() which yields each
-    unique source node once, even when the underlying MultiDiGraph has
-    parallel edges (e.g., a gate routing two labels to the same sink).
+    Parallel live and error routes retain their own payload origins.
+    A failed step sends its input. A failed write adds metadata and
+    enforces only required names at the fallback.
 
     Runs at build time rather than failing at runtime with a generic
     PluginContractViolation.
@@ -1412,16 +1414,68 @@ def validate_sink_required_fields(graph: ExecutionGraph) -> None:
     # schema_cache pattern at validate_edge_compatibility — avoids
     # re-walking common upstream nodes in fan-in topologies.
     effective_fields_cache: dict[str, EffectiveGuaranteeVote] = {}
+    type_cache: dict[tuple[str, str], ResolvedGuaranteeType | None] = {}
+
+    def payloads(sink: str) -> Iterator[tuple[str, str | None, bool]]:
+        routes = ((str(sender), edge["mode"] == RoutingMode.DIVERT) for sender, _, edge in graph._graph.in_edges(sink, data=True))
+        return sink_payloads(
+            routes, lambda sender: () if graph.get_node_info(sender).node_type == NodeType.SINK else _live_predecessors(graph, sender)
+        )
 
     for node_id, data in graph._graph.nodes(data=True):
         info = data["info"]
         if info.node_type != NodeType.SINK:
             continue
 
-        if not info.declared_required_fields:
-            continue
+        for predecessor_id, origin, diverted in payloads(node_id):
+            if diverted:
+                sender = graph.get_node_info(predecessor_id)
+                required = info.declared_required_fields
+                schema = info.input_schema
+                mismatches: list[tuple[str, str, str]] = []
+                extras: frozenset[str] = frozenset()
+                if sender.node_type == NodeType.SINK:
+                    missing = fallback_missing(
+                        required,
+                        (
+                            get_effective_producer_schema_config(graph, row) if row is not None else None
+                            for _, row, _ in payloads(predecessor_id)
+                        ),
+                    )
+                elif origin is not None:
+                    fields = walk_effective_guarantee_vote(graph, origin, effective_fields_cache).fields
+                    missing = diverted_missing(required, get_effective_producer_schema_config(graph, origin), fields)
+                    if schema is not None:
+                        if schema.model_config["extra"] == "forbid":
+                            extras = fields.difference(schema.model_fields)
+                        for name, field in schema.model_fields.items():
+                            if name not in fields:
+                                continue
+                            resolved = resolve_guaranteed_field_type(graph, origin, name, cache=type_cache)
+                            if resolved is None or resolved.may_be_none:
+                                continue
+                            mismatch = resolved_guarantee_type_mismatch(resolved.field_type, field.annotation)
+                            if mismatch:
+                                mismatches.append((name, *mismatch))
+                else:
+                    continue
+                if missing or extras or mismatches:
+                    result = CompatibilityResult(
+                        False, missing_fields=tuple(sorted(missing)), extra_fields=tuple(sorted(extras)), type_mismatches=tuple(mismatches)
+                    )
+                    reason = f"requires fields {sorted(missing)}" if missing else "cannot accept the incoming row"
+                    raise EdgeContractError(
+                        f"Sink '{info.plugin_name}' {reason} on the error route from '{predecessor_id}'. {result.error_message}",
+                        from_node_id=predecessor_id,
+                        to_node_id=str(node_id),
+                        producer_schema_name="incoming row",
+                        consumer_schema_name=schema.__name__ if schema else "(dynamic)",
+                        compatibility_result=result,
+                        component_type="sink",
+                        from_component_type=sender.node_type.value,
+                    )
+                continue
 
-        for predecessor_id in graph._graph.predecessors(node_id):
             missing = _sink_required_missing_fields(graph, node_id, predecessor_id, effective_fields_cache)
             if not missing:
                 continue

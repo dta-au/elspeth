@@ -199,18 +199,10 @@ def _source_options_without_guaranteed_fields(
     return {**options, schema_key: schema}
 
 
-def _unsatisfied_edge_misses(validation: ValidationSummary) -> dict[tuple[str, str], frozenset[str]]:
-    """Missing required fields per producer->consumer PAIR, from Stage-1's own ledger.
-
-    Keyed on the ledger's own ``(from_id, to_id)`` — one entry per pair
-    Stage 1 checked and found UNSATISFIED, not one per graph edge. An
-    absent key conflates two states the ledger does not separate: the pair
-    was checked and satisfied, or it was never checked at all (the consumer
-    requires nothing, or the producer abstains under ADR-007). Callers that
-    read absence as "no misses" are reading the first meaning only.
-    """
+def _unsatisfied_edge_misses(validation: ValidationSummary) -> dict[tuple[str, str, str | None], frozenset[str]]:
+    """Compare the same route across hypotheses, even when success and failure share an output."""
     return {
-        (contract.from_id, contract.to_id): frozenset(contract.missing_fields)
+        (contract.from_id, contract.to_id, contract.diverted_by): frozenset(contract.missing_fields)
         for contract in validation.edge_contracts
         if not contract.satisfied
     }

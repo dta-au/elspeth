@@ -659,6 +659,12 @@ where the architectural fix landed:
   other abstention arms, in
   ``test_composer_runtime_agreement_fan_in_walk.py``
   (``TestFanInAbstentionRequiredFieldAgreement``).
+* Shape 35 — sink payloads on error routes. For imported pipelines,
+  Composer and graph validation check failed steps against their incoming
+  rows, including individual batch members. Source rejects have unknown
+  fields. Fallbacks check required names on possible inputs with metadata.
+  Live routes keep their own checks. Uncertain values stay with the writer.
+  Pinned by ``test_sink_payload.py`` and ``test_composer_error_routes.py``.
 
 Adding a new shape: file the eval-finding issue, land the structural fix,
 then extend this docstring with the shape's number, the originating eval

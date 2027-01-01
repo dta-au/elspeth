@@ -76,8 +76,8 @@ def test_failed_conversion_writes_the_unchanged_row_in_input_order(tmp_path: Pat
     ("schema", "steps"),
     [
         pytest.param(_NUMBER, {}, id="source-validation"),
-        pytest.param(_NUMBER, {"gates": [_GATE]}, id="gate-error"),
-        pytest.param({"mode": "fixed", "fields": ["id: str"]}, {"transforms": [_CONVERT]}, id="locked-extras"),
+        pytest.param(_TEXT, {"gates": [_GATE]}, id="gate-error"),
+        pytest.param(_TEXT, {"transforms": [_CONVERT]}, id="locked-extras"),
         pytest.param(
             {"mode": "flexible", "fields": ["count: str?"]},
             {
@@ -98,11 +98,27 @@ def test_failed_conversion_writes_the_unchanged_row_in_input_order(tmp_path: Pat
         ),
     ],
 )
-def test_divert_skips_success_types_and_extras(tmp_path: Path, schema: dict[str, Any], steps: dict[str, Any]) -> None:
-    pipeline = _dump(_pipeline(tmp_path, schema, **steps))
+def test_divert_checks_the_input_row(tmp_path: Path, schema: dict[str, Any], steps: dict[str, Any]) -> None:
+    data = _pipeline(tmp_path, schema, **steps)
+    if "aggregations" in steps:
+        data["sources"]["src"]["options"]["schema"] = {"mode": "fixed", "fields": ["id: str", "qty: int", "price: str"]}
+    pipeline = _dump(data)
     assert _runtime_refusal(pipeline) is None
     result = _composer(pipeline)
     assert result.is_valid, result.errors
+
+
+@pytest.mark.parametrize(
+    ("schema", "steps", "code"),
+    [
+        (_NUMBER, {"gates": [_GATE]}, "edge_field_type_incompatible"),
+        ({"mode": "fixed", "fields": ["id: str"]}, {"transforms": [_CONVERT]}, "sink_locked_extras"),
+    ],
+)
+def test_divert_rejects_incompatible_input(tmp_path: Path, schema: dict[str, Any], steps: dict[str, Any], code: str) -> None:
+    document = _dump(_pipeline(tmp_path, schema, **steps))
+    assert _runtime_refusal(document) is not None
+    assert [e.error_code for e in _composer(document).errors] == [code]
 
 
 def test_gate_error_does_not_forward_row_union_extras(tmp_path: Path) -> None:

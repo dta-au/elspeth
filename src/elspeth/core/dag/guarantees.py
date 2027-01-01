@@ -564,22 +564,16 @@ class ResolvedGuaranteeType:
     ``edge`` mode it is never ``"any"`` — an ``any`` declaration abstains to
     ``None`` at the resolution site, because it states no type to check;
     under ``union_merge`` a declared ``any`` is the known type ``"any"``
-    (see ``resolve_guaranteed_field_type``). BASE TYPE ONLY, deliberately: the two
-    pydantic materializations disagree about nullability
-    (``build_coalesce_schema`` folds ``nullable or not required`` into
-    ``| None``; the plugin factory's ``_get_python_type`` reads ``required``
-    alone), so any nullability bit carried here would make the walk stricter
-    than one declared arm or the other and break monotonicity — declaring
-    the identical field must never flip a verdict (elspeth-85e8afa2f5 panel
-    review; the composer's ``_edge_field_type_conflict`` documents abandoning
-    model reconstruction for the same reason). None-at-runtime deaths stay
-    with the per-row preflight. ``declared_by`` names the declaring node(s) —
+    (see ``resolve_guaranteed_field_type``). In edge mode ``may_be_none``
+    distinguishes a guaranteed key from a guaranteed non-null value.
+    ``declared_by`` names the declaring node(s) —
     more than one when several branches independently declare the same type —
     so a rejection can point at the declaration it is enforcing.
     """
 
     field_type: str
     declared_by: frozenset[str]
+    may_be_none: bool = True
 
 
 def resolve_guaranteed_field_type(
@@ -700,7 +694,8 @@ def _resolve_guaranteed_field_type_uncached(
         if declaration is not None:
             if declaration.field_type == "any":
                 return None
-            return ResolvedGuaranteeType(field_type=declaration.field_type, declared_by=frozenset({node_id}))
+            contract = declaration.contract
+            return ResolvedGuaranteeType(declaration.field_type, frozenset({node_id}), contract.nullable or not contract.required)
     if mode == "union_merge":
         if node_info.node_type in _PLUGIN_BEARING_KINDS:
             # Stamp arm: the table the runtime stamp rewrites the field from.
@@ -738,6 +733,7 @@ def _resolve_guaranteed_field_type_uncached(
                 return ResolvedGuaranteeType(
                     field_type=field_def.field_type,
                     declared_by=frozenset({node_id}),
+                    may_be_none=field_def.nullable or not field_def.required,
                 )
 
     # Structural source arm (elspeth-e6e552ce34): an OBSERVED source that
@@ -757,6 +753,7 @@ def _resolve_guaranteed_field_type_uncached(
             return ResolvedGuaranteeType(
                 field_type=node_info.observed_value_type,
                 declared_by=frozenset({node_id}),
+                may_be_none=False,
             )
         return None
 
@@ -879,4 +876,5 @@ def _resolve_from_contributors(
     return ResolvedGuaranteeType(
         field_type=first.field_type,
         declared_by=frozenset().union(*(resolution.declared_by for resolution in [first, *rest])),
+        may_be_none=any(r.may_be_none for r in resolutions if r is not None),
     )

@@ -10,7 +10,7 @@ Layer: L3 (application).
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Hashable, Mapping, Sequence
+from collections.abc import Hashable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 from math import isfinite
@@ -76,6 +76,7 @@ from elspeth.contracts.sink import (
     LOCAL_RECOVERY_SINK_PLUGINS,
     validate_raw_csv_headers,
 )
+from elspeth.contracts.sink_payload import diverted_missing, fallback_missing, sink_payloads
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.contracts.union_merge import (
     KnownBranchFieldType,
@@ -1938,11 +1939,10 @@ EdgeContractDict = TypedDict(
 
 @dataclass(frozen=True, slots=True)
 class EdgeContract:
-    """Schema contract check result for one producer->consumer PAIR.
+    """Schema contract for a payload origin and consumer.
 
-    Not one row per graph edge: ``from_id`` is the REAL upstream producer,
-    walked past forwarding nodes, and several routes converging from that
-    producer onto one consumer collapse into a single row.
+    Success routes from the same origin share a check. Source review
+    distinguishes each step diverting that origin's rows to the output.
     """
 
     from_id: str
@@ -1951,6 +1951,7 @@ class EdgeContract:
     consumer_requires: tuple[str, ...]
     missing_fields: tuple[str, ...]
     satisfied: bool
+    diverted_by: str | None = None
 
     def to_dict(self) -> EdgeContractDict:
         """Serialize to a plain dict for JSON responses."""
@@ -1970,10 +1971,9 @@ class ValidationSummary:
 
     errors block execution. warnings are advisory but actionable.
     suggestions are optional improvements. edge_contracts shows one
-    schema contract check per producer->consumer PAIR that was checked,
-    not one per graph edge: the producer is the real upstream walked past
+    schema contract check per payload route. The producer is the real upstream walked past
     forwarding nodes, a node pair is emitted only where the consumer
-    requires fields, and a sink pair is deduped per real producer and
+    requires fields, and a sink pair is deduped per origin and diversion and
     emitted only where the sink requires fields AND the producer makes a
     static claim (the ADR-007 abstention clause). An absent pair is
     therefore "not checked", never "checked and satisfied".
@@ -7477,6 +7477,7 @@ def _check_schema_contracts(
         *,
         source_map: Mapping[str, SourceSpec],
         mode: ResolutionMode = "edge",
+        non_null_only: bool = False,
         visited: frozenset[str] = frozenset(),
     ) -> KnownBranchFieldType | None:
         """Resolve a declared type through truthful value-preserving forwarders.
@@ -7514,6 +7515,8 @@ def _check_schema_contracts(
             if raw_schema.fields is not None:
                 for field in raw_schema.fields:
                     if field.name == field_name:
+                        if non_null_only and (field.nullable or not field.required):
+                            return None
                         if field.field_type == "any" and mode == "edge":
                             return None
                         return KnownBranchFieldType(field_type=field.field_type, declared_by=source_label)
@@ -7567,6 +7570,8 @@ def _check_schema_contracts(
         if mode == "edge":
             declaration = transform.output_field_declarations().get(field_name)
             if declaration is not None:
+                if non_null_only and (declaration.contract.nullable or not declaration.contract.required):
+                    return None
                 if declaration.field_type == "any":
                     return None
                 return KnownBranchFieldType(field_type=declaration.field_type, declared_by=node_label)
@@ -7583,6 +7588,8 @@ def _check_schema_contracts(
             if output_config is not None and output_config.fields is not None:
                 for field in output_config.fields:
                     if field.name == field_name:
+                        if non_null_only and (field.nullable or not field.required):
+                            return None
                         if field.field_type == "any":
                             return None
                         return KnownBranchFieldType(field_type=field.field_type, declared_by=node_label)
@@ -7617,6 +7624,7 @@ def _check_schema_contracts(
             upstream_field_name,
             source_map=source_map,
             mode=mode,
+            non_null_only=non_null_only,
             visited=visited | {producer.producer_id},
         )
         return upstream_type
@@ -7683,7 +7691,9 @@ def _check_schema_contracts(
             return ()
         return tuple(field_def for field_def in consumer_schema_config.fields if field_def.field_type != "any")
 
-    def _edge_field_type_conflict(producer: ProducerEntry, consumer: NodeSpec | OutputSpec) -> ValidationEntry | None:
+    def _edge_field_type_conflict(
+        producer: ProducerEntry, consumer: NodeSpec | OutputSpec, *, diverted_fields: frozenset[str] | None = None
+    ) -> ValidationEntry | None:
         """Mirror the runtime's Phase-2 edge TYPE check on declared field specs.
 
         Stage 1's edge-contract accounting compares field NAMES only, so a
@@ -7754,7 +7764,11 @@ def _check_schema_contracts(
 
         mismatches: list[tuple[str, str, str]] = []
         for field_def in _consumer_typed_declarations(consumer, owner=consumer_component):
-            producer_type = _resolved_producer_field_type(producer, field_def.name, source_map=source_map)
+            if diverted_fields is not None and field_def.name not in diverted_fields:
+                continue
+            producer_type = _resolved_producer_field_type(
+                producer, field_def.name, source_map=source_map, non_null_only=diverted_fields is not None
+            )
             if producer_type is not None and not declared_type_name_admits(field_def.field_type, producer_type.field_type):
                 mismatches.append((field_def.name, field_def.field_type, producer_type.field_type))
         if not mismatches:
@@ -8171,6 +8185,25 @@ def _check_schema_contracts(
             if extras_error is not None:
                 errors.append(extras_error)
 
+    def _step_inputs(sender: ProducerEntry) -> tuple[ProducerEntry, ...]:
+        upstream = resolver.find_producer_for(node_by_id[sender.producer_id].input)
+        return () if upstream is None else (upstream,)
+
+    source_rejects = {source.on_validation_failure for source in sources.values()}
+    primaries: dict[str, list[str]] = {}
+    for primary in outputs:
+        if primary.on_write_failure != "discard":
+            primaries.setdefault(primary.on_write_failure, []).append(primary.name)
+
+    def _primary_inputs(primary: str) -> Iterator[SchemaConfig | None]:
+        if primary in source_rejects:
+            yield None
+            return
+        routes = ((entry, entry.is_divert) for entry in resolver.sink_producers(primary))
+        for _, origin, _ in sink_payloads(routes, _step_inputs):
+            producer = resolver.walk_entry_to_real_producer(origin) if origin is not None else None
+            yield _known_producer_schema_config(producer) if producer is not None else None
+
     for output in outputs:
         sink_required, sink_required_error = _parse_sink_required_fields(output)
         if sink_required_error is not None:
@@ -8223,23 +8256,39 @@ def _check_schema_contracts(
                 if sink_extras_error is not None:
                     errors.append(sink_extras_error)
 
-        seen_sink_contract_producers: set[str] = set()
-        # Resolve live routes first: a gate can lead back to the same producer
-        # as a direct DIVERT. Only the required-name vote applies to both.
-        for sink_producer in sorted(sink_producers, key=lambda entry: entry.is_divert):
+        if sink_required and output.name in primaries:
+            for primary_name in primaries[output.name]:
+                absent = fallback_missing(sink_required, _primary_inputs(primary_name))
+                if absent:
+                    errors.append(
+                        _err(
+                            f"output:{output.name}",
+                            f"Rows refused by '{primary_name}' cannot supply [{_format_fields(absent)}] to '{output.name}'.",
+                            "high",
+                            "sink_contract_violation",
+                            contract=SchemaContractDetail(
+                                producer=f"output:{primary_name}", consumer=f"output:{output.name}", missing_fields=tuple(sorted(absent))
+                            ),
+                        )
+                    )
+
+        seen_sink_contract_producers: set[tuple[str, str | None]] = set()
+        routes = ((entry, entry.is_divert) for entry in sorted(sink_producers, key=lambda entry: entry.is_divert))
+        for sink_producer, origin, diverted in sink_payloads(routes, _step_inputs):
+            if origin is None:
+                continue
             actual_producer = _walk_producer_entry_to_real_producer(
-                sink_producer,
+                origin,
                 connection_name=output.name,
                 warnings=contract_warnings,
             )
             if actual_producer is None:
                 continue
-            # Multiple direct routes from the same producer can converge on one
-            # sink. edge_contracts has no route-label field, so emit one
-            # producer->sink contract check per real upstream producer.
-            if actual_producer.producer_id in seen_sink_contract_producers:
+            diverted_by = sink_producer.producer_id if diverted else None
+            route_key = (actual_producer.producer_id, diverted_by)
+            if route_key in seen_sink_contract_producers:
                 continue
-            seen_sink_contract_producers.add(actual_producer.producer_id)
+            seen_sink_contract_producers.add(route_key)
             if actual_producer.producer_id in parse_failed_producers:
                 continue
 
@@ -8254,9 +8303,19 @@ def _check_schema_contracts(
             # Field-TYPE conflict on the producer -> sink edge. Direct typed
             # declarations and safely forwarded ancestor types share the same
             # resolver as node consumers above.
-            sink_type_error = None if sink_producer.is_divert else _edge_field_type_conflict(actual_producer, output)
-            if sink_type_error is not None:
+            sink_type_error = _edge_field_type_conflict(actual_producer, output, diverted_fields=producer_guaranteed if diverted else None)
+            if sink_type_error is not None and (not diverted or sink_type_error not in errors):
                 errors.append(sink_type_error)
+            if diverted and sink_locked_input is not None:
+                extra_error = _sink_locked_extras_error(
+                    output,
+                    producer_id=actual_producer.producer_id,
+                    producer_label=_producer_label(actual_producer),
+                    producer_emit=producer_guaranteed,
+                    sink_locked_input=sink_locked_input,
+                )
+                if extra_error is not None and extra_error not in errors:
+                    errors.append(extra_error)
 
             # ADR-007 parity: mirror the runtime abstention clause in
             # validate_sink_required_fields (core/dag/schema_validation.py).
@@ -8271,6 +8330,10 @@ def _check_schema_contracts(
             # field neither forwarded nor nameable by the file is reported.
             if sink_required and (producer_guaranteed or producer_participates or _path_names_its_additions(actual_producer)):
                 missing_fields = sink_required - producer_guaranteed
+                if diverted:
+                    missing_fields = diverted_missing(sink_required, _known_producer_schema_config(actual_producer), producer_guaranteed)
+                    if not missing_fields and not sink_required <= producer_guaranteed:
+                        continue
                 # As at the node consumers above: what a deferring node on the
                 # path could add is decided before the run, not refused here.
                 possibly_added = _possibly_added(actual_producer, missing_fields)
@@ -8280,6 +8343,7 @@ def _check_schema_contracts(
                         EdgeContract(
                             from_id=actual_producer.producer_id,
                             to_id=f"output:{output.name}",
+                            diverted_by=diverted_by,
                             producer_guarantees=tuple(sorted(producer_guaranteed)),
                             consumer_requires=tuple(sorted(sink_required)),
                             missing_fields=tuple(sorted(missing_fields)),
@@ -8309,7 +8373,7 @@ def _check_schema_contracts(
             # Same predicate as Rule A but routed at the sink boundary; runtime
             # surface is the auto-generated sink Pydantic model with
             # ``extra="forbid"`` triggered by ``mode: fixed`` on the sink schema.
-            if sink_locked_input is not None and not sink_producer.is_divert:
+            if sink_locked_input is not None and not diverted:
                 # See Rule A above: _effective_producer_guarantees(actual_producer)
                 # already succeeded for this producer in this iteration, so its
                 # contract config parsed cleanly. _producer_emit_profile walks the

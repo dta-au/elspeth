@@ -986,6 +986,11 @@ on_validation_failure: quarantine  # sink name or discard
 | `flexible` | At least these fields must be present (extras allowed) |
 | `observed` | Infer schema from data (no explicit field definitions) |
 
+At start and resume, ELSPETH checks a step's error output against the row
+that entered the step. A failed batch sends each input row separately.
+An error output can require a column that the step removes on success.
+A rejected source row can have different columns from the accepted rows.
+
 A row that does not fit the schema of its sink, or lacks a field that sink
 requires, such as the `field` of a `text` sink, goes the way that the sink's
 `on_write_failure` names: to that output, or it is dropped and counted as
@@ -1139,6 +1144,9 @@ sinks:
 A failsink can also be a normal target of the same run. All its rows go to one
 output, in every mode. For rows sent by `on_write_failure`, ELSPETH adds
 `__diversion_reason`, `__diverted_from` and `__diversion_timestamp`.
+ELSPETH checks the failsink's required names against the rows that can
+reach the first output, including rows that fail its schema check.
+The failsink checks those names on each enriched row.
 For each refused row, your fields keep their names. ELSPETH adds `__fallback`
 to each of its three names until it is free in that row. With normalized
 headers and no suffixed input keys, if a row has a value in
