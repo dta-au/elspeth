@@ -443,14 +443,9 @@ def validate_forgiven_field_ancestor_types(graph: ExecutionGraph) -> None:
     already produce, so declaring MORE can never flip a green build red or
     a red build green.
 
-    Scope mirrors the forgiveness exactly: TYPED producer (an observed or
-    dynamic producer never reaches the missing arm — its edges keep their
-    historical per-row posture), producer ``extra='allow'`` (the extras
-    firewall: a closed producer forwards nothing undeclared, so the
-    guarantee describes what it consumed, not what arrives), consumer-
-    required fields absent from the producer's model. A field not in the
-    guarantee channel is not forgiven — its verdict belongs to the missing
-    arm and the sink required-fields sweep, both of which ran earlier.
+    Only an open typed producer can carry undeclared fields. An optional
+    consumer field needs both guaranteed presence and a non-null value
+    before an incompatible carried type rules out every row.
 
     Runs as a final pass, after every pre-existing check, for the ordering
     discipline its neighbours cite: a graph tripping this AND an earlier
@@ -487,7 +482,7 @@ def validate_forgiven_field_ancestor_types(graph: ExecutionGraph) -> None:
         forgiven_candidates = [
             (field_name, consumer_field)
             for field_name, consumer_field in consumer_schema.model_fields.items()
-            if consumer_field.is_required() and field_name not in producer_schema.model_fields
+            if field_name not in producer_schema.model_fields
         ]
         if not forgiven_candidates:
             continue
@@ -496,7 +491,7 @@ def validate_forgiven_field_ancestor_types(graph: ExecutionGraph) -> None:
             if field_name not in producer_guaranteed:
                 continue
             resolved = resolve_guaranteed_field_type(graph, from_id, field_name, cache=type_cache)
-            if resolved is None:
+            if resolved is None or (not consumer_field.is_required() and resolved.may_be_none):
                 continue  # unknowable: the per-row preflight keeps the verdict
             mismatch = resolved_guarantee_type_mismatch(resolved.field_type, consumer_field.annotation)
             if mismatch is None:
@@ -506,7 +501,7 @@ def validate_forgiven_field_ancestor_types(graph: ExecutionGraph) -> None:
             declared_by = ", ".join(sorted(resolved.declared_by))
             raise EdgeContractError(
                 f"Schema contract violation: edge '{from_id}' → '{to_id}'\n"
-                f"  Consumer ({to_info.plugin_name}) declares '{field_name}' as {expected_name} (required), "
+                f"  Consumer ({to_info.plugin_name}) declares '{field_name}' as {expected_name}{' (required)' if consumer_field.is_required() else ''}, "
                 f"but rows arrive typed {actual_name}: the graph guarantees '{field_name}' is present — "
                 f"the producing nodes never declare it — and the nearest ancestor declaration types it "
                 f"{actual_name} (declared by: {declared_by}). Every row would fail the consumer's input "
@@ -533,7 +528,7 @@ def validate_forgiven_field_ancestor_types(graph: ExecutionGraph) -> None:
 
 
 def validate_observed_producer_declared_types(graph: ExecutionGraph) -> None:
-    """Type-check a typed consumer's required fields across observed producers.
+    """Type-check a typed consumer's fields across observed producers.
 
     ``validate_single_edge`` abandons an edge before Phase-2 type validation
     when either side is dynamic (None) or observed, and
@@ -548,7 +543,7 @@ def validate_observed_producer_declared_types(graph: ExecutionGraph) -> None:
 
     This pass closes exactly that bypass: for each non-DIVERT edge whose
     EFFECTIVE producer schema is dynamic or observed and whose consumer
-    declares required model fields, ``resolve_guaranteed_field_type`` walks
+    declares model fields, ``resolve_guaranteed_field_type`` walks
     the guarantee topology (through value-preserving pass-throughs down to a
     structural source declaration — see the walk's docstring) and
     ``resolved_guarantee_type_mismatch`` applies the same declared-arm
@@ -559,7 +554,8 @@ def validate_observed_producer_declared_types(graph: ExecutionGraph) -> None:
     per-row preflight keeps the verdict, the posture these edges have always
     shipped. Certain death is what makes rejection sound: a REQUIRED field
     either arrives carrying the provably-wrong type (dies at the type arm)
-    or does not arrive (dies at the required arm).
+    or does not arrive (dies at the required arm). Optional fields are
+    checked only when every row carries a non-null value.
 
     Scope notes: COALESCE/ROW_UNION consumers keep their dedicated
     validators (same exclusion every sibling pass applies); SINK consumers
@@ -569,6 +565,7 @@ def validate_observed_producer_declared_types(graph: ExecutionGraph) -> None:
     check keeps reporting the earlier error.
     """
     schema_cache: dict[str, type[PluginSchema] | None] = {}
+    guarantee_cache: dict[str, frozenset[str]] = {}
     type_cache: dict[tuple[str, str], ResolvedGuaranteeType | None] = {}
     for from_id, to_id, edge_data in graph._graph.edges(data=True):
         if edge_data["mode"] == RoutingMode.DIVERT:
@@ -583,10 +580,10 @@ def validate_observed_producer_declared_types(graph: ExecutionGraph) -> None:
         if producer_schema is not None and producer_schema.model_fields:
             continue  # typed producer: check_compatibility + the forgiven pass own this edge
         for field_name, consumer_field in consumer_schema.model_fields.items():
-            if not consumer_field.is_required():
+            if not consumer_field.is_required() and field_name not in walk_effective_guaranteed_fields(graph, from_id, guarantee_cache):
                 continue
             resolved = resolve_guaranteed_field_type(graph, from_id, field_name, cache=type_cache)
-            if resolved is None:
+            if resolved is None or (not consumer_field.is_required() and resolved.may_be_none):
                 continue  # unknowable: the per-row preflight keeps the verdict
             mismatch = resolved_guarantee_type_mismatch(resolved.field_type, consumer_field.annotation)
             if mismatch is None:
@@ -596,7 +593,7 @@ def validate_observed_producer_declared_types(graph: ExecutionGraph) -> None:
             declared_by = ", ".join(sorted(resolved.declared_by))
             raise EdgeContractError(
                 f"Observed-schema type violation: edge '{from_id}' → '{to_id}'\n"
-                f"  Consumer ({to_info.plugin_name}) declares '{field_name}' as {expected_name} (required), "
+                f"  Consumer ({to_info.plugin_name}) declares '{field_name}' as {expected_name}{' (required)' if consumer_field.is_required() else ''}, "
                 f"but rows provably arrive typed {actual_name}: the producing chain is observed-schema, and "
                 f"the value originates at {declared_by}, which types every cell it emits as {actual_name}. "
                 f"Every row would fail the consumer's input preflight at runtime.\n"

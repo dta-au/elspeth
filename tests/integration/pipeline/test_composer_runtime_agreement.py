@@ -665,6 +665,14 @@ where the architectural fix landed:
   fields. Fallbacks check required names on possible inputs with metadata.
   Live routes keep their own checks. Uncertain values stay with the writer.
   Pinned by ``test_sink_payload.py`` and ``test_composer_error_routes.py``.
+* Shape 36 — optional carried fields. Start rejects an incompatible type
+  through an observed step or an undeclared field of an open producer
+  when every row carries a non-null value. Direct typed pairs continue
+  to compare declarations. For carried fields Composer can still reject
+  an optional or nullable declaration that Start leaves to each row,
+  and can defer a fan-in type that Start resolves. Start owns the
+  execution decision. See ``test_carried_types.py``, including
+  ``test_optional_type_across_observed_step`` and ``test_carried``.
 
 Adding a new shape: file the eval-finding issue, land the structural fix,
 then extend this docstring with the shape's number, the originating eval
