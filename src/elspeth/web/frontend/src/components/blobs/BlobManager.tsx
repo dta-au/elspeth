@@ -3,6 +3,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useCallback, useMemo, useSta
 import { blobBannerMessages, canRetryUpload, useBlobStore } from "@/stores/blobStore";
 import { UPLOAD_READERS_NOTE } from "@/utils/bytes";
 import { useSessionStore } from "@/stores/sessionStore";
+import { setComposerBoundDraft } from "@/stores/composerDraftStore";
 import { sortedSourceEntries, sourceComponentId } from "@/utils/compositionState";
 import { AlertBanner, Button, Icon, Input } from "@/components/ui";
 import { ConfirmDialog } from "@/components/common/ConfirmDialog";
@@ -452,7 +453,10 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
           listComplete={listComplete}
           disabledReason={wiringDisabledReason}
           sendRefusal={wireSendRefusal}
-          onClose={() => setPendingWire(null)}
+          onClose={() => {
+            setComposerBoundDraft("file_wiring", pendingWire.sessionId, pendingWire.blob.id, "");
+            setPendingWire(null);
+          }}
           onConnect={(request) => {
             // A pad from an earlier session, or one whose last render refused, never sends.
             if (useSessionStore.getState().activeSessionId !== pendingWire.sessionId || wiringDisabledReason !== null) return;
@@ -464,6 +468,7 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
             void sendMessage(request);
             const owner = useSessionStore.getState().composeRequests.get(pendingWire.sessionId);
             if (owner !== undefined && owner !== prior) {
+              setComposerBoundDraft("file_wiring", pendingWire.sessionId, pendingWire.blob.id, "");
               setPendingWire(null);
             } else {
               setWireSendRefusal((previous) => ({

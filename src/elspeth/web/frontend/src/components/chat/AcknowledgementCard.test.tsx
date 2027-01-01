@@ -22,6 +22,7 @@ import {
 } from "./acknowledgementLabels";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
 import { useSessionStore } from "@/stores/sessionStore";
+import { purgeComposerDrafts } from "@/stores/composerDraftStore";
 import { resetStore } from "@/test/store-helpers";
 import type {
   InterpretationEvent,
@@ -158,6 +159,7 @@ function renderCard(
 
 beforeEach(() => {
   resetStore(useInterpretationEventsStore);
+  purgeComposerDrafts();
   useSessionStore.setState({ compositionState: null });
   vi.mocked(api.resolveInterpretation).mockReset();
   vi.mocked(api.optOutOfInterpretations).mockReset();

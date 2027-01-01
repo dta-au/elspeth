@@ -36,6 +36,7 @@ import { isMessageTooLong, MESSAGE_TOO_LONG } from "@/lib/messageLength";
 import { useExecutionStore } from "./executionStore";
 import { useInterpretationEventsStore } from "./interpretationEventsStore";
 import { requestValidateAfterResolve } from "./validationRequests";
+import { composerBoundDraftKey, discardComposerDraft, discardComposerSessionDrafts, releaseComposerDrafts, useComposerDraftStore } from "./composerDraftStore";
 import {
   acquireSessionOperationRetry,
   clearAllSessionOperationRetries,
@@ -1206,6 +1207,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
   async archiveSession(id: string) {
     try {
       await api.archiveSession(id);
+      discardComposerSessionDrafts(id);
       const wasActive = get().activeSessionId === id;
       if (wasActive) {
         clearComposerProgressPollTimer();
@@ -1317,6 +1319,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
           api.fetchComposerPreferences(id),
         ]);
       if (!sessionPublicationIsCurrent(id, selectionGeneration)) return;
+      releaseComposerDrafts(id);
       set({
         messages: withUnsentMessages(messages, unsent),
         ...snapshot,
@@ -1331,6 +1334,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       useInterpretationEventsStore.getState().refreshInBackground(id);
       await get().resumeComposerOperation(id);
     } catch (err) {
+      if (((err as ApiError).status === 403 || (err as ApiError).status === 404) && sessionPublicationIsCurrent(id, selectionGeneration)) {
+        discardComposerSessionDrafts(id);
+      }
       if ((err as ApiError).status === 404 && sessionPublicationIsCurrent(id, selectionGeneration)) {
         advanceSessionPublicationGeneration();
         useBlobStore.getState().activateSession(null);
@@ -1392,6 +1398,7 @@ export const useSessionStore = create<SessionState>((set, get) => ({
       return;
     }
     clearComposerProgressPollTimer();
+    discardComposerSessionDrafts(sessionId);
     clearInflightMessagesPollTimer();
     advanceSessionPublicationGeneration();
     useBlobStore.getState().activateSession(null);
@@ -1921,6 +1928,8 @@ export const useSessionStore = create<SessionState>((set, get) => ({
     const { activeSessionId } = get();
     if (!activeSessionId) return;
     if (isMessageTooLong(newContent)) { set({ error: MESSAGE_TOO_LONG }); return; }
+    const editKey = composerBoundDraftKey("message_edit", activeSessionId, messageId);
+    const submittedEdit = useComposerDraftStore.getState().drafts.get(editKey);
 
     clearComposerProgressPollTimer();
     clearInflightMessagesPollTimer();
@@ -1950,6 +1959,9 @@ export const useSessionStore = create<SessionState>((set, get) => ({
         newContent,
       );
       responseReceived = true;
+      if (submittedEdit?.text === newContent && useComposerDraftStore.getState().drafts.get(editKey) === submittedEdit) {
+        discardComposerDraft(submittedEdit);
+      }
 
       // The POST returns only a durable locator. Publish that exact child into
       // the global list first, using a minimal merge that preserves concurrent

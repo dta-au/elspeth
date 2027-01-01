@@ -1,8 +1,9 @@
-import { describe, it, expect, vi } from "vitest";
+import { beforeEach, describe, it, expect, vi } from "vitest";
 import { fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MessageBubble } from "./MessageBubble";
 import { PENDING_REVIEW_NOTICE } from "./pendingReviewNotice";
+import { purgeComposerDrafts } from "@/stores/composerDraftStore";
 import type { ChatMessage, CompositionProposal } from "@/types/api";
 
 // This file no longer reads chat.css. It used to scrape rule bodies with a
@@ -46,6 +47,8 @@ function makeProposal(
 }
 
 describe("MessageBubble", () => {
+  beforeEach(purgeComposerDrafts);
+
   it.each([false, true])("attributes a withheld reply to the system and collapses its receipt (tools: %s)", (withTools) => {
     const notice = "The completion review did not admit the reply's claims; the reply was withheld.";
     const receipt = "Checkpoint save status: Verified checkpoint evidence covers 0 saved draft revisions. There is no net authored change from the starting draft. Checkpoint evidence does not establish task completion.";

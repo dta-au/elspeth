@@ -1,9 +1,10 @@
 import { useSessionStore } from "@/stores/sessionStore";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ApiError, CompositionState } from "@/types/index";
 import type { InterpretationEvent, InterpretationResolveRequest } from "@/types/interpretation";
 import { useInterpretationEventsStore } from "@/stores/interpretationEventsStore";
+import { composerBoundDraftKey, setComposerBoundDraft, useComposerDraftStore } from "@/stores/composerDraftStore";
 
 /**
  * Maximum amendment length in UTF-8 bytes.  Mirrors the backend's
@@ -272,17 +273,18 @@ export function useInterpretationResolver({
   const isComposing = useSessionStore((state) => state.activeSessionId === sessionId && state.isComposing);
   const resolveEvent = useInterpretationEventsStore((s) => s.resolveEvent);
   const optOut = useInterpretationEventsStore((s) => s.optOut);
+  const recoveredAnswer = useComposerDraftStore((state) => state.drafts.get(composerBoundDraftKey("card_answer", sessionId, event.id)));
 
   // ── Local UI state ───────────────────────────────────────────────────────
   // mode: which sub-view is showing.
   // Distinct flag from `inFlight` because the textarea must stay editable
   // until the user clicks Submit; we don't conflate "showing the textarea"
   // with "request in flight".
-  const [mode, setMode] = useState<ReviewMode>("choose");
+  const [mode, setMode] = useState<ReviewMode>(recoveredAnswer?.kind === "card_answer" ? "amend" : "choose");
   // Amendment draft; initialised lazily on first transition to amend-mode
   // so re-renders in choose-mode don't snapshot the LLM draft into local
   // state until the user actually opts to edit.
-  const [amendText, setAmendText] = useState<string>("");
+  const [amendText, setAmendTextState] = useState<string>(recoveredAnswer?.kind === "card_answer" ? recoveredAnswer.text : "");
   // In-flight guards.  Two separate booleans rather than one shared flag
   // because the opt-out modal can be open while a resolve is pending and
   // we want each surface's spinner / disabled state to track its own
@@ -304,31 +306,39 @@ export function useInterpretationResolver({
   const submitDisabled = amendIsEmpty || amendIsTooLong || resolveInFlight || isComposing;
   const primaryButtonsDisabled = resolveInFlight || optOutInFlight || isComposing;
 
+  useEffect(() => {
+    if (recoveredAnswer?.kind === "card_answer") { setAmendTextState(recoveredAnswer.text); setMode("amend"); }
+  }, [recoveredAnswer]);
+  const setAmendText = (next: string) => { setAmendTextState(next); setComposerBoundDraft("card_answer", sessionId, event.id, next); };
+
   /** Send one resolve built by resolveRequestFor; the single wire path. */
   async function submit(
     decision: { choice: "accepted_as_drafted" } | { choice: "amended"; amended_value: string },
-  ): Promise<void> {
+  ): Promise<boolean> {
     const body = resolveRequestFor(event, decision, reviewedAnchor);
     if (body === null) {
       setDisplayedError({
         heading: "Prompt not loaded",
         body: "The reviewed prompt has not loaded, so there is nothing to approve yet.",
       });
-      return;
+      return false;
     }
     setDisplayedError(null);
     setResolveInFlight(true);
     try {
       const { new_state } = await resolveEvent(sessionId, event.id, body);
       onResolved?.(new_state);
+      return true;
     } catch (err) {
       if (onPromptReviewChanged !== undefined && isPromptReviewChanged(err)) {
         onPromptReviewChanged();
       } else if (onCardReplaced !== undefined && isCardReplaced(err)) {
+        setComposerBoundDraft("card_answer", sessionId, event.id, "");
         onCardReplaced(describeError(err));
       } else {
         setDisplayedError(describeError(err));
       }
+      return false;
     } finally {
       setResolveInFlight(false);
     }
@@ -347,7 +357,7 @@ export function useInterpretationResolver({
   function handleOpenAmend(): void {
     if (primaryButtonsDisabled || useSessionStore.getState().isComposing) return;
     setDisplayedError(null);
-    setAmendText(llmDraft);
+    setAmendTextState(llmDraft);
     setMode("amend");
   }
 
@@ -355,6 +365,7 @@ export function useInterpretationResolver({
     if (resolveInFlight || useSessionStore.getState().isComposing) return;
     setDisplayedError(null);
     setMode("choose");
+    setComposerBoundDraft("card_answer", sessionId, event.id, "");
   }
 
   async function handleSubmitAmend(): Promise<void> {
@@ -379,7 +390,7 @@ export function useInterpretationResolver({
       });
       return;
     }
-    await submit({ choice: "amended", amended_value: amendText });
+    if (await submit({ choice: "amended", amended_value: amendText })) setComposerBoundDraft("card_answer", sessionId, event.id, "");
   }
 
   function handleRequestOptOut(): void {

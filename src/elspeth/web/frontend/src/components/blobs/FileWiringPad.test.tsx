@@ -1,7 +1,8 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import type { BlobMetadata, CompositionState } from "@/types/api";
+import { purgeComposerDrafts } from "@/stores/composerDraftStore";
 import { FileWiringPad } from "./FileWiringPad";
 
 const blob = { id: "new-file", filename: "prompt.txt", content_hash: "new-hash" } as BlobMetadata;
@@ -28,6 +29,8 @@ function setup(disabledReason: string | null = null, sendRefusal: { message: str
 const step = (name: string) => screen.getByRole("group", { name });
 
 describe("FileWiringPad", () => {
+  beforeEach(purgeComposerDrafts);
+
   it("lists named multi-prompt slots and submits only the owner's selected connections", async () => {
     const { onConnect, user } = setup();
     expect(screen.queryByRole("group", { name: "other" })).not.toBeInTheDocument();

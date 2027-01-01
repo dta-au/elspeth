@@ -1117,6 +1117,10 @@ export function isDefinitiveComposerRefusal(error: unknown): boolean {
   }
   return typeof error.status === "number" && error.status >= 400 && error.status < 500 && error.status !== 408;
 }
+const currentComposerCredentialRefusals = new WeakSet<object>();
+export function rejectedCurrentComposerCredential(error: unknown): boolean {
+  return typeof error === "object" && error !== null && currentComposerCredentialRefusals.has(error);
+}
 export function composerActiveOperation(error: unknown): { operation_id: string; kind: import("@/types/composerOperations").OperationKind } | null {
   if (typeof error !== "object" || error === null || !("error_type" in error) || error.error_type !== "composer_operation_active" || !("operation_id" in error) || !("kind" in error)) return null;
   return { operation_id: canonicalUuid(error.operation_id), kind: operationKind(error.kind) };
@@ -1127,10 +1131,19 @@ export async function submitComposerOperation(descriptor: import("@/types/compos
     method: "POST", headers: authHeaders("application/json"), body: JSON.stringify(descriptor.body), signal: AbortSignal.timeout(15000),
   });
   if (!response.ok) {
-    const body: unknown = await response.json();
-    const error = await apiErrorFromBody(response.status, body as Record<string, unknown>);
-    if (typeof body === "object" && body !== null && "detail" in body && typeof body.detail === "object" && body.detail !== null && "operation_id" in body.detail && "kind" in body.detail) throw { ...error, operation_id: body.detail.operation_id, kind: body.detail.kind };
-    throw error;
+    const rejectedCredential = response.status === 401 && responseOwnsCredential(response, getPageToken());
+    try {
+      const body: unknown = await response.json();
+      const error = await apiErrorFromBody(response.status, body as Record<string, unknown>);
+      const refusal = typeof body === "object" && body !== null && "detail" in body && typeof body.detail === "object" && body.detail !== null && "operation_id" in body.detail && "kind" in body.detail
+        ? { ...error, operation_id: body.detail.operation_id, kind: body.detail.kind }
+        : error;
+      if (rejectedCredential) currentComposerCredentialRefusals.add(refusal);
+      throw refusal;
+    } catch (error) {
+      if (rejectedCredential && typeof error === "object" && error !== null) currentComposerCredentialRefusals.add(error);
+      throw error;
+    }
   }
   if (response.status !== 202) throw new Error("Composer admission must return 202");
   return decodeComposerOperationAck(await response.json());

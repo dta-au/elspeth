@@ -14,6 +14,7 @@ import { MessageLengthNotice } from "./MessageLengthNotice";
 import { ToolCallCard } from "./ToolCallCard";
 import { InlineSourceCreatedTurn } from "./InlineSourceCreatedTurn";
 import { PENDING_REVIEW_NOTICE } from "./pendingReviewNotice";
+import { composerBoundDraftKey, setComposerBoundDraft, useComposerDraftStore } from "@/stores/composerDraftStore";
 
 
 interface MessageBubbleProps {
@@ -76,8 +77,9 @@ export function MessageBubble({
     );
   }, [message.created_at, pendingReviewCreatedAt, segments]);
   const [copied, setCopied] = useState(false);
-  const [isEditing, setIsEditing] = useState(false);
-  const [editContent, setEditContent] = useState(message.content);
+  const recoveredEdit = useComposerDraftStore((state) => state.drafts.get(composerBoundDraftKey("message_edit", message.session_id, message.id)));
+  const [isEditing, setIsEditing] = useState(recoveredEdit?.kind === "message_edit");
+  const [editContent, setEditContent] = useState(recoveredEdit?.kind === "message_edit" ? recoveredEdit.text : message.content);
   const editRef = useRef<HTMLTextAreaElement>(null);
   const hasProposalToolCall =
     message.tool_calls?.some(
@@ -103,14 +105,15 @@ export function MessageBubble({
   }, [visibleSegments]);
 
   const handleEditStart = useCallback(() => {
-    setEditContent(message.content);
+    setEditContent(recoveredEdit?.text ?? message.content);
     setIsEditing(true);
-  }, [message.content]);
+  }, [message.content, recoveredEdit]);
 
   const handleEditCancel = useCallback(() => {
     setIsEditing(false);
     setEditContent(message.content);
-  }, [message.content]);
+    setComposerBoundDraft("message_edit", message.session_id, message.id, "");
+  }, [message.content, message.id, message.session_id]);
 
   const canFork = isEditing && editContent.trim().length > 0 && !isMessageTooLong(editContent);
   const handleForkSubmit = useCallback(() => {
@@ -119,6 +122,10 @@ export function MessageBubble({
       setIsEditing(false);
     }
   }, [onFork, message.id, editContent, canFork]);
+
+  useEffect(() => {
+    if (recoveredEdit?.kind === "message_edit") { setEditContent(recoveredEdit.text); setIsEditing(true); }
+  }, [recoveredEdit]);
 
   useEffect(() => {
     if (isEditing && editRef.current) {
@@ -194,7 +201,7 @@ export function MessageBubble({
             <textarea
               ref={editRef}
               value={editContent}
-              onChange={(e) => setEditContent(e.target.value)}
+              onChange={(e) => { setEditContent(e.target.value); setComposerBoundDraft("message_edit", message.session_id, message.id, e.target.value); }}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) {
                   handleForkSubmit();

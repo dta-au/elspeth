@@ -6,7 +6,7 @@ import { create } from "zustand";
  * unmounting the editor (selecting another step, clicking the canvas, Show
  * node, Edit file, a Composer run that re-points the slot) never drops it.
  *
- * In memory only: prompt text is never written to browser storage. A draft is
+ * Prompt text stays in memory during ordinary work. A draft is
  * keyed by session + step + prompt slot, and records the file it was written
  * against (`blobId` + `baseSha256`), so an editor that remounts on a different
  * file, or on a newer version of the same file, can say so instead of either

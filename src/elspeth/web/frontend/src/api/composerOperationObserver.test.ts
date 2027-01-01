@@ -3,7 +3,7 @@ import { advanceAuthGeneration } from "./authSession";
 import { cancelObservedComposerOperation, ComposerActiveAttachment, ComposerObservationDetached, detachComposerObservers, observeComposerOperation, submitAndObserveComposerOperation } from "./composerOperationObserver";
 import { acquireComposerOperationCustody, authenticateComposerCustody, findComposerOperationCustody, purgeComposerCustody } from "@/stores/composerOperationCustody";
 import type { ComposerOperationSnapshot, SubmittedCustody } from "@/types/composerOperations";
-vi.mock("./client", () => ({ submitComposerOperation: vi.fn(), fetchComposerOperation: vi.fn(), cancelComposerOperation: vi.fn(), fetchComposerOperationStream: vi.fn(), apiErrorFromBody: vi.fn(), composerActiveOperation: vi.fn(), isDefinitiveComposerRefusal: vi.fn() }));
+vi.mock("./client", () => ({ submitComposerOperation: vi.fn(), fetchComposerOperation: vi.fn(), cancelComposerOperation: vi.fn(), fetchComposerOperationStream: vi.fn(), apiErrorFromBody: vi.fn(), composerActiveOperation: vi.fn(), isDefinitiveComposerRefusal: vi.fn(), rejectedCurrentComposerCredential: vi.fn() }));
 import * as api from "./client";
 const sid = "11111111-1111-4111-8111-111111111111", id = "22222222-2222-4222-8222-222222222222", other = "33333333-3333-4333-8333-333333333333";
 const scope = { principalId: "principal", authProvider: "local" };
@@ -19,6 +19,7 @@ beforeEach(() => {
   vi.mocked(api.cancelComposerOperation).mockResolvedValue(snapshot("running"));
   vi.mocked(api.composerActiveOperation).mockReturnValue(null);
   vi.mocked(api.isDefinitiveComposerRefusal).mockImplementation((error) => typeof error === "object" && error !== null && "status" in error && typeof error.status === "number" && error.status >= 400 && error.status < 500);
+  vi.mocked(api.rejectedCurrentComposerCredential).mockReturnValue(false);
 });
 afterEach(() => { detachComposerObservers(); vi.useRealTimers(); purgeComposerCustody(); });
 describe("one durable operation observer", () => {

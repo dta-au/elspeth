@@ -7,10 +7,10 @@ import { advanceAuthGeneration, isCurrentAuthGeneration, setPageToken } from "..
 import { usePreferencesStore } from "./preferencesStore";
 import { purgeExecutionKeys } from "@/utils/executionKeys";
 import { usePluginCatalogStore } from "./pluginCatalogStore";
+import { authenticateComposerDrafts, captureExpiredComposerDrafts, purgeComposerDrafts } from "./composerDraftStore";
 
 const TOKEN_KEY = "auth_token";
-/** Shown on the sign-in page when the server rejected the credential in use.
- *  A message only: no draft or prompt text is kept for after sign-in. */
+/** Shown on the sign-in page when the server rejected the credential in use. */
 export const SESSION_EXPIRED_MESSAGE = "Your sign-in has expired. Sign in again to continue.";
 let pendingLogoutCleanup: Promise<void> | null = null;
 /** Counts sign-in attempts. A sign-out's notice compares it, not the auth
@@ -108,6 +108,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         useSessionStore.getState().reset();
       }
       authenticateComposerCustody(nextScope);
+      authenticateComposerDrafts(nextScope);
       if (!isCurrentAuthGeneration(generation)) return false;
       usePluginCatalogStore.getState().clear();
       usePreferencesStore.getState().bindPrincipal(user.user_id, config.provider);
@@ -158,6 +159,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         useSessionStore.getState().reset();
       }
       authenticateComposerCustody(nextScope);
+      authenticateComposerDrafts(nextScope);
       if (!isCurrentAuthGeneration(generation)) return;
       usePreferencesStore.getState().bindPrincipal(user.user_id, config.provider);
       set({ user, isLoading: false, signInUnconfirmed: false });
@@ -184,7 +186,10 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   async logout(options) {
     if (!options?.expired) purgeExecutionKeys();
-    if (pendingLogoutCleanup) return pendingLogoutCleanup;
+    if (pendingLogoutCleanup) {
+      if (!options?.expired) { purgeComposerCustody(); purgeComposerDrafts(); }
+      return pendingLogoutCleanup;
+    }
     const { token } = get();
     advanceAuthGeneration();
     const attemptsAtLogout = signInAttempts;
@@ -197,8 +202,11 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         })
       : Promise.resolve();
     usePreferencesStore.getState().reset();
+    const scope = composerCustodyScope();
+    if (options?.expired === true && scope !== null) captureExpiredComposerDrafts(scope);
+    else purgeComposerDrafts();
     detachComposerObservers();
-    purgeComposerCustody();
+    if (options?.expired !== true) purgeComposerCustody();
     // New logins await this barrier before publishing their credentials. The
     // old principal's caches must be cleared, not abandoned on replacement.
     const storeCleanup = Promise.all([
@@ -265,6 +273,7 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         useSessionStore.getState().reset();
       }
       authenticateComposerCustody(nextScope);
+      authenticateComposerDrafts(nextScope);
       if (!isCurrentAuthGeneration(generation)) return;
       usePreferencesStore.getState().bindPrincipal(user.user_id, config.provider);
       set({ user, isLoading: false, signInUnconfirmed: false });

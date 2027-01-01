@@ -4,6 +4,7 @@ import { LoginPage } from "../auth/LoginPage";
 import { SignInUnconfirmed } from "../auth/SignInUnconfirmed";
 import { captureVerificationLink, useEmailVerificationStore } from "../../stores/emailVerificationStore";
 import { isAuthCallbackHash, isNavigationDestination, POST_LOGIN_REDIRECT_KEY } from "../../utils/hashRoutes";
+import { COMPOSER_DRAFT_STORAGE_WARNING, installComposerDraftExpiryCleanup, useComposerDraftStore } from "../../stores/composerDraftStore";
 
 interface AuthGuardProps {
   children: ReactNode;
@@ -40,6 +41,9 @@ interface AuthGuardProps {
 export function AuthGuard({ children }: AuthGuardProps) {
   useState(captureVerificationLink);
   const { isAuthenticated, isLoading, signInUnconfirmed } = useAuth();
+  const draftStorageWarning = useComposerDraftStore((state) => state.storageWarning);
+
+  useEffect(() => installComposerDraftExpiryCleanup(), []);
 
   useEffect(() => {
     void useEmailVerificationStore.getState().send();
@@ -118,7 +122,7 @@ export function AuthGuard({ children }: AuthGuardProps) {
   }
 
   if (!isAuthenticated) {
-    return <LoginPage />;
+    return <>{draftStorageWarning && <div role="alert">{COMPOSER_DRAFT_STORAGE_WARNING}</div>}<LoginPage /></>;
   }
 
   return <>{children}</>;

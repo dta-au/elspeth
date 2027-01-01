@@ -3,14 +3,15 @@ import { cancelObservedComposerOperation, ComposerActiveAttachment, detachCompos
 import { acquireComposerOperationCustody, authenticateComposerCustody, composerStopPersistenceLimited, COMPOSER_AGGREGATE_LIMIT, COMPOSER_STOP_KEY, requestComposerStop, COMPOSER_CUSTODY_KEY, COMPOSER_CUSTODY_LIFETIME_MS, composerStopRequested, findComposerOperationCustody, purgeComposerCustody } from "@/stores/composerOperationCustody";
 import type { ComposerOperationSnapshot, SubmittedCustody } from "@/types/composerOperations";
 import { attachComposerObserver, settleComposerCustody } from "@/stores/composerOperationCustody";
-vi.mock("./client", () => ({ submitComposerOperation: vi.fn(), fetchComposerOperation: vi.fn(), cancelComposerOperation: vi.fn(), fetchComposerOperationStream: vi.fn(), apiErrorFromBody: vi.fn(), composerActiveOperation: vi.fn(), isDefinitiveComposerRefusal: vi.fn() }));
+import { composerMessageDraft, COMPOSER_DRAFT_KEY, purgeComposerDrafts } from "@/stores/composerDraftStore";
+vi.mock("./client", () => ({ submitComposerOperation: vi.fn(), fetchComposerOperation: vi.fn(), cancelComposerOperation: vi.fn(), fetchComposerOperationStream: vi.fn(), apiErrorFromBody: vi.fn(), composerActiveOperation: vi.fn(), isDefinitiveComposerRefusal: vi.fn(), rejectedCurrentComposerCredential: vi.fn() }));
 import * as api from "./client";
 const sessionId = "11111111-1111-4111-8111-111111111111", operationId = "22222222-2222-4222-8222-222222222222", other = "33333333-3333-4333-8333-333333333333";
 const scope = { principalId: "principal", authProvider: "local" };
 function descriptor(): SubmittedCustody { return { mode: "submitted", scope, sessionId, operationId, kind: "compose_message", createdAt: Date.now(), body: { operation_id: operationId, content: "hello", state_id: null } }; }
 function snapshot(status: "running" | "completed" = "completed", id = operationId): ComposerOperationSnapshot { return { operation_id: id, kind: "compose_message", status, cancel_requested: false, poll_after_ms: 1000, deadline_at: "2026-10-06T00:00:00Z", deadline_remaining_ms: status === "running" ? 100000 : 0, result: status === "running" ? null : { message: { id: other, session_id: sessionId, role: "assistant", content: "done", tool_calls: null, created_at: "2026-10-06T00:00:00Z" }, state: null, proposals: [] }, error: null }; }
-beforeEach(() => { vi.resetAllMocks(); vi.useFakeTimers(); purgeComposerCustody(); sessionStorage.clear(); authenticateComposerCustody(scope); vi.mocked(api.fetchComposerOperationStream).mockRejectedValue(new Error("offline")); vi.mocked(api.composerActiveOperation).mockReturnValue(null); vi.mocked(api.isDefinitiveComposerRefusal).mockReturnValue(false); vi.mocked(api.cancelComposerOperation).mockResolvedValue({ kind: "operation_missing" }); });
-afterEach(() => { detachComposerObservers(); vi.useRealTimers(); purgeComposerCustody(); });
+beforeEach(() => { vi.resetAllMocks(); vi.useFakeTimers(); purgeComposerCustody(); purgeComposerDrafts(); sessionStorage.clear(); authenticateComposerCustody(scope); vi.mocked(api.fetchComposerOperationStream).mockRejectedValue(new Error("offline")); vi.mocked(api.composerActiveOperation).mockReturnValue(null); vi.mocked(api.isDefinitiveComposerRefusal).mockReturnValue(false); vi.mocked(api.rejectedCurrentComposerCredential).mockReturnValue(false); vi.mocked(api.cancelComposerOperation).mockResolvedValue({ kind: "operation_missing" }); });
+afterEach(() => { detachComposerObservers(); vi.useRealTimers(); purgeComposerCustody(); purgeComposerDrafts(); });
 it("Stop persists and cancels each exact unresolved action after the winner settles", async () => {
   const first = acquireComposerOperationCustody(descriptor());
   const winner = attachComposerObserver(first, other, "compose_message", true);
@@ -61,6 +62,21 @@ it("Stop of held submitted A never drifts to active-refusal winner B", async () 
   await vi.advanceTimersByTimeAsync(0); cancelObservedComposerOperation(sessionId); reject(refusal);
   await vi.advanceTimersByTimeAsync(0); expect(await observing).toBeInstanceOf(ComposerActiveAttachment);
   expect(vi.mocked(api.cancelComposerOperation).mock.calls.map(([, id]) => id)).toEqual([operationId]);
+});
+it("returns a restored request refused by the worker without writing a second recovery record", async () => {
+  const held = acquireComposerOperationCustody(descriptor());
+  vi.mocked(api.fetchComposerOperation).mockResolvedValue({
+    ...snapshot(),
+    status: "failed",
+    result: null,
+    error: { http_status: 409, error_type: "session_run_active", failure_code: "http_error", diagnostic_id: null, body: { detail: "already running" } },
+  });
+  vi.mocked(api.apiErrorFromBody).mockReturnValue({ status: 409, error_type: "session_run_active", detail: "already running" });
+  await expect(observeComposerOperation(held)).rejects.toMatchObject({ error_type: "session_run_active" });
+  expect(composerMessageDraft(sessionId)).toBe("hello");
+  expect(findComposerOperationCustody(scope, sessionId).foreground).toBeNull();
+  expect(sessionStorage.getItem(COMPOSER_DRAFT_KEY)).toBeNull();
+  expect(api.submitComposerOperation).not.toHaveBeenCalled();
 });
 it("mixed expired and fresh custody exposes readonly descriptors while preserving exact raw storage", async () => {
   purgeComposerCustody();

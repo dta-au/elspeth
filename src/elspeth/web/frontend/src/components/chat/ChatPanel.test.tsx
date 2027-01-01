@@ -19,6 +19,7 @@ import {
   initStoreSubscriptions,
 } from "@/stores/subscriptions";
 import { useSessionStore } from "@/stores/sessionStore";
+import { purgeComposerDrafts } from "@/stores/composerDraftStore";
 import { usePreferencesStore } from "@/stores/preferencesStore";
 import { useInlineSourceStore } from "@/stores/inlineSourceStore";
 import { useBlobStore } from "@/stores/blobStore";
@@ -278,6 +279,9 @@ vi.mock("@/components/blobs/BlobManager", () => ({
   BlobManager: ({ onUseAsInput }: { onUseAsInput: (blob: BlobMetadata) => void }) =>
     <div data-testid="blob-manager"><button type="button" onClick={() => onUseAsInput({ filename: "prompt.txt" } as BlobMetadata)}>Use as input</button></div>,
 }));
+
+// Unsent text lives in a shared store and would reach the next test.
+beforeEach(purgeComposerDrafts);
 
 describe("ChatPanel", () => {
   beforeEach(() => {

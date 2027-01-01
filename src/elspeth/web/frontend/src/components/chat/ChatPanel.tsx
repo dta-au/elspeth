@@ -68,6 +68,9 @@ import type {
   InlineSourceSummary,
   ToolCall,
 } from "@/types/api";
+import { discardComposerDraft, setComposerMessageDraft, useComposerDraftStore } from "@/stores/composerDraftStore";
+import type { ComposerDraft } from "@/stores/composerDraftStore";
+import { PromptCopyButton } from "@/components/inspector/PromptCopyButton";
 
 const FOLLOW_THRESHOLD_PX = 40;
 
@@ -370,15 +373,17 @@ export function ChatPanelContent({
     if (scriptMode) return undefined;
     return useBlobStore.getState().registerFileManagerHost();
   }, [scriptMode]);
-  const [freeformDraftsBySession, setFreeformDraftsBySession] = useState<
-    ReadonlyMap<string, string>
-  >(new Map());
-  const inputText = freeformDraftsBySession.get(draftSessionKey) ?? "";
+  const inputText = useComposerDraftStore((state) => {
+    const draft = state.drafts.get(JSON.stringify(["message", draftSessionKey]));
+    return draft?.kind === "message" ? draft.text : "";
+  });
+  const composerDrafts = useComposerDraftStore((state) => state.drafts);
+  const refusedDrafts = useMemo(() => [...composerDrafts.values()].filter(
+    (draft): draft is Extract<ComposerDraft, { kind: "refused_message" | "returned_text" }> =>
+      (draft.kind === "refused_message" || draft.kind === "returned_text") && draft.sessionId === draftSessionKey,
+  ), [composerDrafts, draftSessionKey]);
   const setInputText = useCallback(
-    (action: SetStateAction<string>) =>
-      setFreeformDraftsBySession((drafts) =>
-        withSessionDraftSlot(drafts, draftSessionKey, action),
-      ),
+    (action: SetStateAction<string>) => setComposerMessageDraft(draftSessionKey, action),
     [draftSessionKey],
   );
   // Freeform upload ownership fence (elspeth-341a3e2fc4): a slow upload
@@ -400,13 +405,8 @@ export function ChatPanelContent({
       if (liveSessionId === sessionId) {
         return true;
       }
-      setFreeformDraftsBySession((drafts) =>
-        withSessionDraftSlot(drafts, sessionId, (current) =>
-          current +
-          (current ? "\n" : "") +
-          uploadedBlobPromptSentence(blob.filename),
-        ),
-      );
+      setComposerMessageDraft(sessionId, (current) => current +
+        (current ? "\n" : "") + uploadedBlobPromptSentence(blob.filename));
       return false;
     },
     [],
@@ -1401,6 +1401,12 @@ export function ChatPanelContent({
       </div>
 
       {/* Input */}
+      {refusedDrafts.map((draft) => <div role="status" key={draft.kind === "refused_message" ? draft.operationId : draft.draftId}>
+        <p>This text was not sent.</p>
+        <p>{draft.text}</p>
+        <PromptCopyButton value={draft.text} label="unsent message" />
+        <Button onClick={() => discardComposerDraft(draft)}>Discard</Button>
+      </div>)}
       {scriptMode ? (
         isComposing && (
           <div className="chat-input">
@@ -1423,33 +1429,6 @@ export function ChatPanelContent({
     </div>
   );
 }
-
-// Apply a setState-style action to one session's draft slot. Preserves map
-// identity when the value is unchanged (no spurious re-render) and drops
-// empty slots so the map only holds sessions with a live unsent draft.
-function withSessionDraftSlot(
-  drafts: ReadonlyMap<string, string>,
-  sessionKey: string,
-  action: SetStateAction<string>,
-): ReadonlyMap<string, string> {
-  const current = drafts.get(sessionKey) ?? "";
-  const value = typeof action === "function" ? action(current) : action;
-  if (value === current) return drafts;
-  const next = new Map(drafts);
-  if (value === "") {
-    next.delete(sessionKey);
-  } else {
-    next.set(sessionKey, value);
-  }
-  return next;
-}
-
-
-
-
-
-
-
 
 function findActiveComposerMessage(messages: ChatMessage[]): ChatMessage | null {
   for (let index = messages.length - 1; index >= 0; index -= 1) {

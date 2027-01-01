@@ -5,6 +5,7 @@ import { COMPOSER_CUSTODY_LIFETIME_MS, acquireComposerOperationCustody, composer
 import { COMPOSE_CLIENT_GRACE_MS, COMPOSE_USER_CANCEL_ABORT_REASON, COMPOSER_OPERATION_DAMAGED } from "@/config/composer";
 import type { ApiError, ComposerProgressSnapshot, MessageWithStateResponse } from "@/types/index";
 import type { OperationCustody, SubmittedCustody } from "@/types/composerOperations";
+import { holdRefusedComposerMessage, restoreRefusedComposerMessage } from "@/stores/composerDraftStore";
 
 export class ComposerObservationDetached extends Error { constructor() { super("Composer observation detached; the durable action remains pending"); this.name = "ComposerObservationDetached"; } }
 export class ComposerSessionMissing extends Error { constructor() { super("Session not found"); this.name = "ComposerSessionMissing"; } }
@@ -112,6 +113,15 @@ export async function observeComposerOperation(initial: OperationCustody, option
           if (ack.operation_id !== owner.descriptor.operationId || ack.kind !== owner.descriptor.kind) throw new Error("Composer acknowledgement identity mismatch");
           ambiguous = false;
         } catch (error) {
+          if (api.rejectedCurrentComposerCredential(error)) {
+            if (!ambiguous) {
+              if (owner.descriptor.mode === "submitted") holdRefusedComposerMessage(owner.descriptor);
+              settleComposerCustody(owner.descriptor);
+            }
+            const { useAuthStore } = await import("@/stores/authStore");
+            await useAuthStore.getState().logout({ revoke: false, expired: true });
+            throw new ComposerObservationDetached();
+          }
           if (isCurrentAuthGeneration(generation) && findComposerOperationCustody(initial.scope, initial.sessionId).foreground === initial &&
               api.isDefinitiveComposerRefusal(error) && (error as ApiError).error_type === "session_run_active") {
             owners.get(key)?.controller.abort(); // A resumed observer will never find a status for this refused POST.
@@ -179,8 +189,12 @@ export async function observeComposerOperation(initial: OperationCustody, option
           } : null;
           check();
           durableTerminal = true;
+          if (terminalError?.error_type === "session_run_active") {
+            const restoreDraft = draftRestorers.get(owner.descriptor);
+            if (restoreDraft === undefined && owner.descriptor.mode === "submitted") restoreRefusedComposerMessage(owner.descriptor);
+            else restoreDraft?.();
+          }
           settleComposerCustody(owner.descriptor);
-          if (terminalError?.error_type === "session_run_active") draftRestorers.get(owner.descriptor)?.();
           if (owner.descriptor.mode === "observer" && initial.mode === "submitted") throw new ComposerActiveAttachment(
             snapshot.status === "completed" ? { status: "completed", result: snapshot.result! } : { status: "failed", error: terminalError! },
           );

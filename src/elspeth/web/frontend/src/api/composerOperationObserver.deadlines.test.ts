@@ -2,7 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { ComposerObservationDetached, detachComposerObservers, submitAndObserveComposerOperation } from "./composerOperationObserver";
 import { authenticateComposerCustody, findComposerOperationCustody, purgeComposerCustody } from "@/stores/composerOperationCustody";
 import type { SubmittedCustody } from "@/types/composerOperations";
-vi.mock("./client", () => ({ submitComposerOperation: vi.fn(), fetchComposerOperation: vi.fn(), cancelComposerOperation: vi.fn(), fetchComposerOperationStream: vi.fn(), apiErrorFromBody: vi.fn(), composerActiveOperation: vi.fn(), isDefinitiveComposerRefusal: vi.fn() }));
+vi.mock("./client", () => ({ submitComposerOperation: vi.fn(), fetchComposerOperation: vi.fn(), cancelComposerOperation: vi.fn(), fetchComposerOperationStream: vi.fn(), apiErrorFromBody: vi.fn(), composerActiveOperation: vi.fn(), isDefinitiveComposerRefusal: vi.fn(), rejectedCurrentComposerCredential: vi.fn() }));
 import * as api from "./client";
 const sessionId = "11111111-1111-4111-8111-111111111111", operationId = "22222222-2222-4222-8222-222222222222";
 const scope = { principalId: "principal", authProvider: "local" };
@@ -11,6 +11,7 @@ beforeEach(() => {
   vi.resetAllMocks(); vi.useFakeTimers(); sessionStorage.clear(); purgeComposerCustody(); authenticateComposerCustody(scope);
   vi.mocked(api.submitComposerOperation).mockResolvedValue({ operation_id: operationId, kind: "compose_message", status: "queued", poll_after_ms: 1000 });
   vi.mocked(api.composerActiveOperation).mockReturnValue(null); vi.mocked(api.isDefinitiveComposerRefusal).mockReturnValue(false);
+  vi.mocked(api.rejectedCurrentComposerCredential).mockReturnValue(false);
   vi.mocked(api.fetchComposerOperation).mockResolvedValue({ operation_id: operationId, kind: "compose_message", status: "completed", cancel_requested: false, poll_after_ms: 1000, deadline_at: "2026-10-06T00:00:00Z", deadline_remaining_ms: 0, result: { message: { id: operationId, session_id: sessionId, role: "assistant", content: "done", tool_calls: null, created_at: "2026-10-06T00:00:00Z" }, state: null, proposals: [] }, error: null });
 });
 afterEach(() => { detachComposerObservers(); vi.useRealTimers(); purgeComposerCustody(); });

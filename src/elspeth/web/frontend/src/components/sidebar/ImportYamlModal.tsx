@@ -34,6 +34,7 @@ import { ImportYamlOutputNames } from "./ImportYamlOutputNames";
 import { ImportYamlPromptBindings } from "./ImportYamlPromptBindings";
 import { hasCompositionContent } from "@/utils/compositionState";
 import { plural } from "@/utils/plural";
+import { composerYamlDraft, setComposerYamlDraft, useComposerDraftStore } from "@/stores/composerDraftStore";
 
 export const IMPORT_YAML_CONFIRM_TITLE = "Replace current pipeline";
 export const IMPORT_YAML_CONFIRM_CONFIRM_LABEL = "Replace pipeline";
@@ -686,7 +687,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
   const isComposing = useSessionStore((s) => s.isComposing);
   const selectSession = useSessionStore((s) => s.selectSession);
 
-  const [yamlText, setYamlText] = useState("");
+  const [yamlText, setYamlText] = useState(() => activeSessionId ? composerYamlDraft(activeSessionId) : "");
   const [phase, setPhase] = useState<ImportPhase>("draft");
   const [error, setError] = useState<ImportErrorInfo | null>(null);
   const [successInfo, setSuccessInfo] = useState<ImportSuccessInfo | null>(null);
@@ -715,6 +716,8 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
   const draftPreviewId = useId();
 
   useFocusTrap(dialogRef, true, ".import-yaml-textarea");
+
+  useEffect(() => () => { if (activeSessionId) setComposerYamlDraft(activeSessionId, ""); }, [activeSessionId]);
 
   const isSubmitting = phase === "submitting";
   // Parse the deferred text once per settled draft. The preview and source
@@ -852,6 +855,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
     reader.onload = () => {
       if (typeof reader.result === "string") {
         setYamlText(reader.result);
+        if (activeSessionId) setComposerYamlDraft(activeSessionId, "");
         setError(null);
       }
     };
@@ -1000,6 +1004,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
           .map((error) => missingPromptMessage(error, result.nodes) ?? error.message),
         pluginPolicyFindings: result.plugin_policy_findings ?? [],
       });
+      setComposerYamlDraft(activeSessionId, "");
       setPhase("success");
       // Reuse the existing session-load refetch to sync the full canonical
               // state (messages, compositionState, proposals,
@@ -1137,7 +1142,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
                   id={textareaId}
                   className="textarea input-mono import-yaml-textarea"
                   value={yamlText}
-                  onChange={(e) => setYamlText(e.target.value)}
+                  onChange={(e) => { setYamlText(e.target.value); if (activeSessionId) setComposerYamlDraft(activeSessionId, e.target.value); }}
                   aria-describedby={
                     [
                       error ? errorId : null,
@@ -1334,6 +1339,7 @@ export function ImportYamlModal({ onClose }: ImportYamlModalProps): JSX.Element 
 
 export function ImportYamlModalHost(): JSX.Element | null {
   const activeSessionId = useSessionStore((s) => s.activeSessionId);
+  const recoveredYaml = useComposerDraftStore((state) => activeSessionId === null ? undefined : state.drafts.get(JSON.stringify(["yaml", activeSessionId])));
   const [isOpen, setIsOpen] = useState(false);
 
   useEffect(() => {
@@ -1351,6 +1357,8 @@ export function ImportYamlModalHost(): JSX.Element | null {
   useEffect(() => {
     setIsOpen(false);
   }, [activeSessionId]);
+
+  useEffect(() => { if (recoveredYaml?.kind === "yaml") setIsOpen(true); }, [recoveredYaml]);
 
   if (!activeSessionId || !isOpen) return null;
 

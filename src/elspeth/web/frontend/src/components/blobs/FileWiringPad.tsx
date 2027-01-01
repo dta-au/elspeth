@@ -1,4 +1,5 @@
 import { useDeferredValue, useId, useMemo, useRef, useState } from "react";
+import { composerBoundDraftKey, setComposerBoundDraft, useComposerDraftStore } from "@/stores/composerDraftStore";
 import type { BlobMetadata, CompositionState } from "@/types/api";
 import { Button, Input } from "@/components/ui";
 import { MessageLengthNotice } from "@/components/chat/MessageLengthNotice";
@@ -74,9 +75,11 @@ function wiringSlots(state: CompositionState | null, blob: BlobMetadata, blobs: 
 export function FileWiringPad({ blob, state, blobs, listComplete, disabledReason, sendRefusal = null, onConnect, onClose }: FileWiringPadProps) {
   const id = useId();
   const dialogRef = useRef<HTMLDivElement>(null);
-  const [mode, setMode] = useState<"select" | "ai">("select");
+  const key = composerBoundDraftKey("file_wiring", blob.session_id, blob.id);
+  const instructions = useComposerDraftStore((store) => store.drafts.get(key)?.text ?? "");
+  const [mode, setMode] = useState<"select" | "ai">(instructions ? "ai" : "select");
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
-  const [instructions, setInstructions] = useState("");
+  const setInstructions = (value: string) => setComposerBoundDraft("file_wiring", blob.session_id, blob.id, value);
   useFocusTrap(dialogRef);
 
   const slots = useMemo(() => wiringSlots(state, blob, blobs, listComplete), [state, blob, blobs, listComplete]);
