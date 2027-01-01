@@ -58,6 +58,24 @@ def test_same_settings_append_twice(tmp_path: Path, order: tuple[str, str], head
         ]
 
 
+@pytest.mark.parametrize("encoding", ["iso2022_jp", "hz", "utf-7"])
+def test_shifted_heading_and_rows_across_runs(tmp_path: Path, encoding: str) -> None:
+    from tests.integration.cli.test_append_targets import config, route_failure, row, run, seed_csv
+
+    path = seed_csv(tmp_path, [row(0, "aux", "old")])
+    path.write_bytes(path.read_bytes().replace(b"\r\n", b"\r"))
+    headers = {"id": "id", "dest": "dest", "name": "name", "extra": "名"}
+    for number in (1, 2):
+        rows = [row(4, "out", "ok"), row("bad", "aux", "雪", extra=str(number))]
+        cfg = config(tmp_path, rows, append=True, encoding=encoding, headers=headers)
+        route_failure(cfg, "source")
+        result = run(tmp_path, cfg)
+        assert result.exit_code == 1, result.output
+        assert path.read_bytes().decode(encoding) == "id,dest,name,名\r0,aux,old,\r" + "".join(
+            f"bad,aux,雪,{i}\r\n" for i in range(1, number + 1)
+        )
+
+
 @pytest.mark.parametrize("mode", ["fixed", "flexible", "observed"])
 def test_only_fallback_rows_in_both_runs(tmp_path: Path, mode: str) -> None:
     fields = "" if mode == "observed" else f", fields: {_FIELDS}"

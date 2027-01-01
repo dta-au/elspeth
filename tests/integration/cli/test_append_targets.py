@@ -4,8 +4,11 @@ import csv
 import json
 import os
 import sqlite3
+import subprocess
+import sys
 import time
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 import yaml
@@ -379,13 +382,42 @@ def test_other_append_targets(tmp_path, fmt):
     early(root, path, before, run(root, cfg), "LF record boundary")
 
 
-def test_noncanonical_utf7_would_widen(tmp_path):
+def test_widen_preserves_noncanonical_utf7_text(tmp_path):
     cfg = config(tmp_path, ROWS, append=True, encoding="utf-7")
     path = seed_csv(tmp_path, [row(0, "aux", "ab")])
     before = path.read_bytes().replace(b",ab", b",+AGE-b")
     assert before.decode("utf-7") == path.read_text(encoding="utf-7", newline="")
     path.write_bytes(before)
-    early(tmp_path, path, before, run(tmp_path, cfg), "utf-7")
+    result = run(tmp_path, cfg)
+    assert result.exit_code == 0, result.output
+    with path.open(encoding="utf-7", newline="") as stream:
+        original, first, third, fallback = csv.DictReader(stream, strict=True)
+    assert [original[field] for field in FIELDS] == ["0", "aux", "ab"]
+    assert original["colb"] == original["__diverted_from"] == ""
+    assert [first["id"], third["id"], fallback["id"]] == ["1", "3", "2"]
+    assert fallback["name"] == "é" and fallback["colb"] == "b" and fallback["__diverted_from"] == "out"
+
+
+@pytest.mark.parametrize("after_start", [False, True])
+def test_damaged_shifted_file_cannot_gain_columns(tmp_path, monkeypatch, after_start):
+    from tests.integration.cli.test_csv_append_line_ending import _damage_at_inspection
+
+    cfg = config(tmp_path, [row(1, "out", "雪")], append=True, encoding="iso2022_jp")
+    path = seed_csv(tmp_path, [row(0, "aux", "名")])
+    good = path.read_text(encoding="utf-8", newline="").encode("iso2022_jp")
+    damaged = good.replace(b"\x1b$BL>", b"\x1b$B\x16>")
+    assert damaged != good
+    reason = "the file holds damaged characters and cannot get further columns"
+    if after_start:
+        path.write_bytes(good)
+        _damage_at_inspection(monkeypatch, path, damaged)
+        result = run(tmp_path, cfg)
+        assert result.exit_code != 0 and audit(tmp_path), result.output
+        assert f"{reason}. Restore the complete file and resume the same run with unchanged settings." in result.stderr
+        assert path.read_bytes() == damaged
+    else:
+        path.write_bytes(damaged)
+        early(tmp_path, path, damaged, run(tmp_path, cfg), reason)
 
 
 @pytest.mark.skipif(os.environ.get("JUDGE_GB") != "1", reason="1 GB admission measurement is opt-in")
@@ -412,6 +444,47 @@ def test_large_admission(tmp_path):
     assert path.stat().st_size == 1_000_000_000
 
 
+_DIES_WHILE_WIDENING = """
+import os, sys
+from elspeth.cli import app
+from elspeth.plugins.sinks import csv_sink
+
+widen = csv_sink._widened_records
+def cut(target, *, added, **options):
+    pieces = widen(target, added=added, **options)
+    if added == ("x",):
+        return (yield from pieces)
+    for count, piece in enumerate(pieces):
+        if count == 3:
+            os._exit(137)
+        yield piece
+csv_sink._widened_records = cut
+app(sys.argv[1:])
+"""
+
+
+def test_a_process_that_dies_while_widening_leaves_the_old_file(tmp_path):
+    import elspeth
+
+    cfg = config(tmp_path, ROWS, append=True)
+    path = seed_csv(tmp_path, [row(number, "aux", 'old "quoted",\ncell') for number in range(50)])
+    before = path.read_bytes()
+    settings = tmp_path / "settings.yaml"
+    settings.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join([str(Path(elspeth.__file__).parents[1]), os.environ.get("PYTHONPATH", "")]))
+    command = [sys.executable, "-c", _DIES_WHILE_WIDENING, "--no-dotenv", "run", "--execute", "--settings", str(settings)]
+    died = subprocess.run(command, env=env, capture_output=True, text=True, check=False)
+    assert died.returncode == 137, died.stderr
+    assert path.read_bytes() == before + b"1,aux,d1\r\n3,aux,d3\r\n"  # appended before a row needed more columns
+    ((key, (status, _, _)),) = audit(tmp_path).items()
+    assert status == "running"
+    resumed = resume_after_failure(tmp_path, cfg, key)
+    assert resumed.exit_code == 0, resumed.output
+    records = read(path)
+    assert [record["name"] for record in records[:50]] == ['old "quoted",\ncell'] * 50
+    assert sorted(record["id"] for record in records[50:]) == ["1", "2", "3"]
+
+
 def test_ordinary_utf7_append_keeps_noncanonical_bytes(tmp_path):
     cfg = config(tmp_path, [ROWS[0]], append=True, encoding="utf-7")
     cfg["sinks"]["out"]["on_write_failure"] = "discard"
@@ -429,8 +502,15 @@ def test_shifted_append_routes_depend_on_schema(tmp_path, route):
     cfg["sinks"]["out"]["on_write_failure"] = "discard"
     route_failure(cfg, route)
     path = seed_csv(tmp_path, [OLD])
-    before = path.read_bytes()
-    early(tmp_path, path, before, run(tmp_path, cfg), "utf-7")
+    original = path.read_bytes()
+    before = original.replace(b"old", b"old,extra")
+    path.write_bytes(before)
+    early(tmp_path, path, before, run(tmp_path, cfg), "more cells")
+    path.write_bytes(original)
+    result = run(tmp_path, cfg)
+    assert result.exit_code == 0, result.output
+    assert path.read_bytes() == original
+    path.write_bytes(before)
     cfg["sinks"]["aux"]["options"]["schema"] = {"mode": "fixed", "fields": ["id: int", "dest: str", "name: str"]}
     cfg["gates"][0]["routes"]["aux"] = "out"  # only refused rows can reach the fixed output
     for step in cfg.get("transforms", []):

@@ -276,7 +276,7 @@ class EscapedTextPieces(Iterator[str]):
         chunk = self._raw.read(DECODE_CHUNK_BYTES)
         if self._decoder is None:
             read_encoding = decoding_codec(self._encoding, chunk)
-            self._decoder = _escaping_decoder(read_encoding)
+            self._decoder = escaping_decoder(read_encoding)
             self.line_codec = line_byte_codec_from_head(chunk, read_encoding)
         self._size += len(chunk)
         self._finished = chunk == b""
@@ -287,7 +287,7 @@ class EscapedTextPieces(Iterator[str]):
         return text
 
 
-def _escaping_decoder(read_encoding: str) -> codecs.IncrementalDecoder:
+def escaping_decoder(read_encoding: str) -> codecs.IncrementalDecoder:
     """The codec's decoder with ``BYTE_ESCAPE_ERRORS``, or strict if the codec takes no error handler."""
     factory = codecs.getincrementaldecoder(read_encoding)
     decoder = factory(errors=BYTE_ESCAPE_ERRORS)

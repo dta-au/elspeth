@@ -153,7 +153,7 @@ def test_append_preserves_cell_limit_during_scan(tmp_path: Path, monkeypatch: py
     sizes: list[int] = []
     feed = csv_sink._CSVScan.feed
 
-    def check_scan(scan: csv_sink._CSVScan, chunk: str) -> Iterator[tuple[str, int]]:
+    def check_scan(scan: csv_sink._CSVScan, chunk: str) -> Iterator[tuple[int, int]]:
         assert csv.field_size_limit() == limit
         sizes.append(len(chunk))
         yield from feed(scan, chunk)
@@ -541,7 +541,7 @@ def test_first_append_checks_logical_width_before_publication(tmp_path: Path, ca
 
 
 @pytest.mark.parametrize("encoding", ["utf-7", "hz", "iso2022_jp"])
-def test_existing_shifted_target_needs_a_route_that_can_add_columns_to_be_refused(tmp_path: Path, encoding: str) -> None:
+def test_shifted_target_accepts_an_append_with_or_without_new_columns(tmp_path: Path, encoding: str) -> None:
     path = tmp_path / "out.csv"
     sink = _append_sink(path, encoding=encoding)
     sink.route_can_widen = True
@@ -552,7 +552,14 @@ def test_existing_shifted_target_needs_a_route_that_can_add_columns_to_be_refuse
     sink.route_can_widen = False
     assert sink.validate_output_target(fresh=True).valid
     sink.route_can_widen = True
-    assert not sink.validate_output_target(fresh=True).valid
+    assert sink.validate_output_target(fresh=True).valid
+    assert path.read_bytes().decode(encoding) == "id,name\r\n1,a\r\n"
+    member = replace(_member(0, {**_fallback(id=2, name="雪"), "名": "新"}), primary_effect_id="e" * 64)
+    plan = _append_plan(sink, member)
+    sink.commit_effect(plan, _CTX)
+    assert path.read_bytes().decode(encoding) == (
+        "id,name,__diversion_reason,__diverted_from,__diversion_timestamp,名\r\n1,a,,,,\r\n2,雪,r,out,t,新\r\n"
+    )
 
 
 def test_widen_preserves_a_split_crlf_and_an_unaligned_utf16_line_feed(tmp_path: Path) -> None:

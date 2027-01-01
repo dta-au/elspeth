@@ -6,7 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from elspeth.plugins.sinks.csv_sink import CSVSink
+from elspeth.plugins.infrastructure.text_decoding import AppendBoundaryError
+from elspeth.plugins.sinks.csv_sink import CSVSink, _widened_records
 from elspeth.plugins.sinks.json_sink import JSONSink
 from tests.fixtures.base_classes import inject_write_failure
 from tests.unit.plugins.sinks.test_csv_sink_fallback_columns import _fallback
@@ -112,6 +113,55 @@ def test_csv_append_preserves_damage_in_middle(tmp_path: Path, before: int) -> N
     path.write_bytes(damaged)
     sink.commit_effect(_prepare(sink, effect_id="2" * 64, rows=[{"id": 1, "name": "new"}]), _CTX)
     assert path.read_bytes() == damaged + b"1,new\r\n"
+
+
+@pytest.mark.parametrize("encoding,damage", [("gb18030", b"\x81\x30"), ("euc_jp", b"\x8f"), ("cp932", b"\x81")])
+def test_widen_keeps_damage_before_last_byte_of_block(tmp_path: Path, encoding: str, damage: bytes) -> None:
+    path = tmp_path / "out.csv"
+    sink, original = _write_original(path, encoding, b"", "雪")
+    assert isinstance(sink, CSVSink)
+    header, body = original.split(b"\r\n", 1)
+    prefix = original.removesuffix(b"\r\n")
+    damaged = prefix.ljust(65535 - len(damage), b"x") + damage + b"\n"
+    assert len(damaged) == 65536
+    with pytest.raises(UnicodeDecodeError):
+        damaged.decode(encoding)
+    path.write_bytes(damaged + body)
+    sink.route_can_widen = True
+    assert sink.validate_output_target(fresh=True).valid
+    sink.commit_effect(_prepare(sink, effect_id="2" * 64, rows=[_fallback(id=1, name="new")], fallback=True), _CTX)
+    assert path.read_bytes() == (
+        header
+        + b",__diversion_reason,__diverted_from,__diversion_timestamp\r\n"
+        + damaged[len(header) + 2 : -1]
+        + b",,,\n"
+        + body[:-2]
+        + b",,,\r\n1,new,r,out,t\r\n"
+    )
+
+
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16", "cp1252"])
+def test_widen_keeps_quoted_cell_bytes(tmp_path: Path, encoding: str) -> None:
+    path = tmp_path / "out.csv"
+    sink, original = _write_original(path, encoding, b"", 'café,\n"€"')
+    assert original == 'id,name\r\n0,"café,\n""€"""\r\n'.encode(encoding)
+    sink.commit_effect(_prepare(sink, effect_id="2" * 64, rows=[_fallback(id=1, name="new")], fallback=True), _CTX)
+    assert path.read_bytes() == (
+        'id,name,__diversion_reason,__diverted_from,__diversion_timestamp\r\n0,"café,\n""€""",,,\r\n1,new,r,out,t\r\n'
+    ).encode(encoding)
+
+
+def test_widen_reports_a_codec_error_on_the_existing_file(tmp_path: Path) -> None:
+    path = tmp_path / "out.csv"
+    _, original = _write_original(path, "utf-16", codecs.BOM_UTF16_BE, "雪")
+    path.write_bytes(original.removeprefix(codecs.BOM_UTF16_BE))
+    with pytest.raises(AppendBoundaryError) as exc:
+        list(_widened_records(path, encoding="utf-16", delimiter=",", added=("extra",), sink_node_id=_CTX.sink_node_id))
+    assert exc.value.reason == "the file holds damaged characters and cannot get further columns"
+    assert str(exc.value) == (
+        f"Existing CSV output {_CTX.sink_node_id} ({path}) is incompatible: {exc.value.reason}. "
+        "Restore the complete file and resume the same run with unchanged settings."
+    )
 
 
 def test_csv_append_refuses_a_damaged_header(tmp_path: Path) -> None:

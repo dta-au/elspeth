@@ -14,6 +14,8 @@ import io
 import re
 from collections.abc import Callable, Collection, Generator, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from hashlib import sha256
+from itertools import chain
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -75,13 +77,13 @@ from elspeth.plugins.infrastructure.schema_factory import create_schema_from_con
 from elspeth.plugins.infrastructure.text_decoding import (
     BYTE_ESCAPE_ERRORS,
     AppendBoundaryError,
+    EscapedTextPieces,
     LineByteCodec,
     checked_append_text,
-    code_unit_bytes,
     contains_escaped_bytes,
     copy_for_append,
-    damage_hides_line_ends,
     decoding_codec,
+    escaping_decoder,
     line_byte_codec,
     line_byte_codec_from_head,
 )
@@ -155,7 +157,7 @@ def _header_in_file(target: Path, *, encoding: str, delimiter: str) -> list[str]
 
 
 class _CSVScan:
-    """Count cells in nonblank records and expose each physical line ending for byte insertion."""
+    """Count cells and locate nonblank record ends in each piece of text."""
 
     def __init__(self, delimiter: str) -> None:
         self.delimiter = delimiter
@@ -175,13 +177,14 @@ class _CSVScan:
         self.state = "start"
         return cells
 
-    def feed(self, chunk: str) -> Iterator[tuple[str, int]]:
+    def feed(self, chunk: str) -> Iterator[tuple[int, int]]:
         if chunk:
             self.last = chunk[-1]
         for token in self.tokens.finditer(chunk):
             char = chunk[token.start()]
             if char in "\r\n":
-                yield char, 0 if self.state == "quoted" else self.end_record()
+                if self.state != "quoted" and (cells := self.end_record()):
+                    yield token.start(), cells
                 continue
             self.cells = self.cells or 1
             if char == '"':
@@ -224,38 +227,56 @@ def _append_needs_ending(target: Path, *, encoding: str, delimiter: str, widenin
 def _widened_records(
     target: Path, *, encoding: str, delimiter: str, added: Sequence[str], sink_node_id: str
 ) -> Generator[bytes, None, codecs.IncrementalEncoder]:
-    """Insert columns at aligned line ends, keeping even noncanonical cell bytes."""
+    """Widen in text and verify that the encoded pieces read back as that same text."""
     names = io.StringIO(newline="")
     csv.writer(names, delimiter=delimiter).writerow(added)
     scan = _CSVScan(delimiter)
-    with target.open("rb") as stream:
-        head = stream.peek(4)[:4]
-        line = line_byte_codec_from_head(head, decoding_codec(encoding, head))
-        yield stream.read(len(line.first_line_prefix))
-        decoder = codecs.getincrementaldecoder(line.codec)(errors="replace")
-        encoder = codecs.getincrementalencoder(line.codec)()
-        unit = code_unit_bytes(line.codec)
+    expected, actual = sha256(), sha256()
+    damage = AppendBoundaryError(
+        "the file holds damaged characters and cannot get further columns",
+        "Restore the complete file and resume the same run with unchanged settings.",
+        prefix=f"Existing CSV output {sink_node_id} ({target}) is incompatible: ",
+    )
+    try:
+        with target.open("rb") as stream:
+            pieces = EscapedTextPieces(stream, encoding)
+            first = next(pieces)
+            line = pieces.line_codec
+            yield line.first_line_prefix
+            encoder = codecs.getincrementalencoder(line.codec)()
+            decoder = escaping_decoder(line.codec)
 
-        def insertion(cells: int) -> bytes:
-            if scan.record == 1:
-                return encoder.encode(delimiter + names.getvalue()[:-2])
-            return encoder.encode(delimiter * (scan.width - cells + len(added)))
+            def emit(text: str) -> bytes:
+                if contains_escaped_bytes(text):
+                    data = bytearray()
+                    for i, run in enumerate(re.split("([\udc00-\udcff]+)", text)):
+                        data.extend((ord(c) - 0xDC00 for c in run) if i % 2 else encoder.encode(run))
+                    raw = bytes(data)
+                else:
+                    raw = encoder.encode(text)
+                expected.update(text.encode("utf-8", "surrogatepass"))
+                actual.update(decoder.decode(raw).encode("utf-8", "surrogatepass"))
+                return raw
 
-        for raw in iter(lambda: stream.read(64 * 1024), b""):
-            start = offset = 0
-            for char, cells in scan.feed(decoder.decode(raw)):
-                end = char.encode(line.codec)
-                pos = raw.index(end, offset)
-                while pos % unit:
-                    pos = raw.index(end, pos + 1)
-                if cells:
-                    yield raw[start:pos] + insertion(cells)
+            def insertion(cells: int) -> str:
+                if scan.record == 1:
+                    return delimiter + names.getvalue()[:-2]
+                return delimiter * (scan.width - cells + len(added))
+
+            for text in chain((first,), pieces):
+                start = 0
+                for pos, cells in scan.feed(text):
+                    yield emit(text[start:pos] + insertion(cells))
                     start = pos
-                offset = pos + len(end)
-            yield raw[start:]
-        if cells := scan.finish(target, sink_node_id, True):
-            yield insertion(cells) + encoder.encode("\r\n")
-        return encoder
+                yield emit(text[start:])
+            if cells := scan.finish(target, sink_node_id, True):
+                yield emit(insertion(cells) + "\r\n")
+            actual.update(decoder.decode(b"", final=True).encode("utf-8", "surrogatepass"))
+    except UnicodeError:
+        raise damage from None
+    if expected.digest() != actual.digest():
+        raise damage
+    return encoder
 
 
 class CSVSinkConfig(SinkPathConfig):
@@ -399,7 +420,7 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
     name = "csv"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:6d0325f441eda557"
+    source_file_hash: str | None = "sha256:8a6d7fcb8ab61681"
     config_model = CSVSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.FILESYSTEM
@@ -549,9 +570,13 @@ class CSVSink(BaseSink, SinkEffectAuditContextCapability, ReplanningSinkEffectCa
 
         if fresh:
             widen = self.route_can_widen
-            if widen and damage_hides_line_ends(self._encoding):
-                return OutputValidationResult.failure(message=f"Cannot add columns in place with encoding {self._encoding}")
             _append_needs_ending(self._path, encoding=self._encoding, delimiter=self._delimiter, widening=widen, sink_node_id=self.name)
+            if widen:
+                trial = _widened_records(
+                    self._path, encoding=self._encoding, delimiter=self._delimiter, added=("x",), sink_node_id=self.name
+                )
+                for _ in trial:
+                    pass
         return self._validate_header(existing, fresh=fresh)
 
     def _validate_header(self, existing: list[str], *, fresh: bool = False) -> OutputValidationResult:
