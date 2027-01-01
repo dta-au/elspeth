@@ -49,13 +49,8 @@ from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 COMPOSER_PROGRESS_MAX_EVIDENCE = 4
 _MAX_PROGRESS_TEXT_CHARS = 180
 
-# What the user reads when a request cannot be fitted to the context budget,
-# from either the compose loop or the planner. The refusal is permanent for
-# the session, so the recourse is a new session or a shorter request, never a
-# retry. Lives at L0 because the compose loop's refusal exception renders it.
-CONTEXT_BUDGET_REFUSAL_DETAIL: Final[str] = (
-    "This conversation is too large for the composer to continue. Start a new session, or shorten your request."
-)
+CONTEXT_BUDGET_REFUSAL_DETAIL: Final[str] = "A request in this turn was too large."
+CONTEXT_BUDGET_BYTE_DETAIL: Final[str] = "The request for this turn exceeded ELSPETH's byte limit."
 
 # What the user reads when the model gateway itself rejected a request for
 # exceeding the model's context limit. ELSPETH sent the request because it

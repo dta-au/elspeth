@@ -783,7 +783,7 @@ def test_receipt_preserves_every_registered_wrapped_base(
         "The completion review did not admit the reply's claims; the reply was withheld.",
         "The completion review could not finish, so the reply was withheld.",
         "The model's final reply is unavailable. Please retry your question.",
-        "This turn's work was completed, but the model's final reply could not be produced because this conversation is too large for the composer. Start a new session, or shorten your request.",
+        policy._REVIEW_REPLY_CONTEXT_BUDGET_NOTICE,
         "The reply was withheld because the completion review could not run within the existing request limits. Saved draft progress remains available; continue in a new message.",
     ],
 )

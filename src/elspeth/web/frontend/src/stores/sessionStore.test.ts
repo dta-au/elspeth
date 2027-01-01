@@ -1410,7 +1410,7 @@ describe("sessionStore", () => {
       ["the compose loop", { status: 422, error_type: "convergence", reason: "context_budget_exceeded" }],
       ["the planner", { status: 422, error_type: "composer_planner_failure", planner_code: "context_budget_exhausted" }],
     ])("shows the context budget refusal from %s verbatim on a failed row without Retry", async (_source, envelope) => {
-      const detail = "This conversation is too large for the composer to continue. Start a new session, or shorten your request.";
+      const detail = "The request for this turn exceeded ELSPETH's byte limit.";
       const { sendMessage: mockSendMessage } = await import("@/api/client");
       (mockSendMessage as ReturnType<typeof vi.fn>).mockRejectedValueOnce({ ...envelope, detail, failure_code: "context_budget_exceeded" });
 
@@ -1418,10 +1418,39 @@ describe("sessionStore", () => {
       await useSessionStore.getState().sendMessage("hello");
 
       const state = useSessionStore.getState();
-      expect(state.error).toBe(detail);
+      expect(state.error).toBe(`${detail} Saved progress has not been confirmed. Shorten your next message, upload long text as a file, or ask for less at once.`);
       expect(state.messages[0].local_status).toBe("failed");
-      expect(state.messages[0].local_error).toBe(detail);
+      expect(state.messages[0].local_error).toBe(state.error);
       expect(state.messages[0].local_failure_code).toBe("context_budget_exceeded");
+    });
+
+    it.each([
+      [true, "Restore version 7 to continue from it, and ask for less at once."],
+      [false, "Your pipeline is unchanged. Shorten your next message, upload long text as a file, or ask for less at once."],
+    ] as const)("uses the operation's confirmed progress after a size refusal (saved %s)", async (saved, advice) => {
+      const api = await import("@/api/client");
+      const detail = "The request for this turn exceeded ELSPETH's byte limit.";
+      vi.mocked(api.sendMessage).mockRejectedValueOnce({
+        status: 422, error_type: "convergence", reason: "context_budget_exceeded", failure_code: "context_budget_exceeded", detail,
+      });
+      vi.mocked(api.fetchComposerOperationFailures).mockImplementationOnce(async (session_id, options) => {
+        if (!options?.operationId) throw new Error("Expected a lookup for this operation");
+        return { session_id, next_cursor: null, items: [{
+          session_id, operation_id: options.operationId, kind: "compose_message", user_message_id: durableUserId,
+          settled_at: "2026-10-06T00:00:02Z", failure_code: "http_error", error_type: "context_budget_exceeded",
+          diagnostic_id: null, request_id: null, saved_revisions: {
+            attribution: "fenced", count: saved ? 1 : 0, latest_state_id: saved ? makeCompositionState(7).id : null,
+            latest_version: saved ? 7 : null,
+          },
+        }] };
+      });
+      useSessionStore.setState({ compositionStateLoaded: true, activeSessionId: durableSession });
+      await useSessionStore.getState().sendMessage("hello");
+      const state = useSessionStore.getState();
+      expect(state.error).toBe(`${detail} ${advice}`);
+      expect(state.messages[0].local_error).toBe(state.error);
+      expect(state.messages[0].local_failure_code).toBe("context_budget_exceeded");
+      expect(api.submitComposerOperation).toHaveBeenCalledTimes(1);
     });
 
     it("shows the damaged-request refusal verbatim and leaves nothing in progress", async () => {

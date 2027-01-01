@@ -426,7 +426,7 @@ def convergence_progress_event(
     - composition budget → split the request into smaller turns
     - discovery budget   → narrow the schema/catalog exploration
     - wall-clock timeout → retry, or ask an operator to raise the server budget
-    - context budget     → start a new session or shorten the request
+    - context budget     → check what was saved, then send less at once
 
     ``reason`` is the error's own reason. Only ``context_budget_exceeded``
     changes the event: that refusal is raised with the composition budget
@@ -460,18 +460,12 @@ def convergence_progress_event(
 
 
 def context_budget_refusal_progress_event() -> ComposerProgressEvent:
-    """Build the failed event for a request the context budget refused, from the compose loop or the planner.
-
-    The headline and recovery are :data:`CONTEXT_BUDGET_REFUSAL_DETAIL`, split
-    at its cause and its recourse.
-    """
+    """The operation record establishes what was saved after this event."""
     return ComposerProgressEvent(
         phase="failed",
-        headline="This conversation is too large for the composer to continue.",
-        # One line for every size reason: the composer's own budget, the
-        # provider's context limit, or a proxy's request size limit.
-        evidence=("The request is too large to send, even with earlier conversation left out.",),
-        likely_next="Start a new session, or shorten your request.",
+        headline=CONTEXT_BUDGET_REFUSAL_DETAIL,
+        evidence=("The composer could not finish this turn.",),
+        likely_next="Check this turn's saved progress. Then shorten your message, upload long text as a file, or ask for less at once.",
         reason="context_budget_exceeded",
     )
 

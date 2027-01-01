@@ -53,13 +53,30 @@ describe("operation outcome notice", () => {
   it("names a context budget refusal with the server's detail and offers no retry", () => {
     render(<ComposerOperationOutcomeNotice outcome={{ ...outcome, failure_code: "http_error", error_type: "context_budget_exceeded", diagnostic_id: null }} />);
     expect(screen.getByRole("note")).toHaveTextContent(
-      "This conversation is too large for the composer to continue. Start a new session, or shorten your request.",
+      "A request in this turn was too large.",
     );
+    expect(screen.getByRole("note")).toHaveTextContent("Saved progress has not been confirmed. Shorten your next message, upload long text as a file, or ask for less at once.");
+    expect(screen.getByRole("note")).not.toHaveTextContent("unchanged");
     expect(screen.queryByRole("button")).toBeNull();
+  });
+  it("distinguishes a saved draft from a confirmed zero after reloading a size refusal", async () => {
+    const revertToVersion = vi.fn().mockResolvedValue(undefined);
+    useSessionStore.setState({ activeSessionId: outcome.session_id, compositionStateLoaded: true, revertToVersion });
+    const refused = { ...outcome, failure_code: "http_error", error_type: "context_budget_exceeded" } as const;
+    const { rerender } = render(<ComposerOperationOutcomeNotice outcome={{ ...refused,
+      saved_revisions: { attribution: "fenced", count: 0, latest_state_id: null, latest_version: null } }} />);
+    expect(screen.getByRole("note")).toHaveTextContent("Your pipeline is unchanged. Shorten your next message, upload long text as a file, or ask for less at once.");
+    expect(screen.queryByRole("button")).toBeNull();
+    rerender(<ComposerOperationOutcomeNotice outcome={{ ...refused,
+      saved_revisions: { attribution: "fenced", count: 2, latest_state_id: outcome.operation_id, latest_version: 7 } }} />);
+    expect(screen.getByRole("note")).toHaveTextContent("Restore version 7 to continue from it, and ask for less at once.");
+    expect(screen.getByRole("note")).toHaveTextContent("saved 2 draft revisions");
+    await userEvent.click(screen.getByRole("button", { name: "Restore version 7" }));
+    expect(revertToVersion).toHaveBeenCalledExactlyOnceWith(outcome.operation_id, null);
   });
   it("adds no refusal detail to other outcomes", () => {
     render(<ComposerOperationOutcomeNotice outcome={outcome} />);
-    expect(screen.getByRole("note")).not.toHaveTextContent("too large for the composer");
+    expect(screen.getByRole("note")).not.toHaveTextContent("A request in this turn was too large.");
   });
   it("falls back to the request reference and renders it as text", () => {
     render(<ComposerOperationOutcomeNotice outcome={{ ...outcome, failure_code: "worker_lost", diagnostic_id: null, request_id: "<script>synthetic</script>" }} />);

@@ -8724,14 +8724,17 @@ class TestRecomposeConvergencePartialState:
             body=message_body("Build me a pipeline", state_id=current_head_state_id_sync(client, session_id), operation_id=operation_id),
         )
 
-        expected_detail = "This conversation is too large for the composer to continue. Start a new session, or shorten your request."
+        expected_detail = "The request for this turn exceeded ELSPETH's byte limit."
         assert response.status_code == 422, response.text
         detail = response.json()["detail"]
         assert detail["error_type"] == "convergence"
         assert detail["failure_code"] == "context_budget_exceeded"
         assert detail["reason"] == "context_budget_exceeded"
         assert detail["detail"] == expected_detail
-        assert detail["recovery_text"] == "Start a new session, or shorten your request."
+        assert (
+            detail["recovery_text"]
+            == "Check this turn's saved progress. Then shorten your message, upload long text as a file, or ask for less at once."
+        )
         assert detail["detail_codes"] == ["context_ceiling_bytes", "largest_component_latest_tool_round"]
         assert "did not converge" not in response.text
         assert "kept making tool calls" not in response.text

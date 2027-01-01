@@ -47,7 +47,7 @@ from elspeth.contracts.composer_llm_audit import ComposerLLMCall
 from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_planner_audit import ComposerPlannerCode
 from elspeth.contracts.composer_progress import (
-    CONTEXT_BUDGET_REFUSAL_DETAIL,
+    CONTEXT_BUDGET_BYTE_DETAIL,
     ComposerProgressEvent,
     ComposerProgressReason,
     ComposerProgressSink,
@@ -3220,11 +3220,7 @@ _FREEFORM_PLANNER_FAILURE_HTTP: Final[dict[str, tuple[int, str]]] = {
         "This pipeline is blocked by a deployment policy and cannot be built as configured. "
         "Change the blocked component — retrying will fail the same way.",
     ),
-    # The request does not fit the operator's context budget. No retry can
-    # clear it for this session, and it is the request that cannot be
-    # processed, not a server fault: 422, the status the compose loop gives
-    # the same refusal (one user condition, one status).
-    CONTEXT_BUDGET_FAILURE_CODE: (422, CONTEXT_BUDGET_REFUSAL_DETAIL),
+    CONTEXT_BUDGET_FAILURE_CODE: (422, CONTEXT_BUDGET_BYTE_DETAIL),
     "operation_failed": (500, "The composer could not build a pipeline for this request."),
 }
 

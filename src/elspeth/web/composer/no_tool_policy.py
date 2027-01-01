@@ -123,12 +123,8 @@ _REVIEW_REPLY_WITHHELD_NOTICE: Final = "The completion review did not admit the 
 _REVIEW_REPLY_WITHHELD_SUFFIX = _bare_trusted_suffix(_REVIEW_REPLY_WITHHELD_NOTICE)
 _REVIEW_REPLY_UNREVIEWED_NOTICE: Final = "The completion review could not finish, so the reply was withheld."
 _REVIEW_REPLY_UNREVIEWED_SUFFIX = _bare_trusted_suffix(_REVIEW_REPLY_UNREVIEWED_NOTICE)
-# The reply after staged review cards was not requested because its request
-# cannot fit the context budget. Retrying cannot help, so this notice gives
-# the context-budget refusal's recourse instead. One static sentence pair.
 _REVIEW_REPLY_CONTEXT_BUDGET_NOTICE: Final = (
-    "This turn's work was completed, but the model's final reply could not be produced because this conversation "
-    "is too large for the composer. Start a new session, or shorten your request."
+    "This turn's work was completed. The request for the model's final reply was too large, so there is no final reply."
 )
 _REVIEW_REPLY_CONTEXT_BUDGET_SUFFIX = _bare_trusted_suffix(_REVIEW_REPLY_CONTEXT_BUDGET_NOTICE)
 # The final review could not run. Each cause has one fixed detail sentence;

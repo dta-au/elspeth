@@ -25,6 +25,7 @@ import type {
 import * as api from "@/api/client";
 import {
   COMPOSE_CONTEXT_BUDGET_EXCEEDED,
+  contextBudgetRecovery,
   COMPOSE_USER_CANCEL_ABORT_REASON,
   INCONSISTENT_CONVERSATION,
   isComposeRefreshOnlyFailureCode,
@@ -107,11 +108,6 @@ const CONVERGENCE_BUDGET_MESSAGE =
  *    so the chat copy and the /composer-progress snapshot cannot drift.
  */
 function formatConvergenceError(apiErr: ApiError): string {
-  // The compose loop's context budget refusal rides the convergence 422 but
-  // spent no turn budget; its detail is the server's refusal, verbatim.
-  if (apiErr.failure_code === COMPOSE_CONTEXT_BUDGET_EXCEEDED) {
-    return apiErr.detail;
-  }
   const outcome = apiErr.partial_state && !apiErr.partial_state_save_failed
     ? unfinishedVersionMessage(apiErr.partial_state.version)
     : "Your pipeline is unchanged.";
@@ -521,14 +517,15 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
   const localFailureCode = inconsistentConversation !== null
     ? INCONSISTENT_CONVERSATION
     : terminalFailure?.error_type === "stale_compose_state" ? "stale_compose_state" : terminalFailure?.failure_code ?? terminalFailure?.error_type;
-  const failureDetail = error === null ? null : error.error_type === "audit_integrity_error" ? formatAuditIntegrityError(error) : error.error_type === "llm_unavailable" ? formatLlmUnavailableError(error) : error.error_type === "llm_auth_error" ? formatLlmAuthError(error) : error.error_type === "convergence" ? formatConvergenceError(error) : error.detail ?? (failure instanceof Error ? failure.message : "Composer action failed.");
-  const errorText = error?.partial_state && !error.partial_state_save_failed && error.error_type !== "convergence"
+  const oversized = error?.failure_code === COMPOSE_CONTEXT_BUDGET_EXCEEDED;
+  const failureDetail = error === null ? null : oversized ? error.detail : error.error_type === "audit_integrity_error" ? formatAuditIntegrityError(error) : error.error_type === "llm_unavailable" ? formatLlmUnavailableError(error) : error.error_type === "llm_auth_error" ? formatLlmAuthError(error) : error.error_type === "convergence" ? formatConvergenceError(error) : error.detail ?? (failure instanceof Error ? failure.message : "Composer action failed.");
+  let errorText = oversized ? `${failureDetail} ${contextBudgetRecovery()}` : error?.partial_state && !error.partial_state_save_failed && error.error_type !== "convergence"
     ? `${failureDetail} ${unfinishedVersionMessage(error.partial_state.version)}`
     : failureDetail;
   const terminalIdentity = terminalFailure?.composer_operation;
   const observedFailure: ComposerOperationFailureNotice | null = terminalFailure === null || terminalIdentity === undefined ? null : {
     session_id: sessionId, operation_id: terminalIdentity.operation_id, kind: terminalIdentity.kind, user_message_id: null,
-    settled_at: null, failure_code: terminalIdentity.failure_code, error_type: null,
+    settled_at: null, failure_code: terminalIdentity.failure_code, error_type: oversized ? COMPOSE_CONTEXT_BUDGET_EXCEEDED : null,
     diagnostic_id: terminalFailure.diagnostic_id ?? null,
     request_id: terminalFailure.request_id !== undefined && terminalFailure.request_id.length > 0 && terminalFailure.request_id.length <= 128 ? terminalFailure.request_id : null,
     saved_revisions: { attribution: "unavailable", count: null, latest_state_id: null, latest_version: null },
@@ -623,7 +620,15 @@ async function runDurableComposerTurn(descriptor: OperationCustody, localMessage
     boundedComposerRead((readSignal) => api.fetchCompositionProposals(sessionId, readSignal)).then((rows) => { proposals = rows; publish("proposals"); }),
   ];
   if (observedFailure !== null) refreshes.push(boundedComposerRead((readSignal) => api.fetchComposerOperationFailures(sessionId, { operationId: observedFailure.operation_id, signal: readSignal })).then((page) => {
-    if (current()) useSessionStore.setState((state) => ({ composerFailureOutcomes: mergeComposerFailureOutcomes(state.composerFailureOutcomes, page.items) }));
+    if (!current()) return;
+    useSessionStore.setState((state) => ({ composerFailureOutcomes: mergeComposerFailureOutcomes(state.composerFailureOutcomes, page.items) }));
+    const fact = page.items.find((item) => item.operation_id === observedFailure.operation_id && item.session_id === sessionId);
+    if (oversized && fact && !reconciliationOnly) {
+      const previous = errorText;
+      errorText = `${failureDetail} ${contextBudgetRecovery(fact.saved_revisions)}`;
+      if (useSessionStore.getState().error === previous) useSessionStore.setState({ error: errorText });
+      publish("messages");
+    }
   }));
   await Promise.allSettled(refreshes);
   if (!current()) return;

@@ -1436,7 +1436,7 @@ def test_stored_incomplete_planner_schema_fails_the_turn_with_integrity_error(
         assert len(rebuilt_tool_rows) == 1
 
 
-_CONTEXT_BUDGET_DETAIL = "This conversation is too large for the composer to continue. Start a new session, or shorten your request."
+_CONTEXT_BUDGET_DETAIL = "The request for this turn exceeded ELSPETH's byte limit."
 
 
 def test_send_message_planner_context_budget_refusal_names_its_cause_on_the_operation_record(
@@ -1477,7 +1477,10 @@ def test_send_message_planner_context_budget_refusal_names_its_cause_on_the_oper
     progress = client.get(f"/api/sessions/{session_id}/composer-progress").json()
     assert progress["phase"] == "failed"
     assert progress["reason"] == "context_budget_exceeded"
-    assert progress["likely_next"] == "Start a new session, or shorten your request."
+    assert (
+        progress["likely_next"]
+        == "Check this turn's saved progress. Then shorten your message, upload long text as a file, or ask for less at once."
+    )
 
     (disposition,) = _disposition_rows(engine)
     assert disposition.tool_calls[0]["failure_code"] == "context_budget_exceeded"

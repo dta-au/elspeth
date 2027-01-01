@@ -1,4 +1,4 @@
-import { COMPOSE_CONTEXT_BUDGET_EXCEEDED, COMPOSE_CONTEXT_BUDGET_EXCEEDED_DETAIL } from "@/config/composer";
+import { COMPOSE_CONTEXT_BUDGET_EXCEEDED, COMPOSE_CONTEXT_BUDGET_EXCEEDED_DETAIL, contextBudgetRecovery } from "@/config/composer";
 import type { ComposerOperationFailureNotice } from "@/types/composerOperations";
 import { unfinishedVersionMessage } from "@/types/recovery";
 import { useSessionStore } from "@/stores/sessionStore";
@@ -35,7 +35,7 @@ export function ComposerOperationOutcomeNotice({ outcome }: { outcome: ComposerO
   return (
     <aside className="trusted-system-notice" role="note" aria-label="Composer operation outcome" data-operation-id={outcome.operation_id}>
       <strong>{OUTCOME_LABELS[outcome.failure_code]}</strong>
-      {outcome.error_type === COMPOSE_CONTEXT_BUDGET_EXCEEDED && <p>{COMPOSE_CONTEXT_BUDGET_EXCEEDED_DETAIL}</p>}
+      {outcome.error_type === COMPOSE_CONTEXT_BUDGET_EXCEEDED && <p>{COMPOSE_CONTEXT_BUDGET_EXCEEDED_DETAIL} {contextBudgetRecovery(saved)}</p>}
       {outcome.settled_at !== null && <p><time dateTime={outcome.settled_at}>{new Date(outcome.settled_at).toLocaleString()}</time></p>}
       {saved.attribution === "fenced" && saved.latest_state_id && saved.latest_version !== null ? (
         <>
@@ -45,7 +45,7 @@ export function ComposerOperationOutcomeNotice({ outcome }: { outcome: ComposerO
             <Button disabled={!canRestore || restoring} onClick={() => void restore()}>Restore version {saved.latest_version}</Button>
           )}
         </>
-      ) : (
+      ) : outcome.error_type === COMPOSE_CONTEXT_BUDGET_EXCEEDED ? null : (
         <p>Your pipeline is unchanged.{saved.attribution === "unavailable" && " Saved progress has not been confirmed."}</p>
       )}
       <p>Support reference: <code>{reference}</code></p>

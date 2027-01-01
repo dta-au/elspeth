@@ -195,16 +195,17 @@ class TestConvergenceProgressEvent:
         event = convergence_progress_event(budget_exhausted="composition", reason="context_budget_exceeded")
         assert event.phase == "failed"
         assert event.reason == "context_budget_exceeded"
-        assert event.headline == "This conversation is too large for the composer to continue."
-        assert event.likely_next == "Start a new session, or shorten your request."
+        assert event.headline == "A request in this turn was too large."
+        assert (
+            event.likely_next
+            == "Check this turn's saved progress. Then shorten your message, upload long text as a file, or ask for less at once."
+        )
         # The same event reaches a refusal by the composer's own budget, the
         # provider's context limit and a proxy's request size limit, so the
         # evidence names none of them.
-        assert event.evidence == ("The request is too large to send, even with earlier conversation left out.",)
+        assert event.evidence == ("The composer could not finish this turn.",)
         assert "context budget" not in " ".join(event.evidence)
-        assert CONTEXT_BUDGET_REFUSAL_DETAIL == (
-            "This conversation is too large for the composer to continue. Start a new session, or shorten your request."
-        )
+        assert event.headline == CONTEXT_BUDGET_REFUSAL_DETAIL
         assert "turn budget" not in " ".join((event.headline, *event.evidence, event.likely_next))
 
     @pytest.mark.parametrize("reason", [None, "tool_call_cap_exceeded"])

@@ -14,11 +14,22 @@ export function isComposeRefreshOnlyFailureCode(code: string | undefined): boole
 export const COMPOSE_TIMEOUT_ABORT_REASON = "compose_timeout";
 export const COMPOSE_USER_CANCEL_ABORT_REASON = "compose_user_cancel";
 
-/** The request does not fit the composer's context budget: permanent for the session, so no Retry. */
+/** Do not retry the same oversized request. */
 export const COMPOSE_CONTEXT_BUDGET_EXCEEDED = "context_budget_exceeded";
 /** The server's detail for that refusal, for surfaces that carry only its code. */
 export const COMPOSE_CONTEXT_BUDGET_EXCEEDED_DETAIL =
-  "This conversation is too large for the composer to continue. Start a new session, or shorten your request.";
+  "A request in this turn was too large.";
+
+const SEND_LESS_ADVICE = "Shorten your next message, upload long text as a file, or ask for less at once.";
+
+export function contextBudgetRecovery(saved?: import("@/types/composerOperations").ComposerOperationSavedRevisions): string {
+  if (saved?.attribution === "fenced") {
+    if (saved.count === 0) return `Your pipeline is unchanged. ${SEND_LESS_ADVICE}`;
+    if (saved.latest_state_id && saved.latest_version !== null)
+      return `Restore version ${saved.latest_version} to continue from it, and ask for less at once.`;
+  }
+  return `Saved progress has not been confirmed. ${SEND_LESS_ADVICE}`;
+}
 /** The session's stored request is damaged: it never ends, so there is nothing to wait for or retry. */
 export const COMPOSER_OPERATION_DAMAGED = "composer_operation_damaged";
 export const INCONSISTENT_CONVERSATION = "session_conversation_inconsistent";

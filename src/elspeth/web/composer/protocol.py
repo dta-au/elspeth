@@ -45,7 +45,7 @@ from elspeth.contracts.composer_interpretation import InterpretationKind
 from elspeth.contracts.composer_llm_audit import ComposerLLMCall
 from elspeth.contracts.composer_messages import AssistantMessage, SystemMessage, UserMessage
 from elspeth.contracts.composer_progress import (
-    CONTEXT_BUDGET_REFUSAL_DETAIL,
+    CONTEXT_BUDGET_BYTE_DETAIL,
     ComposerProgressReason,
     ComposerProgressSink,
     ProviderSizeReason,
@@ -696,7 +696,7 @@ class ComposerConvergenceError(ComposerServiceError):
             super().__init__(
                 context_budget_provider_refusal_detail(evidence.provider_reason)
                 if type(evidence) is ProviderSizeEvidence
-                else CONTEXT_BUDGET_REFUSAL_DETAIL
+                else CONTEXT_BUDGET_BYTE_DETAIL
             )
         else:
             cause = (
