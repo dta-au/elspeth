@@ -19,8 +19,9 @@ stays in the commit history.
    FetchXML of Dataverse sources. ELSPETH does the paging.
 2. Before anything runs, ELSPETH checks each local file that an output will
    append to, also when no row reaches that output. Repair a refused file or
-   choose another output. The check reads the whole file once more: a few
-   seconds for each 100 MB. A file that a dependency replaces is left out.
+   choose another output. The check reads the whole file: about 4 seconds for
+   100 MB if rows could bring new columns, otherwise half of that. A file that
+   a dependency replaces is left out.
 3. A collector whose plugin returns no rows without declaring it now fails that
    group. If the plugin passes its input through, the run ends, as at an
    aggregation. A plugin that filters rows declares
