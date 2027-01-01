@@ -13,6 +13,7 @@ from collections import Counter
 from collections.abc import Hashable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
+from functools import cache, partial
 from math import isfinite
 from pathlib import PurePosixPath
 from types import MappingProxyType, TracebackType
@@ -5868,13 +5869,13 @@ def _check_schema_contracts(
         owned by the existing config-validation paths, and this rule must not
         turn an incomplete draft into a hard error.
         """
-        batch = node_type_nests_contract_options(node.node_type)
-        if batch and "options" in node.options:
+        if batch := node_type_nests_contract_options(node.node_type):
             try:
                 options, _ = get_aggregation_contract_options(node.options, owner=node.id)
             except ValueError:
                 return _DeclaredInputs()
-            node = replace(node, options=options)
+            if options is not node.options:
+                node = replace(node, options=options)
         try:
             transform = probe_cache.transform(plugin, node)
         except Exception as exc:
@@ -6219,11 +6220,7 @@ def _check_schema_contracts(
             return None
         return schema_config
 
-    def _known_connection_schema_mode(
-        connection_name: str,
-        *,
-        visited: frozenset[str] = frozenset(),
-    ) -> Literal["observed", "explicit"] | None:
+    def _known_connection_schema_mode(connection_name: str) -> Literal["observed", "explicit"] | None:
         """Resolve a branch connection's mode through structural producers.
 
         Derived from :func:`_known_connection_schema_config` rather than
@@ -6234,33 +6231,23 @@ def _check_schema_contracts(
         cannot disagree. Deriving makes that structural instead of a convention
         two hand-maintained traversals would have to keep in lockstep.
         """
-        schema_config = _known_connection_schema_config(connection_name, visited=visited)
+        schema_config = _known_connection_schema_config(connection_name)
         if schema_config is None:
             return None
         if schema_config.is_observed:
             return "observed"
         return "explicit" if schema_config.fields is not None else None
 
-    def _known_connection_schema_config(
-        connection_name: str,
-        *,
-        visited: frozenset[str] = frozenset(),
-    ) -> SchemaConfig | None:
-        """Resolve a branch's known schema through structural producers."""
-        if connection_name in visited:
-            return None
-        producer = resolver.find_producer_for(connection_name)
+    @cache
+    def _known_connection_schema_config(connection_name: str) -> SchemaConfig | None:
+        """Share each connection's schema across branch and direct reads in this validation."""
+        producer = resolver.walk_to_real_producer(connection_name)
         if producer is None:
             return None
         if is_source_producer_id(producer.producer_id):
             return _known_producer_schema_config(producer)
 
         producer_node = node_by_id[producer.producer_id]
-        if producer_node.node_type == "gate":
-            return _known_connection_schema_config(
-                producer_node.input,
-                visited=visited | {connection_name},
-            )
         if producer_node.node_type in ("queue", "row_union"):
             return SchemaConfig(mode="observed", fields=None)
         if producer_node.node_type == "coalesce":
@@ -8878,7 +8865,7 @@ def _check_schema_contracts(
         if condition or reads.expressions or reads.string_fields or reads.numeric_fields:
             direct_error = direct_input_conflict(
                 _known_connection_schema_config(node.input),
-                _live_name_resolution(_node_input_connections(node)),
+                partial(_live_name_resolution, _node_input_connections(node)),
                 condition=condition,
                 expressions=reads.expressions,
                 strings=reads.string_fields - reads.fields,

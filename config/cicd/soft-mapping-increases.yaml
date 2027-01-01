@@ -596,7 +596,12 @@ owed:
       - {file: src/elspeth/web/sessions/proposal_decoder.py, context: '_pipeline_audit_payload_hash', position: 'param:arguments_redacted_json', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/proposal_decoder.py, context: '_pipeline_private_arguments_hash', position: 'param:arguments', form: 'Mapping[str, Any]', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/protocol.py, context: 'RedactedPipelineArguments', position: 'annassign:value', form: 'erasure:object', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/protocol.py, context: 'WaitingProposal', position: 'annassign:pipeline', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/service.py, context: 'SessionServiceImpl.create_pipeline_composition_proposal', position: 'param:arguments_redacted_json', form: 'Mapping[str, Any]', boundary: false, count: 1}
+  - data: 'The declared order of a proposed graph as JSON, a DeclaredOrder.'
+    closes_with: The typing of the session, preference and review records.
+    sites:
+      - {file: src/elspeth/web/sessions/protocol.py, context: 'WaitingProposal', position: 'annassign:declared_order', form: 'erasure:JsonValue', boundary: false, count: 1}
   - data: The data of a run event, one closed record for each kind.
     closes_with: The typing of the session, preference and review records.
     sites:
@@ -3193,6 +3198,7 @@ reasons:
     sites:
       - {file: src/elspeth/web/sessions/proposal_authority.py, context: 'PipelineDispatchEnvelopeIndex.__init__', position: 'annassign:self._groups', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/proposal_authority.py, context: 'PipelineDispatchEnvelopeIndex.envelopes_for', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/proposal_authority.py, context: '_dispatch_envelopes_for_call', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/proposal_authority.py, context: '_load_pipeline_dispatch_envelope_groups', position: 'annassign:groups', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/proposal_authority.py, context: '_load_pipeline_dispatch_envelope_groups', position: 'annassign:tool_calls', form: 'erasure:JsonValue', boundary: false, count: 1}
       - {file: src/elspeth/web/sessions/proposal_authority.py, context: '_load_pipeline_dispatch_envelope_groups', position: 'return', form: 'erasure:JsonValue', boundary: false, count: 1}
@@ -3215,6 +3221,7 @@ reasons:
   - reason: 'Checker: refuses a component that is not an object and hands its options to the walk for file references.'
     sites:
       - {file: src/elspeth/web/sessions/proposal_blob_refs.py, context: '_collect_component_options_references', position: 'param:component', form: 'erasure:Any', boundary: false, count: 1}
+      - {file: src/elspeth/web/sessions/proposal_blob_refs.py, context: '_collect_source_references', position: 'param:source', form: 'erasure:Any', boundary: false, count: 1}
   - reason: Takes a stored JSON column and refuses the wrong shape.
     sites:
       - {file: src/elspeth/web/sessions/proposal_decoder.py, context: '_stored_text_list', position: 'param:value', form: 'erasure:JsonValue', boundary: false, count: 1}

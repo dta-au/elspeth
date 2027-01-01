@@ -177,6 +177,16 @@ class TestCheckCompatibilityAnnotated:
         assert result.compatible is True
         assert result.type_mismatches == ()
 
+    def test_optional_type_mismatch_names_the_types_and_keeps_nullability(self) -> None:
+        class ProducerSchema(PluginSchema):
+            score: Annotated[float, Field(allow_inf_nan=False)] | None = None
+
+        class ConsumerSchema(PluginSchema):
+            score: str | None = None
+
+        result = check_compatibility(ProducerSchema, ConsumerSchema)
+        assert result.error_message == "Type mismatches: score (expected str | None, got float | None)"
+
     def test_annotated_producer_plain_consumer(self) -> None:
         """Producer with Annotated[float, ...] compatible with consumer plain float."""
 

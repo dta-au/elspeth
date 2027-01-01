@@ -3565,6 +3565,16 @@ sites:
     constructed, and composer names are capped at 38 by core/config.py:75 _MAX_NODE_NAME_LENGTH. Probed
     a 60-char node id: Stage 1 red (node_id_invalid, state.py:5142), Stage 2 red at ElspethSettings, no
     GraphValidationError at all.'
+- key: a1060a776ea84326
+  path: src/elspeth/core/dag/models.py
+  qualname: NodeInfo.__post_init__
+  exception: GraphValidationError
+  message: Node {} of type {} cannot declare numeric input fields.
+  ordinal: 0
+  disposition: structural
+  note: declared_numeric_input_fields is written only on the builder's transform, aggregation and collector
+    paths (builder.py, from the plugin's class or constructor); add_node defaults it to frozenset(). No
+    composer option feeds it, so no authored state puts it on another node kind.
 - key: 76a0767a50a1aa72
   path: src/elspeth/core/dag/models.py
   qualname: NodeInfo.__post_init__
@@ -3629,17 +3639,18 @@ sites:
   note: declared_required_fields is written only at builder.py:331 (sink path), or derived inside add_node
     under an explicit `node_type == NodeType.SINK` guard (graph.py:224-225). The non-SINK case is unconstructible
     from pipeline input.
-- key: 20ad384d2bb4a828
+- key: d71cba5e92fe3f1a
   path: src/elspeth/core/dag/models.py
   qualname: NodeInfo.__post_init__
   exception: GraphValidationError
-  message: NodeInfo.declared_string_input_fields is only meaningful for TRANSFORM or AGGREGATION nodes;
-    node {} has type {} with declared_string_input_fields={}.
+  message: NodeInfo.declared_string_input_fields is only meaningful for TRANSFORM or AGGREGATION nodes
+    and batch collectors. node {} has type {} with declared_string_input
   ordinal: 0
   disposition: structural
-  note: declared_string_input_fields is written only at builder.py:563 (transform path) and builder.py:626
-    (aggregation path); add_node defaults it to frozenset() (graph.py:174). Re-adjudicated 2026-11-16
-    after aggregations gained the declaration.
+  note: 'Carried from 20ad384d2bb4a828: the message names batch collectors since the builder''s collector
+    path writes the declaration too. declared_string_input_fields is written only at builder.py:563 (transform
+    path) and builder.py:626 (aggregation path); add_node defaults it to frozenset() (graph.py:174). Re-adjudicated
+    2026-11-16 after aggregations gained the declaration.'
 - key: 3adcd9c6561d868d
   path: src/elspeth/core/dag/models.py
   qualname: NodeInfo.__post_init__
@@ -3924,34 +3935,64 @@ sites:
     consumer (its batch plugin is not probed by Rule S; an aggregation with required_input_fields does
     not construct and owns its own rejection), and a composition with a node cycle (already pipeline_cycle;
     the producer vote recurses through pass-through transforms).'
-- key: 31d79a84fe7082c9
+- key: 523b1d8703e3dd6a
+  path: src/elspeth/core/dag/schema_validation.py
+  qualname: validate_edge_compatibility
+  exception: EdgeContractError
+  message: Input to '{}' from '{}' cannot satisfy {}. {}
+  ordinal: 0
+  disposition: abstains
+  counterpart:
+  - schema_contract_violation
+  - edge_field_type_incompatible
+  - batch_value_field_not_numeric
+  note: 'Stage 1 and the build call the same predicate, core/dag/direct_inputs.direct_input_conflict,
+    with the same declarations of the constructed step; agreement pinned by tests/integration/pipeline/test_direct_inputs.py.
+    Probed 2027-01-01 over direct, gate, passthrough, fork branch, queue, row_union, nested and union
+    coalesce, computed producers and a collector, for a truncate, a value_transform, a gate and a batch_stats
+    reader. One difference: behind a union coalesce Stage 1 has no merged schema (_known_connection_schema_config
+    returns None) and abstains, while the build refuses a batch step whose numeric field the merge types
+    as text.'
+- key: bd5ca1d30803ca55
   path: src/elspeth/core/dag/schema_validation.py
   qualname: validate_forgiven_field_ancestor_types
   exception: EdgeContractError
-  message: 'Schema contract violation: edge ''{}'' → ''{}'' Consumer ({}) declares ''{}'' as {} (required),
-    but rows arrive typed {}: the graph guarantees ''{}'' is present — the p'
+  message: 'Schema contract violation: edge ''{}'' → ''{}'' Consumer ({}) declares ''{}'' as {}{}, but
+    rows arrive typed {}: the graph guarantees ''{}'' is present — the producing '
   ordinal: 0
   disposition: unmirrored
-  note: 'elspeth-96e2dd023f (parity residue ticket, 2026-08-17). Reasoned from source, not probed: Stage
-    1''s only type-axis edge rule is _edge_field_type_conflict (state.py:4104-4155), which by design compares
-    the DECLARED field_type strings on both sides and abstains wherever either declares ''any''. The forgiven
-    population this validator exists for is exactly the fields the producer NEVER declares (schema_validation.py:457-461),
-    so Stage 1 has nothing to compare; there is no ancestor-type resolution anywhere in state.py (no resolve_guaranteed_field_type
-    equivalent). elspeth-2ed41f0a4a census 2026-08-17'
-- key: af293f6130ecdfd3
+  note: 'Carried from 31d79a84fe7082c9: the message says ''(required)'' only for a required field since
+    the check covers an optional field that always arrives with a value. elspeth-96e2dd023f (parity residue
+    ticket, 2026-08-17). Reasoned from source, not probed: Stage 1''s only type-axis edge rule is _edge_field_type_conflict
+    (state.py:4104-4155), which by design compares the DECLARED field_type strings on both sides and abstains
+    wherever either declares ''any''. The forgiven population this validator exists for is exactly the
+    fields the producer NEVER declares (schema_validation.py:457-461), so Stage 1 has nothing to compare;
+    there is no ancestor-type resolution anywhere in state.py (no resolve_guaranteed_field_type equivalent).
+    elspeth-2ed41f0a4a census 2026-08-17. Measured 2027-01-01: Stage 1 now refuses the same graph with
+    edge_field_type_incompatible when the carried type comes through gates and value-preserving steps,
+    required or optional. Stage 1 stays silent behind a fan-in (union coalesce, queue, row_union) and
+    on a fork branch, where its walk for an edge type stops at the gate. The fork is a gap and not a stated
+    abstention, so the entry stays unmirrored.'
+- key: 36893bc0cdd9ddfc
   path: src/elspeth/core/dag/schema_validation.py
   qualname: validate_observed_producer_declared_types
   exception: EdgeContractError
-  message: 'Observed-schema type violation: edge ''{}'' → ''{}'' Consumer ({}) declares ''{}'' as {} (required),
-    but rows provably arrive typed {}: the producing chain is observe'
+  message: 'Observed-schema type violation: edge ''{}'' → ''{}'' Consumer ({}) declares ''{}'' as {}{},
+    but rows provably arrive typed {}: the producing chain is observed-schema,'
   ordinal: 0
   disposition: unmirrored
-  note: 'elspeth-e6e552ce34. Reasoned from source, same census as the forgiven-field entry above: Stage
-    1 (state.py) has no resolve_guaranteed_field_type equivalent and no structural source-type channel,
-    so this observed-producer type resolution cannot be compared there. The composer-side coverage for
-    this defect family is the Stage-3 preview proof arm (declared_input_type_mismatch_against_source_schema,
-    generation.py, landed 2026-08-26), which is a proof diagnostic, not a Stage-1 rejection; the runtime
-    preflight (Stage 2) surfaces this raise verbatim through the EdgeContractError formatter.'
+  note: 'Carried from af293f6130ecdfd3: the message says ''(required)'' only for a required field since
+    the check covers an optional field that always arrives with a value. elspeth-e6e552ce34. Reasoned
+    from source, same census as the forgiven-field entry above: Stage 1 (state.py) has no resolve_guaranteed_field_type
+    equivalent and no structural source-type channel, so this observed-producer type resolution cannot
+    be compared there. The composer-side coverage for this defect family is the Stage-3 preview proof
+    arm (declared_input_type_mismatch_against_source_schema, generation.py, landed 2026-08-26), which
+    is a proof diagnostic, not a Stage-1 rejection; the runtime preflight (Stage 2) surfaces this raise
+    verbatim through the EdgeContractError formatter. Measured 2027-01-01: Stage 1 now refuses the same
+    graph with edge_field_type_incompatible when the carried type comes through gates and value-preserving
+    steps, required or optional. Stage 1 stays silent behind a fan-in (union coalesce, queue, row_union)
+    and on a fork branch, where its walk for an edge type stops at the gate. The fork is a gap and not
+    a stated abstention, so the entry stays unmirrored.'
 - key: 4bc008dabf653b33
   path: src/elspeth/core/dag/schema_validation.py
   qualname: validate_row_union_compatibility
@@ -4011,6 +4052,23 @@ sites:
     producer (builder.py:963-1010 config-gate schema resolution) and there is no composer or YAML surface
     that sets a gate''s input_schema separately from its output_schema. The guard at schema_validation.py:155-167
     compares two values the builder derives from one source.'
+- key: 780ca552236ef798
+  path: src/elspeth/core/dag/schema_validation.py
+  qualname: validate_sink_required_fields
+  exception: EdgeContractError
+  message: Sink '{}' {} on the error route from '{}'. {}
+  ordinal: 0
+  disposition: abstains
+  counterpart:
+  - sink_contract_violation
+  - sink_locked_extras
+  - edge_field_type_incompatible
+  note: 'Stage 1 walks the same routes (contracts/sink_payload.sink_payloads, diverted_missing, fallback_missing);
+    agreement pinned by tests/integration/pipeline/test_sink_payload.py. Probed 2027-01-01 for the error
+    route of a transform, a gate and a batch step and for a failed write, over ten upstream shapes: missing
+    names and locked extras agree on all of them. The type arm abstains behind a fan-in (union coalesce,
+    queue, row_union), as _resolved_producer_field_type does for every sink and step, while the build
+    resolves the type through the branches and refuses.'
 - key: 9ffa677af01761b5
   path: src/elspeth/core/dag/schema_validation.py
   qualname: validate_sink_required_fields

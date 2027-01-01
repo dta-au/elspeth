@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from functools import partial
 from itertools import combinations
 from typing import TYPE_CHECKING
 
@@ -151,7 +152,7 @@ def validate_edge_compatibility(graph: ExecutionGraph) -> None:
         for parent in _live_predecessors(graph, node_id):
             result = direct_input_conflict(
                 get_effective_producer_schema_config(graph, parent),
-                _output_name_resolution(graph, parent, resolutions),
+                partial(_output_name_resolution, graph, parent, resolutions),
                 condition=condition,
                 expressions=info.expression_input_fields,
                 strings=info.declared_string_input_fields,
@@ -1445,7 +1446,8 @@ def validate_sink_required_fields(graph: ExecutionGraph) -> None:
     def payloads(sink: str) -> Iterator[tuple[str, str | None, bool]]:
         routes = ((str(sender), edge["mode"] == RoutingMode.DIVERT) for sender, _, edge in graph._graph.in_edges(sink, data=True))
         return sink_payloads(
-            routes, lambda sender: () if graph.get_node_info(sender).node_type == NodeType.SINK else _live_predecessors(graph, sender)
+            dict.fromkeys(routes),
+            lambda sender: () if graph.get_node_info(sender).node_type == NodeType.SINK else _live_predecessors(graph, sender),
         )
 
     for node_id, data in graph._graph.nodes(data=True):
@@ -1511,7 +1513,7 @@ def validate_sink_required_fields(graph: ExecutionGraph) -> None:
                     info.plugin_name,
                     predecessor_id,
                     missing,
-                    walk_effective_guarantee_vote(graph, predecessor_id, effective_fields_cache).fields,
+                    effective_fields_cache[predecessor_id].fields,
                     upstream_name_resolution(graph, node_id, {}),
                 ),
                 component_id=str(node_id),
@@ -1546,12 +1548,8 @@ def _live_predecessors(graph: ExecutionGraph, node_id: str) -> list[str]:
     ``test_divert_only_predecessor_is_not_checked`` and, for the resolution,
     by the composer/runtime agreement test on live-source reach.
 
-    Deliberately NOT shared with ``validate_sink_required_fields``, which uses
-    bare ``.predecessors()`` and IS DIVERT-reachable (sink → failsink sink):
-    there, DIVERT-blindness only widens the set of graphs it rejects for
-    missing guarantees, whereas here a spurious guarantee would reject a
-    runnable pipeline. Do not "harmonize" these by giving this check the
-    looser walk (elspeth-cfcd333f83).
+    Sink validation distinguishes live and diverted payloads from one
+    sender. It uses this walk to recover the inputs of a failed step.
     """
     live: dict[str, None] = {}
     for from_id, _to_id, edge_data in graph._graph.in_edges(node_id, data=True):

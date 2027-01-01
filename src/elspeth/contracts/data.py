@@ -323,10 +323,12 @@ def _type_name(t: Any) -> str:
     For generic types (Optional, Union, list[T], etc.), returns the full
     representation rather than just the origin type name.
     """
-    # For generic types, use str() to get full representation
+    t = _unwrap_annotated(t)
+    if _is_union_type(t) and any(get_origin(member) is Annotated for member in get_args(t)):
+        return " | ".join("None" if member is type(None) else _type_name(member) for member in get_args(t))
     origin = get_origin(t)
     if origin is not None:
-        # Generic type - str() gives readable form like "list[str]" or "int | None"
+        # Keep type arguments such as the item type in list[str].
         return str(t)
     # For simple types, use __name__ directly.
     # Falls back to str(t) for typing module specials (e.g. typing.Any)

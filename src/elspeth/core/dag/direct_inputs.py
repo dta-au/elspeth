@@ -1,5 +1,7 @@
 """Static checks shared by composition and graph validation for direct column reads."""
 
+from collections.abc import Callable
+
 from elspeth.contracts.data import CompatibilityResult
 from elspeth.contracts.field_spelling import DeclaredName, FieldNameResolution
 from elspeth.contracts.schema import SchemaConfig
@@ -9,7 +11,7 @@ from elspeth.core.expression_parser import ExpressionParser, ExpressionSecurityE
 
 def direct_input_conflict(
     schema: SchemaConfig | None,
-    resolution: FieldNameResolution,
+    resolve_names: Callable[[], FieldNameResolution],
     *,
     condition: str | None,
     expressions: frozenset[str],
@@ -41,7 +43,10 @@ def direct_input_conflict(
         except (ExpressionSyntaxError, ExpressionSecurityError):
             return None
     missing = (strings | batch_required) - possible
-    for name in expressions - possible:
-        if not any(alias in possible for alias, _ in resolution.resolve(DeclaredName.of(name))):
-            missing |= {name}
+    # Only a lookup outside the closed schema needs the upstream rename history.
+    if unresolved := expressions - possible:
+        resolution = resolve_names()
+        for name in unresolved:
+            if not any(alias in possible for alias, _ in resolution.resolve(DeclaredName.of(name))):
+                missing |= {name}
     return CompatibilityResult(False, missing_fields=tuple(sorted(missing))) if missing else None

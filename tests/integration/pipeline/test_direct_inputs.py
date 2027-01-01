@@ -82,6 +82,7 @@ def test_only_processing_nodes_declare_numeric_inputs():
 def test_new_numeric_reader_needs_only_its_declaration(tmp_path, kind):
     from elspeth.cli_helpers import instantiate_plugins_from_config
     from elspeth.config_loading import load_settings_from_yaml_string
+    from elspeth.contracts import Determinism
     from elspeth.core.config import TransformSettings
     from elspeth.core.dag import ExecutionGraph
     from elspeth.core.dag.wiring import WiredTransform
@@ -90,6 +91,7 @@ def test_new_numeric_reader_needs_only_its_declaration(tmp_path, kind):
 
     class NumericReader(PassThrough):
         name = "sample_numeric_reader"
+        determinism = Determinism.DETERMINISTIC
         declared_numeric_input_fields = frozenset({"measurement"})
 
     fields = schema("id: str") if kind == "absent" else schema(f"measurement: {kind}")
