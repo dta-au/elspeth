@@ -113,7 +113,7 @@ class BatchThresholdSummary(BaseTransform):
     name = "batch_threshold_summary"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:93fdd3c5000300dc"
+    source_file_hash: str | None = "sha256:bc48f7f455a2d544"
     config_model = BatchThresholdSummaryConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -192,6 +192,7 @@ class BatchThresholdSummary(BaseTransform):
         cfg = BatchThresholdSummaryConfig.from_dict(config, plugin_name=self.name)
         self._initialize_declared_input_fields(cfg)
         self._value_field = cfg.value_field
+        self.declared_numeric_input_fields = frozenset({cfg.value_field})
         self._thresholds = tuple(cfg.thresholds)
         self.flush_may_emit_multiple_rows = len(self._thresholds) > 1
         self.declared_output_fields = _THRESHOLD_OUTPUT_FIELDS

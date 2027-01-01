@@ -673,6 +673,12 @@ where the architectural fix landed:
   and can defer a fan-in type that Start resolves. Start owns the
   execution decision. See ``test_carried_types.py``, including
   ``test_optional_type_across_observed_step`` and ``test_carried``.
+* Shape 37 — direct reads on a known input. Composer and Start check
+  mandatory expression subscripts, named string inputs and numeric
+  declarations. Optional numeric fields, conditional reads and unknown schemas
+  remain row decisions. Template options check literal membership against the
+  declared projection. See ``test_direct_inputs.py`` and
+  ``test_template_membership.py``.
 
 Adding a new shape: file the eval-finding issue, land the structural fix,
 then extend this docstring with the shape's number, the originating eval

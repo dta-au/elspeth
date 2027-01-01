@@ -31,7 +31,6 @@ from elspeth.web.composer.state import (
     ValidationEntry,
     _batch_aware_placement_error,
     _batch_aware_required_input_fields_error,
-    _batch_distribution_profile_value_field_entries,
 )
 from elspeth.web.execution._semantic_helpers import (
     assistance_suggestion_for,
@@ -1124,8 +1123,6 @@ def validate_batch_options(
         required_error = _batch_aware_required_input_fields_error(node.id, node.plugin, node.options)
         if required_error is not None:
             batch_option_errors.append((node.id, required_error))
-    numeric_errors, _numeric_warnings = _batch_distribution_profile_value_field_entries(state.sources, state.nodes)
-    batch_option_errors.extend((entry.component.removeprefix("node:"), entry.message) for entry in numeric_errors)
     if batch_option_errors:
         return PhaseFailure(
             passed_checks=(),

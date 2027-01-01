@@ -79,6 +79,7 @@ class _MultiRowTransform:
     declared_output_fields: ClassVar[frozenset[str]] = frozenset()
     declared_input_fields: ClassVar[frozenset[str]] = frozenset()
     declared_string_input_fields: ClassVar[frozenset[str]] = frozenset()
+    declared_numeric_input_fields: ClassVar[frozenset[str]] = frozenset()
     passes_through_input = False
     preserves_input_values = False
     forwards_input_fields = False
@@ -128,6 +129,7 @@ class _BatchTransform:
     declared_output_fields: ClassVar[frozenset[str]] = frozenset()
     declared_input_fields: ClassVar[frozenset[str]] = frozenset()
     declared_string_input_fields: ClassVar[frozenset[str]] = frozenset()
+    declared_numeric_input_fields: ClassVar[frozenset[str]] = frozenset()
     passes_through_input = False
     preserves_input_values = False
     forwards_input_fields = False
@@ -169,6 +171,7 @@ class _PlainTransform:
     declared_output_fields: ClassVar[frozenset[str]] = frozenset()
     declared_input_fields: ClassVar[frozenset[str]] = frozenset()
     declared_string_input_fields: ClassVar[frozenset[str]] = frozenset()
+    declared_numeric_input_fields: ClassVar[frozenset[str]] = frozenset()
     passes_through_input = False
     preserves_input_values = False
     forwards_input_fields = False

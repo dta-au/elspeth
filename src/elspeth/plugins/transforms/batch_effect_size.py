@@ -139,7 +139,7 @@ class BatchEffectSize(BaseTransform):
     name = "batch_effect_size"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:b3a02fec5e38128c"
+    source_file_hash: str | None = "sha256:cf5c38c29bfa05dc"
     config_model = BatchEffectSizeConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -211,6 +211,7 @@ class BatchEffectSize(BaseTransform):
         self._initialize_declared_input_fields(cfg)
         self._variant_field = cfg.variant_field
         self._score_field = cfg.score_field
+        self.declared_numeric_input_fields = frozenset({cfg.score_field})
         self._baseline_variant = cfg.baseline_variant
         self.declared_output_fields = _EFFECT_SIZE_OUTPUT_FIELDS
 

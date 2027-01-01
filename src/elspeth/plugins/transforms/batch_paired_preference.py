@@ -186,7 +186,7 @@ class BatchPairedPreference(BaseTransform):
     name = "batch_paired_preference"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:5e4a0c7e96204208"
+    source_file_hash: str | None = "sha256:349758f0ad7f8652"
     config_model = BatchPairedPreferenceConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -269,6 +269,7 @@ class BatchPairedPreference(BaseTransform):
         self._pair_field = cfg.pair_field
         self._variant_field = cfg.variant_field
         self._score_field = cfg.score_field
+        self.declared_numeric_input_fields = frozenset({cfg.score_field})
         self._baseline_variant = cfg.baseline_variant
         self.declared_output_fields = _PAIRED_OUTPUT_FIELDS
 

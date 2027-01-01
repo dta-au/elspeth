@@ -981,6 +981,21 @@ class _RowReceiverNames:
     data: frozenset[str]
 
 
+def _membership_fields(
+    node: Compare, receivers: _RowReceiverNames, collections: frozenset[str], containers: dict[str, frozenset[_CarrierPath]]
+) -> Iterable[str]:
+    left = node.expr
+    for operand in node.ops:
+        if (
+            operand.op in ("in", "notin")
+            and isinstance(left, Const)
+            and isinstance(left.value, str)
+            and _node_may_be_the_row(operand.expr, receivers.objects, collections, containers)
+        ):
+            yield left.value
+        left = operand.expr
+
+
 def _walk_ast(
     node: Node,
     namespaces: frozenset[str],
@@ -1004,6 +1019,9 @@ def _walk_ast(
         called: ``id`` of every node the template calls (``_called_nodes``)
         row_receivers: names that may hold the row object or a dict built from it (``_RowReceiverNames``)
     """
+    if isinstance(node, Compare):
+        fields.update(_membership_fields(node, row_receivers, row_collection_aliases, row_container_aliases))
+
     if isinstance(node, Call):
         alias_kind = _row_api_alias_expression_kind(node.node, api_aliases, row_api_container_aliases)
         if alias_kind is not None:
@@ -3382,7 +3400,7 @@ def extract_jinja2_fields_with_details(
     validate_jinja_source(template_string)
     env = _create_field_extraction_environment()
     ast = env.parse(template_string)
-    namespaces, api_aliases, row_api_container_aliases, row_value_aliases, row_collection_aliases, row_container_aliases, _, _ = (
+    namespaces, api_aliases, row_api_container_aliases, row_value_aliases, row_collection_aliases, row_container_aliases, _, receivers = (
         _field_extraction_context(ast, namespace)
     )
     fields: dict[str, list[str]] = {}
@@ -3398,6 +3416,9 @@ def extract_jinja2_fields_with_details(
             append_access(DYNAMIC_ROW_FIELD, access_type)
 
     def walk(node: Node) -> None:
+        if isinstance(node, Compare):
+            for field in _membership_fields(node, receivers, row_collection_aliases, row_container_aliases):
+                append_access(field, "item")
         if isinstance(node, Call):
             alias_kind = _row_api_alias_expression_kind(node.node, api_aliases, row_api_container_aliases)
             if alias_kind is not None:

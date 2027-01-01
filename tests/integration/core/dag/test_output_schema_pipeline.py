@@ -97,6 +97,7 @@ class MockFieldAddingTransform:
     # required_input_fields contract surface below, not the projected one.
     declared_input_fields: frozenset[str] = frozenset()
     declared_string_input_fields: frozenset[str] = frozenset()
+    declared_numeric_input_fields: frozenset[str] = frozenset()
     passes_through_input: bool = False
     preserves_input_values = False
     forwards_input_fields: bool = False

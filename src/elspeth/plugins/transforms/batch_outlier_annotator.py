@@ -177,7 +177,7 @@ class BatchOutlierAnnotator(BaseTransform):
     name = "batch_outlier_annotator"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:48e8a5e1eab75adb"
+    source_file_hash: str | None = "sha256:059db99d8aeec757"
     config_model = BatchOutlierAnnotatorConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -264,6 +264,7 @@ class BatchOutlierAnnotator(BaseTransform):
         cfg = BatchOutlierAnnotatorConfig.from_dict(config, plugin_name=self.name)
         self._initialize_declared_input_fields(cfg)
         self._value_field = cfg.value_field
+        self.declared_numeric_input_fields = frozenset({cfg.value_field})
         self._output_prefix = cfg.output_prefix
         self._z_threshold = cfg.z_threshold
         self._robust_z_threshold = cfg.robust_z_threshold

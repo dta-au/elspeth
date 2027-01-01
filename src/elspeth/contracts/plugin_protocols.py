@@ -506,6 +506,7 @@ class TransformProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Protoco
     # paths. The names are also read declarations (declared_read_fields), so
     # the field-name spelling rule governs them.
     declared_string_input_fields: frozenset[str]
+    declared_numeric_input_fields: frozenset[str]
 
     @property
     def declared_read_fields(self) -> frozenset[str]:
@@ -783,6 +784,7 @@ class BatchTransformProtocol(_PluginReferenceContent, _PluginAssistanceHooks, Pr
     # plugin is wired as a row-mode transform. The type claim has a build-time
     # consumer only; the names are read declarations (declared_read_fields).
     declared_string_input_fields: frozenset[str]
+    declared_numeric_input_fields: frozenset[str]
 
     # Runtime preflight opt-in. The orchestrator checks this explicit flag
     # instead of probing for optional methods, preserving a closed lifecycle

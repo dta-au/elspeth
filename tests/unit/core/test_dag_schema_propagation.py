@@ -63,6 +63,7 @@ class MockTransformWithSchemaConfig:
     declared_output_fields: frozenset[str] = frozenset()
     declared_input_fields: frozenset[str] = frozenset()
     declared_string_input_fields: frozenset[str] = frozenset()
+    declared_numeric_input_fields: frozenset[str] = frozenset()
     passes_through_input: bool = False
     preserves_input_values = False
     forwards_input_fields: bool = False
@@ -110,6 +111,7 @@ class MockTransformWithoutSchemaConfig:
     declared_output_fields: frozenset[str] = frozenset()
     declared_input_fields: frozenset[str] = frozenset()
     declared_string_input_fields: frozenset[str] = frozenset()
+    declared_numeric_input_fields: frozenset[str] = frozenset()
     passes_through_input: bool = False
     preserves_input_values = False
     forwards_input_fields: bool = False
@@ -542,6 +544,7 @@ class MockAggregationTransform:
     declared_output_fields: frozenset[str] = frozenset()
     declared_input_fields: frozenset[str] = frozenset()
     declared_string_input_fields: frozenset[str] = frozenset()
+    declared_numeric_input_fields: frozenset[str] = frozenset()
     passes_through_input: bool = False
     preserves_input_values = False
     forwards_input_fields: bool = False
@@ -1138,6 +1141,7 @@ class _ConfigurableTransform:
     declared_output_fields: frozenset[str] = frozenset()
     declared_input_fields: frozenset[str] = frozenset()
     declared_string_input_fields: frozenset[str] = frozenset()
+    declared_numeric_input_fields: frozenset[str] = frozenset()
     passes_through_input: bool = False
     preserves_input_values = False
     forwards_input_fields: bool = False

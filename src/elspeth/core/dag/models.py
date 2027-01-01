@@ -288,6 +288,8 @@ class NodeInfo:
     # their own process paths — so it is not scoped by ADR-013's batch
     # exclusion and batch-aware family members (the Azure pair) declare too.
     declared_string_input_fields: frozenset[str] = field(default_factory=frozenset)
+    declared_numeric_input_fields: frozenset[str] = field(default_factory=frozenset)
+    expression_input_fields: frozenset[str] = field(default_factory=frozenset)
 
     # The field-name spelling rule's declaration surface (operator ruling
     # 2026-09-25, contracts.field_spelling). declared_read_fields: every name the
@@ -512,13 +514,15 @@ class NodeInfo:
                 component_id=self.node_id,
                 component_type=component_type,
             )
-        # Offensive programming: declared_string_input_fields mirrors the
-        # declared_input_fields guard above. The consumer checks transforms
-        # and batch aggregations; other node kinds would have no reader
-        # (elspeth-b19dfe41fb).
-        if self.declared_string_input_fields and self.node_type not in (NodeType.TRANSFORM, NodeType.AGGREGATION):
+        if self.declared_numeric_input_fields and self.node_type not in (NodeType.TRANSFORM, NodeType.AGGREGATION, NodeType.COLLECTOR):
             raise GraphValidationError(
-                f"NodeInfo.declared_string_input_fields is only meaningful for TRANSFORM or AGGREGATION nodes; "
+                f"Node {self.node_id!r} of type {self.node_type.name} cannot declare numeric input fields.",
+                component_id=self.node_id,
+                component_type=component_type,
+            )
+        if self.declared_string_input_fields and self.node_type not in (NodeType.TRANSFORM, NodeType.AGGREGATION, NodeType.COLLECTOR):
+            raise GraphValidationError(
+                f"NodeInfo.declared_string_input_fields is only meaningful for TRANSFORM or AGGREGATION nodes and batch collectors. "
                 f"node {self.node_id!r} has type {self.node_type.name} "
                 f"with declared_string_input_fields={sorted(self.declared_string_input_fields)!r}.",
                 component_id=self.node_id,

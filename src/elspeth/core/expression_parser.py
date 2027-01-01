@@ -1323,6 +1323,25 @@ class ExpressionParser:
             return self._set_reaches_value(node.body) or self._set_reaches_value(node.orelse)
         return any(self._set_reaches_value(child) for child in ast.iter_child_nodes(node) if isinstance(child, ast.expr))
 
+    def mandatory_row_fields(self) -> frozenset[str]:
+        """Literal row subscripts evaluated on every successful path."""
+        fields: set[str] = set()
+        pending: list[ast.AST] = [self._ast.body]
+        while pending:
+            node = pending.pop()
+            match node:
+                case ast.IfExp():
+                    pending.append(node.test)
+                case ast.BoolOp():
+                    pending.append(node.values[0])
+                case ast.Compare():
+                    pending.extend((node.left, node.comparators[0]))
+                case ast.Subscript(value=ast.Name(id="row"), slice=ast.Constant(value=str(name))):
+                    fields.add(name)
+                case _:
+                    pending.extend(ast.iter_child_nodes(node))
+        return frozenset(fields)
+
     def static_field_reads(self, name: str = "row") -> StaticFieldReads:
         """Statically enumerate the top-level fields the expression reads from ``name``.
 

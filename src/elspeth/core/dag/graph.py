@@ -172,6 +172,7 @@ class ExecutionGraph:
         declared_input_fields: frozenset[str] = frozenset(),
         batch_required_input_fields: frozenset[str] = frozenset(),
         declared_string_input_fields: frozenset[str] = frozenset(),
+        declared_numeric_input_fields: frozenset[str] = frozenset(),
         declared_read_fields: frozenset[str] = frozenset(),
         declared_created_fields: frozenset[str] = frozenset(),
         passes_through_input: bool = False,
@@ -222,9 +223,9 @@ class ExecutionGraph:
                 (elspeth-ada5a60249). Empty frozenset otherwise.
             batch_required_input_fields: For AGGREGATION and COLLECTOR nodes
                 only — the batch plugin's ``schema_required_input_fields()``,
-                the fields every buffered row must carry. Read only by the
-                declared-input proof. Empty frozenset otherwise.
-            declared_string_input_fields: For TRANSFORM and AGGREGATION nodes — the set of
+                the fields every buffered row must carry. Empty frozenset otherwise.
+            declared_numeric_input_fields: Fields that must be numeric when present and non-null.
+            declared_string_input_fields: For transforms, aggregations and collectors, the set of
                 fields the transform requires to be present AND string-valued
                 on every arriving row, failing the row closed otherwise.
                 Populated by the builder from
@@ -326,6 +327,7 @@ class ExecutionGraph:
             declared_input_fields=declared_input_fields,
             batch_required_input_fields=batch_required_input_fields,
             declared_string_input_fields=declared_string_input_fields,
+            declared_numeric_input_fields=declared_numeric_input_fields,
             declared_read_fields=declared_read_fields,
             declared_created_fields=declared_created_fields,
             preserves_input_values=preserves_input_values,
@@ -354,6 +356,7 @@ class ExecutionGraph:
         schema: SchemaConfig,
         output_schema: type[PluginSchema],
         declarations: Mapping[str, OutputFieldDeclaration],
+        expression_input_fields: frozenset[str],
     ) -> None:
         """Publish a plugin's completed graph-bound output declarations."""
         self._assert_build_metadata_mutable()
@@ -363,6 +366,7 @@ class ExecutionGraph:
             output_schema_config=schema,
             output_schema=output_schema,
             output_field_declarations=declarations,
+            expression_input_fields=expression_input_fields,
         )
 
     def finalize_node_configs(self) -> None:

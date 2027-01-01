@@ -34,6 +34,7 @@ from elspeth.contracts.field_spelling import (
 from elspeth.contracts.schema import SchemaConfig
 from elspeth.contracts.sink_payload import diverted_missing, fallback_missing, sink_payloads
 from elspeth.contracts.types import NodeID
+from elspeth.core.dag.direct_inputs import direct_input_conflict
 from elspeth.core.dag.guarantees import (
     DefiniteEmitsCaches,
     EffectiveGuaranteeVote,
@@ -140,6 +141,34 @@ def validate_edge_compatibility(graph: ExecutionGraph) -> None:
     # (it scopes to TYPED producers). Runs last for the same
     # pre-existing-error reason (elspeth-e6e552ce34).
     validate_observed_producer_declared_types(graph)
+
+    resolutions: dict[str, FieldNameResolution] = {}
+    for node_id in graph._graph:
+        info = graph.get_node_info(node_id)
+        condition = info.config["condition"] if info.node_type == NodeType.GATE and "condition" in info.config else None
+        if not (condition or info.expression_input_fields or info.declared_string_input_fields or info.declared_numeric_input_fields):
+            continue
+        for parent in _live_predecessors(graph, node_id):
+            result = direct_input_conflict(
+                get_effective_producer_schema_config(graph, parent),
+                _output_name_resolution(graph, parent, resolutions),
+                condition=condition,
+                expressions=info.expression_input_fields,
+                strings=info.declared_string_input_fields,
+                numbers=info.declared_numeric_input_fields,
+                batch_required=info.batch_required_input_fields,
+            )
+            if result is not None:
+                raise EdgeContractError(
+                    f"Input to '{node_id}' from '{parent}' cannot satisfy {info.plugin_name}. {result.error_message}",
+                    from_node_id=parent,
+                    to_node_id=str(node_id),
+                    producer_schema_name="upstream row",
+                    consumer_schema_name=info.plugin_name,
+                    compatibility_result=result,
+                    component_type=info.node_type.value,
+                    from_component_type=graph.get_node_info(parent).node_type.value,
+                )
 
 
 def validate_single_edge(
@@ -2076,7 +2105,7 @@ def validate_transform_string_typed_input_fields(graph: ExecutionGraph) -> None:
     from it dies at this node, whatever the other inbound paths carry.
 
     ``NodeInfo`` enforces the same boundary by guarding
-    ``declared_string_input_fields`` to TRANSFORM and AGGREGATION nodes.
+    ``declared_string_input_fields`` to transforms, aggregations and collectors.
 
     Names are compared as written. A header spelling of a scanned field
     (``Count`` for ``count``) never reaches this check against a closed
@@ -2089,9 +2118,6 @@ def validate_transform_string_typed_input_fields(graph: ExecutionGraph) -> None:
     """
     for node_id, data in graph._graph.nodes(data=True):
         info = data["info"]
-        if info.node_type not in (NodeType.TRANSFORM, NodeType.AGGREGATION):
-            continue
-
         declared = info.declared_string_input_fields
         if not declared:
             continue
@@ -2111,7 +2137,7 @@ def validate_transform_string_typed_input_fields(graph: ExecutionGraph) -> None:
 
             described = ", ".join(f"'{name}' is declared {field_type}" for name, field_type in mismatches)
             raise GraphValidationError(
-                f"{'Aggregation' if info.node_type == NodeType.AGGREGATION else 'Transform'} "
+                f"{info.node_type.value.capitalize()} "
                 f"'{info.plugin_name}' (node '{node_id}') scans input "
                 f"fields that must be text, but its upstream '{predecessor_id}' "
                 f"declares them non-string: {described}. The transform fails "
@@ -2122,5 +2148,5 @@ def validate_transform_string_typed_input_fields(graph: ExecutionGraph) -> None:
                 f"field as 'str' in the upstream schema if the values are "
                 f"genuinely text.",
                 component_id=str(node_id),
-                component_type="aggregation" if info.node_type == NodeType.AGGREGATION else "transform",
+                component_type=info.node_type.value,
             )

@@ -86,6 +86,7 @@ class _Transform:
     declared_output_fields: frozenset[str] = frozenset()
     declared_input_fields: frozenset[str] = frozenset()
     declared_string_input_fields: frozenset[str] = frozenset()
+    declared_numeric_input_fields: frozenset[str] = frozenset()
     passes_through_input = False
     preserves_input_values = False
     forwards_input_fields = False

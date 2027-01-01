@@ -140,6 +140,7 @@ class _Transform:
     declared_output_fields: ClassVar[frozenset[str]] = frozenset()
     declared_input_fields: ClassVar[frozenset[str]] = frozenset()
     declared_string_input_fields: ClassVar[frozenset[str]] = frozenset()
+    declared_numeric_input_fields: ClassVar[frozenset[str]] = frozenset()
     declared_read_fields: ClassVar[frozenset[str]] = frozenset()
     declared_created_fields: ClassVar[frozenset[str]] = frozenset()
     passes_through_input = True

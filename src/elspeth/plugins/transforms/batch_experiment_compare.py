@@ -144,7 +144,7 @@ class BatchExperimentCompare(BaseTransform):
     name = "batch_experiment_compare"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:c7da3d03f896e312"
+    source_file_hash: str | None = "sha256:b5a990ae165a4839"
     config_model = BatchExperimentCompareConfig
     is_batch_aware = True
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -222,6 +222,7 @@ class BatchExperimentCompare(BaseTransform):
         self._initialize_declared_input_fields(cfg)
         self._variant_field = cfg.variant_field
         self._score_field = cfg.score_field
+        self.declared_numeric_input_fields = frozenset({cfg.score_field})
         self._baseline_variant = cfg.baseline_variant
         self.declared_output_fields = _COMPARISON_OUTPUT_FIELDS
 

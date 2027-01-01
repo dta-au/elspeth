@@ -127,7 +127,7 @@ class BatchRank(BaseTransform):
     name = "batch_rank"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:e5160bf3f333f70a"
+    source_file_hash: str | None = "sha256:a3f8758a414f9193"
     config_model = BatchRankConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -227,6 +227,7 @@ class BatchRank(BaseTransform):
         cfg = BatchRankConfig.from_dict(config, plugin_name=self.name)
         self._initialize_declared_input_fields(cfg)
         self._value_field = cfg.value_field
+        self.declared_numeric_input_fields = frozenset({cfg.value_field})
         self._output_prefix = cfg.output_prefix
         self._descending = cfg.order == "descending"
         self._dense = cfg.ties == "dense"

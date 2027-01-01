@@ -673,6 +673,7 @@ def build_execution_graph(
             declared_output_fields=transform.declared_output_fields,
             declared_input_fields=transform.declared_input_fields,
             declared_string_input_fields=transform.declared_string_input_fields,
+            declared_numeric_input_fields=transform.declared_numeric_input_fields,
             declared_read_fields=transform.declared_read_fields,
             declared_created_fields=transform.declared_created_fields,
             passes_through_input=transform.passes_through_input,
@@ -736,6 +737,7 @@ def build_execution_graph(
             # The runtime factory admits only batch-aware plugins as aggregations.
             batch_required_input_fields=cast("BatchTransformProtocol", transform).schema_required_input_fields(),
             declared_string_input_fields=transform.declared_string_input_fields,
+            declared_numeric_input_fields=transform.declared_numeric_input_fields,
             declared_read_fields=transform.declared_read_fields,
             passes_through_input=transform.passes_through_input,
             forwards_input_fields=transform.forwards_input_fields,
@@ -1027,6 +1029,8 @@ def build_execution_graph(
                 output_schema_config=collector_output_schema_config,
                 # The runtime factory admits only batch-aware plugins as collectors.
                 batch_required_input_fields=cast("BatchTransformProtocol", transform).schema_required_input_fields(),
+                declared_numeric_input_fields=transform.declared_numeric_input_fields,
+                declared_string_input_fields=transform.declared_string_input_fields,
                 declared_read_fields=transform.declared_read_fields,
                 passes_through_input=transform.passes_through_input,
                 forwards_input_fields=transform.forwards_input_fields,
@@ -1927,6 +1931,7 @@ def build_execution_graph(
                 schema=value_transform._output_schema_config,
                 output_schema=value_transform.output_schema,
                 declarations=_published_output_declarations(candidate_transform).output_field_declarations,
+                expression_input_fields=value_transform.mandatory_row_fields(),
             )
         if pass_through_id in gate_input_by_id:
             input_connection = gate_input_by_id[pass_through_id]

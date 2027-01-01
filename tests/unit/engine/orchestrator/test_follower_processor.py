@@ -152,6 +152,7 @@ class _UncalledBatchTransform:
         self.declared_output_fields = frozenset()
         self.declared_input_fields = frozenset()
         self.declared_string_input_fields = frozenset()
+        self.declared_numeric_input_fields = frozenset()
         self.requires_runtime_preflight = False
         self._output_schema_config = None
         self.on_error = "discard"

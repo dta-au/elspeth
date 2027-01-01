@@ -716,6 +716,10 @@ class BaseTransform(ABC):
     # claim.
     declared_string_input_fields: frozenset[str] = frozenset()
 
+    # A present, non-null value other than an int or float fails the batch.
+    # This declares a type only. The plugin decides whether the key must exist.
+    declared_numeric_input_fields: frozenset[str] = frozenset()
+
     # Runtime preflight opt-in. Transforms that need an engine-time external
     # readiness check before source iteration set this True and override
     # runtime_preflight(). The default remains closed and side-effect free.

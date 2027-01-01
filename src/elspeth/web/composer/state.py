@@ -55,7 +55,7 @@ from elspeth.contracts.freeze import FrozenJsonArray, deep_thaw, freeze_fields
 from elspeth.contracts.guarantee_propagation import compose_propagation
 from elspeth.contracts.open_mappings import PluginOptions, UnparsedObject
 from elspeth.contracts.plugin_capabilities import ControlRole, PluginCapability
-from elspeth.contracts.plugin_protocols import SourceProtocol, TransformProtocol
+from elspeth.contracts.plugin_protocols import BatchTransformProtocol, SourceProtocol, TransformProtocol
 from elspeth.contracts.plugin_semantics import SemanticEdgeContract
 from elspeth.contracts.schema import (
     FieldDefinition,
@@ -102,6 +102,7 @@ from elspeth.core.config import (
 )
 from elspeth.core.dag.bound_regions import BOUND_REGION_EXIT_RULE, nested_collector_output_error
 from elspeth.core.dag.coalesce_merge import merge_coalesce_schema, merge_guaranteed_fields
+from elspeth.core.dag.direct_inputs import direct_input_conflict
 from elspeth.core.dag.guarantees import ResolutionMode
 from elspeth.core.dag.models import GraphValidationError
 from elspeth.core.expression_types import UNRESOLVED, ResultKinds, SchemaFieldType, Unresolved, expression_kinds, input_kinds
@@ -2766,14 +2767,13 @@ def _nested_path_file_reference_errors(node: NodeSpec) -> tuple[ValidationEntry,
     )
 
 
-def _batch_distribution_profile_value_field_entries(
+def _batch_distribution_profile_warnings(
     sources: Mapping[str, SourceSpec],
     nodes: tuple[NodeSpec, ...],
-) -> tuple[tuple[ValidationEntry, ...], tuple[ValidationEntry, ...]]:
-    """Validate numeric-only batch_distribution_profile value_field contracts."""
+) -> tuple[ValidationEntry, ...]:
+    """Advise on unknown profile inputs. The shared declaration check owns refusals."""
     from elspeth.web.composer._producer_resolver import ProducerResolver
 
-    errors: list[ValidationEntry] = []
     warnings: list[ValidationEntry] = []
     node_by_id = {node.id: node for node in nodes}
     resolver = ProducerResolver.build(
@@ -2831,22 +2831,8 @@ def _batch_distribution_profile_value_field_entries(
                     "high",
                 )
             )
-            continue
-        if field_type in BATCH_VALUE_FIELD_TYPES:
-            continue
-        errors.append(
-            ValidationEntry(
-                f"node:{node.id}",
-                _batch_distribution_profile_value_field_message(
-                    value_field=value_field,
-                    field_type=field_type,
-                ),
-                "high",
-                "batch_value_field_not_numeric",
-            )
-        )
 
-    return tuple(errors), tuple(warnings)
+    return tuple(warnings)
 
 
 def _runtime_connection_targets(
@@ -5851,11 +5837,14 @@ def _check_schema_contracts(
         )
 
     class _DeclaredInputs(NamedTuple):
-        fields: frozenset[str]
-        string_fields: frozenset[str]
+        fields: frozenset[str] = frozenset()
+        string_fields: frozenset[str] = frozenset()
+        numeric_fields: frozenset[str] = frozenset()
+        batch_required: frozenset[str] = frozenset()
+        expressions: frozenset[str] = frozenset()
 
     def _probe_transform_declared_inputs(plugin: str, node: NodeSpec) -> _DeclaredInputs:
-        """Read ``plugin``'s ``declared_input_fields`` AND ``declared_string_input_fields`` from the node's shared probe instance.
+        """Read input declarations from the node's shared probe instance.
 
         Both live only on a constructed instance (``keyword_filter`` sets its
         string-typed scan fields from ``fields``; the Azure document
@@ -5879,13 +5868,26 @@ def _check_schema_contracts(
         owned by the existing config-validation paths, and this rule must not
         turn an incomplete draft into a hard error.
         """
+        batch = node_type_nests_contract_options(node.node_type)
+        if batch and "options" in node.options:
+            try:
+                options, _ = get_aggregation_contract_options(node.options, owner=node.id)
+            except ValueError:
+                return _DeclaredInputs()
+            node = replace(node, options=options)
         try:
             transform = probe_cache.transform(plugin, node)
         except Exception as exc:
             if not _is_config_probe_exception(exc):
                 raise
-            return _DeclaredInputs(frozenset(), frozenset())
-        return _DeclaredInputs(transform.declared_input_fields, transform.declared_string_input_fields)
+            return _DeclaredInputs()
+        return _DeclaredInputs(
+            transform.declared_input_fields,
+            transform.declared_string_input_fields,
+            transform.declared_numeric_input_fields,
+            cast("BatchTransformProtocol", transform).schema_required_input_fields() if batch and transform.is_batch_aware else frozenset(),
+            cast("ValueTransform", transform).mandatory_row_fields() if plugin == "value_transform" else frozenset(),
+        )
 
     def _probe_consumer_model_required(node: NodeSpec, declared_required: frozenset[str]) -> frozenset[str]:
         """Narrow ``declared_required`` to what the node's constructed input model requires.
@@ -7834,6 +7836,7 @@ def _check_schema_contracts(
                 )
             )
 
+    direct_reads: dict[int, _DeclaredInputs] = {}
     for node in nodes:
         consumer_required, consumer_required_error = _parse_node_required_fields(node)
         if consumer_required_error is not None:
@@ -7859,7 +7862,7 @@ def _check_schema_contracts(
         # constructed plugin because neither surface above carries them: the
         # six property-computing configs derive the field name from an ordinary
         # option, so ``required_input_fields`` is empty and the ``schema:``
-        # block never names it. Probed only for transforms here — a sink's
+        # block never names it. Probe row and batch steps here. A sink's
         # requirement is read by the same means on its own path, through
         # ``_probe_sink_declarations`` in
         # ``_parse_sink_required_fields``, and checked in the outputs loop
@@ -7869,9 +7872,10 @@ def _check_schema_contracts(
         # field exactly as they miss a transform's projected input.)
         declared_inputs = (
             _probe_transform_declared_inputs(node.plugin, node)
-            if node.node_type == "transform" and node.plugin is not None
-            else _DeclaredInputs(frozenset(), frozenset())
+            if node.plugin is not None and (node.node_type == "transform" or node_type_nests_contract_options(node.node_type))
+            else _DeclaredInputs()
         )
+        direct_reads[id(node)] = declared_inputs
         declared_input = declared_inputs.fields
         declared_string_input = declared_inputs.string_fields
 
@@ -8869,6 +8873,26 @@ def _check_schema_contracts(
     spelling_walk_warnings: list[ValidationEntry] = []
 
     for node in () if spelling_rule_abstains else nodes:
+        reads = direct_reads[id(node)] if id(node) in direct_reads else _DeclaredInputs()
+        condition = node.condition if node.node_type == "gate" else None
+        if condition or reads.expressions or reads.string_fields or reads.numeric_fields:
+            direct_error = direct_input_conflict(
+                _known_connection_schema_config(node.input),
+                _live_name_resolution(_node_input_connections(node)),
+                condition=condition,
+                expressions=reads.expressions,
+                strings=reads.string_fields - reads.fields,
+                numbers=reads.numeric_fields,
+                batch_required=reads.batch_required,
+            )
+            if direct_error is not None:
+                direct_code = "schema_contract_violation" if direct_error.missing_fields else "edge_field_type_incompatible"
+                direct_message = f"Input to '{node.id}' cannot satisfy {node.plugin or node.node_type}. {direct_error.error_message}"
+                if direct_error.type_mismatches and node.plugin == "batch_distribution_profile":
+                    profile_field, _, actual_type = direct_error.type_mismatches[0]
+                    direct_code = "batch_value_field_not_numeric"
+                    direct_message = _batch_distribution_profile_value_field_message(value_field=profile_field, field_type=actual_type)
+                errors.append(_err(f"node:{node.id}", direct_message, "high", direct_code))
         if node.node_type != "transform" or node.plugin is None:
             continue
         if node.id in parse_failed_producers:
@@ -10748,13 +10772,10 @@ class CompositionState:
         semantic_errors, semantic_warnings, semantic_contracts = validate_semantic_contracts(self, probe_cache=probe_cache)
         errors.extend(semantic_errors)
 
-        numeric_contract_errors, numeric_contract_warnings = _batch_distribution_profile_value_field_entries(self.sources, self.nodes)
-        errors.extend(numeric_contract_errors)
-
         # --- Warnings (advisory, non-blocking) ---
         warnings: list[ValidationEntry] = []
         _warn = ValidationEntry
-        warnings.extend(numeric_contract_warnings)
+        warnings.extend(_batch_distribution_profile_warnings(self.sources, self.nodes))
         warnings.extend(semantic_warnings)
         from elspeth.web.interpretation_state import prompt_shield_recommendation_warning_groups
 

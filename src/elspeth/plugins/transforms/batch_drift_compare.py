@@ -164,7 +164,7 @@ class BatchDriftCompare(BaseTransform):
     name = "batch_drift_compare"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:8dcdeb4ba78102e0"
+    source_file_hash: str | None = "sha256:a2388dcd96aaddae"
     config_model = BatchDriftCompareConfig
     is_batch_aware = True
     max_batch_rows: int = MAX_BATCH_ROWS
@@ -251,6 +251,7 @@ class BatchDriftCompare(BaseTransform):
         self._initialize_declared_input_fields(cfg)
         self._cohort_field = cfg.cohort_field
         self._value_field = cfg.value_field
+        self.declared_numeric_input_fields = frozenset({cfg.value_field}) if cfg.value_type == "numeric" else frozenset()
         self._value_type = cfg.value_type
         self._baseline_cohort = cfg.baseline_cohort
         self.declared_output_fields = _NUMERIC_OUTPUT_FIELDS if cfg.value_type == "numeric" else _CATEGORICAL_OUTPUT_FIELDS

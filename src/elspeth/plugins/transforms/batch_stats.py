@@ -134,7 +134,7 @@ class BatchStats(BaseTransform):
     name = "batch_stats"
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:9d318ee97d6b4e03"
+    source_file_hash: str | None = "sha256:af9f6a2fd994745e"
     config_model = BatchStatsConfig
     is_batch_aware = True  # CRITICAL: Engine buffers rows for batch processing
     # Not passthrough-capable: a flush reduces the batch to summary rows, not one row per buffered row.
@@ -209,6 +209,7 @@ class BatchStats(BaseTransform):
         cfg = BatchStatsConfig.from_dict(config, plugin_name=self.name)
         self._initialize_declared_input_fields(cfg)
         self._value_field = cfg.value_field
+        self.declared_numeric_input_fields = frozenset({cfg.value_field})
         self._group_by = cfg.group_by
         self.flush_may_emit_multiple_rows = cfg.group_by is not None
         self._compute_mean = cfg.compute_mean

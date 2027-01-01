@@ -364,7 +364,7 @@ class ValueTransform(BaseTransform):
     declares_all_new_fields = True
     determinism = Determinism.DETERMINISTIC
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:7d24c237f046ab6d"
+    source_file_hash: str | None = "sha256:928865419298a2d8"
     config_model = ValueTransformConfig
     passes_through_input = True
     usage_when_to_use: str = (
@@ -444,6 +444,15 @@ class ValueTransform(BaseTransform):
             for alias in _row_key_aliases(operation.target):
                 previous[alias] = kinds
         return derived
+
+    def mandatory_row_fields(self) -> frozenset[str]:
+        """Unconditional reads that no earlier operation can supply."""
+        created: set[str] = set()
+        required: set[str] = set()
+        for operation in self._operations:
+            required.update(name for name in operation.get_parser().mandatory_row_fields() if created.isdisjoint(_row_key_aliases(name)))
+            created.update(_row_key_aliases(operation.target))
+        return frozenset(required)
 
     def _derived_targets(self) -> dict[str, FieldDefinition]:
         return {
