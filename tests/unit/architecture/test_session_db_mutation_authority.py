@@ -7268,8 +7268,9 @@ _REVIEWED_SQLITE_CONNECTION_CONTROLS: dict[str, tuple[str, frozenset[tuple[str, 
         ),
     ),
     # The module binds the listener's cursor and the installer's SQLite dialect guard.
+    # Under the same guard it creates a missing file with its mode, without a connection or a statement.
     "src/elspeth/core/sqlite.py": (
-        "8e96bb244ef03cac9297e2bb7c92d1afa91e5110ea80a2c55d3fcb6a8a23b4fb",
+        "3ff821cd3379413491e1d6bf5b41013966d2e0f6fd3bd296364cda6df13cf777",
         frozenset({("_set_full_sync", "cursor.execute('PRAGMA synchronous=FULL')")}),
     ),
 }
