@@ -8,28 +8,33 @@ from collections.abc import Iterator
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _restore_logging() -> Iterator[None]:
+    """Save/restore what configure_logging() changes, so that it doesn't leak.
+
+    It adds a StreamHandler(sys.stdout) to the root logger. Under pytest,
+    sys.stdout is a capture wrapper that gets closed after each test. Without
+    cleanup, subsequent tests hit the dead stream (221 times). It also sets the
+    levels of the root logger and of the noisy libraries' loggers, which decide
+    what a later test in the same process can see.
+    """
+    from elspeth.core.logging import _NOISY_LOGGERS, _elspeth_handler_ids
+
+    root = logging.getLogger()
+    loggers = [root, *(logging.getLogger(name) for name in _NOISY_LOGGERS)]
+    saved_levels = [logger.level for logger in loggers]
+    saved_handlers = list(root.handlers)
+    saved_ids = set(_elspeth_handler_ids)
+    yield
+    root.handlers = saved_handlers
+    for logger, level in zip(loggers, saved_levels, strict=True):
+        logger.setLevel(level)
+    _elspeth_handler_ids.clear()
+    _elspeth_handler_ids.update(saved_ids)
+
+
 class TestLoggingConfig:
     """Tests for logging configuration."""
-
-    @pytest.fixture(autouse=True)
-    def _restore_root_logger(self) -> Iterator[None]:
-        """Save/restore root logger handlers so configure_logging() doesn't leak.
-
-        configure_logging() adds a StreamHandler(sys.stdout) to the root logger.
-        Under pytest, sys.stdout is a capture wrapper that gets closed after each
-        test. Without cleanup, subsequent tests hit the dead stream (221 times).
-        """
-        from elspeth.core.logging import _elspeth_handler_ids
-
-        root = logging.getLogger()
-        saved_handlers = list(root.handlers)
-        saved_level = root.level
-        saved_ids = set(_elspeth_handler_ids)
-        yield
-        root.handlers = saved_handlers
-        root.level = saved_level
-        _elspeth_handler_ids.clear()
-        _elspeth_handler_ids.update(saved_ids)
 
     def test_logger_outputs_structured(self, capsys: pytest.CaptureFixture[str]) -> None:
         """Logger outputs structured JSON."""
@@ -280,20 +285,6 @@ class TestBoundContextvarsInJsonOutput:
 
 class TestRouteElspethLogsToStderr:
     """``route_elspeth_logs_to_stderr`` — the log channel for stdout-owning CLI modes."""
-
-    @pytest.fixture(autouse=True)
-    def _restore_root_logger(self) -> Iterator[None]:
-        from elspeth.core.logging import _elspeth_handler_ids
-
-        root = logging.getLogger()
-        saved_handlers = list(root.handlers)
-        saved_level = root.level
-        saved_ids = set(_elspeth_handler_ids)
-        yield
-        root.handlers = saved_handlers
-        root.level = saved_level
-        _elspeth_handler_ids.clear()
-        _elspeth_handler_ids.update(saved_ids)
 
     def test_route_elspeth_logs_to_stderr_moves_only_owned_handlers(self, capsys: pytest.CaptureFixture[str]) -> None:
         """A machine-readable CLI mode owns stdout; ELSPETH log lines move to stderr.
