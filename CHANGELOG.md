@@ -66,6 +66,11 @@ stays in the commit history.
 11. Rename every output and every connection between steps that is called
     `discard`. The name is refused now; as a destination it always drops the
     row. Branches of a fork, a coalesce or a row union may keep it.
+12. More faults are found before a run starts, so a pipeline that started
+    before can be refused now: an error output that requires a column its rows
+    don't have, a text column where a step needs a number, a wrong type in an
+    optional field that every row carries, and an expression that reads a
+    column no row can have. The message names the step and the column.
 
 ### Fixed
 
@@ -147,6 +152,26 @@ stays in the commit history.
 - **If the database fails while the Composer reads, the edit before it is kept**
   and shown. Before, the turn ended as a plugin crash.
 - A run whose source takes the text of an uploaded file can be recorded.
+- **An error output is checked against the rows it really gets**: the row that
+  entered the step, a refused source row or a refused write. Before, it was
+  checked against what the step gives out when it succeeds.
+- **A request can use several uploaded files as separate inputs.** Before, only
+  the first input could take a file.
+- **Two uploads with the same name are told apart.** Each shows its time, and a
+  shortened list says how many older files there are.
+- **The Composer knows the proposal you haven't accepted yet.** Asked to change
+  it, it works on that proposal and no longer writes a new pipeline from memory.
+- **An edit that is too long to check is refused before it is saved.** Before,
+  every later message in the session failed. The refusal names the length and
+  the limit.
+- **The history of approvals shows the values you approved**, no longer only the
+  model's wording.
+- A scraping pipeline that drops the raw page can be imported again. The open
+  decision is asked before the first run.
+- A model step that reads documents shows its review card with a required
+  prompt shield too. A shield reads text fields only.
+- After a run or a resume, the CLI names each local output that got no rows and
+  still has its earlier file.
 
 ---
 
