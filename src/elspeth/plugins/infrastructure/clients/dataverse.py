@@ -32,6 +32,7 @@ from elspeth.contracts.errors import LimiterWaitExceeded
 from elspeth.contracts.freeze import freeze_fields
 from elspeth.contracts.http_header_values import InvalidHTTPHeaderValue, reject_http_header, require_bearer_token
 from elspeth.contracts.json_parser import parse_json_strict
+from elspeth.contracts.known_sent_values import KnownSentValues
 from elspeth.contracts.malformed_response import MalformedResponseError, ResponseRefusedError
 from elspeth.contracts.sink_effect_timing import record_member_call_timing
 from elspeth.core.security.web import NetworkError, SSRFBlockedError, SSRFSafeRequest, validate_url_for_ssrf
@@ -566,18 +567,17 @@ class DataverseClient:
         # across long multi-page fetches.
         self._auth_retried = False
 
-    def get_auth_headers(self) -> dict[str, str]:
-        """Get authorization headers with current token.
-
-        Public API: callers (source/sink plugins) need this for audit
-        fingerprinting via fingerprint_headers(). azure-identity handles
-        caching and transparent refresh internally.
-        """
+    def _auth_headers(self) -> tuple[dict[str, str], KnownSentValues]:
+        """Build the Authorization header and retain the exact token."""
         token = self._credential.get_token(self._token_scope).token
         if type(token) is not str or not token:
             reject_http_header("Authorization")
         require_bearer_token(token)
-        return {"Authorization": f"Bearer {token}", **dataverse_request_headers()}
+        return {"Authorization": f"Bearer {token}", **dataverse_request_headers()}, KnownSentValues((token,))
+
+    def get_auth_headers(self) -> dict[str, str]:
+        """Get current authorization headers for caller-owned audit fingerprinting."""
+        return self._auth_headers()[0]
 
     def _validate_url_ssrf(self, url: str) -> SSRFSafeRequest:
         """Two-layer SSRF validation: domain allowlist + IP-pinning.
@@ -813,10 +813,10 @@ class DataverseClient:
         timing: CallTiming,
         extra_headers: dict[str, str] | None,
         before_send: Callable[[], None] | None,
-    ) -> tuple[str, dict[str, str], dict[str, bytes] | None, dict[str, str]]:
+    ) -> tuple[str, dict[str, str], dict[str, bytes] | None, dict[str, str], KnownSentValues]:
         """Do everything that comes before the send. A failure here proves that nothing of this request left.
 
-        Returns the pinned URL, the headers, the transport extensions and the fingerprinted headers.
+        Returns the pinned URL, headers, transport extensions, fingerprints and exact token.
         """
         try:
             acquire_rate_limit(self._limiter, self._shutdown_event, timing=timing)
@@ -825,7 +825,7 @@ class DataverseClient:
 
         limiter_wait_ms = timing.limiter_wait_ms
         try:
-            auth_headers = self.get_auth_headers()
+            auth_headers, known_sent_values = self._auth_headers()
         except InvalidHTTPHeaderValue:
             raise DataverseHeaderRefusal(
                 url=url,
@@ -860,7 +860,7 @@ class DataverseClient:
         # admission and request setup, immediately before each physical send.
         if before_send is not None:
             before_send()
-        return connection_url, headers, extensions, fingerprinted
+        return connection_url, headers, extensions, fingerprinted, known_sent_values
 
     def _send_request(
         self,
@@ -871,26 +871,26 @@ class DataverseClient:
         headers: dict[str, str],
         extensions: dict[str, bytes] | None,
         fingerprinted: dict[str, str],
+        known_sent_values: KnownSentValues,
         timing: CallTiming,
         json_body: dict[str, object] | None,
     ) -> httpx.Response:
         """Measure only the pinned HTTP exchange."""
         limiter_wait_ms = timing.limiter_wait_ms
         try:
-            with http_deadline_scope(self._request_timeout_seconds), timing.provider_call():
-                if method == "PATCH":
-                    return self._client.patch(
-                        connection_url,
-                        json=json_body,
-                        headers=headers,
-                        extensions=extensions,
-                    )
-                return self._client.get(connection_url, headers=headers, extensions=extensions)
+            with (
+                http_deadline_scope(self._request_timeout_seconds),
+                timing.provider_call(),
+                self._client.stream(method, connection_url, json=json_body, headers=headers, extensions=extensions) as response,
+            ):
+                if response.status_code not in _THROTTLE_STATUS_CODES:
+                    response.read()
+                return response
         except InvalidHTTPHeaderValue:
             raise DataverseHeaderRefusal(url=url, request_headers=fingerprinted, limiter_wait_ms=limiter_wait_ms) from None
         except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
             raise DataverseNotConnected(
-                f"Connection failed: {safe_http_error_text(str(exc))}",
+                f"Connection failed: {known_sent_values.replaced_text(safe_http_error_text(str(exc)))}",
                 retryable=True,
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
@@ -899,7 +899,7 @@ class DataverseClient:
             ) from exc
         except httpx.TimeoutException as exc:
             raise DataverseClientError(
-                f"Request timed out: {safe_http_error_text(str(exc))}",
+                f"Request timed out: {known_sent_values.replaced_text(safe_http_error_text(str(exc)))}",
                 retryable=True,
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
@@ -908,7 +908,7 @@ class DataverseClient:
             ) from exc
         except httpx.HTTPError as exc:
             raise DataverseClientError(
-                f"HTTP error: {safe_http_error_text(str(exc))}",
+                f"HTTP error: {known_sent_values.replaced_text(safe_http_error_text(str(exc)))}",
                 retryable=True,
                 latency_ms=timing.latency_ms,
                 limiter_wait_ms=limiter_wait_ms,
@@ -934,7 +934,7 @@ class DataverseClient:
         response = None
         unsent = True
         try:
-            connection_url, headers, extensions, fingerprinted = self._prepare_request(
+            connection_url, headers, extensions, fingerprinted, known_sent_values = self._prepare_request(
                 url, timing=timing, extra_headers=extra_headers, before_send=before_send
             )
             unsent = False
@@ -945,6 +945,7 @@ class DataverseClient:
                 headers=headers,
                 extensions=extensions,
                 fingerprinted=fingerprinted,
+                known_sent_values=known_sent_values,
                 timing=timing,
                 json_body=json_body,
             )
@@ -965,7 +966,9 @@ class DataverseClient:
         limiter_wait_ms = timing.limiter_wait_ms
         # Filter sensitive headers (Set-Cookie, WWW-Authenticate, etc.) at
         # the DTO boundary — same pattern as AuditedHTTPClient.
-        resp_headers = filter_response_headers(response.headers.multi_items())
+        resp_headers = {
+            name: known_sent_values.replaced_text(value) for name, value in filter_response_headers(response.headers.multi_items()).items()
+        }
 
         # Handle redirects — reject, don't follow
         if 300 <= response.status_code < 400:
@@ -1019,7 +1022,7 @@ class DataverseClient:
 
         # Tier 3 boundary: parse JSON strictly
         try:
-            text = decode_response_text(response, media="json")
+            text = known_sent_values.replaced_text(decode_response_text(response, media="json"))
         except (MalformedResponseError, ResponseRefusedError) as exc:
             raise DataverseClientError(
                 f"Invalid JSON from Dataverse: {exc}",
