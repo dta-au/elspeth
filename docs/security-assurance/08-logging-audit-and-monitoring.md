@@ -732,13 +732,12 @@ it (scheduled query, export or read-only replica): DEPLOYMENT-TODO:
 
 ### 6.1 Deployment record — production audit access
 
-**Constraint for 1.0.0 and later:** operators will not have routine access to
-the audit record. Routine operation must work without it, and telemetry must
-not carry audit content to people who may not read the audit record.
+**Design aim for 1.0.0:** routine operation does not need access to the audit
+record, and telemetry carries no audit content. Access to the audit record is a
+role of its own ([roles](06-identity-and-access.md)).
 
-**Not yet met in 0.8.22:** several runbooks still have the operator query the
-audit database, and the `auditor` role grants no access yet
-([roles](06-identity-and-access.md)).
+**Not yet met in 0.8.22:** several runbooks still include queries on the audit
+database.
 
 Who may use `explain` and `elspeth-mcp` against the production databases, and
 through which read-only account: DEPLOYMENT-TODO:
