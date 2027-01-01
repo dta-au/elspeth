@@ -477,7 +477,7 @@ by CI, never by an AI agent
 |---|---|---|
 | No workflow references the key | Test parses every workflow and fails on the key's name | `tests/unit/test_ci_workflow_xdist.py::test_no_workflow_references_the_operator_hmac_key` |
 | CI never signs | Test fails if a signing verb appears in a `run:` step of the judge-gate workflow | `tests/unit/elspeth_lints/test_meta_ci_never_signs.py` |
-| Agent tooling is key-free | The `elspeth-judge` MCP server refuses to start if the key is in its environment, and none of its tools signs; the judge's read-only tool server likewise refuses to start if the key, the judge override tokens or provider API keys are in its environment. **Not yet met in 0.8.22:** Startup enforcement for the judge server remains outstanding. | `elspeth-lints/src/elspeth_lints/mcp/server.py`, `elspeth-lints/src/elspeth_lints/mcp/codex_judge_tools.py` |
+| Agent tooling is key-free | Every tool of the `elspeth-judge` MCP server refuses to run while the key is in its environment, and none of them signs; the judge's read-only tool server likewise refuses to start if the key, the judge override tokens or provider API keys are in its environment. **Not yet met in 0.8.22:** the `elspeth-judge` server itself also refuses to start. | `elspeth-lints/src/elspeth_lints/mcp/server.py`, `elspeth-lints/src/elspeth_lints/mcp/codex_judge_tools.py` |
 | Agents stage, the operator signs | Agents stage an unsigned worklist; the operator's keyed `sign-bundle` / `rekey` step re-derives every binding from the tree and aborts on any staleness before writing | [Judge-signature workflow](../../.agents/skills/judge-signature-workflow/SKILL.md) |
 
 CI does not verify these signatures, so a green CI run makes no claim about
@@ -535,8 +535,8 @@ identity:
 
 ### 5.4 ELSPETH project-operations custody record
 
-The public record below is dated 2026-09-23. Later checks are kept in the
-repository administration record. A release that relies on the custody claim
+The public record below is dated 2026-09-23. Later checks belong in
+the repository administration record. A release that relies on the custody claim
 needs a current check covering every release environment.
 
 The project queried GitHub on 2026-09-23. After the
