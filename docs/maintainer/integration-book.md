@@ -192,7 +192,7 @@ each round how likely and how serious the remaining risk is, what it costs to
 remove, and whether writing it down is the better answer.
 
 A repair that closes a whole class of faults is welcome. Up to about 500
-product lines for one cause, tests not counted and later rounds included, the
+product lines for one cause, later rounds included but without the tests, the
 lead decides. Above that the maintainer hears the reason first.
 
 **Running cost.** More than 10 percent extra per row needs a stated reason and
@@ -349,7 +349,7 @@ It adds to the table in AGENTS.md.
 | Stops, resumes or takeovers | The process death matrices and `test_depth5_resume_post_settlement.py` in `tests/e2e/recovery` |
 | Any product file, or a moved or renamed function | `git grep` its path and its old name in all of `tests/`: a file that names it is part of the change |
 
-**A red test.** Ask first: is this testing the right thing in the right way?
+**A red test.** Ask first whether it checks the right thing, and in a sound way.
 Then say whether it is the program, the expectation or the machine, and what
 shows it. Collect all reds of a run, sort them by cause, and repair them
 together. A proven P0 or P1 in the program is repaired at once. For a minor
