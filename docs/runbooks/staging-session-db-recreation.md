@@ -69,8 +69,15 @@ Read-only probes must observe committed WAL content: do not use `immutable=1`
 for a live store, because a main-file-only observation can miss that content.
 
 Local sign-in checks the schema of `auth.db` independently and refuses
-an unsupported store without changing it. Keep the original `auth.db`
-with its application. Set up local accounts in the new installation.
+an unsupported store without changing it. ELSPETH 0.8.22 accepts an `auth.db`
+written by 0.8.19 or 0.8.21. Before the first start, place a copy from the
+backup in the new data directory with owner-only access. Keep the original
+with its application. If the copy is refused, create the accounts again.
+
+Passwords carry over, approvals do not. Until an administrator approves the
+person in the new Sessions store, a correct password gets HTTP 401
+`Invalid credentials`. [Admit the person](identity-workflow-cutover.md#admit-people-again-in-the-new-store).
+Do not open registration or remove token policies to get around this.
 
 ### Current Procedure
 
@@ -113,11 +120,16 @@ Record the session-epoch-89/Landscape-epoch-59 result for the candidate. On a
 mismatch, preserve both stores and refuse candidate startup against them.
 After authorized startup, test sign-in and permission to make chargeable
 calls separately. Check that required user secrets have been
-re-entered. With a fresh test account, complete the tutorial’s freeform Build step,
+re-entered. The tutorial needs a usable
+[default model profile](../reference/environment-variables.md#default-llm-profile-and-the-tutorial-launch-contract).
+With a fresh test account, complete the tutorial’s freeform Build step,
 run the pipeline, inspect its recorded audit story and finish the tutorial.
 Check that the pipeline opens in Composer. Do not reset an existing user's
 tutorial or data to perform this verification. If verification fails, keep
 traffic stopped and preserve the stores and logs for diagnosis.
+To return, stop the new installation and start the earlier application with
+its own configuration, databases, payloads and Web data. Work done in the new
+installation stays there. Never open the new stores with the earlier application.
 
 ### Daily token limits
 

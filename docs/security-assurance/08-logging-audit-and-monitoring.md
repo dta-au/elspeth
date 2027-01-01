@@ -237,6 +237,10 @@ token counts ([guarantees § 4.1](../release/guarantees.md#41-call-recording)).
 A call has exactly one parent — a node state or a source/sink operation —
 enforced by `calls_has_parent`. Only `verify` writes live comparison results to
 `call_verifications`. `replay` uses recorded responses [EV-310].
+For an LLM step with approved prompts, `approved_prompt_artifact_hash` covers
+the system prompt and every named query prompt together. The template hash
+recorded with a query identifies only that query's own template, so the two
+values differ and cannot be compared.
 
 When an answer to a request of `AuditedHTTPClient` repeats, byte for byte, the
 whole credential of 16 bytes or more in a header of that request, the marker

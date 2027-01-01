@@ -40,7 +40,17 @@ are outside the blobs tree. Stop all writers before backup or restore
 and record the selected backup identifiers, timestamps, application revision,
 configuration revision and the intended recovery point for every member.
 
-For the staging service layout and a detailed open-handle procedure, see
+After stopping the writers, check each SQLite database before you copy it.
+Set `DB_PATH` to its resolved path:
+
+```bash
+sudo test -f "${DB_PATH:?}"
+if sudo fuser -v "$DB_PATH"; then
+  echo 'Stop. A process still has this database open.' >&2
+fi
+```
+
+Continue only when no process is listed for any of them. For new staging stores see
 [staging session database recreation](staging-session-db-recreation.md).
 
 ## Resolve Active Targets

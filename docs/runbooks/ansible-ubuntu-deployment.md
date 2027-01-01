@@ -318,7 +318,21 @@ their application. Give the new release empty stores.
 3. Set `ELSPETH_WEB__DATA_DIR` and `ELSPETH_WEB__PAYLOAD_STORE_PATH` to the new
    folders. If the file also sets `ELSPETH_WEB__SESSION_DB_URL` or
    `ELSPETH_WEB__LANDSCAPE_URL`, point each at a new database.
-4. For local sign-in, arrange account enrolment in the new installation. Keep the original `auth.db` with its backup set.
+4. For local sign-in, you can carry the accounts over. ELSPETH 0.8.22 accepts
+   an `auth.db` written by 0.8.19 or 0.8.21. Set `BACKUP_DIR` to the directory
+   with the `auth.db` [backup](backup-and-recovery.md#sqlite-backup) and copy it
+   before the first start. Keep the original with its backup set.
+
+   ```bash
+   sudo install -o elspeth -g elspeth -m 0600 \
+     "${BACKUP_DIR:?}/auth.db" /var/lib/elspeth/data-new/auth.db
+   ```
+
+   ELSPETH refuses an unsupported file and leaves it unchanged. In that case
+   create the accounts again. Passwords carry over, approvals do not. Until an
+   administrator approves the person in the new installation, a correct password
+   gets HTTP 401 `Invalid credentials`. [Admit people again](identity-workflow-cutover.md#admit-people-again-in-the-new-store).
+   Do not open registration or remove token policies to get around this.
 
 5. Use the new paths in the checks below. `sessions.db` and `runs/audit.db`
    exist only after the first start, so check these two after it.

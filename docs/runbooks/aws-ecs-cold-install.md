@@ -1122,7 +1122,7 @@ This is not a cost leak; task definitions are not chargeable. It is a hygiene
 and evidence-accuracy defect: the terminal tag query below reads as proof the
 account is clean, and on its own it is not.
 
-Do not enumerate the families. The scenario module defines eight, a run may
+Do not enumerate the families. A fresh installation registers six, a run may
 register more, and a hand-typed list silently under-sweeps the ones it forgot.
 Discover them from the live registry, filtered by this run's namespace:
 
@@ -1206,12 +1206,12 @@ Record the `task_definition_sweep` line in the run evidence. On a teardown with
 nothing registered out of band it reads:
 
 ```
-task_definition_sweep namespace=<ns> families=8 deregistered=0 remaining_active=0 foreign_families=0
+task_definition_sweep namespace=<ns> families=6 deregistered=0 remaining_active=0 foreign_families=0
 ```
 
-`families=8` is expected and is not the sweep over-reaching: a family survives
+`families=6` is expected after a fresh installation and is not the sweep over-reaching: a family survives
 the deregistration of every one of its revisions, so `--status ALL` still lists
-all eight the module defines. `deregistered` and `remaining_active` are both
+all six that the installation registered. `deregistered` and `remaining_active` are both
 reported because they disagree exactly when the sweep believed it worked and
 the account did not.
 
@@ -1230,12 +1230,19 @@ shape that must **not** trip it:
 
 ```bash
 FILTER='[.taskDefinitionArns[]? | select((split("/") | last | split(":") | first) == $family)] | length == 0'
-printf '%s\n' '{"taskDefinitionArns":["arn:aws:ecs:'"$AWS_REGION"':1:task-definition/a-x-web:7"]}' \
-  | jq -e --arg family a-x-web "$FILTER" >/dev/null; echo "survivor     -> $? (want 1)"
-printf '%s\n' '{"taskDefinitionArns":[]}' \
-  | jq -e --arg family a-x-web "$FILTER" >/dev/null; echo "clean        -> $? (want 0)"
-printf '%s\n' '{"taskDefinitionArns":["arn:aws:ecs:'"$AWS_REGION"':1:task-definition/a-x-web-extra:1"]}' \
-  | jq -e --arg family a-x-web "$FILTER" >/dev/null; echo "other family -> $? (want 0)"
+check_filter() {
+  local result=0
+  printf '{"taskDefinitionArns":[%s]}\n' "$2" \
+    | jq -e --arg family a-x-web "$FILTER" >/dev/null || result=$?
+  echo "$1 -> $result (want $3)"
+  if test "$result" != "$3"; then
+    echo 'Stop. The filter does not work. Do not rely on the sweep.' >&2
+    return 1
+  fi
+}
+check_filter survivor '"arn:aws:ecs:'"$AWS_REGION"':1:task-definition/a-x-web:7"' 1
+check_filter clean '' 0
+check_filter 'other family' '"arn:aws:ecs:'"$AWS_REGION"':1:task-definition/a-x-web-extra:1"' 0
 ```
 
 ### Container Insights log-group orphan
