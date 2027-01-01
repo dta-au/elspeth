@@ -149,6 +149,7 @@ from elspeth.web.composer.discovery_response import (
     admit_discovery_result,
     serialize_admitted_discovery_result,
 )
+from elspeth.web.composer.edit_limits import EditTooLong
 from elspeth.web.composer.error_codes import TOOL_ARGUMENT_ERROR_CODES
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, GraphRecoveryIntent
 from elspeth.web.composer.intercepted_tools import require_owned_tools
@@ -5485,6 +5486,19 @@ async def _plan_pipeline_inner(
                     feedback=argument_feedback,
                 )
                 continue
+            except EditTooLong as exc:
+                rejected = _failure_result(current_state, str(exc), error_code="validation_error", with_state_validation=False)
+                recorder.settle_private_candidate(
+                    candidate_evidence_id,
+                    disposition=PrivateCandidateWithResult(PrivateCandidateStatus.REJECTED, canonical_json(rejected.to_dict())),
+                )
+                trail.finish_attempt(
+                    attempt_phase,
+                    ComposerPlannerAttemptOutcome.CANDIDATE_REJECTED,
+                    codes=_candidate_rejection_codes(rejected),
+                    led_to=ComposerPlannerAttemptLedTo.TERMINAL,
+                )
+                raise
             except _PipelineCandidateRejected as exc:
                 last_rejection_codes = _candidate_rejection_codes(exc.result)
                 rejection_fingerprint = _rejection_fingerprint(exc.result)

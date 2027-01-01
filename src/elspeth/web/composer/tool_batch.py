@@ -127,6 +127,7 @@ from elspeth.web.composer.discovery_response import (
     preview_source_proof_stop,
     serialize_admitted_discovery_result,
 )
+from elspeth.web.composer.edit_limits import EditLimits
 from elspeth.web.composer.graph_recovery import qualify_editable_checkpoint
 from elspeth.web.composer.no_tool_policy import is_pending_interpretation_handoff
 from elspeth.web.composer.pipeline_custody import (
@@ -849,6 +850,7 @@ async def _finalize_complete_set_pipeline_candidate(
     plugin_snapshot: PluginAvailabilitySnapshot,
     policy_catalog: PolicyCatalogView,
     admission: AdmissionCapture,
+    edit_limits: EditLimits | None = None,
 ) -> _SetPipelineFinalization:
     """Admit coverage before retaining canonical review authority.
 
@@ -865,6 +867,9 @@ async def _finalize_complete_set_pipeline_candidate(
     # incomplete freeform candidate can still be committed, so a new gap must
     # be refused before it lands. The planner discards any unacceptable
     # candidate, so it reports validation errors first.
+    if edit_limits and (message := await run_sync_in_worker(edit_limits.check, state, candidate.result.updated_state, policy_catalog)):
+        rejected = _candidate_rejection_result(state, message, error_code="validation_error", rejected_component="pipeline")
+        return _SetPipelineFinalization(context, SetPipelineCandidate(result=rejected, prepared_inline_blob=None))
     refusal = await run_sync_in_worker(required_control_refusal, state, candidate.result.updated_state, plugin_snapshot, policy_catalog)
     if refusal is not None:
         return _SetPipelineFinalization(
@@ -906,10 +911,13 @@ async def _finalize_completed_incremental_mutation(
     *,
     plugin_snapshot: PluginAvailabilitySnapshot,
     policy_catalog: PolicyCatalogView,
+    edit_limits: EditLimits | None = None,
 ) -> ToolResult:
     """Refuse newly uncovered sites before successful audit or state publication."""
     if not result.success or result.updated_state.version <= prior_state.version:
         return result
+    if edit_limits and (message := await run_sync_in_worker(edit_limits.check, prior_state, result.updated_state, policy_catalog)):
+        return _saved_graph_rejection_result(prior_state, message, error_code="validation_error", rejected_component=None)
     refusal = await run_sync_in_worker(required_control_refusal, prior_state, result.updated_state, plugin_snapshot, policy_catalog)
     return result if refusal is None else refusal.tool_result(prior_state)
 
@@ -980,6 +988,7 @@ class ToolBatchContext:
     # service resolves it once and builds both the sent list and this context
     # from the same value, so decode always reads the W that was sent.
     tool_contract_dialect: ToolContractDialect
+    edit_limits: EditLimits | None = None
     turn_evidence: TurnEvidence | None = None
     session_operation_authority: SessionOperationAuthority | None = None
     provider_owner: ProviderInvocationOwner | None = None
@@ -1983,10 +1992,11 @@ async def run_tool_batch(
                     plugin_snapshot=ctx.plugin_snapshot,
                     policy_catalog=ctx.policy_catalog,
                     admission=capture,
+                    edit_limits=ctx.edit_limits,
                 )
                 candidate_context = finalization.context
                 candidate = finalization.candidate
-                if finalization.coverage_refused:
+                if finalization.coverage_refused or (ctx.edit_limits and ctx.edit_limits.refusal):
                     unapplied_admission = _unapplied_admission(
                         finalize_tool_result(
                             candidate.result,
@@ -2121,6 +2131,7 @@ async def run_tool_batch(
                             plugin_snapshot=ctx.plugin_snapshot,
                             policy_catalog=ctx.policy_catalog,
                             admission=capture,
+                            edit_limits=ctx.edit_limits,
                         )
                         candidate_context = finalization.context
                         candidate = finalization.candidate
@@ -2453,6 +2464,7 @@ async def run_tool_batch(
                     preview_result = await _finalize_completed_incremental_mutation(
                         preview_result,
                         state,
+                        edit_limits=ctx.edit_limits,
                         plugin_snapshot=ctx.plugin_snapshot,
                         policy_catalog=ctx.policy_catalog,
                     )
@@ -3543,6 +3555,7 @@ async def run_tool_batch(
                 dispatched_result = await _finalize_completed_incremental_mutation(
                     dispatched_result,
                     _state,
+                    edit_limits=ctx.edit_limits,
                     plugin_snapshot=ctx.plugin_snapshot,
                     policy_catalog=ctx.policy_catalog,
                 )
@@ -3938,6 +3951,8 @@ async def run_tool_batch(
         # The completed preview has its ordinary audit, message, outcome and
         # classification. An unavailable saved claim closes this issued batch;
         # P4 will persist only this executed prefix before the loop terminates.
+        if ctx.edit_limits and ctx.edit_limits.refusal:
+            break
         if admitted_result is not None and preview_source_proof_stop(admitted_result, state) is not None:
             break
 
@@ -3958,6 +3973,7 @@ async def run_tool_batch(
         database_failure=database_failure,
         advisor_failure=advisor_failure,
         credential_refusal=credential_refusal,
+        edit_refusal=ctx.edit_limits.refusal if ctx.edit_limits else None,
         advisor_compose_timeout=advisor_compose_timeout,
         assistant_message=assistant_message,
         raw_assistant_content=raw_assistant_content,

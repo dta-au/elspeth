@@ -437,6 +437,7 @@ class _DispatchOutcome:
     # was decided at once. P4 stores the batch on this head.
     current_state_id: str | None
     database_failure: OperationalError | None = None
+    edit_refusal: str | None = None
 
     def __post_init__(self) -> None:
         # The records in decoded_args_by_call_id hold their own content frozen;

@@ -275,6 +275,15 @@ def build_prompt_guard_mount(settings: PromptGuardSettings | None) -> PromptGuar
     return PromptGuardMount(build_prompt_guard_client(settings))
 
 
+def inspection_text(part: PromptGuardContentPart) -> str:
+    return part.text if part.inspection_text is None else part.inspection_text
+
+
+def excessive_length(text: str) -> tuple[int, int] | None:
+    size = len(text)
+    return (size, PROMPT_GUARD_MAX_TEXT_CHARACTERS) if size > PROMPT_GUARD_MAX_TEXT_CHARACTERS else None
+
+
 def _request(
     *,
     policy_fingerprint: str,
@@ -394,21 +403,21 @@ def _request(
             for part_index, part in enumerate(parts):
                 if part.trust is not None:
                     continue
-                text = part.text if part.inspection_text is None else part.inspection_text
+                text = inspection_text(part)
                 require_no_credential_material(text, surface="composer_prompt_guard_request")
                 documents.append(_labelled_unit(f"Message {index}, content part {part_index}", text, limit=pack_characters))
                 inspected.append(text)
         if argument_entries:
             for entry in argument_entries:
                 for part_index, part in enumerate(entry.parts):
-                    text = part.text if part.inspection_text is None else part.inspection_text
+                    text = inspection_text(part)
                     require_no_credential_material(text, surface="composer_prompt_guard_request")
                     label = f"Message {index}, tool call {entry.tool_call_index}, argument part {part_index}"
                     documents.append(_labelled_unit(label, text, limit=pack_characters))
                     inspected.append(text)
         if thinking_entry is not None:
             for part_index, part in enumerate(thinking_entry.parts):
-                text = part.text if part.inspection_text is None else part.inspection_text
+                text = inspection_text(part)
                 documents.append(_labelled_unit(f"Message {index}, provider thinking part {part_index}", text, limit=pack_characters))
                 inspected.append(text)
         if parts is not None or index == genuine_index:
@@ -439,10 +448,7 @@ def _request(
         supported
         and (
             not enforce_azure_character_limits
-            or (
-                len(user) <= PROMPT_GUARD_MAX_TEXT_CHARACTERS
-                and all(len(document) <= PROMPT_GUARD_MAX_TEXT_CHARACTERS for document in packed)
-            )
+            or (excessive_length(user) is None and all(excessive_length(document) is None for document in packed))
         )
         and bool(user or any(packed))
     )

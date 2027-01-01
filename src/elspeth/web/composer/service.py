@@ -130,6 +130,7 @@ from elspeth.web.composer.discovery_cache import (
     RuntimePreflightCache as _RuntimePreflightCache,
 )
 from elspeth.web.composer.discovery_response import admit_discovery_result, preview_source_proof_stop
+from elspeth.web.composer.edit_limits import EditLimits
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext, qualify_editable_checkpoint
 from elspeth.web.composer.held_draft import HeldDraft
 from elspeth.web.composer.hint_projection import project_request_messages
@@ -2279,6 +2280,7 @@ class ComposerServiceImpl:
             else None
         )
         ctx = ToolBatchContext(
+            edit_limits=EditLimits(self._settings, self.composer_prompt_guard_mount, self._advisor_prompt_guard_mount),
             session_tools=self._session_tools,
             provenance=ToolBatchProvenance(
                 model_identifier=self._model,
@@ -4024,6 +4026,20 @@ class ComposerServiceImpl:
             if persist.effect_verification_failure is not None:
                 attach_llm_calls(persist.effect_verification_failure, recorder)
                 raise persist.effect_verification_failure
+
+            if dispatch.edit_refusal is not None:
+                result = ComposerResult(
+                    message=_no_tool_policy.compose_edit_too_long_message(dispatch.edit_refusal),
+                    state=state,
+                    raw_assistant_content="",
+                    tool_invocations=recorder.invocations,
+                    llm_calls=recorder.llm_calls,
+                    persisted_assistant_message_id=persisted_assistant_message_id,
+                    persisted_assistant_content=persisted_assistant_content,
+                    persisted_tool_call_turn=persisted_tool_call_turn,
+                    repair_turns_used=repair_turns_used,
+                )
+                return self._completion._append_checkpoint_receipt(result, turn_evidence=turn_evidence)
 
             classify = await self._classify_and_budget_turn(
                 dispatch=dispatch,

@@ -314,6 +314,13 @@ _WRAPPED_TEMPLATE_ROUND_TRIP_CASES = [
         id="_PREFLIGHT_WITHHELD_SUFFIX_WITH_DETAIL",
     ),
     pytest.param(
+        no_tool_policy._EDIT_TOO_LONG_SUFFIX,
+        no_tool_policy._EDIT_TOO_LONG_HEADER,
+        no_tool_policy._EDIT_TOO_LONG_FOOTER,
+        {"detail": "One text in this edit has 12,006 characters. The limit is 10,000 characters."},
+        id="_EDIT_TOO_LONG_SUFFIX",
+    ),
+    pytest.param(
         no_tool_policy._ADVISOR_SIGNOFF_PENDING_HANDOFF_FINDINGS_SUFFIX_WITH_DETAIL,
         no_tool_policy._ADVISOR_SIGNOFF_PENDING_HANDOFF_NOTICE,
         no_tool_policy._ADVISOR_SIGNOFF_PENDING_HANDOFF_FINDINGS_FOOTER,

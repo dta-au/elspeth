@@ -230,6 +230,9 @@ _PREFLIGHT_WITHHELD_SUFFIX_WITH_DETAIL = _wrapped_diagnostic_template(
     diagnostic_slots="{detail}{suggestion_block}",
 )
 _PREFLIGHT_WITHHELD_SUFFIX_BARE = _bare_trusted_suffix(_PREFLIGHT_NOTICE_HEADER + "\n\n" + _PREFLIGHT_WITHHELD_FOOTER)
+_EDIT_TOO_LONG_HEADER: Final = "This edit was not saved, because it is too long to check."
+_EDIT_TOO_LONG_FOOTER: Final = "Please ask for a shorter text, or upload the data as a file."
+_EDIT_TOO_LONG_SUFFIX = _wrapped_diagnostic_template(_EDIT_TOO_LONG_HEADER, _EDIT_TOO_LONG_FOOTER)
 _PREFLIGHT_INVALID_NONEMPTY_FINALIZE_SUFFIX_WITH_DETAIL = _wrapped_diagnostic_template(
     _PREFLIGHT_NOTICE_HEADER,
     _PREFLIGHT_NOTICE_FOOTER,
@@ -844,6 +847,9 @@ def _canonical_base_suffix_segments(suffix: str, *, allow_request_rejection: boo
     )
     if withheld_preflight is not None:
         return withheld_preflight
+    edit_too_long = _split_wrapped_diagnostic(suffix, header=_EDIT_TOO_LONG_HEADER, footer=_EDIT_TOO_LONG_FOOTER)
+    if edit_too_long is not None:
+        return edit_too_long
     return _split_legacy_grounding_correction(suffix)
 
 
@@ -1021,6 +1027,11 @@ def compose_preflight_withheld_message(*, runtime_result: ValidationResult) -> s
         bare_suffix=_PREFLIGHT_WITHHELD_SUFFIX_BARE,
     )
     return suffix.lstrip("\n").lstrip("-").lstrip()
+
+
+def compose_edit_too_long_message(lengths: str) -> str:
+    """Report an edit that no active check can read whole; the turn ends and earlier edits stand."""
+    return _EDIT_TOO_LONG_SUFFIX.format(detail=lengths).removeprefix(_TRUSTED_NOTICE_SEPARATOR)
 
 
 def _append_advisor_suffix(content: str, suffix: str) -> str:

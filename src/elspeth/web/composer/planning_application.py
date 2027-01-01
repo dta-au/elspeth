@@ -56,10 +56,12 @@ from elspeth.web.composer.composer_preflight import ComposerPreflight
 from elspeth.web.composer.context_budget import ContextBudgetPolicy, escaped_bytes
 from elspeth.web.composer.context_budget_history import ContextBudgetHistory
 from elspeth.web.composer.discovery_cache import RuntimePreflightCache as _RuntimePreflightCache
+from elspeth.web.composer.edit_limits import EditLimits, EditTooLong
 from elspeth.web.composer.graph_recovery import GraphRecoveryContext
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.llm_response_parsing import attach_llm_calls
 from elspeth.web.composer.no_tool_policy import (
+    compose_edit_too_long_message,
     compose_review_reply_withheld_message,
     is_pending_interpretation_handoff,
     state_is_structurally_empty,
@@ -166,10 +168,13 @@ def _required_controls_candidate_finalizer(
     *,
     policy_catalog: PolicyCatalogView,
     plugin_snapshot: PluginAvailabilitySnapshot,
+    edit_limits: EditLimits | None = None,
 ) -> PipelineCandidateFinalizer:
     """Admit coverage on the validated candidate without returning a graph."""
 
     def finalize(before: CompositionState, candidate: CompositionState) -> RequiredControlRefusal | None:
+        if edit_limits and (message := edit_limits.check(before, candidate, policy_catalog)):
+            raise EditTooLong(message)
         return required_control_refusal(before, candidate, plugin_snapshot, policy_catalog)
 
     return finalize
@@ -1232,6 +1237,7 @@ class PlanningApplication:
                 provider_owner=provider_owner,
                 context_budget_history=context_budget_history,
                 candidate_finalizer=_required_controls_candidate_finalizer(
+                    edit_limits=EditLimits(self._settings, self._composer_prompt_guard_mount, self._advisor_prompt_guard_mount),
                     policy_catalog=policy_catalog,
                     plugin_snapshot=plugin_snapshot,
                 ),
@@ -1345,6 +1351,8 @@ class PlanningApplication:
                 if deferred is exc:
                     raise
                 raise deferred from exc
+            if isinstance(exc, EditTooLong):
+                return ComposerResult(message=compose_edit_too_long_message(str(exc)), state=state, raw_assistant_content="")
             raise
         return await self._stage_pipeline_plan(
             plan=plan,
