@@ -169,10 +169,11 @@ def test_database_refusal_for_cli_and_web_disposes_the_engine(tmp_path: Path, fa
     disposed = []
     create = database_sink.create_engine
 
-    def open_engine(address):
+    def open_engine(address, *, hide_parameters):
+        assert hide_parameters
         if failure == "driver":
             raise ModuleNotFoundError(f"driver detail {url}")
-        engine = create(address)
+        engine = create(address, hide_parameters=hide_parameters)
         event.listen(engine, "engine_disposed", lambda disposed_engine: disposed.append(disposed_engine))
         if failure == "connection":
 

@@ -28,7 +28,9 @@ FIELDS = {"mode": "fixed", "fields": ["email: str", "name: str"]}
 
 
 @asynccontextmanager
-async def session_with_output(data: Path, plugin: str, option: str, options: dict[str, object]) -> AsyncIterator[_Session]:
+async def session_with_output(
+    data: Path, plugin: str, option: str, options: dict[str, object], *, rows: bytes = b"a,A\nb,B\n"
+) -> AsyncIterator[_Session]:
     """A session whose pipeline writes two people to one output, which may name OUTPUT_SECRET in ``option``."""
     rule = SecretWiringRuleSettings(secret="OUTPUT_SECRET", component_type="sink", plugin=plugin, option_key=option)
     settings: dict[str, Any] = {
@@ -37,7 +39,7 @@ async def session_with_output(data: Path, plugin: str, option: str, options: dic
         "secret_wiring_allowlist": (rule,),
     }
     async with _session(data, **settings) as session:
-        source = await session.upload("in.csv", b"email,name\na,A\nb,B\n", "text/csv")
+        source = await session.upload("in.csv", b"email,name\n" + rows, "text/csv")
         state = CompositionState(
             source=SourceSpec(plugin="csv", on_success="out", options={**source, "schema": FIELDS}, on_validation_failure="discard"),
             nodes=(),

@@ -128,7 +128,7 @@ def create_session_engine(url: str, *, read_only: bool = False, **kwargs: Any) -
                     explain_non_current_schema(admission_engine)
             finally:
                 admission_engine.dispose()
-    engine = create_engine(parsed, **kwargs)
+    engine = create_engine(parsed, hide_parameters=True, **kwargs)
 
     try:
         event.listen(engine, "handle_error", record_write_refusal)

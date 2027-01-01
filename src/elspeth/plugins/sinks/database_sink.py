@@ -316,7 +316,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:f073cd6c32edad32"
+    source_file_hash: str | None = "sha256:cbd15275cae7559b"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -498,7 +498,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         options["uri"] = True
 
     def check_fresh_target(self, *, locked: bool = False) -> None:
-        engine = create_engine(parse_database_url(self._url))
+        engine = create_engine(parse_database_url(self._url), hide_parameters=True)
         try:
             if engine.dialect.name == "sqlite":
                 event.listen(engine, "do_connect", partial(self._read_only_sqlite, locked))
@@ -1100,14 +1100,17 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
                     accepted_ordinals=accepted,
                     diverted_ordinals=diverted,
                 )
-        except IntegrityError:
-            winner = self._read_committed_effect_result(plan, member_count=member_count)
-            if winner is None:
-                raise
+        except (IntegrityError, DataError) as exc:
+            failure = type(exc)(None, None, Exception(_constraint_failure_reason(exc)))
+        else:
             self._staged_effect_rows.pop(plan.effect_id, None)
-            return winner
-        self._staged_effect_rows.pop(plan.effect_id, None)
-        return result
+            return result
+        if isinstance(failure, IntegrityError):
+            winner = self._read_committed_effect_result(plan, member_count=member_count)
+            if winner is not None:
+                self._staged_effect_rows.pop(plan.effect_id, None)
+                return winner
+        raise failure from None
 
     def _target_table_exists(self) -> bool:
         engine = self._engine
@@ -1217,7 +1220,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
         This keeps validate_output_target() and the effect lifecycle paths consistent.
         """
         if self._engine is None:
-            engine = create_engine(parse_database_url(self._url))
+            engine = create_engine(parse_database_url(self._url), hide_parameters=True)
             install_sqlite_full_sync(engine)
             self._engine = engine
         if self._metadata is None:

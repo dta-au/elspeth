@@ -192,3 +192,24 @@ async def test_a_web_run_writes_through_a_secret_reference(tmp_path: Path, outpu
     assert output.written() == ["a", "b"]
     assert files_holding(tmp_path, output.password) == set()
     assert "runs" in files_holding(tmp_path, output.name)
+
+
+@pytest.mark.asyncio
+async def test_a_web_run_records_why_a_write_failed_and_no_value(
+    tmp_path: Path, output: _Output, admin: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The server refuses the write as it does when its disk is full."""
+    monkeypatch.setenv("OUTPUT_SECRET", output.url)
+    with admin.begin() as conn:
+        conn.exec_driver_sql(
+            f"CREATE FUNCTION {output.name}.full() RETURNS trigger LANGUAGE plpgsql AS "
+            "$$ BEGIN RAISE EXCEPTION 'no space left' USING ERRCODE = '53100'; END $$"
+        )
+        conn.exec_driver_sql(f"CREATE TRIGGER full_disk BEFORE INSERT ON {output.name}.people EXECUTE FUNCTION {output.name}.full()")
+    options = _options({"secret_ref": "OUTPUT_SECRET"})
+    async with session_with_output(tmp_path, "database", "url", options, rows=b"a,INVENTEDVALUE7Q\n") as session:
+        run = await approved_run(session)
+
+    assert run["status"] == "failed", run
+    assert "DiskFull" in run["error"] and "no space left" in run["error"]
+    assert "INVENTEDVALUE7Q" not in run["error"]
