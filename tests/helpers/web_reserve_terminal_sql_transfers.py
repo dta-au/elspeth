@@ -42,7 +42,8 @@ GRAMMARS = {
 # The proposal reader takes a status condition in place of one status; no statement, lease or lock changed.
 # The approval reader takes the event ids a state carries; it only reads, and no statement, lease or lock changed.
 # get_messages can end at a message in the same session. It still reads on its own connection.
-NAMESPACE_GRAMMAR = "ed8401314aaeea0a3cb03f8d94431067e2383b274c9192d8fe44c6bac2674d49"
+# closed_prompt_file_names reads the file names of closed prompt cards: one select on its own connection, bound to the session.
+NAMESPACE_GRAMMAR = "23c783328d09cb3a1ab0a364d1672745e0ff73448b1fda2bb2db880451942255"
 MASK = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR | inspect.CO_ITERABLE_COROUTINE
 SUPPLIERS = (
     ("RequiredWorkCoordinator", "elspeth.web.required_work", REQUIRED),

@@ -1253,7 +1253,7 @@ CASES: tuple[RepairCase, ...] = (
         "connection_label_invalid",
         _edit(_graph(_step("copy", "bad name", "main")), _source(on_success="bad name")),
         _LINEAR,
-        "Rename both ends of a connection together",
+        "Rename both ends together",
     ),
     _case(
         "row_union_downstream_group_invalid",

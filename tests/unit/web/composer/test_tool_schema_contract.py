@@ -684,6 +684,7 @@ _NODE_RULE_NOT = {"enum": sorted(_RESERVED_LABELS)}
 # every field this rule applies to is nullable (elspeth-2e9df07c69 review
 # round 1 Critical).
 _CONNECTION_RULE_NOT = {"anyOf": [{"enum": sorted(_RESERVED_LABELS)}, {"type": "string", "pattern": "^__"}]}
+_PUBLISHED_DESTINATION_RULE_NOT = {"anyOf": [{"enum": [*sorted(_RESERVED_LABELS), "discard"]}, {"type": "string", "pattern": "^__"}]}
 # Gate route destinations admit the 'fork'/'discard' escapes (never reaching
 # the reserved-label check at core/config.py:820-821), so only 'continue'
 # (explicit rejection, core/config.py:822-823) and 'on_success' (still
@@ -695,19 +696,19 @@ _ROUTE_DESTINATION_RULE_NOT = {"anyOf": [{"enum": ["continue", "on_success"]}, {
     ("path", "pattern", "max_length", "not_clause"),
     [
         (("properties", "nodes", "items", "properties", "id"), _NODE_NAME_PATTERN, 38, _NODE_RULE_NOT),
-        (("properties", "source", "properties", "on_success"), _CONNECTION_NAME_PATTERN, 64, _CONNECTION_RULE_NOT),
+        (("properties", "source", "properties", "on_success"), _CONNECTION_NAME_PATTERN, 64, _PUBLISHED_DESTINATION_RULE_NOT),
         (
             ("properties", "sources", "additionalProperties", "properties", "on_success"),
             _CONNECTION_NAME_PATTERN,
             64,
-            _CONNECTION_RULE_NOT,
+            _PUBLISHED_DESTINATION_RULE_NOT,
         ),
         (("properties", "nodes", "items", "properties", "input"), _CONNECTION_NAME_PATTERN, 64, _CONNECTION_RULE_NOT),
         (
             ("properties", "nodes", "items", "properties", "on_success"),
             _CONNECTION_NAME_PATTERN,
             64,
-            _CONNECTION_RULE_NOT,
+            _PUBLISHED_DESTINATION_RULE_NOT,
         ),
         # on_error/on_write_failure are documented sink-only fields ("'discard'
         # or a declared sink name" — tools/sessions.py); a declared sink's own
@@ -740,7 +741,7 @@ _ROUTE_DESTINATION_RULE_NOT = {"anyOf": [{"enum": ["continue", "on_success"]}, {
             38,
             _CONNECTION_RULE_NOT,
         ),
-        (("properties", "outputs", "items", "properties", "sink_name"), _SINK_NAME_PATTERN, 38, _CONNECTION_RULE_NOT),
+        (("properties", "outputs", "items", "properties", "sink_name"), _SINK_NAME_PATTERN, 38, _PUBLISHED_DESTINATION_RULE_NOT),
     ],
 )
 def test_canonical_schema_discloses_naming_rule_at_exact_path(

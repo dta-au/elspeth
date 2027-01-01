@@ -1,7 +1,7 @@
 {
   "teaching": [
     [
-      "Retrieve a blob for inspection: `blob_id`, `filename`, `mime_type`, and UTF-8 decoded `content`.",
+      "Retrieve a blob for inspection: `blob_id`, `filename`, `mime_type`, and strictly decoded `content`.",
       "test_paths",
       "Note bytes and descriptor"
     ],
@@ -151,7 +151,7 @@
                 "blob_id": "00000000-0000-4000-8000-00000000000c",
                 "filename": "note.txt",
                 "mime_type": "text/plain",
-                "content": "Café \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿",
+                "content": "Café \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" 🌿\nCafé \"Ω\" ",
                 "truncated": true,
                 "size_bytes": 2880,
                 "created_by": "user",
@@ -159,9 +159,9 @@
                 "content_hash": "ceae245638e302fe53fad02d3eebaddfe2d851ef10a094b25c54c277c11924bc",
                 "total_chars": 1980,
                 "start_char": 0,
-                "end_char": 1077,
-                "next_offset_chars": 1077,
-                "read_attachment_suggestion": "This is a partial page of a large attachment. If you need the whole file, use read_attachment for complete guarded UTF-8 text in one call; it explicitly refuses if the full response cannot fit."
+                "end_char": 1076,
+                "next_offset_chars": 1076,
+                "read_attachment_suggestion": "This is a partial page of a large attachment. If you need the whole file, use read_attachment for complete guarded marked text in one call; it explicitly refuses if the full response cannot fit."
               }
             }
           }

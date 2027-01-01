@@ -1,7 +1,7 @@
 {
   "teaching": [
     [
-      "Return bounded structural facts about a blob-backed source: `source_kind`, `observed_headers`, `runtime_headers`, `field_name_mapping` (raw CSV labels to runtime row keys), `sample_row_count`, `inferred_types` (lexical scalar-type observations per column, not runtime coercions), `url_candidates`, and `warnings`, plus `byte_range_inspected` (the byte window inspected) and `redacted_identity` (`filename`, `mime_type`, `byte_size`, `blob_id`, `content_hash_prefix` — nothing secret).",
+      "Return bounded structural facts about a blob-backed source: `source_kind`, `observed_headers`, `runtime_headers`, `field_name_mapping` (raw CSV labels to runtime row keys), `sample_row_count`, `inferred_types` (lexical scalar-type observations per column, not runtime coercions), `observed_column_count`, `url_candidates` (always null), `url_candidate_count`, and `warnings`, plus `byte_range_inspected` (the byte window inspected) and `redacted_identity` (`filename`, `mime_type`, `byte_size`, `blob_id`, `content_hash_prefix` — nothing secret).",
       "open",
       "recorded, not proved"
     ],
@@ -11,9 +11,19 @@
       "recorded, not proved"
     ],
     [
-      "Use this before declaring a fixed CSV/JSON schema — observed_headers gives the first CSV record (even headerless) or the union of sampled JSON/JSONL keys.",
+      "Use this before declaring a fixed CSV/JSON schema.",
+      "open",
+      "recorded, not proved"
+    ],
+    [
+      "CSV labels are the first record and can be values when no bound source names the columns.",
       "test_examples",
-      "Headerless first record and JSON Lines key union"
+      "Unbound CSV label warning"
+    ],
+    [
+      "When a bound source names columns, file labels and URL text are withheld while their counts and configured-name type hints remain.",
+      "open",
+      "recorded, not proved"
     ],
     [
       "For headered CSV, declare runtime_headers exactly (case_study_ becomes case_study), or the source field_mapping target; field_name_mapping preserves the raw-label provenance and headerless columns are carried as written.",
@@ -84,6 +94,16 @@
       "In `observed_headers`, `inspect_source` reports the first CSV record (even without headers) or the union of sampled JSON/JSONL keys.",
       "test_examples",
       "Headerless first record and JSON Lines key union"
+    ],
+    [
+      "CSV labels are the first record and can be values when no bound source names the columns.",
+      "test_examples",
+      "Unbound CSV label warning"
+    ],
+    [
+      "When a bound source names its columns, inspection reports their count, keeps file labels and URL text null, and keys type hints only by the configured names. `url_candidate_count` reports how many distinct URLs were seen.",
+      "open",
+      "recorded, not proved"
     ],
     [
       "For headered CSV, `runtime_headers` gives keys before `field_mapping`. `field_name_mapping` pairs raw labels with runtime names.",
@@ -334,9 +354,10 @@
                   "Case Study_": "str",
                   "Qty": "int"
                 },
-                "url_candidates": [],
+                "url_candidates": null,
                 "warnings": [
-                  "csv_lexical_types_advisory: 1 column(s) have int/float/bool inferred_types — these are lexical observations of CSV text. At runtime every csv value arrives as str unless the SOURCE schema declares the field's type (declared source fields are coerced at ingestion). Do not copy an inferred type into a downstream node's schema without declaring it on the source or inserting a type_coerce."
+                  "csv_lexical_types_advisory: 1 column(s) have int/float/bool inferred_types — these are lexical observations of CSV text. At runtime every csv value arrives as str unless the SOURCE schema declares the field's type (declared source fields are coerced at ingestion). Do not copy an inferred type into a downstream node's schema without declaring it on the source or inserting a type_coerce.",
+                  "CSV labels are the first record and can be values when no bound source names the columns."
                 ],
                 "runtime_headers": [
                   "case_study",
@@ -345,7 +366,9 @@
                 "field_name_mapping": {
                   "Case Study_": "case_study",
                   "Qty": "qty"
-                }
+                },
+                "observed_column_count": 2,
+                "url_candidate_count": 0
               }
             }
           }

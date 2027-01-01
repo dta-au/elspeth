@@ -334,6 +334,9 @@ def test_reviewed_source_guard_matches_live_source_and_refuses_changed_bytes(pat
         # Before fork reads selected the transcript through the requested user message.
         (SERVICE, "60b316180102a88f17ed34f7876dc61955f0aef7d9f2120cbb164bbf90947801"),
         (PROTOCOL, "f5eb9a3fc2ee2b2e3cbdc5c71f381bf2015a3d509127a77abf57fd6e9b165236"),
+        # Before closed prompt cards named their files.
+        (SERVICE, "0db90499960370a0be4ea09b9631cc74f55ff7aabc510e688187005327e45e98"),
+        (PROTOCOL, "036f36d804e5479920da87c6fc0c2795cfc93876ebf93acbbe140972853ebcd1"),
         (
             "src/elspeth/web/coordination/composer_operation_authority.py",
             "21ce974db2b688f578141feb109a49abb96721deb9b7b1ba27111bbb4f09b66b",
@@ -549,6 +552,9 @@ def test_reviewed_terminal_namespace_matches_live_source_and_refuses_new_descrip
         index = [arg.arg for arg in read.args.kwonlyargs].index("through")
         del read.args.kwonlyargs[index]
         del read.args.kw_defaults[index]
+        # A later reader; without it the namespace is exactly the one before get_messages took the bound.
+        later, _ = terminal.find(units[0].tree, terminal.CLASS + ".closed_prompt_file_names")
+        owner.body.remove(later)
         assert terminal.namespace_grammar(owner) == "f65abe31545ef343b53296875744cdabf13c5726937ff93a81a5e10a967bee7f"
     else:
         create, _ = terminal.find(units[0].tree, terminal.CLASS + ".create_session")

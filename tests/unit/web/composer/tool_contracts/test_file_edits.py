@@ -357,7 +357,11 @@ async def direct(s: Any, n: str, k: str, args: Row, op: Any) -> tuple[Any, Any]:
         # Check the handler's review list before response admission can reject it.
         context = ToolContext(s.catalog, s.catalog.snapshot, session_engine=s.engine, session_id=str(s.sid))
         raw = _execute_wire_blob_inline_ref(WireBlobInlineRefArgumentsModel.model_validate(args), s.draft, context)
-        assert raw.to_dict()["data"] == {"field_path": FIELD, "superseded_review_ids": ["req-rating"]}
+        assert raw.to_dict()["data"] == {
+            "field_path": FIELD,
+            "filename": FILES[NOTE][0],
+            "superseded_review_ids": ["req-rating"],
+        }
     admission = AdmissionCapture.for_call(n, s.draft, session_scope=SESSION_SCOPE, plugin_snapshot=s.catalog.snapshot)
     recorder = audit.BufferingRecorder()
 
@@ -551,7 +555,7 @@ def answer(s: Any, n: str, k: str) -> Row:
         DELETE: {"blob_id": ORIGINAL, "deleted": True},
         ONE: {"source_blob": identity(TABLE)},
         MANY: {"source_blobs": [identity(IMAGE), identity(ORIGINAL)]},
-        PROMPT: {"field_path": FIELD, "superseded_review_ids": ["req-rating"]},
+        PROMPT: {"field_path": FIELD, "filename": FILES[NOTE][0], "superseded_review_ids": ["req-rating"]},
     }
     if n != SECRET:
         result["data"] = data[n]

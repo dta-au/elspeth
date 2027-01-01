@@ -1,7 +1,7 @@
 {
   "teaching": [
     [
-      "Read ONE authorized session attachment's complete UTF-8 text in ONE tool call.",
+      "Read ONE authorized session attachment's complete unmarked UTF-8 or supported marked text in ONE tool call.",
       "test_paths",
       "Exact decoded text, byte digest and range"
     ],
@@ -11,7 +11,7 @@
       "recorded, not proved"
     ],
     [
-      "The response includes the full exact content string, full size_bytes and total_chars, verified original-byte content_hash, filename, MIME type and recorded origin.",
+      "The response includes the full exact content string, full size_bytes and total_chars, verified original-byte content_hash, encoding, filename, MIME type and recorded origin.",
       "test_examples",
       "Ready user and pipeline files"
     ],
@@ -51,7 +51,7 @@
       "recorded, not proved"
     ],
     [
-      "On successful `read_attachment`, `blob_id` identifies the selected attachment; `filename` and `mime_type` describe it without granting authority. `content` is the complete exact UTF-8-decoded text. `size_bytes` counts the original bytes, `content_hash` identifies those verified bytes, and `total_chars` counts decoded characters.",
+      "On successful `read_attachment`, `blob_id` identifies the selected attachment; `filename` and `mime_type` describe it without granting authority. `content` is the complete exact decoded text after one supported leading encoding mark is consumed; `encoding` names that decoding. `size_bytes` counts the original bytes, `content_hash` identifies those verified bytes, and `total_chars` counts decoded characters.",
       "open",
       "recorded, not proved"
     ],
@@ -66,7 +66,7 @@
       "recorded, not proved"
     ],
     [
-      "Use `read_attachment` when you need the complete supplied UTF-8 instructions, requirements or reference text.",
+      "Use `read_attachment` when you need complete supplied text instructions, requirements or reference text.",
       "open",
       "recorded, not proved"
     ],
@@ -144,6 +144,7 @@
                 "start_char": 0,
                 "end_char": 1980,
                 "next_offset_chars": null,
+                "encoding": "utf-8",
                 "created_by": "user",
                 "creation_modality": "verbatim"
               }

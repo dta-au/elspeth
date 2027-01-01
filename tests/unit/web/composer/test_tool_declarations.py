@@ -998,7 +998,7 @@ class TestStep3BlobDiscoveryTierMigration:
         assert self._get("get_blob_content") == {
             "name": "get_blob_content",
             "description": (
-                "Retrieve a blob for inspection: `blob_id`, `filename`, `mime_type`, and UTF-8 decoded `content`. "
+                "Retrieve a blob for inspection: `blob_id`, `filename`, `mime_type`, and strictly decoded `content`. "
                 "Each complete JSON tool response, including metadata, is bounded to 4,096 UTF-8 bytes and preserves original Unicode code points. "
                 "Read `next_offset_chars` with `expected_content_hash` to continue; ranges are [start_char,end_char), "
                 "page sizes vary, so never guess later offsets or parallelize dependent pages of one blob. "
@@ -1040,12 +1040,14 @@ class TestStep3BlobDiscoveryTierMigration:
             "description": (
                 "Return bounded structural facts about a blob-backed source: `source_kind`, `observed_headers`, "
                 "`runtime_headers`, `field_name_mapping` (raw CSV labels to runtime row keys), `sample_row_count`, "
-                "`inferred_types` (lexical scalar-type observations per column, not runtime coercions), `url_candidates`, "
+                "`inferred_types` (lexical scalar-type observations per column, not runtime coercions), `observed_column_count`, "
+                "`url_candidates` (always null), `url_candidate_count`, "
                 "and `warnings`, plus `byte_range_inspected` (the byte window inspected) and `redacted_identity` "
                 "(`filename`, `mime_type`, `byte_size`, `blob_id`, `content_hash_prefix` — nothing secret). Samples up to "
                 "100 rows within the first 8 KiB and streams the full file to verify its integrity hash. Use this before "
-                "declaring a fixed CSV/JSON schema — observed_headers gives the first CSV record (even headerless) or the "
-                "union of sampled JSON/JSONL keys. For headered CSV, declare runtime_headers exactly (case_study_ becomes "
+                "declaring a fixed CSV/JSON schema. CSV labels are the first record and can be values when no bound source names the columns. "
+                "When a bound source names columns, file labels and URL text are withheld while their counts and configured-name type hints remain. "
+                "For headered CSV, declare runtime_headers exactly (case_study_ becomes "
                 "case_study), or the source field_mapping target; field_name_mapping preserves the raw-label provenance and "
                 "headerless columns are carried as written. Expect null runtime_headers outside CSV/TSV. If null for "
                 "CSV/TSV, check warnings about names, parsing, truncation or encoding before declaring fields. For CSV/TSV, "
@@ -1098,7 +1100,7 @@ class TestStep3BlobDiscoveryTierMigration:
                 "prompt_template_parts and every vague-term review of the old text (pending or accepted) are removed, and "
                 "the file needs approval. Wiring a file onto system_prompt or one query template replaces only that text and"
                 " removes no term review. A query template is refused (vague_term_query_override) if the wire would strand "
-                "pending node-level term reviews. The refusal names the repairs. Once applied, returns `field_path` and, for"
+                "pending node-level term reviews. The refusal names the repairs. Once applied, returns `field_path`, `filename` and, for"
                 " removed prompt reviews, `superseded_review_ids`."
             ),
             "parameters": {

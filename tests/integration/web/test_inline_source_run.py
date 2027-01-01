@@ -43,28 +43,28 @@ async def check_inline_source_run(settings: WebSettings, dialect: str) -> None:
         session = _Session(app, client, headers, session_id)
         output = settings.data_dir / "outputs" / session_id
         output.mkdir(parents=True, exist_ok=True)
-        schema = {"mode": "fixed", "fields": ["id: int", "name: str"]}
+        schema = {"mode": "observed"}
         expected = {}
 
-        async def source(name: str, sink: str, separator: str, value: str) -> SourceSpec:
-            data = f"id{separator}name\n1{separator}{value}\n".encode()
-            rows = await upload_source(engine, settings.data_dir, session_id, data, filename=f"{name}.csv")
-            option = await upload_source(engine, settings.data_dir, session_id, separator.encode(), filename=f"{name}.txt")
-            expected[f"source:{name}.options.delimiter"] = (str(option.id), option.content_hash, 1, "text/plain", "utf-8", 1)
+        async def source(name: str, sink: str, column: str, value: str) -> SourceSpec:
+            data = f"{value}\n".encode()
+            rows = await upload_source(engine, settings.data_dir, session_id, data, filename=f"{name}_rows.txt")
+            option = await upload_source(engine, settings.data_dir, session_id, column.encode(), filename=f"{name}_column.txt")
+            expected[f"source:{name}.options.column"] = (str(option.id), option.content_hash, len(column), "text/plain", "utf-8", 1)
             return SourceSpec(
-                plugin="csv",
+                plugin="text",
                 on_success=sink,
                 on_validation_failure="discard",
                 options={
                     "path": rows.storage_path,
                     "blob_ref": str(rows.id),
                     "schema": schema,
-                    "delimiter": {"mode": "inline_content", "blob_ref": str(option.id), "sha256": option.content_hash},
+                    "column": {"mode": "inline_content", "blob_ref": str(option.id), "sha256": option.content_hash},
                 },
             )
 
         state = CompositionState(
-            source=await source("source", "first", "|", "Ada"),
+            source=await source("source", "first", "person", "Ada"),
             nodes=(),
             edges=(),
             outputs=tuple(
@@ -73,10 +73,10 @@ async def check_inline_source_run(settings: WebSettings, dialect: str) -> None:
                 )
                 for sink in ("first", "second")
             ),
-            metadata=PipelineMetadata(name="Two delimited files"),
+            metadata=PipelineMetadata(name="Two named columns"),
             version=1,
         )
-        draft = state.with_named_source("orders", await source("orders", "second", ";", "Grace")).to_dict()
+        draft = state.with_named_source("orders", await source("orders", "second", "customer", "Grace")).to_dict()
         await _save_composition_state_with_compose_authority(
             app.state.session_service,
             UUID(session_id),
@@ -96,9 +96,9 @@ async def check_inline_source_run(settings: WebSettings, dialect: str) -> None:
         assert run["status"] == "completed", run
         assert run["accounting"]["source"]["rows_processed"] == 2
         assert run["accounting"]["tokens"]["failed"] == 0
-        for sink, value in (("first", "Ada"), ("second", "Grace")):
+        for sink, column, value in (("first", "person", "Ada"), ("second", "customer", "Grace")):
             with (output / f"{sink}.csv").open(encoding="utf-8-sig", newline="") as handle:
-                assert list(csv.DictReader(handle)) == [{"id": "1", "name": value}]
+                assert list(csv.DictReader(handle)) == [{column: value}]
 
         table = blob_inline_resolutions_table
         with engine.connect() as conn:
@@ -109,8 +109,8 @@ async def check_inline_source_run(settings: WebSettings, dialect: str) -> None:
             with pytest.raises(IntegrityError) as caught:
                 conn.execute(
                     update(table)
-                    .where(table.c.run_id == run["run_id"], table.c.field_path == "source:source.options.delimiter")
-                    .values(field_path="source.options.delimiter")
+                    .where(table.c.run_id == run["run_id"], table.c.field_path == "source:source.options.column")
+                    .values(field_path="source.options.column")
                 )
             if dialect == "sqlite":
                 assert caught.value.orig.sqlite_errorcode == sqlite3.SQLITE_CONSTRAINT_CHECK

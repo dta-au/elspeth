@@ -266,7 +266,8 @@ def check_refusal(result: JsonObject) -> None:
     detail = error["body"]["detail"]
     assert detail["failure_code"] == "context_budget_exceeded"
     assert "context_ceiling_bytes" in detail["detail_codes"]
-    assert "too large" in detail["detail"] and "shorten" in detail["detail"], "missing size advice"
+    assert "byte limit" in detail["detail"] or "too large" in detail["detail"], "missing size cause"
+    assert "shorten" in detail["recovery_text"], "missing size advice"
 
 
 def test_oversize_does_not_end_the_chat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -282,7 +283,7 @@ def test_oversize_does_not_end_the_chat(tmp_path: Path, monkeypatch: pytest.Monk
         assert chat.run.rows_from(0)[: len(rows)] == rows
         chat.ask("Explain briefly.")
         check_refusal(refused)
-        refused["error"]["body"]["detail"]["detail"] = "Try again."
+        refused["error"]["body"]["detail"]["recovery_text"] = "Try again."
         with pytest.raises(AssertionError, match="missing size advice"):
             check_refusal(refused)
 
@@ -297,8 +298,9 @@ def check_reopened(questions: list[str], after: Dispatch) -> None:
 def test_restart_between_compactions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, byte_pressure: bool) -> None:
     """On restart prose stays out between the marks, and user messages return when they fit."""
     # The inspection alone pushes the request above high. With a byte cap it also displaces user messages.
-    # Measured: 344,778 to 347,018 bytes work, and the temporary path stands in the request four times.
-    options = {"composer_planner_max_request_bytes": 346_000} if byte_pressure else {}
+    # Measured: 345,758 to 347,900 bytes work, and the temporary path stands in the request four times.
+    # The guidance on encodings, columns a source names and the name discard added 758 bytes.
+    options = {"composer_planner_max_request_bytes": 346_758} if byte_pressure else {}
     settings = settings_for(tmp_path, monkeypatch, 133_000, **options)
     with chat_server(settings, monkeypatch) as chat:
         chat.warm_up(4, 500)

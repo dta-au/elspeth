@@ -511,8 +511,29 @@ def _wired_source_data_contract_state(tmp_path: Path, *, independent_blocker: bo
 async def _save_complete_state(
     service: SessionServiceImpl,
     state: CompositionState,
-) -> tuple[UUID, UUID]:
+    *,
+    data_dir: Path,
+) -> tuple[UUID, UUID, CompositionState]:
     session = await service.create_session("alice", "Select colour", "local")
+    source_dir = data_dir / "blobs" / str(session.id)
+    output_dir = data_dir / "outputs" / str(session.id)
+    source_dir.mkdir(parents=True)
+    output_dir.mkdir(parents=True)
+    sources = dict(state.sources)
+    for name, source in state.sources.items():
+        source_path_value = source.options["path"]
+        assert isinstance(source_path_value, str)
+        source_path = Path(source_path_value)
+        admitted_path = source_dir / source_path.name
+        source_path.replace(admitted_path)
+        sources[name] = replace(source, options={**source.options, "path": str(admitted_path)})
+    outputs = list(state.outputs)
+    for index, output in enumerate(outputs):
+        output_path_value = output.options["path"]
+        assert isinstance(output_path_value, str)
+        admitted_path = output_dir / Path(output_path_value).name
+        outputs[index] = replace(output, options={**output.options, "path": str(admitted_path)})
+    state = replace(state, sources=sources, outputs=tuple(outputs))
     document = state.to_dict()
     record = await service.save_composition_state(
         session.id,
@@ -526,7 +547,7 @@ async def _save_complete_state(
         ),
         provenance="tool_call",
     )
-    return session.id, record.id
+    return session.id, record.id, state
 
 
 def _state_with_source_review() -> CompositionState:
@@ -750,7 +771,7 @@ def _build_composer(
     sessions_service: SessionServiceImpl,
     *,
     max_composition_turns: int = 15,
-    with_csv_sink: bool = False,
+    with_csv_plugins: bool = False,
 ) -> ComposerServiceImpl:
     from unittest.mock import MagicMock
 
@@ -761,6 +782,7 @@ def _build_composer(
     catalog = MagicMock(spec=CatalogService)
     catalog.list_sources.return_value = [
         PluginSummary(name="null", description="Null source", plugin_type="source", config_fields=[]),
+        *([PluginSummary(name="csv", description="CSV source", plugin_type="source", config_fields=[])] if with_csv_plugins else []),
     ]
     catalog.list_transforms.return_value = [
         PluginSummary(name="llm", description="LLM transform", plugin_type="transform", config_fields=[]),
@@ -768,7 +790,7 @@ def _build_composer(
         PluginSummary(name="web_scrape", description="Web scrape", plugin_type="transform", config_fields=[]),
     ]
     catalog.list_sinks.return_value = (
-        [PluginSummary(name="csv", description="CSV sink", plugin_type="sink", config_fields=[])] if with_csv_sink else []
+        [PluginSummary(name="csv", description="CSV sink", plugin_type="sink", config_fields=[])] if with_csv_plugins else []
     )
     settings = WebSettings(
         data_dir=tmp_path,
@@ -982,8 +1004,8 @@ async def test_wired_source_contract_request_reaches_review_writer(
     size: int,
 ) -> None:
     state = _wired_source_data_contract_state(tmp_path, independent_blocker=case == "independent", size=size)
-    session_id, state_id = await _save_complete_state(sessions_service, state)
-    composer = _build_composer(tmp_path, sessions_service, with_csv_sink=True)
+    session_id, state_id, state = await _save_complete_state(sessions_service, state, data_dir=tmp_path)
+    composer = _build_composer(tmp_path, sessions_service, with_csv_plugins=True)
     arguments = {
         "affected_node_id": "source",
         "kind": SOURCE_DATA_CONTRACT_USER_TERM,
@@ -1061,7 +1083,72 @@ async def test_wired_source_contract_request_reaches_review_writer(
     accepted = state_from_record(resolved)
     assert accepted.nodes == state.nodes
     assert accepted.outputs == state.outputs
-    assert accepted.sources["source"].options["schema"]["guaranteed_fields"] == ["colour"]
+    assert accepted.sources["source"].options["schema"]["guaranteed_fields"] == ("colour",)
+    assert composer._preflight.runtime_preflight(accepted, "alice", str(session_id)).is_valid
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("independent_blocker", [False, True])
+async def test_two_sources_with_open_contract_questions_each_get_their_card(
+    tmp_path: Path, sessions_service: SessionServiceImpl, independent_blocker: bool
+) -> None:
+    (tmp_path / "other").mkdir()
+    first = _wired_source_data_contract_state(tmp_path, independent_blocker=False, size=1)
+    other = _wired_source_data_contract_state(tmp_path / "other", independent_blocker=independent_blocker, size=1)
+    renamed = (tmp_path / "other" / "colours.csv").rename(tmp_path / "other" / "other_colours.csv")
+    source = other.sources["source"]
+    output = other.outputs[0]
+    state = replace(
+        first,
+        sources={
+            "alpha": first.sources["source"],
+            "beta": replace(source, on_success="other_rows", options={**source.options, "path": str(renamed)}),
+        },
+        nodes=(*first.nodes, replace(other.nodes[0], id="other_select", input="other_rows", on_success="other_selected")),
+        outputs=(
+            *first.outputs,
+            replace(output, name="other_selected", options={**output.options, "path": str(tmp_path / "other" / "other_selected.csv")}),
+        ),
+    )
+    session_id, state_id, state = await _save_complete_state(sessions_service, state, data_dir=tmp_path)
+    composer = _build_composer(tmp_path, sessions_service, with_csv_plugins=True)
+    llm = _ScriptedLLM(
+        [
+            _fake_response_with_tool_calls(
+                tool_calls=[
+                    {
+                        "id": f"ask_{name}",
+                        "name": "request_interpretation_review",
+                        "arguments": {
+                            "affected_node_id": f"source:{name}",
+                            "kind": SOURCE_DATA_CONTRACT_USER_TERM,
+                            "user_term": SOURCE_DATA_CONTRACT_USER_TERM,
+                        },
+                    }
+                    for name in ("alpha", "beta")
+                ]
+            ),
+            _fake_text_response("Both questions are ready."),
+        ]
+    )
+    await composer._run_one_turn_for_test(llm=llm, session_id=str(session_id), current_state_id=str(state_id), initial_state=state)
+    events = await sessions_service.list_interpretation_events(session_id, status="pending")
+    asked = {event.tool_call_id: event for event in events if event.tool_call_id in {"ask_alpha", "ask_beta"}}
+    if independent_blocker:
+        assert asked == {}
+        return
+    assert {event.affected_node_id for event in asked.values()} == {"source:alpha", "source:beta"}
+    for event in asked.values():
+        _, resolved = await sessions_service.resolve_interpretation_event(
+            session_id=session_id,
+            event_id=event.id,
+            choice=InterpretationChoice.ACCEPTED_AS_DRAFTED,
+            amended_value=None,
+            actor="user:alice",
+            **await reviewed_anchor_kwargs(sessions_service, session_id, event.id, event.kind),
+        )
+    accepted = state_from_record(resolved)
+    assert [accepted.sources[name].options["schema"]["guaranteed_fields"] for name in ("alpha", "beta")] == [("colour",)] * 2
     assert composer._preflight.runtime_preflight(accepted, "alice", str(session_id)).is_valid
 
 
@@ -1820,7 +1907,7 @@ async def test_staged_review_over_masked_invalid_wired_state_spends_a_repair_tur
     """
     from elspeth.web.composer import composer_preflight as preflight_module
 
-    composer = _build_composer(tmp_path, sessions_service, with_csv_sink=True)
+    composer = _build_composer(tmp_path, sessions_service, with_csv_plugins=True)
     session_id = await _seed_bare_session(sessions_service, "Staged review spends a repair turn")
 
     fake = _ModeSequencedValidatePipeline([_masked_structural_failure(), _masked_valid()])
@@ -1902,7 +1989,7 @@ async def test_review_block_is_recorded_as_the_refusal_not_a_standing_error(
     """
     from elspeth.web.composer import composer_preflight as preflight_module
 
-    composer = _build_composer(tmp_path, sessions_service, with_csv_sink=True)
+    composer = _build_composer(tmp_path, sessions_service, with_csv_plugins=True)
     session_id = await _seed_bare_session(sessions_service, "Review block is recorded as the refusal")
     monkeypatch.setattr(
         preflight_module,
@@ -2040,7 +2127,7 @@ async def test_staged_review_with_spent_budget_shows_cards_beside_graph_findings
     from elspeth.web.composer import composer_preflight as preflight_module
     from elspeth.web.composer import composition_completion as completion_module
 
-    composer = _build_composer(tmp_path, sessions_service, with_csv_sink=True)
+    composer = _build_composer(tmp_path, sessions_service, with_csv_plugins=True)
     session_id = await _seed_bare_session(sessions_service, "Spent budget completes qualified")
 
     fake = _ModeSequencedValidatePipeline([_masked_structural_failure(), _masked_structural_failure()])

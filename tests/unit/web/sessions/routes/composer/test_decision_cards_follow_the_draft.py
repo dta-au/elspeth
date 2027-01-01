@@ -467,6 +467,8 @@ async def test_web_request_step_removed_and_added_again_in_one_turn_has_a_card_w
         ("abuse_contact", None, "other@example.net"),
         ("scraping_reason", None, "Synthetic test page"),
         ("allowed_hosts", None, "public_only"),
+        ("request", "address_field", "text"),
+        ("request", "method", "GET"),
     ]
 
 

@@ -75,6 +75,8 @@ async def test_readers_refuse_unsupported_or_invalid_marked_text(marked_files, t
     if raw == _UTF7:
         assert tuple(error.message for error in result.validation.errors) == (
             f"Blob '{blob.id}' uses marked UTF-7 text, which is not supported. Save it as UTF-8, UTF-16, or UTF-32 and upload it again.",
+            "No source configured.",
+            "No sinks configured.",
         )
 
 

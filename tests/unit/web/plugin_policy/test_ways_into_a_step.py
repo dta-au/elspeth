@@ -412,9 +412,12 @@ def _answers_sent_to(name: str, way: str, *outputs: str) -> CompositionState:
 def test_an_output_needs_the_control(way: str, name: str) -> None:
     state = _answers_sent_to(name, way, name)
 
+    if name == "discard":
+        with pytest.raises(ValueError, match="cannot be called 'discard'"):
+            _run_settings(state)
+        return
     assert name in _run_settings(state).sinks
-    expected = [] if way == "gate_route" and name == "discard" else ["model"]
-    assert [finding.component_id for finding in control_coverage_findings(state, SAFETY)] == expected
+    assert [finding.component_id for finding in control_coverage_findings(state, SAFETY)] == ["model"]
 
 
 @pytest.mark.parametrize("producer", ["step", "source"])
@@ -429,8 +432,8 @@ def test_a_gate_discard_route_reaches_no_output_even_when_one_normalizes_to_that
         )
         state = replace(state, sources={"source": asks_a_model}, nodes=state.nodes[1:])
 
-    assert set(_run_settings(state).sinks) == {"main", "discard"}
-    assert control_coverage_findings(state, SAFETY) == ()
+    with pytest.raises(ValueError, match="cannot be called 'discard'"):
+        _run_settings(state)
     assert control_coverage_findings(replace(state, outputs=state.outputs[:1]), SAFETY) == ()
 
 
@@ -489,6 +492,10 @@ def test_the_route_fork_stands_for_the_branches() -> None:
 def test_an_error_route_discard_drops_the_rows_beside_any_output(written: str, outputs: tuple[str, ...]) -> None:
     state = _answers_sent_to(written, "on_error", *outputs)
 
+    if outputs:
+        with pytest.raises(ValueError, match="cannot be called 'discard'"):
+            _run_settings(state)
+        return
     assert _run_settings(state).transforms[0].on_error == "discard"
     assert control_coverage_findings(state, SAFETY) == ()
 

@@ -6061,6 +6061,19 @@ _REVIEWED_READ_CONNECTIONS: tuple[WriterIdentity, ...] = (
         authority=None,
         connection_escape=False,
     ),
+    # The file names on closed prompt cards: one select of the stored snapshots, bound to
+    # the session id and the given event ids. Each snapshot is verified in Python; a damaged
+    # one yields no name. The connection stays in the closure.
+    WriterIdentity(
+        path="src/elspeth/web/sessions/service.py",
+        symbol="SessionServiceImpl.closed_prompt_file_names._sync",
+        table="<sessions-write-connection>",
+        operation="write_connection",
+        fingerprint="3042bb2e9ed24f96",
+        ordinal=1,
+        authority=None,
+        connection_escape=False,
+    ),
     # Forwards the connection to prompt_file_approval.assert_prompt_file_approvals,
     # which only selects the pending prompt card and the latest
     # prompt_file_approvals row per binding and raises on a mismatch

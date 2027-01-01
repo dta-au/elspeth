@@ -185,17 +185,31 @@ def inspection(i: int, encoding: bool = False) -> Row:
     identity = {"filename": name, "mime_type": mime, "byte_size": str(len(data)), "blob_id": IDS[i]}
     identity["content_hash_prefix"] = sha256(data).hexdigest()[:8]
     facts: Row = dict.fromkeys(("runtime_headers", "field_name_mapping", "observed_headers", "inferred_types"))
-    facts.update(redacted_identity=identity, byte_range_inspected=[0, min(8192, len(data))], warnings=[], url_candidates=[])
+    facts.update(
+        redacted_identity=identity,
+        byte_range_inspected=[0, min(8192, len(data))],
+        warnings=[],
+        url_candidates=None,
+        observed_column_count=None,
+        url_candidate_count=0,
+    )
     if i == LINES:
         types = {"id": "int", "ok": "bool"}
         return facts | {"source_kind": "jsonl", "sample_row_count": 2, "observed_headers": list(types), "inferred_types": types}
     if i == LARGE:
         return facts | {"source_kind": "text", "sample_row_count": 1}
     notice = "csv_explicit_encoding: utf-8; applies only to this bounded inspection and does not configure the pipeline source"
+    label_notice = "CSV labels are the first record and can be values when no bound source names the columns."
     mapping = {"Case Study_": "case_study", "Qty": "qty"}
-    facts.update(source_kind="csv", sample_row_count=1, observed_headers=list(mapping), runtime_headers=list(mapping.values()))
+    facts.update(
+        source_kind="csv",
+        sample_row_count=1,
+        observed_headers=list(mapping),
+        runtime_headers=list(mapping.values()),
+        observed_column_count=len(mapping),
+    )
     facts.update(field_name_mapping=mapping, inferred_types={"Case Study_": "str", "Qty": "int"})
-    return facts | {"warnings": [LEXICAL, notice] if encoding else [LEXICAL]}
+    return facts | {"warnings": [LEXICAL, notice, label_notice] if encoding else [LEXICAL, label_notice]}
 
 
 STATUS = {

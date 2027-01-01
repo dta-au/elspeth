@@ -906,7 +906,8 @@ async def test_six_schema_batch_costs_the_same_with_and_without_producer_labels(
 
 @pytest.mark.asyncio
 # These are measured from the current planner teaching text, with one case for each cheaper pricing arm.
-@pytest.mark.parametrize(("anchor_tokens", "estimate", "mode"), [(100_000, 117_383, "anchored"), (40_000, 49_713, "authored_prefix")])
+# The first request grew with the file-read and discard-name texts. Its count is fixed here, so a byte costs fewer tokens.
+@pytest.mark.parametrize(("anchor_tokens", "estimate", "mode"), [(100_000, 117_383, "anchored"), (40_000, 49_702, "authored_prefix")])
 async def test_planner_estimate_is_never_below_the_providers_count_and_uses_the_cheaper_arm(
     tmp_path: Path, tool_context: ToolContext, anchor_tokens: int, estimate: int, mode: str
 ) -> None:

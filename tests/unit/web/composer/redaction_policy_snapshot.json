@@ -70,7 +70,7 @@
     "shape": "type_driven"
   },
   "inspect_source": {
-    "hash": "fe35a56c8d53152b4779415ac0d28a24c39a2368691ceb793f338c42918a70ca",
+    "hash": "15ed654c56975c4fe8403833e7497749577bd2e60bba432d8e52a9f71982cba3",
     "sensitive_path_count": 0,
     "shape": "declarative"
   },
@@ -130,7 +130,7 @@
     "shape": "declarative"
   },
   "read_attachment": {
-    "hash": "9facee052f103246662d5893b59b3e8500e5c803447ca81136cb0d2a45a63533",
+    "hash": "4a483a1140e99e6f897de89d238df6bf9f6cac6fece69498a09a2b8cbaed3489",
     "sensitive_path_count": 2,
     "shape": "type_driven"
   },

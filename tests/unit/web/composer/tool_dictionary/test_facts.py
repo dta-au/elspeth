@@ -73,7 +73,7 @@ _READS = {
     "list_blobs": "*/id */filename */mime_type */size_bytes */status */created_by */creation_modality",
     "list_models": "models? count? truncated? providers? total_models? hint?",
     "read_attachment": "blob_id filename mime_type content truncated size_bytes created_by creation_modality content_hash total_chars "
-    "start_char end_char next_offset_chars?",
+    "start_char end_char next_offset_chars? encoding",
 }
 
 

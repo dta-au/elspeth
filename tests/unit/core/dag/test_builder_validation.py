@@ -141,7 +141,7 @@ class TestBuilderTopLevelAdmission:
         with pytest.raises(GraphValidationError, match="at least one sink"):
             ExecutionGraph.from_plugin_instances(
                 sources={"primary": source},  # type: ignore[arg-type]
-                source_settings_map={"primary": SourceSettings(plugin=source.name, on_success="discard", options={})},
+                source_settings_map={"primary": SourceSettings(plugin=source.name, on_success="output", options={})},
                 transforms=[],
                 sinks={},
                 aggregations={},

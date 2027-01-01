@@ -202,7 +202,11 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # The joined tree measures 303,062 and 305,380 bytes for the same two turns.
 # The corrected proposal guidance saves four bytes on each turn, leaving
 # 2,600 bytes of headroom under the existing per-turn limit.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 307_980
+# Rebaselined 2027-01-02 by the measured growth of the largest turn (+758 B,
+# 307,657 -> 308,415), keeping the 323 B headroom: the tool descriptions say
+# what a file inspection and a file read return, and which names are refused.
+# The turn count is unchanged.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 308_738
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;
