@@ -1,10 +1,8 @@
 # ELSPETH AWS ECS Terraform package
 
-This directory is the supported Terraform source for a disposable ELSPETH
-installation on ECS/Fargate. It was recovered from a previously exercised
-deployment topology, then made portable and brought up to the current
-installation contract. It is source code, not a claim about any current AWS
-environment.
+This package installs a disposable environment on AWS ECS/Fargate.
+Verify the live inventory separately for each deployment.
+**Not yet met in 0.8.22:** Scenario C has yet to pass live acceptance.
 
 **The ordered end-to-end install sequence is not here.** It lives in the
 project [AWS ECS cold-install runbook](../../../docs/runbooks/aws-ecs-cold-install.md),
@@ -17,16 +15,12 @@ this README as the package reference they point back to.
 This README remains the authority for what the package contains and how it
 behaves: Terraform inputs and outputs, IAM policy rendering and the task-role
 boundary, state and backend mechanics, image and trust-root admission, the
-post-enable acceptance program, Scenario B, and upgrade/teardown lifecycle.
+post-enable acceptance program and teardown.
 
 ## Choose a topology
 
-**Temporary deployment policy:** only fresh/new stores are supported until
-explicit revision; this policy has no fixed expiry. Preserve existing stores:
-do not delete, recreate, restamp, migrate or silently modify them to satisfy a
-candidate. An approved historical compatibility record does not authorize an
-existing-store transition. The acceptance controller refuses Scenario B with
-`compatibility_transition_unsupported` before compatibility admission.
+Keep the previous application, databases and stored files unchanged. Use new,
+empty stores for 0.8.22.
 
 ### Scenario A: cold install (recommended)
 
@@ -44,25 +38,12 @@ ELSPETH scheduler leaders, multi-host followers, or multiple web replicas. See
 
 ### Scenario B: OIDC acceptance variant
 
-**Historical reference — currently unsupported.** Do not apply Scenario B or
-run its upgrade/rollback exercises. Its retained inputs and procedures describe
-the legacy acceptance topology; they do not authorize provisioning or schema
-initialization under the current fresh-store-only policy.
+**Not yet met in 0.8.22:** AWS acceptance should also cover sign-in through
+an identity provider. Scenario A uses local sign-in.
 
-`scenario-b/` exists only for acceptance of the Cognito/OIDC path and upgrade
-or rollback exercises. Its state key, namespace, networking, database, secrets,
-and Cognito hostname are isolated from Scenario A. Do not start here for a cold
-installation. Its tfvars must name the nonempty Cognito subject that the
-acceptance run owns; the resolved inventory binds that subject to the
-Terraform-owned pool.
-
-This package creates the Cognito pool and its confidential client only in
-`upgrade` deployment mode, which is Scenario B alone — A and C are `first`
-mode and come up on local authentication. For what the eight identity
-settings this package exports mean, how to point a deployment at Entra,
-Google Workspace or VANguard instead, and — the step most often missed —
-**how the first administrator comes to exist on a pool that ships empty**,
-see the [Identity Providers guide](../../../docs/guides/identity-providers.md).
+**Unsupported in 0.8.22.** The controller refuses Scenario B with
+`compatibility_transition_unsupported`. For sign-in setup, see the
+[Identity Providers guide](../../../docs/guides/identity-providers.md).
 
 ### Scenario C: cold install with a custom LLM gateway
 
@@ -127,6 +108,9 @@ Before every init, apply, or destroy, verify the named profile, identity, and
 region explicitly:
 
 ```sh
+set +x
+umask 077
+: "${TMPDIR:?export a private working directory outside Git and system temp}"
 export AWS_PROFILE=REPLACE_WITH_AWS_PROFILE
 export IAM_LIFECYCLE_AWS_PROFILE=REPLACE_WITH_DISTINCT_IAM_LIFECYCLE_AWS_PROFILE
 export AWS_ROOT_PROFILE=REPLACE_WITH_ADMINISTRATOR_PROFILE_TERRAFORM_MUST_NOT_USE
@@ -199,7 +183,7 @@ on a branch without the commit fails the same way. Check a candidate against
 the revision label described below:
 
 ```bash
-git merge-base --is-ancestor def3d6a1f <image revision label>
+git merge-base --is-ancestor def3d6a1f "${IMAGE_REVISION:?set the image revision label}"
 ```
 
 Do not edit this number on its own. It is re-derived from the tree on every
@@ -367,10 +351,8 @@ terraform -chdir=bootstrap output -raw iam_permissions_boundary_arn
 ```
 
 Bootstrap state is local by design because it creates the remote state bucket.
-Preserve that state until both scenario states have been destroyed. Keep both
-credential profiles available for the entire lifecycle. Destroy Scenario A and
-Scenario B first, then destroy bootstrap last so the boundary, state bucket,
-and repositories remain available throughout scenario teardown.
+Preserve it and both credential profiles until every applied scenario and
+workspace has been destroyed. Destroy bootstrap last.
 
 The bootstrap creates separate ECR repositories for ELSPETH and the
 shell-bearing CloudWatch agent. Both repositories expire only untagged
@@ -403,7 +385,7 @@ stop rather than substituting a locally rebuilt image.
 
 ```sh
 export GITHUB_USERNAME=REPLACE_WITH_GITHUB_USERNAME
-export GITHUB_TOKEN=REPLACE_WITH_GHCR_READ_TOKEN
+: "${GITHUB_TOKEN:?load the GHCR read token from the secret store}"
 export GHCR_REPOSITORY=ghcr.io/REPLACE_WITH_OWNER/elspeth
 export GHCR_TAG=REPLACE_WITH_LITERAL_GIT_TAG
 export ECR_TRANSFER_TAG="candidate-${GHCR_TAG}"
@@ -414,7 +396,7 @@ ECR_REPOSITORY=$(terraform -chdir=bootstrap output -raw ecr_repository)
 ECR_REGISTRY=${ECR_REPOSITORY_URL%%/*}
 cosign version
 
-transfer_work=$(mktemp -d -p /tmp elspeth-ghcr-to-ecr.XXXXXX)
+transfer_work=$(mktemp -d -p "$TMPDIR" elspeth-ghcr-to-ecr.XXXXXX)
 chmod 700 "$transfer_work"
 mkdir -m 700 "$transfer_work/docker-config"
 (
@@ -501,14 +483,18 @@ ECR repository.
 
 The scenario roots contain only `backend "s3" {}`. Generate ignored
 `.tfbackend` inputs from the matching examples and replace the bucket and
-region/profile placeholders:
+region/profile placeholders for the chosen root. Check `terraform -chdir=scenario-a
+workspace show` after initialization, substituting the chosen directory.
+Use the matching `-backend-config` and run `scripts/verify-terraform-profiles.py backend`
+before reading state as shown in the [cold-install procedure](../../../docs/runbooks/aws-ecs-cold-install.md#teardown).
 
 ```sh
 cp examples/scenario-a.s3.tfbackend.example examples/scenario-a.s3.tfbackend
-cp examples/scenario-b.s3.tfbackend.example examples/scenario-b.s3.tfbackend
+cp examples/scenario-c.s3.tfbackend.example examples/scenario-c.s3.tfbackend
 ```
 
-The A and B files use separate state keys, S3 server-side encryption, and S3
+Keep one bootstrap `run_id` for all roots. `scenario_id` already isolates their resource names.
+The A and C files use separate state keys, S3 server-side encryption, and S3
 native state locking (`use_lockfile = true`). Their explicit `profile` must
 match the scenario tfvars. Do not make their keys equal.
 
@@ -530,8 +516,7 @@ inventory derives the candidate baseline and absolute tracked source paths from
 the package itself. `scenario-a/codeblind-compatibility.json` records the
 standalone-install facts and the absence of a pre-existing transaction-search
 baseline. It is deterministic package metadata, not an acceptance binding
-artifact. Scenario B retains historical acceptance-only inputs but is not an
-admissible current deployment.
+artifact.
 
 Use only an explicitly selected workspace. The `default` workspace is the
 documented cold-install choice. Re-run the account and region checks before
@@ -588,7 +573,7 @@ surfaces as `state_file_unwritable` or `ca_unreadable` rather than an opaque
 internal error.
 
 ```sh
-acceptance_dir=$(mktemp -d -p /tmp elspeth-source-free-acceptance.XXXXXX)
+acceptance_dir=$(mktemp -d -p "$TMPDIR" elspeth-source-free-acceptance.XXXXXX)
 chmod 700 "$acceptance_dir"
 setfacl -m u:1654:rwx "$acceptance_dir"
 trap 'rm -rf -- "$acceptance_dir"' EXIT
@@ -795,7 +780,7 @@ umask 077
 } >"$acceptance_dir/acceptance.env"
 
 CANDIDATE_ECR_REGISTRY=${CANDIDATE_IMAGE%%/*}
-candidate_pull_work=$(mktemp -d -p /tmp elspeth-candidate-pull.XXXXXX)
+candidate_pull_work=$(mktemp -d -p "$TMPDIR" elspeth-candidate-pull.XXXXXX)
 chmod 700 "$candidate_pull_work"
 mkdir -m 700 "$candidate_pull_work/docker-config"
 (
@@ -901,7 +886,9 @@ for check in verify-s3 verify-bedrock verify-textract; do
 done
 ```
 
-`verify-bedrock-guardrails` is not self-contained like the checks above: it
+### Guardrail probes
+
+`verify-bedrock-guardrails`
 performs a live positive-and-negative call against each Guardrail, so the
 operator supplies the probe texts rather than letting the check invent them.
 Five values are required on the command itself:
@@ -939,7 +926,8 @@ aws ecs describe-task-definition \
   --task-definition "$CANDIDATE_TASK_DEFINITION" \
   --query 'taskDefinition.containerDefinitions[?name==`elspeth-web`] | [0].environment' \
   --output json \
-  | jq -r '.[] | select(.name | test("BEDROCK_GUARDRAIL")) | "\(.name) = \(.value)"'
+  | jq -r '.[] | select(.name == "ELSPETH_WEB__BEDROCK_GUARDRAIL_PROFILES"
+      or .name == "ELSPETH_WEB__BEDROCK_GUARDRAIL_DEFAULT_PROFILES") | "\(.name) = \(.value)"'
 
 aws ecs execute-command \
   --profile "$AWS_PROFILE" --region "$AWS_REGION" \
@@ -1020,8 +1008,7 @@ The ALB idle timeout and the application's declared transport ceiling both use
 30 seconds of transport headroom. `var.composer_timeout_seconds` (default
 `840`) is a positive durable job budget, independent of that socket ceiling.
 A disconnected observer reattaches or polls the same admitted operation; it
-never starts another provider turn. The shipped defaults remain unchanged. Use package and image from the same commit:
-older images reject a job budget above the socket-safe cap.
+never starts another provider turn. The shipped defaults remain unchanged. Use package and image from the same commit.
 
 Composer shows safe live progress and then the completed durable answer, independent of the transport idle ceiling.
 
@@ -1051,7 +1038,7 @@ returned a `422` at the wall clock: six calls summing to roughly 270s
 (45+50+123+29+17+6), the worst of them a 123s thinking tail — the budget was
 consumed by the chain, not by any single call. At `medium` the same graph
 completed in roughly 200s, and the `g01` regression graph was unchanged (184s
-against 192s). The operator decision is recorded on `elspeth-930a163c85`.
+against 192s).
 
 Treat the pin as evidence, not as a default worth tidying: every green
 acceptance result on this module was obtained at `medium`, so changing it
@@ -1138,7 +1125,7 @@ live Aurora CA identifier, and the `readonlyRootFilesystem` split:
 
 ```sh
 CANDIDATE_ECR_REGISTRY=${CANDIDATE_IMAGE%%/*}
-candidate_inspection_work=$(mktemp -d -p /tmp elspeth-candidate-inspection.XXXXXX)
+candidate_inspection_work=$(mktemp -d -p "$TMPDIR" elspeth-candidate-inspection.XXXXXX)
 chmod 700 "$candidate_inspection_work"
 mkdir -m 700 "$candidate_inspection_work/docker-config"
 (
@@ -1224,53 +1211,6 @@ Follow the [cold-install runbook](../../../docs/runbooks/aws-ecs-cold-install.md
 For an image change within the same release, follow the
 [existing-service redeploy runbook](../../../docs/runbooks/aws-ecs-existing-service-redeploy.md).
 
-## Scenario B
-
-**Historical reference — unsupported.** Do not execute the following commands.
-Scenario B stops before storage provisioning or schema initialization; neither
-a fresh account nor an old approved receipt enables this transition.
-
-Use the B backend and tfvars examples only when the OIDC acceptance variant is
-required. Reuse the same `run_id` and permissions-boundary output from the
-single bootstrap; `scenario_id` already isolates Scenario B's names, networks,
-state, and resources from Scenario A:
-
-```sh
-printf '%s\n' compatibility_transition_unsupported >&2
-exit 64
-terraform -chdir=scenario-b init \
-  -backend-config=../examples/scenario-b.s3.tfbackend
-terraform -chdir=scenario-b workspace show
-terraform -chdir=scenario-b workspace select default
-terraform -chdir=scenario-b apply \
-  -var-file=../examples/scenario-b.tfvars
-```
-
-On a fresh Scenario B, leave `cognito_subject_sub` empty for that first
-apply — the subject cannot exist before the apply creates the user pool.
-Then create the acceptance user in the new pool, read its `sub`, and
-re-apply with the value to bind the acceptance identity; the acceptance
-inventory check refuses to run while the pool has no bound subject:
-
-```sh
-printf '%s\n' compatibility_transition_unsupported >&2
-exit 64
-POOL_ID=$(terraform -chdir=scenario-b output -json resolved_inventory \
-  | jq -er '.values.COGNITO_USER_POOL_ID')
-aws cognito-idp admin-create-user \
-  --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-  --user-pool-id "$POOL_ID" --username acceptance-operator \
-  --message-action SUPPRESS
-COGNITO_SUBJECT_SUB=$(aws cognito-idp admin-get-user \
-  --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-  --user-pool-id "$POOL_ID" --username acceptance-operator \
-  --query "UserAttributes[?Name=='sub'].Value | [0]" --output text)
-test -n "$COGNITO_SUBJECT_SUB" && test "$COGNITO_SUBJECT_SUB" != None
-terraform -chdir=scenario-b apply \
-  -var-file=../examples/scenario-b.tfvars \
-  -var "cognito_subject_sub=$COGNITO_SUBJECT_SUB"
-```
-
 ## Outputs and teardown
 
 The roots output the public URL, temporary CA certificate, ECS cluster and
@@ -1278,66 +1218,19 @@ service names, task-role ARN, runtime database secret ARN, resolved inventory,
 and a teardown reminder. These are intended to be useful without reading the
 Terraform source.
 
-For teardown, select the same backend config and exact workspace used for
-installation, verify both explicit AWS profiles, account, and region again.
-Drain each applied service and prove it has no running tasks before destroying
-its state:
+For the disposable installation you just created, inventory **every** applied
+scenario and workspace, including Scenario C. Match the run ID, account, region,
+profiles, backend and workspace against the installation record. Stop on any
+error, unknown owner or shared resource. Preserve required records first.
 
-For Scenario A qualification, first reinitialize the backend from its explicit
-file and verify the initialized local backend evidence before reading outputs,
-planning, or destroying:
-
-```sh
-terraform -chdir=scenario-a init -reconfigure \
-  -backend-config=../examples/scenario-a.s3.tfbackend
-python3 scripts/verify-terraform-profiles.py backend \
-  --backend-state scenario-a/.terraform/terraform.tfstate \
-  --installer-profile "$AWS_PROFILE" \
-  --forbidden-profile "$AWS_ROOT_PROFILE"
-```
-
-The qualifying path then creates a saved destroy plan, records it with
-`terraform show -json`, runs `scripts/verify-terraform-profiles.py plan` with
-the exact installer, IAM-lifecycle, and forbidden profiles, and only then
-applies that saved plan. The cold-install runbook carries the exhaustive
-commands; the shorter cleanup example below is not qualification evidence.
-
-```sh
-drain_scenario_service() {
-  scenario_dir=$1
-  cluster=$(terraform -chdir="$scenario_dir" output -raw cluster_name)
-  service=$(terraform -chdir="$scenario_dir" output -raw service_name)
-  aws ecs update-service \
-    --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-    --cluster "$cluster" --service "$service" --desired-count 0 >/dev/null
-  aws ecs wait services-stable \
-    --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-    --cluster "$cluster" --services "$service"
-  aws ecs list-tasks \
-    --profile "$AWS_PROFILE" --region "$AWS_REGION" \
-    --cluster "$cluster" --service-name "$service" \
-    --desired-status RUNNING --output json \
-    | jq -e '.taskArns | length == 0'
-}
-
-if terraform -chdir=scenario-b state list | grep -qx 'module.scenario.aws_ecs_service.web'; then
-  drain_scenario_service scenario-b
-  terraform -chdir=scenario-b destroy \
-    -var-file=../examples/scenario-b.tfvars
-fi
-
-drain_scenario_service scenario-a
-terraform -chdir=scenario-a destroy \
-  -var-file=../examples/scenario-a.tfvars
-```
-
-Once every scenario state is empty, destroy bootstrap last with the same two
-profiles:
-
-```sh
-terraform -chdir=bootstrap destroy \
-  -var-file=../examples/bootstrap.tfvars
-```
+Follow [Teardown](../../../docs/runbooks/aws-ecs-cold-install.md#teardown)
+for each applied root, using its own directory, backend, workspace and tfvars
+throughout. For Scenario C use `scenario-c`, `scenario-c.s3.tfbackend` and
+`scenario-c.tfvars`. Drain each service, verify zero running tasks, review
+and verify its saved destroy plan and confirm its state is empty before moving
+on. The versioned state bucket has no `force_destroy`. Complete the
+[state and version checks](../../../docs/runbooks/aws-ecs-cold-install.md#empty-the-disposable-state-bucket)
+once for all roots before destroying bootstrap.
 
 Terraform's provider split and resource dependencies ensure the normal
 installer removes inline policies and the known managed attachment before the
@@ -1351,7 +1244,7 @@ After the bootstrap destroy succeeds — both destroys still need those
 policies — detach and delete all six through the same paths used to attach
 them.
 
-### Container Insights log-group orphan on redeploy (R2-D3, elspeth-a229c247a1)
+### Container Insights log-group orphan on redeploy
 
 `module.scenario.aws_cloudwatch_log_group.container_insights` shares the
 exact name ECS's service-linked role auto-creates for the cluster's

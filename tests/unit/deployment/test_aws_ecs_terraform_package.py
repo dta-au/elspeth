@@ -951,7 +951,7 @@ def test_scenario_backends_are_partial_locked_encrypted_and_isolated() -> None:
         "workspace show",
         "-backend-config",
         "scenario-a.s3.tfbackend",
-        "scenario-b.s3.tfbackend",
+        "scenario-c.s3.tfbackend",
     ):
         assert phrase in readme
 
@@ -1931,7 +1931,7 @@ def test_same_release_rollout_verifies_the_primary_task_and_running_digest() -> 
         "and .failedTasks == 0",
         'test "${#RUNNING_TASKS[@]}" = 1',
         ".tasks[0].containers[] | select(.name == $name) | .imageDigest",
-        'test "$RUNNING_DIGEST" = "$SCAN_DIGEST"',
+        '[[ "$RUNNING_DIGEST" == "$SCAN_DIGEST" || "$RUNNING_DIGEST" == "$IMAGE_DIGEST" ]]',
     ):
         assert check in proof
 
@@ -1942,17 +1942,33 @@ def test_teardown_drains_each_applied_service_before_destroy() -> None:
     section = readme[start : readme.index("### Container Insights", start)]
 
     for marker in (
-        "drain_scenario_service()",
+        "aws-ecs-cold-install.md#teardown",
+        "aws-ecs-cold-install.md#empty-the-disposable-state-bucket",
+        "scenario-c.s3.tfbackend",
+        "scenario-c.tfvars",
+    ):
+        assert marker in section
+    assert "terraform -chdir=scenario-b destroy" not in section
+    assert "terraform -chdir=bootstrap destroy" not in section
+    runbook = (REPO_ROOT / "docs/runbooks/aws-ecs-cold-install.md").read_text(encoding="utf-8")
+    teardown = runbook[runbook.index("## Teardown") :]
+    ordered = (
         "--desired-count 0",
         "services-stable",
         "--desired-status RUNNING",
         ".taskArns | length == 0",
-        "drain_scenario_service scenario-b",
-        "drain_scenario_service scenario-a",
-    ):
-        assert marker in section
-    assert section.index("drain_scenario_service scenario-b") < section.index("terraform -chdir=scenario-b destroy")
-    assert section.index("drain_scenario_service scenario-a") < section.index("terraform -chdir=scenario-a destroy")
+        "terraform -chdir=scenario-a plan -destroy",
+        "terraform -chdir=scenario-a apply .terraform/scenario-a-destroy.tfplan",
+        'empty_state_bucket "$STATE_BUCKET"',
+        "terraform -chdir=bootstrap plan -destroy",
+    )
+    positions = [teardown.index(command) for command in ordered]
+    assert positions == sorted(positions)
+    for scenario in ("scenario-a", "scenario-b", "scenario-c"):
+        backend = _text(f"examples/{scenario}.s3.tfbackend.example")
+        assert f'"elspeth/{scenario}/terraform.tfstate"' in backend
+        for output in ("cluster_name", "service_name"):
+            assert f'output "{output}"' in _text(f"{scenario}/outputs.tf")
 
 
 def test_fresh_machine_pulls_the_candidate_before_local_inspection() -> None:
@@ -1986,7 +2002,7 @@ def test_private_candidate_pulls_use_isolated_ecr_credentials_for_registry_comma
 
     for section, work_variable, registry_commands in auth_blocks:
         registry = "CANDIDATE_ECR_REGISTRY=${CANDIDATE_IMAGE%%/*}"
-        work_create = f"{work_variable}=$(mktemp -d -p /tmp "
+        work_create = f'{work_variable}=$(mktemp -d -p "$TMPDIR" '
         docker_config = f'export DOCKER_CONFIG="${work_variable}/docker-config"'
         cleanup = (
             f"""trap 'docker logout "$CANDIDATE_ECR_REGISTRY" >/dev/null 2>&1 || true; """

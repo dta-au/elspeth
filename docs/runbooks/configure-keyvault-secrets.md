@@ -160,8 +160,10 @@ az keyvault secret set \
   --value "$AZURE_OPENAI_ENDPOINT" \
   --output none
 
-# ELSPETH fingerprint key (used for secret fingerprinting in audit trail)
-openssl rand -hex 32 >"$SECRET_FILE"
+# Generate the audit fingerprint key once for a new installation. Keep it for later runs.
+fingerprint_key=$(openssl rand -hex 32)
+printf '%s' "$fingerprint_key" >"$SECRET_FILE"
+unset fingerprint_key
 az keyvault secret set \
   --vault-name "$VAULT_NAME" \
   --name "elspeth-fingerprint-key" \

@@ -120,7 +120,7 @@ real agency credentials are required.
 
 ```bash
 cd gateway
-uv run --frozen python -m mock.stack
+uv run --frozen --extra test --no-default-groups python -m mock.stack
 ```
 
 Once it prints its ready message, it echoes a ready-to-paste `curl`
@@ -191,6 +191,7 @@ gateway:
    provenance gate.** The supported production deployment for this
    delivery is ELSPETH AWS Terraform Scenario C; it admits images by
    digest, not by floating tag.
+   **Not yet met in 0.8.22:** Scenario C has yet to pass acceptance in a live installation.
 
 No stage requires ELSPETH maintainers to receive your agency's live
 credentials or proprietary payloads.
