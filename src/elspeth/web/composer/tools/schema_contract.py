@@ -381,15 +381,18 @@ def _disclose_runtime_naming_constraints(schema: MutableMapping[str, Any]) -> No
 
     source_properties = properties["source"]["properties"]
     _disclose_connection_name_constraints(source_properties["on_success"])
+    source_properties["on_success"]["not"]["anyOf"][0]["enum"].append("discard")
 
     named_source = properties["sources"]["additionalProperties"]
     _disclose_connection_name_constraints(named_source["properties"]["on_success"])
+    named_source["properties"]["on_success"]["not"]["anyOf"][0]["enum"].append("discard")
     _disclose_property_name_source_rule(properties["sources"])
 
     node_properties = properties["nodes"]["items"]["properties"]
     _disclose_node_name_constraints(node_properties["id"])
     _disclose_connection_name_constraints(node_properties["input"])
     _disclose_connection_name_constraints(node_properties["on_success"])
+    node_properties["on_success"]["not"]["anyOf"][0]["enum"].append("discard")
     _disclose_sink_name_constraints(node_properties["on_error"])
     _disclose_connection_name_constraints(node_properties["fork_to"]["items"])
     _disclose_connection_name_constraints(node_properties["branches"]["items"])
@@ -401,6 +404,7 @@ def _disclose_runtime_naming_constraints(schema: MutableMapping[str, Any]) -> No
 
     output_properties = properties["outputs"]["items"]["properties"]
     _disclose_sink_name_constraints(output_properties["sink_name"])
+    output_properties["sink_name"]["not"]["anyOf"][0]["enum"].append("discard")
     _disclose_sink_name_constraints(output_properties["on_write_failure"])
 
 

@@ -123,6 +123,7 @@ Pipelines have one or more named sources, zero or more structural/processing
 nodes, explicit connections, and one or more named outputs. Match `on_success`,
 `fork_to` and named `routes` destinations to downstream inputs, branch
 bindings or `sink_name`. Gate targets `fork` and `discard` are special.
+Never name an output or connection `discard`.
 New sources, transforms, aggregations, gates and sinks require an explicit non-empty
 failure choice. Do not rely on an implicit discard default. Choose `discard`
 or an eligible named route according to the requested workflow; named routing

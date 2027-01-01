@@ -1625,13 +1625,13 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
         "An output's sink_name breaks the name rules, or is a reserved name.",
         f"Choose a lowercase sink_name of 1-{_MAX_NODE_NAME_LENGTH} characters that starts with a letter, a digit or one "
         "underscore and uses only letters, digits, underscores and hyphens. Do not use a reserved name "
-        f"({_RESERVED_NAMES}). Update every route and edge that names the output.",
+        f"({_RESERVED_NAMES}) or 'discard'. Update every route and edge that names the output.",
     ),
     DirectValidationGuidance(
         "connection_label_invalid",
         "A routing label is missing, blank, or invalid for its field.",
         f"Use a name {_CONNECTION_NAME_RULE}; 'fork' is valid only as a route destination. Name the intended connection or sink, "
-        "or omit the field where allowed. Rename both ends of a connection together. List each branch once.",
+        "or omit the field where allowed. Never name a connection 'discard'. Rename both ends together. List each branch once.",
     ),
     DirectValidationGuidance(
         "contract_probe_failed",

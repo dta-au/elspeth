@@ -358,12 +358,14 @@ def _composer_node_id_validation_message(node_id: str, node_type: str) -> str | 
         )
     if node_id in _RESERVED_EDGE_LABELS:
         return f"{label} '{node_id}' is reserved. Reserved: {sorted(_RESERVED_EDGE_LABELS)}"
+    if node_type == "queue" and (message := _label_message(node_id, field_label=label)) is not None:
+        return message
     if node_id.startswith("__"):
         return f"{label} '{node_id}' starts with '__', which is reserved for system edges"
     return None
 
 
-def _label_message(value: str, *, field_label: str) -> str | None:
+def _label_message(value: str, *, field_label: str, allow_discard: bool = False) -> str | None:
     """Return the runtime's own rejection for a connection/sink label, or ``None``.
 
     Calls ``core/config.py::_validate_connection_or_sink_name`` — the exact
@@ -374,7 +376,7 @@ def _label_message(value: str, *, field_label: str) -> str | None:
     Callers own the empty-check wording, which differs per field upstream.
     """
     try:
-        _validate_connection_or_sink_name(value, field_label=field_label)
+        _validate_connection_or_sink_name(value, field_label=field_label, allow_discard=allow_discard)
     except ValueError as exc:
         return str(exc)
     return None
@@ -434,8 +436,8 @@ def _routing_label_errors(
     def add(component: str, message: str, code: str = "connection_label_invalid") -> None:
         found.append(ValidationEntry(component, message, "high", code))
 
-    def label(component: str, value: str, field_label: str) -> None:
-        message = _label_message(value, field_label=field_label)
+    def label(component: str, value: str, field_label: str, *, allow_discard: bool = False) -> None:
+        message = _label_message(value, field_label=field_label, allow_discard=allow_discard)
         if message is not None:
             add(component, message)
 
@@ -448,6 +450,8 @@ def _routing_label_errors(
 
     for node in nodes:
         component = f"node:{node.id}"
+        if node.id == "discard" and node.node_type in ("aggregation", "coalesce") and node.on_success is None:
+            label(component, node.id, f"{node.node_type.capitalize()} output connection name")
         if node.node_type in ("transform", "aggregation", "gate"):
             kind = {"transform": "Transform", "aggregation": "Aggregation", "gate": "Gate"}[node.node_type]
             if node.input is None or not node.input.strip():
@@ -481,7 +485,7 @@ def _routing_label_errors(
                 if not route_label:
                     add(component, "Route labels must not be empty")
                 else:
-                    label(component, route_label, "Route label")
+                    label(component, route_label, "Route label", allow_discard=True)
                 if destination in (_FORK_ROUTE_TARGET, _DISCARD_ROUTE_TARGET):
                     continue
                 if destination == "continue":
@@ -497,7 +501,7 @@ def _routing_label_errors(
                 if not branch or not branch.strip():
                     add(component, "Fork branch names must not be empty")
                 else:
-                    label(component, branch, "Fork branch name")
+                    label(component, branch, "Fork branch name", allow_discard=True)
         elif node.node_type == "collector":
             # Wording tracks CollectorSettings' own validators (core/config.py)
             # so a repair loop reads one message on both surfaces.
@@ -542,7 +546,7 @@ def _routing_label_errors(
                 if key in seen_keys:
                     add(component, f"{kind} branch names collide after trimming whitespace: '{key}' is declared twice")
                 seen_keys.add(key)
-                label(component, key, f"{kind} branch name")
+                label(component, key, f"{kind} branch name", allow_discard=True)
                 label(component, connection.strip(), f"{kind} branch '{key}' input connection")
             if node.node_type == "coalesce":
                 if node.on_success is not None:

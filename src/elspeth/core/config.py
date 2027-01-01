@@ -286,12 +286,14 @@ def _validate_connection_name_chars(value: str, *, field_label: str) -> None:
         )
 
 
-def _validate_connection_or_sink_name(value: str, *, field_label: str) -> str:
+def _validate_connection_or_sink_name(value: str, *, field_label: str, allow_discard: bool = False) -> str:
     """Validate user-supplied connection/sink identifiers used for routing."""
     _validate_max_length(value, field_label=field_label, max_length=_MAX_CONNECTION_NAME_LENGTH)
     _validate_connection_name_chars(value, field_label=field_label)
     if value in _RESERVED_EDGE_LABELS:
         raise ValueError(f"{field_label} '{value}' is reserved. Reserved: {sorted(_RESERVED_EDGE_LABELS)}")
+    if value == "discard" and not allow_discard:
+        raise ValueError("Choose another name. An output or connection cannot be called 'discard'.")
     if value.startswith("__"):
         raise ValueError(f"{field_label} '{value}' starts with '__', which is reserved for system edges")
     return value
@@ -306,6 +308,8 @@ def validate_sink_name(value: str, *, field_label: str = "Sink name") -> str:
     _validate_connection_name_chars(value, field_label=field_label)
     if value in _RESERVED_EDGE_LABELS:
         raise ValueError(f"{field_label} '{value}' is reserved. Reserved: {sorted(_RESERVED_EDGE_LABELS)}")
+    if value == "discard":
+        raise ValueError("Choose another name. An output or connection cannot be called 'discard'.")
     if value.startswith("__"):
         raise ValueError(f"{field_label} '{value}' starts with '__', which is reserved for system edges")
     return value
@@ -751,6 +755,8 @@ class AggregationSettings(BaseModel):
         error = self.output_mode.expected_output_count_error(self.expected_output_count)
         if error is not None:
             raise ValueError(error)
+        if self.on_success is None:
+            _validate_connection_or_sink_name(self.name, field_label="Aggregation output connection name")
         return self
 
 
@@ -874,7 +880,7 @@ class GateSettings(BaseModel):
         for label, destination in v.items():
             if not label:
                 raise ValueError("Route labels must not be empty")
-            _validate_connection_or_sink_name(label, field_label="Route label")
+            _validate_connection_or_sink_name(label, field_label="Route label", allow_discard=True)
 
             # "fork" is consumed by fork_to branch wiring; "discard" is a
             # virtual terminal gate destination resolved during DAG build.
@@ -923,7 +929,7 @@ class GateSettings(BaseModel):
             if not branch or not branch.strip():
                 raise ValueError("Fork branch names must not be empty")
             value = branch.strip()
-            _validate_connection_or_sink_name(value, field_label="Fork branch name")
+            _validate_connection_or_sink_name(value, field_label="Fork branch name", allow_discard=True)
             stripped.append(value)
         return stripped
 
@@ -1126,7 +1132,7 @@ class CoalesceSettings(BaseModel):
                 raise ValueError(f"Coalesce branch '{branch_name}' input connection must not be empty")
             key = branch_name.strip()
             val = input_connection.strip()
-            _validate_connection_or_sink_name(key, field_label="Coalesce branch name")
+            _validate_connection_or_sink_name(key, field_label="Coalesce branch name", allow_discard=True)
             _validate_connection_or_sink_name(val, field_label=f"Coalesce branch '{key}' input connection")
             # min_length=2 is enforced on the raw mapping, so trimming must not
             # be allowed to collapse two declared branches into one — branch
@@ -1170,6 +1176,8 @@ class CoalesceSettings(BaseModel):
             raise ValueError(
                 f"Coalesce '{self.name}': select_branch '{self.select_branch}' must be one of the expected branches: {sorted(self.branches.keys())}"
             )
+        if self.on_success is None:
+            _validate_connection_or_sink_name(self.name, field_label="Coalesce output connection name")
         return self
 
     @field_validator("on_success")
@@ -1328,7 +1336,7 @@ class RowUnionSettings(BaseModel):
                 raise ValueError(f"row_union branch '{branch_name}' input connection must not be empty")
             key = branch_name.strip()
             val = input_connection.strip()
-            _validate_connection_or_sink_name(key, field_label="row_union branch name")
+            _validate_connection_or_sink_name(key, field_label="row_union branch name", allow_discard=True)
             _validate_connection_or_sink_name(val, field_label=f"row_union branch '{key}' input connection")
             # min_length=2 is enforced on the raw mapping, so trimming must not
             # be allowed to collapse two declared branches into one — group size
@@ -2438,6 +2446,8 @@ class ElspethSettings(BaseModel):
             _validate_node_name_chars(queue_name, field_label="Queue name")
             if queue_name in _RESERVED_EDGE_LABELS:
                 raise ValueError(f"Queue name '{queue_name}' is reserved. Reserved queue/edge labels: {sorted(_RESERVED_EDGE_LABELS)}")
+            if queue_name == "discard":
+                raise ValueError("Choose another name. An output or connection cannot be called 'discard'.")
             if queue_name.startswith("__"):
                 raise ValueError(f"Queue name '{queue_name}' starts with '__', which is reserved for system edges")
         return v

@@ -524,8 +524,8 @@ class TestAmbiguousContinueFallthrough:
         discard_edges = [edge for edge in graph.get_edges() if edge.label == "false" and edge.to_node == NodeID("discard")]
         assert discard_edges == []
 
-    def test_gate_discard_route_prefers_real_sink_named_discard(self, plugin_manager: Any) -> None:
-        """A real sink named 'discard' must not be shadowed by the virtual drop sentinel."""
+    def test_gate_route_prefers_real_sink_destination(self, plugin_manager: Any) -> None:
+        """A named sink destination must not be treated as a virtual route."""
         from elspeth.cli_helpers import instantiate_plugins_from_config
         from elspeth.contracts import RouteDestination
         from elspeth.contracts.types import GateName, SinkName
@@ -555,14 +555,14 @@ class TestAmbiguousContinueFallthrough:
                     input="source_out",
                     condition="True",
                     on_error="discard",
-                    routes={"true": "discard", "false": "output"},
+                    routes={"true": "retained", "false": "output"},
                 ),
             ],
             sinks={
-                "discard": SinkSettings(
+                "retained": SinkSettings(
                     plugin="json",
                     on_write_failure="discard",
-                    options={"path": "discard.json", "schema": {"mode": "observed"}},
+                    options={"path": "retained.json", "schema": {"mode": "observed"}},
                 ),
                 "output": SinkSettings(
                     plugin="json",
@@ -583,11 +583,11 @@ class TestAmbiguousContinueFallthrough:
         )
 
         gate_id = graph.get_config_gate_id_map()[GateName("router")]
-        assert graph.get_route_resolution_map()[(gate_id, "true")] == RouteDestination.sink(SinkName("discard"))
-        assert graph.get_route_label(str(gate_id), SinkName("discard")) == "true"
+        assert graph.get_route_resolution_map()[(gate_id, "true")] == RouteDestination.sink(SinkName("retained"))
+        assert graph.get_route_label(str(gate_id), SinkName("retained")) == "true"
 
-    def test_gate_discard_route_prefers_real_connection_named_discard(self, plugin_manager: Any) -> None:
-        """A real connection named 'discard' must route to its consumer before virtual drop fallback."""
+    def test_gate_route_prefers_real_connection_destination(self, plugin_manager: Any) -> None:
+        """A named connection destination must route to its consumer."""
         from elspeth.cli_helpers import instantiate_plugins_from_config
         from elspeth.contracts import RouteDestination
         from elspeth.contracts.types import GateName
@@ -618,14 +618,14 @@ class TestAmbiguousContinueFallthrough:
                     input="source_out",
                     condition="True",
                     on_error="discard",
-                    routes={"true": "discard", "false": "output"},
+                    routes={"true": "retained", "false": "output"},
                 ),
             ],
             transforms=[
                 TransformSettings(
-                    name="after_discard_route",
+                    name="after_retained_route",
                     plugin="passthrough",
-                    input="discard",
+                    input="retained",
                     on_success="output",
                     on_error="discard",
                     options={"schema": {"mode": "observed"}},

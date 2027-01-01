@@ -772,15 +772,12 @@ def build_execution_graph(
 
         config_gate_schema_inputs.append((gid, gate_config.name, gate_config.input))
 
-        # Gate routes to fork/sinks immediately. Connection-name routes are
-        # deferred until the consumer registry exists. A literal "discard"
-        # route is also deferred unless a real sink by that name exists, so a
-        # real connection named "discard" can win before the virtual-drop
-        # sentinel fallback is applied.
         for route_label, target in gate_config.routes.items():
             if target == "fork":
                 # Fork is a special routing mode - handled by fork_to branches
                 graph.add_route_resolution_entry(gid, route_label, RouteDestination.fork())
+            elif target == "discard":
+                graph.add_route_resolution_entry(gid, route_label, RouteDestination.discard())
             elif SinkName(target) in sink_ids:
                 target_sink_id = sink_ids[SinkName(target)]
                 graph.add_edge(gid, target_sink_id, label=route_label, mode=RoutingMode.MOVE)
@@ -1481,11 +1478,6 @@ def build_execution_graph(
         )
 
     for gate_id, route_label, target in gate_route_connections:
-        if target == "discard" and target not in consumers:
-            # No real sink or consumer claimed this target. It remains the
-            # virtual drop sentinel and must not create a dangling producer.
-            continue
-
         gate_connection_key = (gate_id, target)
         gate_connection_route_labels[gate_connection_key].append(route_label)
 
@@ -1595,8 +1587,6 @@ def build_execution_graph(
     for gate_id, route_label, target in gate_route_connections:
         if target in consumers:
             graph.add_route_resolution_entry(gate_id, route_label, RouteDestination.processing_node(consumers[target]))
-        elif target == "discard":
-            graph.add_route_resolution_entry(gate_id, route_label, RouteDestination.discard())
         else:
             suggestions = _suggest_similar(target, sorted(consumers.keys()))
             hint = f" Did you mean: {', '.join(suggestions)}?" if suggestions else ""

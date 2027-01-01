@@ -1091,13 +1091,14 @@ queues:
 The queue's name is both its DAG node name and the connection name producers
 publish to (`on_success: inbound`) and the consumer reads from
 (`input: inbound`). Queue names follow the same rules as source names
-(lowercase, globally unique, no reserved labels, no leading `__`).
+(lowercase, globally unique, no reserved labels, no leading `__`) and cannot be `discard`.
 
 ---
 
 ## Sink Settings
 
 Named output destinations. At least one required.
+An output name cannot be `discard`; that exact word means no output on failure and gate routes.
 
 ```yaml
 sinks:
