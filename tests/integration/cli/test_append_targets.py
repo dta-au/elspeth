@@ -597,3 +597,28 @@ def test_a_file_that_a_dependency_replaces_does_not_stop_the_run(tmp_path, mode)
     result = run(tmp_path, cfg)
     assert result.exit_code == 0, result.output
     assert [record["name"] for record in read(shared)] == ["fresh", "new"]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"mode": "append"},
+        {"mode": "${WRITE_MODE:-append}"},
+        {"collision_policy": "auto_increment"},
+        {"collision_policy": "${WRITE_POLICY:-auto_increment}"},
+    ],
+)
+def test_a_dependency_that_keeps_the_file_does_not_excuse_it(tmp_path, options):
+    first, child = tmp_path / "first", tmp_path / "child"
+    first_cfg = config(first, [row(0, "aux", "first", added="x")])
+    (first / "settings.yaml").write_text(yaml.safe_dump(first_cfg, sort_keys=False), encoding="utf-8")
+    child_cfg = config(child, [row(0, "aux", "fresh", added="x")])
+    child_cfg["sinks"]["aux"]["options"].update(options)
+    shared = child / "aux.csv"
+    (child / "settings.yaml").write_text(yaml.safe_dump(child_cfg, sort_keys=False), encoding="utf-8")
+    cfg = config(tmp_path, [row(1, "aux", "new", added="y")], append=True)
+    cfg["sinks"]["aux"]["options"]["path"] = str(shared)
+    cfg["depends_on"] = [{"name": name, "settings": f"{name}/settings.yaml"} for name in ("first", "child")]
+    shared.write_bytes(b'"open')
+    early(tmp_path, shared, b'"open', run(tmp_path, cfg), "inside a quoted cell")
+    assert not (first / "aux.csv").exists() and sorted(child.glob("aux*.csv")) == [shared]
