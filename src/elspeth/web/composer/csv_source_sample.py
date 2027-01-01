@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import codecs
 import io
+from contextlib import closing
 from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import override
 
 from elspeth.contracts.audit import ValidationErrorSchemaMode
@@ -14,12 +17,30 @@ from elspeth.contracts.plugin_context import PluginContext, ValidationErrorToken
 from elspeth.contracts.schema_contract import PipelineRow
 from elspeth.contracts.source_end import SourceNotReadToEndError
 from elspeth.plugins.infrastructure.config_base import PluginConfigError
-from elspeth.plugins.infrastructure.text_decoding import EscapedTextPieces
+from elspeth.plugins.infrastructure.text_decoding import EscapedTextPieces, decoding_codec
 from elspeth.plugins.sources.csv_source import CSVSource
+from elspeth.plugins.sources.json_source import JSONSource
+from elspeth.plugins.sources.text_source import TextSource
 from elspeth.web.composer.state import SourceSpec
 
 # Its last bytes decide the characters of the first record, so a cut file says nothing certain about any row.
 _NOT_READABLE_IN_PARTS = "punycode"
+FILE_READERS: dict[str, type[CSVSource | JSONSource | TextSource]] = {cls.name: cls for cls in (CSVSource, JSONSource, TextSource)}
+READ_SETTINGS = frozenset({"encoding", "delimiter", "skip_rows", "columns", "format", "data_key", "skip_blank_lines", "strip_whitespace"})
+
+
+def source_read_settings(source: SourceSpec) -> tuple[tuple[str, object], ...]:
+    """Return the settings that decide which rows a file gives, as the reader resolves them."""
+    if source.plugin not in FILE_READERS:
+        return ()
+    config = {k: deep_thaw(v) for k, v in source.options.items() if k in READ_SETTINGS or k in {"path", "column"}}
+    config.update(schema={"mode": "observed"}, on_validation_failure="discard")
+    settings = FILE_READERS[source.plugin].config_model.model_validate(config).model_dump(include=set(READ_SETTINGS))
+    settings["encoding"] = codecs.lookup(decoding_codec(settings["encoding"])).name
+    if "format" in settings and settings["format"] is None:
+        with closing(JSONSource(config)) as reader:
+            settings["format"] = reader._format
+    return tuple(sorted(settings.items()))
 
 
 def can_read_csv_prefix(encoding: str, *, cut: bool) -> bool:
@@ -61,6 +82,22 @@ class _SampleContext(PluginContext):
         contract_violation: ContractViolation | None = None,
     ) -> ValidationErrorToken:
         return ValidationErrorToken(row_id="sample", node_id="source", error_id="sample", destination=destination)
+
+
+def source_card_summary(source: SourceSpec, draft: str) -> str:
+    from elspeth.web.composer.tools._common import _source_options_for_prevalidation
+
+    filename = Path(source.options["path"]).name.removeprefix(f"{source.options['blob_ref']}_")
+    config = deep_thaw(_source_options_for_prevalidation(source.options))
+    try:
+        with TemporaryDirectory() as directory:
+            copy = Path(directory) / f"review_{filename}"
+            copy.write_bytes(draft.encode("utf-8"))
+            with closing(FILE_READERS[source.plugin]({**config, "path": str(copy), "on_validation_failure": "count"})) as reader:
+                count = sum(1 for _ in reader.load(_SampleContext(run_id="preview", config={}, node_id="source")))
+    except (PluginConfigError, SourceNotReadToEndError, ValueError, OSError):
+        return f"{filename}: rows couldn't be counted"
+    return f"{filename}: {count} {'row' if count == 1 else 'rows'}"
 
 
 def sample_csv_source(source: SourceSpec, *, content: bytes, total_size_bytes: int, max_rows: int = 100) -> CSVSourceSample:

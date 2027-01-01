@@ -352,8 +352,8 @@ function getCardPresentation(
     case "invented_source":
       return {
         title: "Source data",
-        line: byLlm ? "The LLM invented this source data — review before fetching." : "Review this source data before fetching.",
-        acceptAriaLabel: byLlm ? "Acknowledge the invented source data" : "Acknowledge the source data",
+        line: <span style={{ overflowWrap: "anywhere" }}>{event.source_summary ?? "Review this source data before fetching."}</span>,
+        acceptAriaLabel: "Acknowledge the source data",
       };
     case "source_data_contract":
       return {
@@ -557,15 +557,7 @@ export function AcknowledgementCard({
   const promptHasOwnCardSlot = slotViews.slots.some(hasOwnCard);
   const promptSlotsAllOwnCard = promptHasSlot && slotViews.slots.every(hasOwnCard);
   const promptReviewAvailable = promptDisplay?.reviewAvailable === true && slotViews.failure === null;
-  const valueIsLong =
-    llmDraft.length > 140 || llmDraft.split("\n").length > 4;
-  // invented_source shows pretty-printed JSON; short values inline, long
-  // values behind the View expander.  The prompt template is ALWAYS behind
-  // an expander — opened by the primary button's first stage.
-  const hasViewExpander =
-    requiresPromptView ||
-    (event.kind === "invented_source" && valueIsLong);
-  const hasInlineValue = event.kind === "invented_source" && !valueIsLong;
+  const hasViewExpander = requiresPromptView || event.kind === "invented_source";
 
   const acceptDisabled = primaryButtonsDisabled;
   // A decision that is shown by value is acknowledged by value: no values, no
@@ -735,11 +727,9 @@ export function AcknowledgementCard({
           ? expanded
             ? "Hide prompt"
             : ACKNOWLEDGEMENT_VIEW_PROMPT_LABEL
-          : expanded
-            ? "Hide"
-            : "View"}
+          : expanded ? "Show less" : "Show all"}
       </Button>
-      {expanded &&
+      {(expanded || !requiresPromptView) &&
         (requiresPromptView && promptDisplay !== null ? (
           <div
             id={valueRegionId}
@@ -858,11 +848,11 @@ export function AcknowledgementCard({
             )}
           </div>
         ) : (
-          <div id={valueRegionId}>
+          <div id={valueRegionId} role="region" aria-label="File contents" tabIndex={0}
+            style={{ width: "100%", maxHeight: expanded ? undefined : "14rem", overflow: "auto" }}>
             <CodeBlock
               code={llmDraft}
               prettyJson
-              ariaLabel="Invented source data"
             />
           </div>
         ))}
@@ -980,14 +970,6 @@ export function AcknowledgementCard({
             Use my earlier answer
           </Button>
         </div>
-      )}
-
-      {hasInlineValue && (
-        <CodeBlock
-          code={llmDraft}
-          prettyJson
-          ariaLabel="Invented source data"
-        />
       )}
 
       {displayedError !== null && (

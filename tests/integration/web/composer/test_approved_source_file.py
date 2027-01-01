@@ -20,8 +20,9 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.bounded_json import JSON_MAX_TOTAL_UTF8_BYTES
 from elspeth.web.execution.retained_inputs import read_retained_input
 from elspeth.web.execution.service import RunBridgeUnsettledError
+from elspeth.web.interpretation_state import strip_authoring_options
 from elspeth.web.sessions.converters import state_from_record
-from elspeth.web.sessions.models import session_operation_fences_table
+from elspeth.web.sessions.models import blobs_table, session_operation_fences_table
 from elspeth.web.sessions.protocol import CompositionStateData
 from tests.helpers import execution_custody
 from tests.helpers.composer_operations import message_body, submit_and_settle
@@ -374,21 +375,63 @@ async def test_fork_and_yaml_rebind_read_the_same_rows(tmp_path, monkeypatch, ex
 
 
 @pytest.mark.asyncio
-async def test_verbatim_source_and_upload_need_no_invented_rows_card(tmp_path, monkeypatch, execution_fixture):
+async def test_uploaded_csv_bind_never_auto_declares_or_requests_file_review(tmp_path, monkeypatch, execution_fixture):
     async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, _):
         s.app.state.execution_service._blob_service = s.app.state.blob_service
         await s.answer_source_card()
         await _ready(s)
-        replies = await _turn(s, "Use these rows exactly:\n" + ORIGINAL, _create(ORIGINAL), "connect new")
-        assert replies[1]["success"]
+        uploaded = await s.client.post(f"{s.url}/blobs", files={"file": ("colours.csv", ORIGINAL.encode(), "text/csv")})
+        assert uploaded.status_code == 201, uploaded.text
+        tool, args = _connect(uploaded.json()["id"])
+        args["options"] = {"schema": {"mode": "observed"}}
+        step = _pipeline(s.session_id, {})["nodes"][0]
+        replies = await _turn(s, "Use my upload.", ("upsert_node", step), (tool, args))
+        assert all(reply["success"] for reply in replies), replies
         head = await s.app.state.session_service.get_current_state(s.session_id)
-        assert "source_authoring" not in head.sources["source"]["options"]
+        options = head.sources["source"]["options"]
+        assert "source_authoring" not in options
+        assert options["schema"] == {"mode": "observed"}
         await _ready(s)
         await _run(s, ORIGINAL)
 
 
+_HEADER = "colour,size\n"
+_TEN = [f"colour{n},{n}\n" for n in range(1, 11)]
+_PASTED = _HEADER + "".join(_TEN)
+
+
 @pytest.mark.asyncio
-async def test_source_file_is_reviewed_before_its_first_run(tmp_path, monkeypatch, execution_fixture):
+@pytest.mark.parametrize(
+    ("written", "modality"),
+    [
+        pytest.param(_PASTED, "verbatim", id="all-ten"),
+        pytest.param(_HEADER + "".join(_TEN[:6]), "verbatim", id="first-six"),
+        pytest.param(_HEADER + "".join(_TEN[:4] + _TEN[5:]), "llm_generated", id="omitted-middle"),
+        pytest.param(_PASTED.replace("colour3,3", "colour3,4"), "llm_generated", id="changed-value"),
+    ],
+)
+async def test_model_saved_rows_need_approval(tmp_path, monkeypatch, execution_fixture, written, modality):
+    async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, _):
+        s.app.state.execution_service._blob_service = s.app.state.blob_service
+        await s.answer_source_card()
+        await _ready(s)
+        replies = await _turn(s, "Use these ten rows:\n" + _PASTED, _create(written), "connect new")
+        assert replies[1]["success"], replies
+        with s.app.state.session_engine.connect() as conn:
+            blob = conn.execute(select(blobs_table).where(blobs_table.c.id == replies[0]["data"]["blob_id"])).one()
+        assert (blob.created_by, blob.creation_modality) == ("assistant", modality)
+        head = await s.app.state.session_service.get_current_state(s.session_id)
+        authoring = head.sources["source"]["options"]["source_authoring"]
+        assert authoring["modality"] == ("disambiguated" if modality == "verbatim" else modality)
+        assert authoring["content_hash"] == blob.content_hash
+        assert (await s.client.post(f"{s.url}/execute")).status_code == 422
+        await _approve(s, written)
+        await _run(s, written)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("replace_file", [False, True], ids=["unchanged-binding", "changed-file"])
+async def test_source_file_is_reviewed_before_its_first_run(tmp_path, monkeypatch, execution_fixture, replace_file):
     async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, upload):
         assert upload
         s.app.state.execution_service._blob_service = s.app.state.blob_service
@@ -397,9 +440,31 @@ async def test_source_file_is_reviewed_before_its_first_run(tmp_path, monkeypatc
         replies = await _turn(s, "Use these rows exactly:\n" + ORIGINAL, _create(ORIGINAL), "connect new")
         assert replies[1]["success"]
         blob = replies[0]["data"]["blob_id"]
+        await _approve(s, ORIGINAL)
+        # A binding with no review still runs until its file is replaced.
+        service = s.app.state.session_service
+        document = state_from_record(await service.get_current_state(s.session_id)).to_dict()
+        source = document["sources"]["source"]
+        source["options"] = strip_authoring_options(source["options"])
+        async with acquire_operation_context(service, s.session_id, SessionOperationKind.COMPOSE) as context:
+            await service.save_composition_state(
+                s.session_id,
+                CompositionStateData(
+                    sources=document["sources"],
+                    nodes=document["nodes"],
+                    edges=document["edges"],
+                    outputs=document["outputs"],
+                    metadata_=document["metadata"],
+                    is_valid=True,
+                ),
+                provenance="tool_call",
+                session_operation_context=context,
+            )
+        await _ready(s)
+        if not replace_file:
+            await _run(s, ORIGINAL)
+            return
         reviewed_version = await _head(s)
-        head = await s.app.state.session_service.get_current_state(s.session_id)
-        assert "source_authoring" not in head.sources["source"]["options"]
         assert (await _turn(s, "Use my upload instead.", _connect(upload)))[0]["success"]
         changed = await _turn(s, "Replace the unused file.", ("update_blob", {"blob_id": blob, "content": CHANGED}))
         assert changed[0]["success"]

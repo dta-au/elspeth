@@ -23,6 +23,7 @@ from elspeth.web.composer.advisor_checkpoint import AdvisorCheckpointOwner
 from elspeth.web.composer.pipeline_proposal import composition_content_hash
 from elspeth.web.composer.prompt_guard import PromptGuardMount
 from elspeth.web.composer.prompt_guard_clients import AzurePromptGuardClient
+from elspeth.web.composer.protocol import PIPELINE_STAGED_REVIEW_PENDING_INTERPRETATION_MESSAGE
 from elspeth.web.composer.provider_gateway import (
     ProviderGateway,
     _admit_composer_llm_completion,
@@ -233,6 +234,9 @@ async def test_each_real_composer_transition_has_its_own_settled_provider_eviden
             sent_names = {tool["function"]["name"] for tool in kwargs["tools"]}
             if transition in {"initial", "recompose", "proposal"}:
                 assert "emit_pipeline_proposal" in sent_names and "set_pipeline" not in sent_names
+            elif transition == "authoring" and primary_ordinal == 4:
+                # With the card handed over, this turn can only close.
+                assert "handoff_to_user" in sent_names and "set_pipeline" not in sent_names
             else:
                 assert "set_pipeline" in sent_names
             if transition == "proposal":
@@ -267,6 +271,10 @@ async def test_each_real_composer_transition_has_its_own_settled_provider_eviden
                         ("get_plugin_schema", {"plugin_type": "source", "name": "text"}),
                         ("get_plugin_schema", {"plugin_type": "sink", "name": "csv"}),
                     ]
+                if primary_ordinal == 3:
+                    # The model saved the text as a file and hands its card to the person.
+                    arguments = {"affected_node_id": "source", "kind": "invented_source", "user_term": "inline_source_data"}
+                    semantic_calls.append(("request_interpretation_review", arguments))
                 sent_tools = kwargs["tools"]
                 assert type(sent_tools) is list
                 tool_calls = []
@@ -482,20 +490,21 @@ async def test_each_real_composer_transition_has_its_own_settled_provider_eviden
                 assert [item["role"] for item in user_messages.json()] == ["user", "assistant"]
                 assert "Hello. I can explain pipelines." in user_messages.json()[1]["content"]
             if transition == "proposal":
-                # Measured: a retried planner call still delivers its proposal,
-                # exactly as on the no-failure path.
+                # A retried planner call still delivers its proposal, exactly as on
+                # the no-failure path. The model saved the text as a file, so the
+                # proposal waits: accepting it opens the review card.
                 user_messages = await client.get(f"/api/sessions/{session_id}/messages")
                 assert user_messages.status_code == 200, user_messages.text
                 assert [(item["role"], item["content"]) for item in user_messages.json()] == [
                     ("user", "Create a pipeline reading hello from an inline text source and writing the text to CSV."),
-                    ("assistant", "I prepared and validated the requested pipeline. ELSPETH will apply all changes together."),
+                    ("assistant", PIPELINE_STAGED_REVIEW_PENDING_INTERPRETATION_MESSAGE),
                 ]
                 user_proposals = await client.get(f"/api/sessions/{session_id}/proposals")
                 assert user_proposals.status_code == 200, user_proposals.text
                 assert [(item["tool_name"], item["status"], item["summary"]) for item in user_proposals.json()] == [
                     (
                         "set_pipeline",
-                        "committed",
+                        "pending",
                         "Replace the pipeline with 1 input, 0 processing nodes, and 1 output.\n"
                         'Source "source" is added: plugin "text", on_success "main", on_validation_failure "discard", '
                         "other settings hidden.\n"
@@ -503,10 +512,8 @@ async def test_each_real_composer_transition_has_its_own_settled_provider_eviden
                         "The name or description of the pipeline changes (values not shown).",
                     )
                 ]
-                current = await service.get_current_state(UUID(session_id))
-                assert current is not None and current.sources is not None
-                assert current.sources["source"]["plugin"] == "text"
-                assert user_proposals.json()[0]["committed_state_id"] == str(current.id)
+                assert user_proposals.json()[0]["committed_state_id"] is None
+                assert await service.get_current_state(UUID(session_id)) is None
             if transition == "authoring":
                 current = await service.get_current_state(UUID(session_id))
                 assert current is not None
@@ -525,11 +532,12 @@ async def test_each_real_composer_transition_has_its_own_settled_provider_eviden
                     ("local-tool-1-1", "get_plugin_schema"),
                     ("local-tool-2-0", "set_pipeline"),
                     ("local-tool-3-0", "preview_pipeline"),
+                    ("local-tool-3-1", "request_interpretation_review"),
                 }
-                assert len(calls) == 4
+                assert len(calls) == 5
                 assert all(entry["wire_conformant"] is True for entry in calls)
                 tool_rows = [message for message in messages if message.role == "tool"]
-                assert len(tool_rows) == 4
+                assert len(tool_rows) == 5
                 assert {message.tool_call_id for message in tool_rows} == {entry["id"] for entry in calls}
                 assert all(json.loads(message.content)["success"] is True for message in tool_rows)
                 mutation = next(message for message in tool_rows if message.tool_call_id == "local-tool-2-0")

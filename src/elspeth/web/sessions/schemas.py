@@ -736,6 +736,7 @@ class InterpretationEventResponse(_StrictResponse):
     # already admitted staged artifact or its accepted-as-drafted value.
     llm_draft: str | None = None
     earlier_answer: str | None = None
+    source_summary: str | None = None
     # Only on open pipeline_decision cards, and only in the list response.
     # Read from the draft, never from the LLM's text.
     decision: DecisionMatterResponse | None = None

@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 from typing import Annotated, Literal
 
 from pydantic import ValidationError
 
 from elspeth.contracts.composer_interpretation import InterpretationEventRecord, InterpretationKind
 from elspeth.contracts.session_operation import SessionOperationKind
+from elspeth.web.composer.csv_source_sample import FILE_READERS, source_card_summary
 from elspeth.web.coordination.lifecycle import SessionOperationLease
+from elspeth.web.interpretation_state import source_component_id
+from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.http_group_reduction import http_route_template, route_session_operation
 from elspeth.web.sessions.interpretation_rows import PublishedInterpretations
 from elspeth.web.sessions.pending_interpretation import InterpretationNotLiteralError
@@ -377,6 +381,16 @@ def register_interpretation_routes(router: APIRouter) -> None:
         events = await service.list_interpretation_events(session_id, status=status, published_only=True)
         matters = await _open_decision_matters(service, session_id, events)
         display = _display_events(events, matters, await service.closed_prompt_file_names(session_id, _closed_prompt_cards(events)))
+        sources = None
+        for index, card in enumerate(display.events):
+            if card.choice is InterpretationChoice.PENDING and card.kind is InterpretationKind.INVENTED_SOURCE:
+                if sources is None:
+                    head = await service.get_current_state(session_id)
+                    sources = {source_component_id(k): v for k, v in state_from_record(head).sources.items()} if head else {}
+                source = sources.get(card.affected_node_id) if card.affected_node_id is not None else None
+                if source and source.plugin in FILE_READERS and "blob_ref" in source.options and card.llm_draft is not None:
+                    summary = await asyncio.to_thread(source_card_summary, source, card.llm_draft)
+                    display.events[index] = card.model_copy(update={"source_summary": summary})
         if session.forked_from_session_id is not None and any(
             e.choice is InterpretationChoice.PENDING and e.kind is InterpretationKind.VAGUE_TERM for e in events
         ):

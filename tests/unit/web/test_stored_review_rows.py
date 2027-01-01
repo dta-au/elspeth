@@ -271,7 +271,7 @@ def test_stored_proposal_needs_its_decision_identity(member: str) -> None:
 
 @pytest.mark.parametrize("modality", list(CreationModality))
 def test_authoring_metadata_checked_before_planning(modality: CreationModality) -> None:
-    options = _source_authoring_options(modality, "a" * 64)
+    options = _source_authoring_options(modality, "a" * 64, created_by="assistant")
     if options:
         for change in ({"modality": "other"}, {"content_hash": "not a digest"}):
             bad = {"source_authoring": {**options["source_authoring"], **change}}

@@ -234,6 +234,7 @@ export interface InterpretationEvent {
   kind: InterpretationKind | null;
   llm_draft: string | null;
   earlier_answer?: string | null;
+  source_summary?: string | null;
   // Every open pipeline_decision from the list response carries it. One
   // without it is a decision the server does not know, and offers no
   // acknowledgement. The server always sends the key; it is optional here

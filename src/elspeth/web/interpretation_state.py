@@ -43,6 +43,7 @@ from elspeth.plugins.transforms.llm import LLM_GUARANTEED_SUFFIXES
 from elspeth.plugins.transforms.llm.base import multi_query_source_row_columns
 from elspeth.plugins.transforms.llm.image_inputs import ImageInputConfig
 from elspeth.plugins.transforms.llm.multi_query import OutputFieldConfig
+from elspeth.web.composer.csv_source_sample import source_read_settings
 from elspeth.web.composer.source_demand import (
     SOURCE_DATA_CONTRACT_USER_TERM,
     SOURCE_DEMAND_LIMIT_MESSAGE,
@@ -5196,10 +5197,11 @@ def _reconcile_source_options(
         # Accepted invented-source review follows coherent authored bytes for
         # this named source and plugin. Pending drafts still require the exact
         # blob/path binding above, because they have no accepted proof to carry.
-        if same_reviewed_content:
+        if same_reviewed_content and source_read_settings(previous) == source_read_settings(proposed):
             reconciled.append(previous_requirement.copy())
             options[SOURCE_AUTHORING_KEY] = dict(previous_authoring)
         else:
+            options[SOURCE_AUTHORING_KEY] = {**proposed_authoring, "review_event_id": None, "resolved_kind": None}
             reconciled.append(shell)
 
     if reconciled:

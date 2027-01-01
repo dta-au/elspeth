@@ -707,9 +707,7 @@ class TestSetSourceFromBlobDerivedGuarantees:
         assert schema["mode"] == "observed"
         assert list(schema["guaranteed_fields"]) == ["id", "score_value", "colour"]
 
-    def test_uploaded_csv_bind_never_auto_declares(self, tmp_path: Path) -> None:
-        """The negative the ruling requires: a user-verbatim CSV blob binds
-        successfully and gains NO guaranteed_fields — its header is a sample."""
+    def test_pasted_csv_bind_requests_review_without_declaring_columns(self, tmp_path: Path) -> None:
         bind_result = self._bind_blob(
             filename="data.csv",
             content="id,colour\n1,red\n",
@@ -719,8 +717,11 @@ class TestSetSourceFromBlobDerivedGuarantees:
         )
         schema = self._schema(bind_result)
         assert schema == {"mode": "observed"}
-        # And the bind really was the verbatim class, not a mis-classified one.
-        assert SOURCE_AUTHORING_KEY not in bind_result.updated_state.sources["source"].options
+        options = bind_result.updated_state.sources["source"].options
+        assert options[SOURCE_AUTHORING_KEY]["modality"] == "disambiguated"
+        [review] = options["interpretation_requirements"]
+        assert review["kind"] == "invented_source"
+        assert review["draft"] == "id,colour\n1,red\n"
 
     def test_authored_csv_bind_without_schema_block_creates_observed_guarantee(self, tmp_path: Path) -> None:
         schema = self._schema(

@@ -405,10 +405,14 @@ def _source_blob_payload(blob: BlobToolRecord) -> SourceBlobPayload:
 def _source_authoring_options(
     creation_modality: CreationModality,
     content_hash_value: str | None,
+    *,
+    created_by: str,
 ) -> dict[str, SourceAuthoringMetadata]:
-    """Return source authoring metadata for LLM-authored blob-backed sources."""
-    if not is_llm_authored_creation_modality(creation_modality):
+    """Review files the model saved, including selections from a message."""
+    if created_by != "assistant":
         return {}
+    if creation_modality is CreationModality.VERBATIM:
+        creation_modality = CreationModality.DISAMBIGUATED
     if content_hash_value is None:
         raise AuditIntegrityError("LLM-authored blob-backed source requires non-null content_hash for source authoring metadata")
     return {
@@ -566,6 +570,14 @@ def _derived_csv_guarantee_fields(content: str, *, delimiter: str) -> tuple[str,
     return tuple(fields)
 
 
+def _model_authored_columns(state: CompositionState, source_name: str) -> bool:
+    """Whether the model wrote the file of a saved source itself. Text it saved from a message is only a sample."""
+    if source_name not in state.sources:
+        return False
+    options = state.sources[source_name].options
+    return SOURCE_AUTHORING_KEY in options and bool(options[SOURCE_AUTHORING_KEY]["modality"] != CreationModality.DISAMBIGUATED)
+
+
 @observation_boundary(
     tier=3,
     source="composer/LLM-authored source options (Tier-3) and decoded blob content bytes",
@@ -584,11 +596,8 @@ def _options_with_derived_guarantees(
 
     A source guarantees what it knows (elspeth-da68332faf) — and evidence
     class decides what it knows (John's ruling, 2026-08-27): ONLY a
-    composer/LLM-authored blob (``SOURCE_AUTHORING_KEY`` present) qualifies,
-    because its exact bytes are content-hash-bound to the run and content
-    drift reopens review. An UPLOADED or rebindable source's header is a
-    SAMPLE — it feeds the ask-the-user interpretation flow (elspeth-da68332faf
-    work item 2), never a silent stamp, so this helper abstains for it.
+    model-generated file qualifies. A selection from a message is a sample,
+    just like an uploaded header.
 
     Scope is deliberately CSV-only — JSON/JSONL/text ABSTAIN, because a
     sampled key-union is not per-row evidence and ADR-016 asserts guaranteed
@@ -602,7 +611,7 @@ def _options_with_derived_guarantees(
     abstains via the explicit ``return options`` — the unchanged options ARE
     the abstention outcome.
     """
-    if SOURCE_AUTHORING_KEY not in options:
+    if SOURCE_AUTHORING_KEY not in options or options[SOURCE_AUTHORING_KEY]["modality"] == CreationModality.DISAMBIGUATED:
         return options
     if plugin != "csv" or mime_type != "text/csv":
         return options
@@ -957,7 +966,7 @@ def _resolve_source_blob(
         "path": blob["storage_path"],
         _SOURCE_BLOB_REF_OPTION_KEY: blob["id"],
         "mode": "bind_source",
-        **_source_authoring_options(creation_modality, blob["content_hash"]),
+        **_source_authoring_options(creation_modality, blob["content_hash"], created_by=blob["created_by"]),
     }
     bound_content: bytes | None = None
     if SOURCE_AUTHORING_KEY in merged_options or plugin == "json":
@@ -1237,7 +1246,7 @@ def _execute_set_source(
     guarantee_stamp_error = _planner_guarantee_stamp_error(
         options,
         stored_options=stored_source_options,
-        llm_authored=stored_source_options is not None and SOURCE_AUTHORING_KEY in stored_source_options,
+        llm_authored=_model_authored_columns(state, source_name),
         tool_name="set_source",
         inherit_missing_shape=False,
     )
@@ -2533,7 +2542,7 @@ def _execute_patch_source_options(
     guarantee_stamp_error = _planner_guarantee_stamp_error(
         patch,
         stored_options=current_source.options,
-        llm_authored=SOURCE_AUTHORING_KEY in current_source.options,
+        llm_authored=_model_authored_columns(state, source_name),
         tool_name="patch_source_options",
         inherit_missing_shape=True,
     )

@@ -348,19 +348,21 @@ describe("AcknowledgementCard — per-kind copy", () => {
     expect(screen.queryByText(/prompt_injection_shield_recommendation/)).toBeNull();
   });
 
-  it("invented_source: title 'Source data' + review-before-fetching line", () => {
+  it("shows the file count without attributing the rows to the model", () => {
     renderCard(
       makeEvent({
         kind: "invented_source",
+        source_summary: "first.csv: 6 rows",
         llm_draft: '{"name":"Ada","amount":42}',
       }),
       { showAmend: false },
     );
     expect(screen.getByText("Source data")).toBeTruthy();
-    expect(screen.getByText(/invented this source data/i)).toBeTruthy();
+    expect(screen.getByText("first.csv: 6 rows")).toBeTruthy();
+    expect(screen.queryByText(/invented this source data/i)).toBeNull();
     expect(
       screen.getByRole("button", {
-        name: /acknowledge the invented source data/i,
+        name: /acknowledge the source data/i,
       }),
     ).toBeTruthy();
   });
@@ -502,8 +504,7 @@ describe("AcknowledgementCard — invented-source value", () => {
     );
     const pre = container.querySelector("pre");
     expect(pre!.getAttribute("data-codeblock-format")).toBe("json");
-    // No View expander for a short value.
-    expect(screen.queryByRole("button", { name: /^view$/i })).toBeNull();
+    expect(screen.getByRole("button", { name: "Show all" }).getAttribute("aria-expanded")).toBe("false");
   });
 
   it("falls back to plain monospace for a non-JSON source value", () => {
@@ -515,19 +516,26 @@ describe("AcknowledgementCard — invented-source value", () => {
     expect(pre!.getAttribute("data-codeblock-format")).toBe("plain");
   });
 
-  it("puts a long source value behind a View expander", async () => {
+  it("keeps the whole file in a scrolling region and expands to full height", async () => {
     const user = userEvent.setup();
     const longJson = JSON.stringify(
       Array.from({ length: 40 }, (_, i) => ({ row: i, label: `item-${i}` })),
     );
     renderCard(
-      makeEvent({ kind: "invented_source", llm_draft: longJson }),
+      makeEvent({ kind: "invented_source", llm_draft: longJson, source_summary: "first.json: rows couldn't be counted" }),
       { showAmend: false },
     );
-    const view = screen.getByRole("button", { name: /^view$/i });
-    expect(view).toBeTruthy();
+    expect(screen.getByText("first.json: rows couldn't be counted")).toBeTruthy();
+    const region = screen.getByRole("region", { name: "File contents" });
+    expect(region.style.overflow).toBe("auto");
+    expect(region.style.maxHeight).not.toBe("");
+    expect(region.textContent).toContain("item-39");
+    const view = screen.getByRole("button", { name: "Show all" });
     await user.click(view);
-    expect(screen.getByRole("button", { name: /^hide$/i })).toBeTruthy();
+    expect(region.style.maxHeight).toBe("");
+    await user.click(screen.getByRole("button", { name: "Show less" }));
+    expect(region.style.maxHeight).not.toBe("");
+    expect(region.textContent).toContain("item-39");
   });
 });
 
@@ -1112,7 +1120,7 @@ describe("AcknowledgementCard — prompt-template View/Approve controls", () => 
       { showAmend: false },
     );
 
-    const toggle = screen.getByRole("button", { name: "View" });
+    const toggle = screen.getByRole("button", { name: "Show all" });
     expect(toggle.classList.contains("ack-card-view-toggle--next")).toBe(false);
   });
 

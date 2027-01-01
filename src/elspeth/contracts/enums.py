@@ -583,8 +583,7 @@ class CreationModality(StrEnum):
     """LLM generated rows; user confirmed without amendment."""
 
     DISAMBIGUATED = "disambiguated"
-    """LLM interpreted ambiguous user input into structured rows; user
-    confirmed the interpretation."""
+    """The model interpreted user input or selected text from a message for a source file."""
 
     LLM_GENERATED_THEN_AMENDED = "llm_generated_then_amended"
     """LLM generated rows, user then amended the content before

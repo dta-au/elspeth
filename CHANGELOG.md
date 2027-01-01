@@ -95,6 +95,9 @@ stays in the commit history.
 - A batch step that gets more rows than it can take says so; before, its rows
   were reported as invalid. `elspeth validate` and the Composer tell the limit
   before the run when no count limits the batch size.
+- Composer shows the file and its row count for you to check when it saves
+  a source from your message. If it cannot finish reading, it says so.
+  Not yet met: several files as one source, and import.
 - `resume` accepts environment variables and their defaults in the audit database address.
 - If a write to a database output fails, the error names the cause without the
   row's values.

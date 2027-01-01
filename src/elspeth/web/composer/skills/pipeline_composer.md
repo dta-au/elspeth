@@ -1063,13 +1063,16 @@ schema-defined contract mechanism. If assistance says the selected source does
 not accept generated content, choose another policy-visible source whose live
 contract does; never synthesize a remote location, identifier, or placeholder.
 
-The bound artifact controls this review. Supplying the input values, such as
-URLs, does not waive review of a new CSV or other generated source artifact.
+When you save and bind a single source file, the user gets a review card,
+even if you copied the rows or document exactly from their message. A file
+the user uploaded needs no such card. A pasted header alone makes no promise
+about the columns.
 After a blob bind, keep the backend-staged `invented_source` row and its exact
 draft; do not remove or rewrite it during option edits. A pending review stays
-bound to that exact blob and path. Once a review is resolved, binding different
-blob bytes requires a fresh review; binding a new blob with the identical
-content hash to the same named source and plugin preserves the accepted proof.
+bound to that exact blob and path. The card counts rows with the current
+reader settings. Changing how the source reads the file needs fresh approval,
+even if the number stays the same. The same bytes on the same named source
+and plugin keep their approval when the reader settings are equivalent.
 
 Preview or inspect the bound artifact. If its bytes, parsed fields, row shape,
 or options disagree, use the plugin's diagnostics and live authority to align
@@ -1167,7 +1170,7 @@ empty. A row without one is rejected like any invalid row of that source: it
 follows `on_validation_failure`, and the run goes on. A `text` or `blob_rows`
 source has a fixed set of fields; a guarantee of any other field is refused
 before a run. Do not call it for composer-authored bound
-blobs (the `invented_source` flow and bind-time auto-declare own those) or
+blobs (use the `invented_source` review and declare required fields explicitly) or
 when validation reports no missing source fields.
 
 On a schema rejection, retain the prior valid graph and repair your rejected
@@ -1546,7 +1549,7 @@ wait too.
 | Kind | Requirement row staged by | Review surfaced by | Rule |
 | --- | --- | --- | --- |
 | `vague_term` | YOU | YOU | For authored judgement semantics, wire a `prompt_template_parts` `interpretation_ref` slot in the same mutation. Call with `affected_node_id` and stable `user_term`; leave the staged draft to the server. |
-| `invented_source` | backend, when it binds source rows you generated | YOU, where your palette offers the review tool; otherwise the accepted proposal | NEVER author this row on any surface: on generated rows the server's row replaces it, and on the user's own data bound verbatim (which gets no row) it survives as a false review card. Includes artifacts generated from user-provided values. Find it in `options.interpretation_requirements` on the bound source under `source` or `sources`. Its draft is the exact artifact. Bind first, let the server resolve the draft, and keep the staged row on later edits. |
+| `invented_source` | backend, when it binds a single source file you saved | YOU, where your palette offers the review tool; otherwise the accepted proposal | NEVER author this row on any surface. The server stages it even for text copied from the user's message. A file the user uploaded needs no such row. Find it in `options.interpretation_requirements` on the bound source under `source` or `sources`. Its draft is the exact artifact. Bind first, let the server resolve the draft, and keep the staged row on later edits. |
 | `pipeline_decision` | YOU | YOU | Stage on the implementing node for authored row-shaping, retention, cleanup, routing or filtering choices not mechanically specified by the user. REGISTERED terms only, from `review_registry`; never mint a term. Unregistered decisions go in `metadata.description`. Policy-required rows remain required even for user-specified decisions. |
 | `llm_prompt_template` | backend (auto-staged on every LLM node) | backend | Never author the row; remove it if supplied. The server adds it when applicable. Never call the review tool for it. |
 | `llm_model_choice` | server for `options.model` | YOU | Never author the row; remove it if supplied. The server adds it when applicable. Web profiles need no model-choice card. Local MCP has no review tool. Where the tool is offered, use `user_term="llm_model_choice:<node_id>"`. Call for every `options.model`, including a slug the user named. |
@@ -1644,7 +1647,7 @@ unresolved; clarification does not establish a valid or runnable pipeline.
 - [ ] Every user-requested source/transform/sink/LLM/cleanup step is present (no silent downgrade).
 - [ ] No non-review validation errors remain.
 - [ ] For each LLM node I authored: BOTH system_prompt and an effective user template for every query set (the user's own text kept verbatim, the other role drafted by me and mentioned in my reply); prompt_template_parts wired where used; vague_term staged+wired+surfaced IF I authored judgement semantics; offered profile selected in Web Composer. (llm_prompt_template is backend-owned — I did NOT surface it.)
-- [ ] invented_source surfaced IF I generated source rows.
+- [ ] invented_source surfaced for each single-file source I saved and bound, including pasted text.
 - [ ] A schema-proven cleanup/projection transform is present + pipeline_decision surfaced IF raw intermediates would otherwise reach a saved output.
 - [ ] Where my palette offers request_interpretation_review: every caller-owned pending interpretation_requirement has a matching call, except one whose card an earlier turn raised for unchanged content; backend-owned llm_prompt_template rows were not surfaced by me.
 - [ ] Ask only for outstanding approvals. Use plain words, without tool names.

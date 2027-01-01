@@ -185,6 +185,7 @@ from elspeth.web.composer.tools.sources import (
     _file_implied_options,
     _header_only_inline_csv_conflict,
     _json_format_error,
+    _model_authored_columns,
     _options_with_derived_guarantees,
     _options_with_source_blob_review,
     _planner_guarantee_stamp_error,
@@ -1142,7 +1143,7 @@ def _build_set_pipeline_candidate(
             guarantee_stamp_error = _planner_guarantee_stamp_error(
                 legacy_src_options,
                 stored_options=stored_legacy_options,
-                llm_authored=stored_legacy_options is not None and SOURCE_AUTHORING_KEY in stored_legacy_options,
+                llm_authored=_model_authored_columns(state, "source"),
                 tool_name="set_pipeline",
                 inherit_missing_shape=False,
             )
@@ -1233,7 +1234,9 @@ def _build_set_pipeline_candidate(
                 ),
                 "path": str(prepared_inline_blob.storage_path),
                 "blob_ref": prepared_inline_blob.blob_id,
-                **_source_authoring_options(prepared_inline_blob.creation_modality, prepared_inline_blob.content_hash),
+                **_source_authoring_options(
+                    prepared_inline_blob.creation_modality, prepared_inline_blob.content_hash, created_by="assistant"
+                ),
             }
             legacy_src_options = _options_with_inline_blob_source_review(
                 legacy_src_options,
@@ -1246,10 +1249,6 @@ def _build_set_pipeline_candidate(
             # An LLM-AUTHORED inline blob IS the run's data: its CSV content
             # is per-row evidence, so the bound source guarantees the fields
             # it knows (elspeth-da68332faf; same stamp as _resolve_source_blob).
-            # The helper gates on SOURCE_AUTHORING_KEY itself, so a VERBATIM
-            # (user-supplied) inline blob never stamps — an uploaded header is
-            # a sample and feeds the ask-the-user flow instead (John's ruling,
-            # 2026-08-27).
             legacy_src_options = _options_with_derived_guarantees(
                 legacy_src_options,
                 plugin=src_plugin,
@@ -1484,7 +1483,7 @@ def _build_set_pipeline_candidate(
                 else _planner_guarantee_stamp_error(
                     src_options,
                     stored_options=stored_source_options,
-                    llm_authored=stored_source_options is not None and SOURCE_AUTHORING_KEY in stored_source_options,
+                    llm_authored=_model_authored_columns(state, source_name),
                     tool_name="set_pipeline",
                     inherit_missing_shape=False,
                 )
