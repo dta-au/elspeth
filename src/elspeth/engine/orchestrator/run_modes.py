@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sqlite3
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING
@@ -88,7 +87,8 @@ def check_fresh_append_targets(
                 raise AppendTargetError(name, f"Output {name!r}: the database driver isn't installed.", database=True) from None
             except (SQLAlchemyError, OSError) as exc:
                 cause = exc.orig if isinstance(exc, DBAPIError) else exc
-                code = cause.sqlite_errorname if isinstance(cause, sqlite3.DatabaseError) else type(cause).__name__
+                # An error that Python's SQLite module raises itself has no code.
+                code = vars(cause).get("sqlite_errorname", type(cause).__name__)
                 raise AppendTargetError(
                     name,
                     f"Output {name!r}: the database can't be read ({code}). Check its address and your access to it, "

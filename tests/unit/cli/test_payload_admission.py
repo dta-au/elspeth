@@ -13,9 +13,10 @@ from typer.testing import CliRunner
 from elspeth import cli, managed
 from elspeth.cli import app, bootstrap_and_run
 from elspeth.cli_payload import payload_policy
+from elspeth.config_loading import load_store_settings
 from elspeth.contracts.enums import RunMode
 from elspeth.contracts.payload_identity import PayloadLedgerError
-from elspeth.core.config import LandscapeSettings, PayloadStoreSettings
+from elspeth.core.config import LandscapeSettings, PayloadStoreSettings, SecretsConfig
 from elspeth.core.landscape.database import LandscapeDB
 from elspeth.core.landscape.factory import RecorderFactory
 from elspeth.core.landscape.schema import runs_table
@@ -397,6 +398,33 @@ def test_command_end_reads_a_store_address_that_the_command_has_loaded(tmp_path:
     with patch.object(cli, "admit_pipeline_stores"), patch.object(cli, "_open_command_access_store", return_value=None) as opened:
         cli._open_command_access_store_from_settings(settings, None)
     opened.assert_called_once_with(f"sqlite:///{tmp_path / 'loaded.db'}", None, no_wait=True)
+
+
+@pytest.mark.parametrize("backend", ["sqlcipher", "postgresql"])
+def test_a_given_address_keeps_only_an_encrypted_backend(tmp_path: Path, backend: str) -> None:
+    settings = _make_jsonl_settings(tmp_path)
+    config = yaml.safe_load(settings.read_text())
+    config["landscape"] = {"backend": backend, "url": "postgresql://database.example/audit"}
+    settings.write_text(yaml.safe_dump(config))
+    stores = load_store_settings(settings, secrets=SecretsConfig(), database_url=f"sqlite:///{tmp_path / 'given.db'}")
+    assert stores is not None
+    assert stores[0].backend == ("sqlcipher" if backend == "sqlcipher" else "sqlite")
+
+
+def test_command_end_still_waits_if_one_of_two_secrets_is_loaded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    settings = _make_jsonl_settings(tmp_path)
+    config = yaml.safe_load(settings.read_text())
+    config["secrets"] = {
+        "source": "keyvault",
+        "vault_url": "https://example.vault.azure.net",
+        "mapping": {"ELSPETH_LANDSCAPE__URL": "audit-url", "OTHER_LOADED": "other"},
+    }
+    settings.write_text(yaml.safe_dump(config))
+    monkeypatch.delenv("ELSPETH_LANDSCAPE__URL", raising=False)
+    monkeypatch.setenv("OTHER_LOADED", "loaded")
+    with patch.object(cli, "admit_pipeline_stores"), patch.object(cli, "_open_command_access_store", return_value=None) as opened:
+        cli._open_command_access_store_from_settings(settings, None)
+    opened.assert_not_called()
 
 
 def test_command_end_expands_only_store_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

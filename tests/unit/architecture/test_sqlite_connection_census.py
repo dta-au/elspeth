@@ -207,7 +207,10 @@ def _landscape_read_only_url(database: ast.expr, helper: ast.FunctionDef | ast.A
 
 
 def _sink_check_is_read_only(owner: ast.FunctionDef | ast.AsyncFunctionDef, helper: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """The check's only SQLite step installs the helper, and the helper opens each connection with one of two read-only modes."""
+    """The check's only SQLite step installs the helper, and the helper opens each connection with one of two read-only modes.
+
+    This names a changed step early. That nothing is written is proved by tests/integration/cli/test_database_append_targets.py.
+    """
     guarded = [
         ast.unparse(statement)
         for node in ast.walk(owner)

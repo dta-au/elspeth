@@ -316,7 +316,7 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
     name = "database"
     determinism = Determinism.IO_WRITE
     plugin_version = "1.0.0"
-    source_file_hash: str | None = "sha256:219167697b710830"
+    source_file_hash: str | None = "sha256:f073cd6c32edad32"
     config_model = DatabaseSinkConfig
     effect_protocol_version = SINK_EFFECT_PROTOCOL_VERSION
     effect_call_type = CallType.SQL
@@ -503,11 +503,15 @@ class DatabaseSink(BaseSink, RestagingSinkEffectCapability):
             if engine.dialect.name == "sqlite":
                 event.listen(engine, "do_connect", partial(self._read_only_sqlite, locked))
             self._inspect_target_contract(engine)
-        except DatabaseError:
-            if locked or engine.dialect.name != "sqlite":
+        except DatabaseError as exc:
+            if engine.dialect.name != "sqlite":
                 raise
-            # Without a lock SQLite can meet a page that another process is writing.
-            self.check_fresh_target(locked=True)
+            if not locked:
+                # Without a lock SQLite can meet a page that another process is writing.
+                self.check_fresh_target(locked=True)
+            elif vars(exc.orig).get("sqlite_errorname") != "SQLITE_READONLY_ROLLBACK":
+                raise
+            # Only a connection that writes can undo an interrupted commit. The run's own does, and checks the tables again.
         finally:
             engine.dispose()
 

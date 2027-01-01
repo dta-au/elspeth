@@ -70,7 +70,7 @@ def test_database_refusal_precedes_work_even_on_an_unused_route(
         assert str(target) not in result.output
     else:
         assert {"both": "ledger", "ledger": "ledger", "table": "target table", "column": "columns"}[missing] in result.output
-        assert "before the run" in result.output
+        assert "Repair this before the run." in result.output
     execute.assert_not_called()
     assert not (tmp_path / "audit.db").exists()
     assert not (tmp_path / "standard.csv").exists()
@@ -211,6 +211,44 @@ def test_a_database_that_cannot_be_read_is_named_with_the_code_of_its_driver(tmp
     code = {"not a database": "SQLITE_NOTADB", "folder": "SQLITE_", "no access": "SQLITE_CANTOPEN"}[cause]
     assert f"the database can't be read ({code}" in str(refused.value)
     assert "private.db" not in str(refused.value)
+
+
+def test_a_column_name_that_is_no_text_is_refused_with_the_output_named(tmp_path: Path) -> None:
+    target = tmp_path / "private.db"
+    _provision(f"sqlite:///{target}")
+    with closing(sqlite3.connect(target)) as db:
+        db.execute("ALTER TABLE output ADD COLUMN zzzz TEXT")
+    target.write_bytes(target.read_bytes().replace(b"zzzz", b"Str\xdf"))
+    with pytest.raises(AppendTargetError, match=r"Output 'sales': the database can't be read \(OperationalError\)"):
+        check_fresh_append_targets(RunMode.LIVE, {"sales": DatabaseSink(_config(f"sqlite:///{target}"))}, ExecutionGraph())
+
+
+def test_a_run_undoes_the_unfinished_commit_of_an_interrupted_writer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Only a connection that writes can undo it, so the check leaves this database to the run."""
+    source = tmp_path / "source.db"
+    target = tmp_path / "deals.db"
+    monkeypatch.setattr(seed, "DB_PATH", source)
+    seed.main()
+    with closing(sqlite3.connect(source, isolation_level=None)) as writer:
+        writer.execute("PRAGMA cache_size=1")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.execute("CREATE TABLE unfinished(id INTEGER)")
+        writer.executemany("INSERT INTO high_value_deals(id, customer) VALUES (?, ?)", [(7, "x" * 3000)] * 200)
+        written = source.read_bytes()
+        target.write_bytes(written[:100] + bytes(924) + written[1024:])  # The first page was torn. The journal has the old one.
+        target.with_name("deals.db-journal").write_bytes(source.with_name("source.db-journal").read_bytes())
+    with (
+        closing(sqlite3.connect(f"file:{target}?mode=ro", uri=True)) as reader,
+        pytest.raises(sqlite3.OperationalError) as unfinished,
+    ):
+        reader.execute("SELECT * FROM high_value_deals")
+    assert unfinished.value.sqlite_errorname == "SQLITE_READONLY_ROLLBACK"
+
+    result = run(tmp_path, _example(tmp_path, target, 5000))
+
+    assert result.exit_code == 0, result.output
+    with closing(sqlite3.connect(target)) as db:
+        assert db.execute("SELECT id, customer FROM high_value_deals").fetchall() == [(1, "Alice")]
 
 
 def test_a_page_that_is_being_written_is_read_again_with_a_lock(tmp_path: Path) -> None:

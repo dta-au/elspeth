@@ -6189,6 +6189,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "17e09d46e5017366",
         1,
         None,
+        # An empty secret gets a refusal of its own. The connection is unchanged.
     ),
     WriterIdentity(
         "src/elspeth/core/security/secret_audit.py",
@@ -6573,8 +6574,7 @@ _REVIEWED_NON_SESSION_CONNECTIONS: tuple[WriterIdentity, ...] = (
         "bbbf5c44c4e34006",
         1,
         None,
-        # p5-db-chroma (2026-11-15): 493 -> 487, POSITION ONLY. The fingerprint is
-        # byte-identical; the -6 is the removed if_exists replace path above it.
+        # The check before a run passes its own engine. The inspection still only reads.
         connection_escape=True,
     ),
     WriterIdentity(
