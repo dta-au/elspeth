@@ -1,3 +1,4 @@
+import { blobLabel } from "@/lib/blobIdentity";
 import type { ChangeEvent, JSX } from "react";
 import type { ImportMissingPrompt } from "@/api/client";
 import { Button, Input } from "@/components/ui";
@@ -90,7 +91,7 @@ export function ImportYamlPromptBindings({
                     {prompt.role === "query" && offersCommon && (
                       <option value={COMMON_PROMPT_ANSWER}>Uses the common prompt</option>
                     )}
-                    {files.map((file) => <option key={file.id} value={file.id}>{file.filename}</option>)}
+                    {files.map((file) => <option key={file.id} value={file.id}>{blobLabel(file, files)}</option>)}
                   </select>
                 </label>
               );

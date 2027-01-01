@@ -3055,7 +3055,7 @@ class BlobServiceImpl:
                 rows = conn.execute(
                     select(blobs_table)
                     .where(blobs_table.c.session_id == session_id_str)
-                    .order_by(blobs_table.c.created_at.desc())
+                    .order_by(blobs_table.c.created_at.desc(), blobs_table.c.id.asc())
                     .limit(limit)
                     .offset(offset)
                 ).fetchall()

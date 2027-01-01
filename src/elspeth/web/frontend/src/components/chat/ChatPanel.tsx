@@ -8,6 +8,7 @@ import {
   useState,
   type SetStateAction,
 } from "react";
+import { chatFileReference } from "@/lib/blobIdentity";
 import { AlertBanner, Button, Icon } from "@/components/ui";
 import {
   createInterpretationResolutionHandler,
@@ -409,7 +410,7 @@ export function ChatPanelContent({
         return true;
       }
       setComposerMessageDraft(sessionId, (current) => current +
-        (current ? "\n" : "") + uploadedBlobPromptSentence(blob.filename));
+        (current ? "\n" : "") + uploadedBlobPromptSentence(blob));
       return false;
     },
     [],
@@ -1007,9 +1008,7 @@ export function ChatPanelContent({
 
   const handleUseAsInput = useCallback(
     (blob: BlobMetadata) => {
-      // Insert a helper message referencing the blob by filename.
-      // The assistant/composer will use blob tools to wire it as source.
-      const prompt = `Please use the file "${blob.filename}" as the pipeline input.`;
+      const prompt = `Please use the file ${chatFileReference(blob)} as the pipeline input.`;
       sendMessage(prompt);
       setFileManagerOpen(false);
     },

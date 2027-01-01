@@ -845,8 +845,9 @@ If the user says they uploaded, attached, provided, or already have a file in
 the session, discover its role before the first binding mutation. Call
 `list_blobs` or `list_composer_blobs` and choose a ready blob when there is
 exactly one obvious match. Use a known id directly. No tool finds a file by
-name. Pages show up to 50 files, newest first. Start at offset 0. An
-`Incomplete list:` hint means this page cannot establish absence. For older
+name. Use `created_at` to tell uploads apart and the full ID to select one.
+Pages show up to 50 files, newest first. Start at offset 0. An `Incomplete list:`
+hint counts older files. This page cannot establish absence. For older
 files, call the same tool with the next offset until End of list or no hint.
 If multiple ready blobs could match, ask one narrow
 file-selection question. Do not synthesize a replacement artifact, invent a

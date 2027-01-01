@@ -237,7 +237,7 @@ function BoundPromptActions({ blobId, nodeId, fieldPath, label, sessionId, state
 }): JSX.Element {
   const filename = useBlobFilename(blobId) ?? (loading ? "Loading file name…"
     : listIncomplete ? "File name unavailable" : "File not in this session");
-  const present = blobs.some((blob) => blob.id.toLowerCase() === blobId.toLowerCase());
+  const present = blobs.find((blob) => blob.id.toLowerCase() === blobId.toLowerCase());
   const editability = promptFileEditability({ state, blobs, listIncomplete, pendingEvents, nodeId, fieldPath, blobId });
   const checking = loading && !present;
   const editReason = checking ? "Checking files in this session." : editability.editable ? null : editability.reason;
@@ -258,7 +258,7 @@ function BoundPromptActions({ blobId, nodeId, fieldPath, label, sessionId, state
           "click Show in files" matches for voice-control users. */}
       <Button type="button" variant="ghost" compact aria-label={`Show in files: ${filename} (${label})`}
         aria-disabled={!present} aria-describedby={!present ? missingReasonId : undefined}
-        onClick={(event) => { if (present) useBlobStore.getState().revealBlob(sessionId, blobId, filename, event.currentTarget); }}>
+        onClick={(event) => { if (present) useBlobStore.getState().revealBlob(sessionId, blobId, present.filename, event.currentTarget); }}>
         Show in files
       </Button>
       {!present && <span id={missingReasonId} className="prompt-slot-reason">{editReason}</span>}

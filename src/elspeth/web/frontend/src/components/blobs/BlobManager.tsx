@@ -1,4 +1,5 @@
 // src/components/blobs/BlobManager.tsx
+import { blobLabel } from "@/lib/blobIdentity";
 import { useEffect, useId, useLayoutEffect, useRef, useCallback, useMemo, useState } from "react";
 import { blobBannerMessages, canRetryUpload, useBlobStore } from "@/stores/blobStore";
 import { UPLOAD_READERS_NOTE } from "@/utils/bytes";
@@ -166,7 +167,7 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
       row.scrollIntoView?.({ block: "nearest" });
       row.focus({ preventScroll: true });
     } else {
-      setRevealMissMessage(listComplete ? `${revealRequest.filename} is no longer in this session` : "File name unavailable");
+      setRevealMissMessage(listComplete ? `${revealRequest.filename} (${revealRequest.blobId}) is no longer in this session` : "File name unavailable");
       useBlobStore.setState({ focusedBlobId: null });
       statusRef.current?.focus({ preventScroll: true });
     }
@@ -194,9 +195,10 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
   // whichever session happens to be active at confirmation time.
   const [pendingDelete, setPendingDelete] = useState<{ blob: BlobMetadata; sessionId: string } | null>(null);
   const draftUnavailable = useSessionStore((s) => s.unavailableCompositionHead !== null);
+  const focused = focusedBlobId && blobs.find((blob) => blob.id.toLowerCase() === focusedBlobId.toLowerCase());
   const deleteMessage = useMemo(() => {
     if (!pendingDelete) return "";
-    const question = `Delete "${pendingDelete.blob.filename}"? This cannot be undone.`;
+    const question = `Delete "${blobLabel(pendingDelete.blob, blobs)}"? This cannot be undone.`;
     if (!composeReady || draftUnavailable || !listComplete || pendingDelete.sessionId !== activeSessionId
       || (compositionState && compositionState.session_id !== activeSessionId)) {
       return `${question} We cannot tell whether the pipeline uses this file.`;
@@ -212,7 +214,7 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
     if (!steps.length) return question;
     const names = steps.slice(0, 3).join(", ") + (steps.length > 3 ? ` and ${steps.length - 3} more` : "");
     return `${question} Used by ${names}. If you delete this file, the pipeline cannot run until you connect another file.`;
-  }, [pendingDelete, composeReady, draftUnavailable, listComplete, activeSessionId, compositionState]);
+  }, [pendingDelete, blobs, composeReady, draftUnavailable, listComplete, activeSessionId, compositionState]);
   // The file being uploaded from this panel, while the upload is in flight.
   const [uploadingName, setUploadingName] = useState<string | null>(null);
   const [retry, setRetry] = useState<{session: string; button: React.ReactNode} | null>(null);
@@ -343,7 +345,7 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
         {revealMissMessage ?? (selectedNodeId && attached.size > 0 && listBelongsToSession && listError === null ? <>
           {isLoading ? `Checking files used by ${selectedNodeId}` : `${matchedIds.size} ${matchedIds.size === 1 ? "file" : "files"} used by ${selectedNodeId}`}
           {missingCount > 0 && ` · ${missingCount} attached ${missingCount === 1 ? "file is" : "files are"} not in this session`}
-          {focusedBlobId && blobs.find((blob) => blob.id.toLowerCase() === focusedBlobId.toLowerCase()) && ` · Showing ${blobs.find((blob) => blob.id.toLowerCase() === focusedBlobId.toLowerCase())?.filename}.`}
+          {focused && ` · Showing ${blobLabel(focused, blobs)}.`}
         </> : "")}
       </p>
 
@@ -405,6 +407,7 @@ export function BlobManager({ onUseAsInput }: BlobManagerProps) {
                   return <BlobRow
                     key={blob.id}
                     blob={blob}
+                    label={blobLabel(blob, blobs)}
                     sessionId={activeSessionId}
                     onDownload={handleDownload}
                     onDelete={handleRequestDelete}

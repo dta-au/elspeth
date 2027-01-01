@@ -3164,7 +3164,7 @@ _CLEAR_SOURCE_REASON = HandlesNoSensitiveDataReason(
 
 _LIST_BLOBS_REASON = HandlesNoSensitiveDataReason(
     sensitive_data_locations=(
-        "session blob inventory — id/filename/mime_type/size_bytes/created_by/creation_modality per blob, no raw content",
+        "session blob inventory — id/filename/created_at/mime_type/size_bytes/status/created_by/creation_modality per blob, no raw content",
     ),
     why_arguments_safe=(
         "list_blobs accepts only a nonnegative safe integer offset into the session inventory. "
@@ -3181,14 +3181,16 @@ _LIST_BLOBS_REASON = HandlesNoSensitiveDataReason(
 
 
 _LIST_COMPOSER_BLOBS_REASON = HandlesNoSensitiveDataReason(
-    sensitive_data_locations=("session blob inventory — id/filename/mime_type/size_bytes/content_hash per ready blob, no raw content",),
+    sensitive_data_locations=(
+        "session blob inventory — blob_id/filename/created_at/mime_type/size_bytes/content_hash per ready blob, no raw content",
+    ),
     why_arguments_safe=(
         "list_composer_blobs accepts only a nonnegative safe integer offset into the ready session files. "
         "Redaction strips malformed offsets and unknown keys before persistence."
     ),
     why_responses_safe=(
         "Response is the ADR-034 H4 visibility shape — blob_id, mime_type, "
-        "size_bytes, content_hash, and filename. It deliberately excludes "
+        "size_bytes, content_hash, filename, and created_at. It deliberately excludes "
         "source_description, preview, content bytes, and storage_path so the LLM "
         "can author a pinned ref without seeing the referenced text."
     ),

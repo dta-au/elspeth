@@ -652,8 +652,6 @@ List uploaded/created files (blobs) in this session with metadata.
 
 **Returns:** Array of blob records with ID, filename, MIME type, size, creation time, status, creator and creation modality. Pages list up to 50 files, newest first. When the session holds more, the result carries a `post_call_hints` entry that starts `Incomplete list:` and gives the number of older files not listed. It also gives the next offset or marks the end. An unlisted ready file still works by its ID.
 
-**Not yet met in 0.8.22:** the records carry no creation time, and on later pages the hint gives the total and the offset, not the number of older files.
-
 ---
 
 ### `list_composer_blobs`
@@ -664,9 +662,7 @@ List ready files, including binary documents. Only text files can be used inline
 |-----------|------|----------|-------------|
 | `offset` | integer | No | Number of newer files to skip; default 0 |
 
-**Returns:** `{blobs: [...]}` descriptors with `blob_id`, `mime_type`, `size_bytes`, `content_hash`, and `filename`. Content bytes, previews, storage paths, and source descriptions are not returned. Up to 50 ready files per page, newest first. When the session holds more, the result carries a `post_call_hints` entry that starts `Incomplete list:` and gives the number of older ready files not listed. It also gives the next offset or marks the end. Use eligible files on other pages by ID.
-
-**Not yet met in 0.8.22:** later pages give the total and offset instead of the number of older ready files.
+**Returns:** `{blobs: [...]}` descriptors with `blob_id`, `mime_type`, `size_bytes`, `content_hash`, `filename`, and `created_at`. Content bytes, previews, storage paths, and source descriptions are not returned. Up to 50 ready files per page, newest first. When the session holds more, the result carries a `post_call_hints` entry that starts `Incomplete list:` and gives the number of older ready files not listed. It also gives the next offset or marks the end. Use eligible files on other pages by ID.
 
 ---
 

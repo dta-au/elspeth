@@ -1,4 +1,5 @@
 // src/components/blobs/BlobRow.tsx
+import { blobTime } from "@/lib/blobIdentity";
 import { useId, useMemo, useState } from "react";
 import { previewBlobContentSnippet } from "@/api/client";
 import { Button, Icon, StructuredJsonPreview, type IconName } from "@/components/ui";
@@ -23,6 +24,7 @@ const MAX_PREVIEW_CHARS = 5000;
 
 interface BlobRowProps {
   blob: BlobMetadata;
+  label?: string;
   sessionId: string;
   onDownload: (blobId: string) => void;
   onDelete: (blobId: string) => void;
@@ -104,6 +106,7 @@ function statusIndicator(status: string): {
 
 export function BlobRow({
   blob,
+  label = blob.filename,
   sessionId,
   onDownload,
   onDelete,
@@ -199,7 +202,7 @@ export function BlobRow({
       className={["blob-row-item", previewOpen && "blob-row-item--preview-open", attached && "blob-row-item--attached", focused && "blob-row-item--focused"].filter(Boolean).join(" ")}
       data-blob-id={blob.id}
       role="group"
-      aria-label={blob.filename}
+      aria-label={label}
       tabIndex={-1}
       onClick={onSelect}
     >
@@ -230,10 +233,10 @@ export function BlobRow({
         {/* Filename */}
         <span
           className="blob-row-filename"
-          title={blob.filename}
+          title={label}
           aria-describedby={attached ? chipId : undefined}
         >
-          <BreakableName name={blob.filename} />
+          <BreakableName name={label} />
         </span>
 
         {attached && (
@@ -244,7 +247,7 @@ export function BlobRow({
 
         {/* Size */}
         <span className="blob-row-size">
-          {formatBytes(blob.size_bytes)}
+          {formatBytes(blob.size_bytes)} · {blobTime(blob)}
         </span>
 
         {/* Actions, on their own line under the name at every width: the
@@ -253,7 +256,7 @@ export function BlobRow({
         <div className="blob-row-actions">
           {(onEditPrompt || editRefusal) && <>
             <Button type="button" variant="ghost" compact className="blob-row-edit-prompt" onClick={onEditPrompt} aria-disabled={onEditPrompt === undefined} title={editRefusal}
-              aria-label={`Edit prompt ${blob.filename}`}
+              aria-label={`Edit prompt ${label}`}
               aria-describedby={[attached ? chipId : null, editRefusal ? editRefusalId : null].filter((id) => id !== null).join(" ") || undefined}>Edit prompt</Button>
             {editRefusal && <span className="sr-only" id={editRefusalId}>{editRefusal}</span>}
           </>}
@@ -265,7 +268,7 @@ export function BlobRow({
                 variant="bare"
                 onClick={() => { if (wiringDisabledReason === null) onWire(); }}
                 title={wiringDisabledReason ?? "Open file wiring pad"}
-                aria-label={`Wiring ${blob.filename}`}
+                aria-label={`Wiring ${label}`}
                 className="blob-action-btn"
                 aria-disabled={wiringDisabledReason !== null}
                 aria-describedby={[attached ? chipId : null, wiringDisabledReason !== null ? wiringReasonId : null]
@@ -281,7 +284,7 @@ export function BlobRow({
               variant="bare"
               onClick={handleTogglePreview}
               title={previewOpen ? "Hide preview" : "Preview content"}
-              aria-label={`${previewOpen ? "Hide" : "Preview"} ${blob.filename}`}
+              aria-label={`${previewOpen ? "Hide" : "Preview"} ${label}`}
               aria-expanded={previewOpen}
               className="blob-action-btn"
               aria-describedby={attached ? chipId : undefined}
@@ -295,7 +298,7 @@ export function BlobRow({
                 variant="bare"
                 onClick={() => onUseAsInput(blob)}
                 title="Use as pipeline input"
-                aria-label={`Use ${blob.filename} as input`}
+                aria-label={`Use ${label} as input`}
                 className="blob-action-btn"
                 aria-describedby={attached ? chipId : undefined}
                 disabled={useAsInputDisabled}
@@ -306,7 +309,7 @@ export function BlobRow({
                 variant="bare"
                 onClick={() => onDownload(blob.id)}
                 title="Download"
-                aria-label={`Download ${blob.filename}`}
+                aria-label={`Download ${label}`}
                 className="blob-action-btn"
                 aria-describedby={attached ? chipId : undefined}
               >
@@ -322,7 +325,7 @@ export function BlobRow({
             variant="bare"
             onClick={() => onDelete(blob.id)}
             title="Delete"
-            aria-label={`Delete ${blob.filename}`}
+            aria-label={`Delete ${label}`}
             className="blob-action-btn"
             aria-describedby={attached ? chipId : undefined}
           >

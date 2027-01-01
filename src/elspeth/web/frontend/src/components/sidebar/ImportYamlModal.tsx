@@ -1,3 +1,4 @@
+import { blobLabel } from "@/lib/blobIdentity";
 import { type JSX, useDeferredValue, useEffect, useId, useMemo, useRef, useState } from "react";
 import { parseDocument } from "yaml";
 import * as api from "@/api/client";
@@ -611,7 +612,10 @@ function ImportYamlSourceBindings({
           const uploadError = uploadErrors[candidateKey];
           const several = candidate.takes === "files";
           const rowFiles = selectedRowFiles[candidateKey] ?? [];
-          const rowFileNames = rowFiles.map((id) => readyBlobs.find((blob) => blob.id === id)?.filename ?? "file");
+          const rowFileNames = rowFiles.map((id) => {
+            const file = readyBlobs.find((blob) => blob.id === id);
+            return file ? blobLabel(file, readyBlobs) : id;
+          });
           return (
             <div
               key={candidateKey}
@@ -638,7 +642,7 @@ function ImportYamlSourceBindings({
                   <option value="">No uploaded file</option>
                   {readyBlobs.map((blob) => (
                     <option key={blob.id} value={blob.id}>
-                      {blob.filename}
+                      {blobLabel(blob, readyBlobs)}
                     </option>
                   ))}
                 </select>

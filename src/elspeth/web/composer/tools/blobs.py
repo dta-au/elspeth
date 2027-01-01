@@ -69,6 +69,7 @@ from elspeth.web.blobs.protocol import (
 )
 from elspeth.web.blobs.service import (
     BlobServiceImpl,
+    _aware_utc,
     _blob_custody_session_lock,
     _guard_blob_row_literals,
     _lock_session_for_blob_quota,
@@ -206,6 +207,7 @@ class BlobToolRecord(TypedDict):
 
     id: str
     session_id: str
+    created_at: str
     filename: str
     mime_type: str
     size_bytes: int
@@ -227,6 +229,7 @@ class BlobInlineDescriptor(TypedDict):
     """Closed file metadata exposed by the ready-blob discovery helper."""
 
     blob_id: str
+    created_at: str
     mime_type: str
     size_bytes: int
     content_hash: str
@@ -248,6 +251,7 @@ class BlobMetadataPayload(TypedDict):
 
 class BlobInventoryPayload(TypedDict):
     id: str
+    created_at: str
     filename: str
     mime_type: str
     size_bytes: int
@@ -271,6 +275,7 @@ class _BlobMetadataResponse(BaseModel):
 
 class _BlobInventoryItem(BaseModel):
     id: str
+    created_at: str
     filename: str
     mime_type: str
     size_bytes: int = Field(ge=0)
@@ -285,6 +290,7 @@ class _BlobInlineResponse(BaseModel):
     """Immutable counterpart to the producer's BlobInlineDescriptor."""
 
     blob_id: str
+    created_at: str
     mime_type: str
     size_bytes: int = Field(ge=0)
     content_hash: str
@@ -415,6 +421,7 @@ def _encode_blob_inventory_response(value: tuple[_BlobInventoryItem, ...]) -> li
     return [
         {
             "id": item.id,
+            "created_at": item.created_at,
             "filename": item.filename,
             "mime_type": item.mime_type,
             "size_bytes": item.size_bytes,
@@ -431,6 +438,7 @@ def _encode_composer_blobs_response(value: _ComposerBlobsResponse) -> ComposerBl
         "blobs": [
             {
                 "blob_id": item.blob_id,
+                "created_at": item.created_at,
                 "mime_type": item.mime_type,
                 "size_bytes": item.size_bytes,
                 "content_hash": item.content_hash,
@@ -479,6 +487,7 @@ def _blob_row_to_tool_dict(row: Any) -> BlobToolRecord:
     return {
         "id": row.id,
         "session_id": row.session_id,
+        "created_at": _aware_utc(row.created_at).isoformat(),
         "filename": row.filename,
         "mime_type": row.mime_type,
         "size_bytes": row.size_bytes,
@@ -541,7 +550,7 @@ _BLOB_LIST_SCHEMA: Final = {
 }
 _BLOB_LIST_GUIDANCE: Final[str] = (
     "At most 50 per page, newest first. Start at `offset` 0. In `post_call_hints`, "
-    "`Incomplete list:` gives the next offset or End of list. "
+    "`Incomplete list:` gives the number of older files and the next offset or End of list. "
     "Use eligible ready files on other pages by ID. No tool finds a file by name."
 )
 
@@ -562,15 +571,16 @@ def _blob_list_incomplete_hint(*, total: int, ready_only: bool, offset: int = 0)
             f'To see older files, call this same tool with `{{"offset": {_BLOB_LIST_LIMIT}}}`. {_BLOB_LIST_BY_ID}',
             requires_tools=frozenset(),
         )
-    if offset + _BLOB_LIST_LIMIT < total:
+    if total > offset + _BLOB_LIST_LIMIT:
         return ComposerHint(
             f"{_BLOB_LIST_INCOMPLETE_PREFIX}showing {_BLOB_LIST_LIMIT} of {total} {kind} at offset {offset}. "
+            f"{total - offset - _BLOB_LIST_LIMIT} older {kind} are not listed. "
             f'To see older files, call this same tool with `{{"offset": {offset + _BLOB_LIST_LIMIT}}}`. {_BLOB_LIST_BY_ID}',
             requires_tools=frozenset(),
         )
     return ComposerHint(
         f"{_BLOB_LIST_INCOMPLETE_PREFIX}showing {max(0, total - offset)} of {total} {kind} at offset {offset}. "
-        f"End of list. {_BLOB_LIST_BY_ID}",
+        f"0 older {kind} remain. End of list. {_BLOB_LIST_BY_ID}",
         requires_tools=frozenset(),
     )
 
@@ -641,6 +651,7 @@ def _blob_inventory_entries(records: Sequence[BlobToolRecord]) -> list[BlobInven
     return [
         {
             "id": blob["id"],
+            "created_at": blob["created_at"],
             "filename": blob["filename"],
             "mime_type": blob["mime_type"],
             "size_bytes": blob["size_bytes"],
@@ -666,6 +677,7 @@ def _blob_inline_descriptors(records: Sequence[BlobToolRecord]) -> list[BlobInli
         descriptors.append(
             {
                 "blob_id": blob["id"],
+                "created_at": blob["created_at"],
                 "mime_type": blob["mime_type"],
                 "size_bytes": blob["size_bytes"],
                 "content_hash": blob["content_hash"],
@@ -713,7 +725,7 @@ _LIST_BLOBS_DECLARATION = ToolDeclaration(
     kind=ToolKind.BLOB_DISCOVERY,
     response_contract=_BLOB_INVENTORY_RESPONSE,
     description=(
-        "List uploaded/created files (blobs) in this session with metadata: each entry carries `id`, `filename`, "
+        "List uploaded/created files (blobs) in this session. Each entry carries `id`, `filename`, `created_at`, "
         "`mime_type`, `size_bytes`, `status`, `created_by`, and `creation_modality`. " + _BLOB_LIST_GUIDANCE
     ),
     json_schema=_BLOB_LIST_SCHEMA,
@@ -755,7 +767,7 @@ _LIST_COMPOSER_BLOBS_DECLARATION = ToolDeclaration(
     description=(
         "List ready files. Only text files can be used inline. "
         "Returns a `blobs` list whose entries carry only `blob_id`, `mime_type`, `size_bytes`, `content_hash`, "
-        "and `filename`; never content bytes. " + _BLOB_LIST_GUIDANCE
+        "`filename`, and `created_at`. Never returns content bytes. " + _BLOB_LIST_GUIDANCE
     ),
     json_schema=_BLOB_LIST_SCHEMA,
 )
@@ -2844,6 +2856,7 @@ def _blob_record_to_tool_dict(record: BlobRecord) -> BlobToolRecord:
     return {
         "id": str(record.id),
         "session_id": str(record.session_id),
+        "created_at": _aware_utc(record.created_at).isoformat(),
         "filename": record.filename,
         "mime_type": record.mime_type,
         "size_bytes": record.size_bytes,

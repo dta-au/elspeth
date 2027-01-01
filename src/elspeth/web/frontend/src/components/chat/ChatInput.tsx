@@ -8,6 +8,7 @@ import {
   type KeyboardEvent,
   type ChangeEvent,
 } from "react";
+import { chatFileReference } from "@/lib/blobIdentity";
 import { Button, Icon, Input } from "@/components/ui";
 import { useSessionStore } from "@/stores/sessionStore";
 import { canRetryUpload, uploadRefusalMessage, useBlobStore } from "@/stores/blobStore";
@@ -33,8 +34,8 @@ import type { BlobMetadata } from "@/types/api";
  * the same sentence into the ORIGINATING session's draft slot when the
  * upload completes after a session switch.
  */
-export function uploadedBlobPromptSentence(filename: string): string {
-  return `I've uploaded "${filename}". Please use it for the role I describe, or ask whether it is a pipeline input, reference table, or LLM prompt.`;
+export function uploadedBlobPromptSentence(blob: BlobMetadata): string {
+  return `I've uploaded ${chatFileReference(blob)}. Please use it for the role I describe, or ask whether it is a pipeline input, reference table, or LLM prompt.`;
 }
 
 /**
@@ -366,7 +367,7 @@ export function ChatInput({
       const newText =
         currentText +
         (currentText ? "\n" : "") +
-        uploadedBlobPromptSentence(blob.filename);
+        uploadedBlobPromptSentence(blob);
       if (isControlled) {
         controlledOnChange?.(newText);
       } else {

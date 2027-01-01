@@ -388,16 +388,16 @@ describe("BlobManager reveal request", () => {
     await act(async () => { render(<BlobManager onUseAsInput={vi.fn()} />); });
     act(() => useBlobStore.getState().revealBlob("session-1", "missing", "missing.txt"));
     const status = screen.getByRole("status");
-    expect(status).toHaveTextContent("missing.txt is no longer in this session");
+    expect(status).toHaveTextContent("missing.txt (missing) is no longer in this session");
 
     act(() => { void useBlobStore.getState().loadBlobs("session-1"); });
     expect(screen.getByText("Loading files…")).toBeInTheDocument();
-    expect(status).not.toHaveTextContent("missing.txt is no longer in this session");
+    expect(status).not.toHaveTextContent("missing.txt (missing) is no longer in this session");
 
     expect(await screen.findByRole("alert")).toHaveTextContent(
       outcome === "failed" ? "Failed to load files." : truncation.message,
     );
-    expect(status).not.toHaveTextContent("missing.txt is no longer in this session");
+    expect(status).not.toHaveTextContent("missing.txt (missing) is no longer in this session");
   });
 
   it("waits for loading and focuses the status when the requested file has disappeared", async () => {
@@ -413,11 +413,11 @@ describe("BlobManager reveal request", () => {
     expect(screen.getByText("Loading files…")).toBeInTheDocument();
     act(() => useBlobStore.getState().revealBlob("session-1", "missing", "missing.txt"));
     expect(useBlobStore.getState().revealRequest).not.toBeNull();
-    expect(screen.queryByText("missing.txt is no longer in this session")).not.toBeInTheDocument();
+    expect(screen.queryByText("missing.txt (missing) is no longer in this session")).not.toBeInTheDocument();
 
     await act(async () => { finishRead([makeBlob({ id: "one", filename: "system.txt" })]); });
     expect(container.querySelector(".blob-row-item--focused")).not.toBeInTheDocument();
-    expect(screen.getByRole("status")).toHaveTextContent("missing.txt is no longer in this session");
+    expect(screen.getByRole("status")).toHaveTextContent("missing.txt (missing) is no longer in this session");
     expect(screen.getByRole("status")).toHaveFocus();
     expect(useBlobStore.getState().revealRequest).toBeNull();
   });

@@ -1,3 +1,4 @@
+import { blobLabel } from "@/lib/blobIdentity";
 import { useDeferredValue, useId, useMemo, useRef, useState } from "react";
 import { composerBoundDraftKey, setComposerBoundDraft, useComposerDraftStore } from "@/stores/composerDraftStore";
 import type { BlobMetadata, CompositionState } from "@/types/api";
@@ -54,8 +55,8 @@ function wiringSlots(state: CompositionState | null, blob: BlobMetadata, blobs: 
         path: `node:${node.id}.options.${slot.fieldPath}`,
         step: node.id,
         label: promptSlotLabel(slot.fieldPath, slot.queryName),
-        current: sameFile ? `Replaces an earlier version of ${blob.filename}`
-          : marker ? markerFile ? `Replaces ${markerFile.filename}`
+        current: sameFile ? `Replaces an earlier version of ${blobLabel(blob, blobs)}`
+          : marker ? markerFile ? `Replaces ${blobLabel(markerFile, blobs)}`
             : listComplete ? "Replaces a file that is no longer in this session" : "File name unavailable"
           : slot.value === undefined || slot.value === null
             ? slot.queryName !== undefined && hasCommonPrompt ? "Uses the step's common prompt" : "Not connected"
@@ -133,7 +134,7 @@ export function FileWiringPad({ blob, state, blobs, listComplete, disabledReason
       </header>
       <div className="confirm-dialog-body">
         <p id={`${id}-description`} className="confirm-dialog-message">
-          Connect <strong className="file-wiring-filename"><BreakableName name={blob.filename} /></strong> to prompts. Choose the prompts yourself, or ask Composer to choose them.
+          Connect <strong className="file-wiring-filename"><BreakableName name={blobLabel(blob, blobs)} /></strong> to prompts. Choose the prompts yourself, or ask Composer to choose them.
           Either way Composer makes the connection as a chat request.
         </p>
         <fieldset className="file-wiring-mode">
