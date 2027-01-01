@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from dataclasses import replace
 from typing import Annotated, Literal, NotRequired, TypedDict
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, ValidationError, field_validator
 from sqlalchemy import Dialect
 
 from elspeth.contracts import errors as contract_errors
@@ -27,6 +27,7 @@ from elspeth.contracts.secrets import DeferredSecretValueValidation, WebSecretRe
 from elspeth.contracts.session_operation import SessionOperationContext, SessionOperationKind
 from elspeth.contracts.trust_boundary import observation_boundary, trust_boundary
 from elspeth.core.secrets import collect_credential_field_violations
+from elspeth.plugins.sources.blob_rows import BlobRowsSourceConfig
 from elspeth.web.async_workers import run_sync_in_worker
 from elspeth.web.blobs.protocol import BlobNotFoundError, BlobServiceProtocol
 from elspeth.web.catalog.policy_view import PolicyCatalogView
@@ -36,6 +37,7 @@ from elspeth.web.composer.graph_recovery import checkpoint_identity_problems, qu
 from elspeth.web.composer.inline_prompt_limit import INLINE_PROMPT_MAX_CHARACTERS, INLINE_PROMPT_MAX_WORDS, new_long_inline_prompt
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.no_tool_policy import is_pending_interpretation_handoff
+from elspeth.web.composer.protocol import SOURCE_TEXT_EXPECTATION
 from elspeth.web.composer.reviewed_source_authority import _canonical_blob_id
 from elspeth.web.composer.state import (
     CompositionRestoreError,
@@ -47,6 +49,7 @@ from elspeth.web.composer.state import (
     llm_queries_without_own_prompt,
     llm_system_prompt_supplied,
 )
+from elspeth.web.composer.tools import sources as source_tools
 from elspeth.web.composer.tools._common import _options_with_default_prompt_template_review
 from elspeth.web.composer.tools.blobs import (
     InlineContentMarker,
@@ -981,6 +984,18 @@ def _reject_fabricated_secret_literals(
         )
 
 
+async def _import_review_text(request: Request, blob: BlobRecord, context: SessionOperationContext) -> str:
+    current, data = await run_sync_in_worker(_import_blob_service(request).read_blob_content_sync, blob.id, context)
+    if _ready_blob_content_hash(current) != _ready_blob_content_hash(blob):
+        raise HTTPException(status_code=409, detail="The file changed. Reconnect it and try again.")
+    text = source_tools.decode_review_file(str(blob.id), data)
+    if isinstance(text, source_tools.SourceEncodingError):
+        raise HTTPException(status_code=400, detail=text.message)
+    if "\x00" in text:
+        raise HTTPException(status_code=400, detail=SOURCE_TEXT_EXPECTATION)
+    return text
+
+
 async def _state_with_imported_source_blobs(
     state: CompositionState,
     *,
@@ -1017,6 +1032,10 @@ async def _state_with_imported_source_blobs(
                 del options[key]
         options["path"] = blob.storage_path
         options["blob_ref"] = str(blob.id)
+        if blob.created_by == "assistant":
+            text = await _import_review_text(request, blob, session_operation_context)
+            authoring = source_tools._source_authoring_options(blob.creation_modality, blob.content_hash, created_by=blob.created_by)
+            options = dict(source_tools._options_with_source_blob_review({**options, **authoring}, mime_type=blob.mime_type, content=text))
         sources[source_name] = SourceSpec(
             plugin=source.plugin,
             on_success=source.on_success,
@@ -1277,11 +1296,17 @@ async def _state_with_imported_source_blob_rows(
     Every entry field comes from this session's blob record, in the shape
     ``set_source_from_blobs`` writes (``_resolve_source_blobs``).
     """
-    if not source_blob_rows:
-        return state
-
     requested: list[tuple[str, list[UUID]]] = []
-    for source_name, binding in source_blob_rows.items():
+    for name, spec in state.sources.items():
+        if spec.plugin == "blob_rows" and "blobs" in spec.options:
+            try:
+                supplied = BlobRowsSourceConfig.model_validate(
+                    {"blobs": deep_thaw(spec.options["blobs"]), "schema": {"mode": "observed"}, "on_validation_failure": "discard"}
+                )
+                requested.append((name, [UUID(row.blob_id) for row in supplied.blobs]))
+            except ValidationError as exc:
+                raise HTTPException(status_code=400, detail="Supply the files through source_blob_rows.") from exc
+    for source_name, binding in (source_blob_rows or {}).items():
         if source_name not in state.sources:
             raise HTTPException(status_code=400, detail=f"source_blob_rows references unknown source '{source_name}'")
         source = state.sources[source_name]
@@ -1297,11 +1322,14 @@ async def _state_with_imported_source_blob_rows(
             raise HTTPException(status_code=400, detail=f"source_blob_rows.{source_name} lists the same blob more than once")
         requested.append((source_name, blob_ids))
 
+    if not requested:
+        return state
     ids = tuple(dict.fromkeys(blob_id for _, group in requested for blob_id in group))
     batch = await run_sync_in_worker(_import_blob_batch, _import_blob_service(request), ids, session_operation_context)
     sources = dict(state.sources)
     for source_name, blob_ids in requested:
         entries: list[SourceBlobRowsEntry] = []
+        written: list[source_tools.WrittenFile] = []
         seen_hashes: set[str] = set()
         for blob_id in blob_ids:
             blob = await _ready_import_blob(
@@ -1312,16 +1340,13 @@ async def _state_with_imported_source_blob_rows(
                 session_operation_context=session_operation_context,
             )
             content_hash = _ready_blob_content_hash(blob)
-            if is_llm_authored_creation_modality(blob.creation_modality):
-                # Parity with the canonical set_source_from_blobs writer
-                # (``_resolve_source_blobs``): an LLM-authored file reaches a
-                # source only through the singular flow that stages its review.
+            if blob.created_by == "assistant":
+                text = await _import_review_text(request, blob, session_operation_context)
+                written.append(source_tools.WrittenFile(blob.filename, blob.mime_type, text))
+            elif is_llm_authored_creation_modality(blob.creation_modality):
                 raise HTTPException(
                     status_code=400,
-                    detail=(
-                        f"source_blob_rows.{source_name}: blob '{blob.id}' is LLM-authored; bind it with "
-                        "set_source_from_blob so its interpretation review is staged"
-                    ),
+                    detail=f"source_blob_rows.{source_name}: blob '{blob.id}' is LLM-authored but has inconsistent provenance.",
                 )
             if content_hash in seen_hashes:
                 raise HTTPException(
@@ -1339,7 +1364,18 @@ async def _state_with_imported_source_blob_rows(
                 }
             )
         source = sources[source_name]
-        sources[source_name] = replace(source, options={**deep_thaw(source.options), "blobs": entries})
+        options = deep_thaw(source.options)
+        if "blobs" in options and options["blobs"] != entries:
+            raise HTTPException(status_code=400, detail="The file list does not match the session files.")
+        options["blobs"] = entries
+        if written:
+            draft = await run_sync_in_worker(source_tools._written_files_draft, written)
+            options = dict(
+                source_tools._options_with_source_blob_review(
+                    {**options, **source_tools._written_files_authoring(draft)}, mime_type="text/plain", content=draft
+                )
+            )
+        sources[source_name] = replace(source, options=options)
     return replace(state, sources=sources)
 
 

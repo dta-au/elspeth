@@ -10,7 +10,6 @@ from elspeth.contracts.session_operation import SessionOperationKind
 from elspeth.web.composer.csv_source_sample import FILE_READERS, source_card_summary
 from elspeth.web.coordination.lifecycle import SessionOperationLease
 from elspeth.web.interpretation_state import source_component_id
-from elspeth.web.sessions.converters import state_from_record
 from elspeth.web.sessions.http_group_reduction import http_route_template, route_session_operation
 from elspeth.web.sessions.interpretation_rows import PublishedInterpretations
 from elspeth.web.sessions.pending_interpretation import InterpretationNotLiteralError
@@ -53,7 +52,9 @@ from ._helpers import (
     _interpretation_event_response,
     _open_decision_matter,
     _open_decision_matters,
+    _state_from_record,
     _state_response,
+    _unavailable_graph,
     _verify_session_ownership,
     require_pipeline_user,
 )
@@ -385,8 +386,11 @@ def register_interpretation_routes(router: APIRouter) -> None:
         for index, card in enumerate(display.events):
             if card.choice is InterpretationChoice.PENDING and card.kind is InterpretationKind.INVENTED_SOURCE:
                 if sources is None:
-                    head = await service.get_current_state(session_id)
-                    sources = {source_component_id(k): v for k, v in state_from_record(head).sources.items()} if head else {}
+                    graph = await service.read_current_composition_graph(session_id)
+                    if graph.hydration_error is not None:
+                        raise await _unavailable_graph(service, session_id, graph.head, graph.hydration_error)
+                    head = graph.record
+                    sources = {source_component_id(k): v for k, v in _state_from_record(head).sources.items()} if head else {}
                 source = sources.get(card.affected_node_id) if card.affected_node_id is not None else None
                 if source and source.plugin in FILE_READERS and "blob_ref" in source.options and card.llm_draft is not None:
                     summary = await asyncio.to_thread(source_card_summary, source, card.llm_draft)

@@ -8,8 +8,10 @@ from pathlib import Path
 from uuid import UUID
 
 import pytest
+from sqlalchemy import null, update
 
 from elspeth.web.interpretation_state import GATE_CONDITION_AUTHORED_USER_TERM
+from elspeth.web.sessions.models import composition_states_table
 from tests.helpers import execution_custody
 from tests.helpers.postgres_target import postgres_test_target
 from tests.integration.web.composer.test_approved_source_file import _connect, _create, _head, _ready, _turn
@@ -101,6 +103,22 @@ async def test_source_card_text(tmp_path, monkeypatch, execution_fixture, mode, 
             assert [(row["colour"], row["size"]) for row in result] == [("red", "1"), ("blue", "2")]
 
 
+@pytest.mark.asyncio
+async def test_source_card_requires_a_readable_head(tmp_path, monkeypatch, execution_fixture):
+    async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, _):
+        await s.answer_source_card()
+        await _turn(s, "Invent rows.", _create("colour,size\ngreen,small\n"), "connect new")
+        [card] = await s.cards()
+        assert card["kind"] == "invented_source"
+        head = await _head(s)
+        with s.app.state.session_engine.begin() as connection:
+            connection.execute(update(composition_states_table).where(composition_states_table.c.id == head).values(metadata_=null()))
+        response = await s.client.get(f"{s.url}/interpretations", params={"status": "pending"})
+        assert response.status_code == 409, response.text
+        detail = response.json()["detail"]
+        assert detail["error_type"] == "composition_state_unavailable" and detail["state_id"] == head
+
+
 def _gate(reason):
     gate = {
         "id": "g",
@@ -180,7 +198,7 @@ def store(request, monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("origin", ["file", "inline", "decision"])
+@pytest.mark.parametrize("origin", ["file", "inline", "inline_late", "decision"])
 async def test_nul_refused_before_review(tmp_path, monkeypatch, execution_fixture, store, origin):
     async with _session(tmp_path, monkeypatch, execution_fixture, writer="set_source_from_blob") as (s, _):
         assert s.app.state.session_engine.dialect.name == store
@@ -198,15 +216,21 @@ async def test_nul_refused_before_review(tmp_path, monkeypatch, execution_fixtur
         else:
             source = _connect("")[1]
             del source["blob_id"]
+            if origin == "inline_late":
+                create = _create("colour,size\nblue,2\nred\x00dark,1\n")
             source.update(plugin="csv", inline_blob=create[1])
             call = ("set_pipeline", {"pipeline": _pipeline(s.session_id, source)})
         before = await _head(s)
         reply = (await _turn(s, "Use it.", call))[0]
         assert not reply["success"], reply
-        if origin == "decision":
+        if origin in ("decision", "inline_late"):
             error = reply["validation"]["errors"][0]
             assert error["error_code"] == "interpretation_requirements_invalid"
             assert "Remove NUL" in error["message"]
+        elif origin == "inline":
+            error = reply["validation"]["errors"][0]
+            assert error["error_code"] == "inline_source_csv_inspection_failed"
+            assert "without NUL" in reply["validation_guidance"]["codes"][error["error_code"]]["suggested_fix"]
         else:
             assert reply["error_code"] == "semantic_rule"
             assert "without NUL" in reply["error"]

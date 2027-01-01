@@ -18,13 +18,12 @@ from __future__ import annotations
 
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 from sqlalchemy import select
 from tests.unit.web._sync_asgi_client import SyncASGITestClient as TestClient
-from tests.unit.web.sessions.test_routes import _make_app
+from tests.unit.web.sessions.test_routes import _make_app, _ready_blob_record
 
 from elspeth.contracts.blobs import BlobServiceProtocol
 from elspeth.contracts.composer_interpretation import InterpretationKind
@@ -437,8 +436,8 @@ async def _post_with_blob(tmp_path: Path, *, status: str, same_session: bool = T
     blob_path.parent.mkdir(parents=True)
     blob_path.write_text("id\n1\n")
     app.state.blob_service = MagicMock(spec=BlobServiceProtocol)
-    app.state.blob_service.get_blob.return_value = SimpleNamespace(
-        id=blob_id,
+    app.state.blob_service.get_blob.return_value = _ready_blob_record(
+        blob_id=blob_id,
         session_id=blob_session_id,
         storage_path=str(blob_path),
         status=status,

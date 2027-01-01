@@ -58,7 +58,7 @@ from elspeth.web.composer.discovery_cache import (
     RuntimePreflightCache as _RuntimePreflightCache,
 )
 from elspeth.web.composer.graph_recovery import checkpoint_identity_problems, qualify_editable_checkpoint
-from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing
+from elspeth.web.composer.interpretation_surfacing import InterpretationSurfacing, _backend_surface_args_for_site
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.no_tool_policy import (
     ADVISOR_REPAIR_REVIEW_PUBLIC_MESSAGE as _ADVISOR_REPAIR_REVIEW_PUBLIC_MESSAGE,
@@ -141,6 +141,7 @@ from elspeth.web.interpretation_state import (
     PROMPT_SHIELD_USER_TERM,
     RAW_HTML_CLEANUP_REVIEW_DRAFT,
     RAW_HTML_CLEANUP_USER_TERM,
+    InterpretationReviewSite,
     interpretation_sites,
 )
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
@@ -354,8 +355,10 @@ def _source_proof_unavailable_validation(
     )
 
 
-def _auto_surfaceable(site: tuple[str, str, InterpretationKind]) -> bool:
-    _, term, kind = site
+def _auto_surfaceable(state: CompositionState, site: tuple[str, str, InterpretationKind]) -> bool:
+    component, term, kind = site
+    if kind is InterpretationKind.INVENTED_SOURCE:
+        return _backend_surface_args_for_site(state, InterpretationReviewSite(component, "source", term, kind)) is not None
     return kind in _FINALIZATION_AUTO_SURFACEABLE_KINDS or (
         kind is InterpretationKind.PIPELINE_DECISION and term == PROMPT_SHIELD_USER_TERM
     )
@@ -1781,14 +1784,14 @@ class CompositionCompletion:
                 session_id=session_id,
             )
             if missing_interpretation_sites:
-                # Prompt-template, shield and source-data-contract reviews are surfaced
+                # Staged source, prompt-template, shield and source-data-contract reviews are surfaced
                 # by the backend at finalization (immediately before the orphan
                 # gate), not authored by the model. Exclude them from the repair
                 # ask so a server-computable card does not spend the finite model
                 # repair budget. The site tuple is (component_id, user_term, kind),
                 # so site[2] is the kind. The orphan gate below stays UNFILTERED:
                 # any site still missing after backend surfacing fails closed.
-                model_repairable = tuple(site for site in missing_interpretation_sites if not _auto_surfaceable(site))
+                model_repairable = tuple(site for site in missing_interpretation_sites if not _auto_surfaceable(state, site))
                 if model_repairable:
                     # A vague_term site whose review request a rate cap refuses
                     # would be refused again, so it gets the documented
@@ -2496,7 +2499,7 @@ class CompositionCompletion:
         # Backend-auto-surfaceable sites are pseudo-orphans: the
         # surface+unfiltered-gate pair runs on EVERY terminal no-tool return, so
         # they must not suppress the advisor. Genuine model-authored orphans do.
-        genuine_orphans = tuple(s for s in orphaned_precheck if not _auto_surfaceable(s))
+        genuine_orphans = tuple(s for s in orphaned_precheck if not _auto_surfaceable(state, s))
 
         # R2-F14 (elspeth-5403f346c0): a checkpoint that could not render a
         # verdict (unavailable/malformed) used to terminal-block on the FIRST

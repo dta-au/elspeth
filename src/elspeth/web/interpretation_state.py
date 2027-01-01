@@ -5107,11 +5107,12 @@ def _reconcile_source_options(
         and proposed_authoring is not None
         and previous_authoring["modality"] == proposed_authoring["modality"]
         and previous_authoring["content_hash"] == proposed_authoring["content_hash"]
+        and (proposed.plugin != "blob_rows" or previous.options["blobs"] == proposed.options["blobs"])
     )
     same_artifact_binding = (
         same_reviewed_content
         and previous is not None
-        and type(previous_blob_ref) is str
+        and (type(previous_blob_ref) is str or proposed.plugin == "blob_rows")
         and previous_blob_ref == proposed_blob_ref
         and previous.options.get("path") == proposed.options.get("path")
     )

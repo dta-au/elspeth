@@ -1943,7 +1943,7 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     DirectValidationGuidance(
         "inline_source_csv_inspection_failed",
         "The inline CSV could not be inspected within the bounded CSV grammar and size limits. No uploaded-file conflict was established.",
-        "Keep the intended input content. Correct malformed CSV or use the supported uploaded-file binding for input "
+        "Keep the intended input content. Supply text without NUL. Correct malformed CSV or use the supported uploaded-file binding for input "
         "that exceeds inline inspection limits; do not silently truncate rows or assume that matching uploaded data exists.",
     ),
     DirectValidationGuidance(
@@ -1993,9 +1993,8 @@ _DIRECT_VALIDATION_GUIDANCE: Final = (
     ),
     DirectValidationGuidance(
         "source_blob_review_required",
-        "The plural binding contains LLM-authored content whose interpretation review is not established by this flow.",
-        "Use a supported set_source_from_blob flow to stage the intended artifact's review where its content is "
-        "representable. Otherwise preserve the artifact and report the limitation; never relabel provenance or drop review.",
+        "A file saved by the model could not be read for review.",
+        "Check the files and reconnect the complete list with set_source_from_blobs to request one review.",
     ),
     DirectValidationGuidance(
         "source_blob_plugin_required",

@@ -8,9 +8,10 @@ import io
 import json
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Final, Literal, TypedDict
+from typing import Any, Final, Literal, NamedTuple, TypedDict
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -33,6 +34,7 @@ from elspeth.web.blobs.protocol import BlobContentMissingError
 from elspeth.web.blobs.service import open_blob_custody_content, read_verified_custody_content
 from elspeth.web.composer._validation_probe import is_inline_content_reference
 from elspeth.web.composer.authority_hashing import project_composer_authority_payload
+from elspeth.web.composer.csv_source_sample import count_file_rows
 from elspeth.web.composer.inventory_response_contracts import PLUGIN_INVENTORY_RESPONSE_CONTRACT
 from elspeth.web.composer.protocol import SOURCE_TEXT_EXPECTATION, ToolArgumentError
 from elspeth.web.composer.redaction import (
@@ -423,6 +425,18 @@ def _source_authoring_options(
             "resolved_kind": None,
         }
     }
+
+
+@dataclass(frozen=True, slots=True)
+class SourceEncodingError:
+    message: str
+
+
+def decode_review_file(blob_id: str, data: bytes) -> str | SourceEncodingError:
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return SourceEncodingError(f"Blob '{blob_id}' is not valid UTF-8 text ({exc.reason} at byte offset {exc.start}).")
 
 
 def _source_blob_review_user_term(*, mime_type: str, content: str) -> str:
@@ -843,7 +857,7 @@ def _reject_manual_source_blobs(
 
     The plural blob_rows binding is resolver-owned (elspeth-0c6a343921):
     ``set_source_from_blobs`` resolves every entry field from the session's
-    authoritative blob records and refuses LLM-authored blobs. A generic
+    authoritative blob records and stages the file review. A generic
     writer carrying ``blobs`` would author that custody by assertion, so
     the key is reserved everywhere except resolver output (run admission
     independently re-verifies modality and entry facts as the backstop).
@@ -1000,14 +1014,9 @@ def _resolve_source_blob(
             )
         bound_content = data
         if SOURCE_AUTHORING_KEY in merged_options:
-            try:
-                content = data.decode("utf-8")
-            except UnicodeDecodeError as exc:
-                return _failure_result(
-                    state,
-                    f"Blob '{blob_id}' is not valid UTF-8 text ({exc.reason} at byte offset {exc.start}).",
-                    error_code="source_blob_encoding_invalid",
-                )
+            content = decode_review_file(blob_id, data)
+            if isinstance(content, SourceEncodingError):
+                return _failure_result(state, content.message, error_code="source_blob_encoding_invalid")
             merged_options = _options_with_source_blob_review(
                 merged_options,
                 mime_type=blob["mime_type"],
@@ -1708,6 +1717,45 @@ class SourceBlobRowsEntry(TypedDict):
     size_bytes: int
 
 
+class WrittenFile(NamedTuple):
+    filename: str
+    mime_type: str
+    content: str
+
+
+def _written_files_draft(files: Sequence[WrittenFile]) -> str:
+    """Return one plain text for review, in binding order. Only a later transform decides how to parse a CSV."""
+    labels: list[str] = []
+    units: set[str | None] = set()
+    total = 0
+    for name, mime, text in files:
+        count: int | None
+        note = " with content, header included if there is one" if mime == "text/csv" else ""
+        if mime in ("text/plain", "text/csv"):
+            unit = "line"
+            count = sum(1 for line in io.StringIO(text, newline=None) if mime == "text/plain" or line.strip())
+        else:
+            unit = "row"
+            reader = SourceSpec(
+                plugin="json",
+                on_success="",
+                options={"schema": {"mode": "observed"}, **_MIME_TO_SOURCE[mime][1]},
+                on_validation_failure="discard",
+            )
+            count = count_file_rows(reader, name, text)
+        units.add(unit if count is not None else None)
+        total += count or 0
+        label = "rows couldn't be counted" if count is None else f"{count} {unit}{'s' if count != 1 else ''}{note}"
+        labels.append(f"{name}: {label}")
+    if len(files) > 1 and len(units) == 1 and None not in units:
+        labels.insert(0, f"{len(files)} files, {total} {units.pop()}{'s' if total != 1 else ''} in total")
+    return "\n".join([*labels, *(f"\n--- {f.filename} ---\n{f.content}" for f in files)])
+
+
+def _written_files_authoring(draft: str) -> dict[str, SourceAuthoringMetadata]:
+    return _source_authoring_options(CreationModality.DISAMBIGUATED, sha256(draft.encode()).hexdigest(), created_by="assistant")
+
+
 def _resolve_source_blobs(
     *,
     blob_ids: Sequence[str],
@@ -1725,9 +1773,8 @@ def _resolve_source_blobs(
     field comes from the session's authoritative blob record, never from LLM
     assertions, and the WHOLE list is validated before any composition
     mutation — one malformed, missing, duplicated, foreign, non-ready, or
-    inconsistent member fails the complete call. Binary blobs are never
-    UTF-8 decoded here; no content is read at all (run admission re-resolves
-    the records and web execution stages the bytes for the payload store).
+    inconsistent member fails the complete call. Only files saved by the
+    model are read for review.
     """
     manual_authoring_error = _reject_manual_source_authoring(caller_options, tool_name="set_source_from_blobs")
     if manual_authoring_error is not None:
@@ -1775,6 +1822,7 @@ def _resolve_source_blobs(
     entries: list[SourceBlobRowsEntry] = []
     payloads: list[SourceBlobPayload] = []
     seen_hashes: dict[str, str] = {}
+    written: list[WrittenFile] = []
     for blob_id in canonical_ids:
         blob = _sync_get_blob(session_engine, blob_id, session_id)
         if blob is None:
@@ -1794,22 +1842,6 @@ def _resolve_source_blobs(
         content_hash_value = blob["content_hash"]
         if content_hash_value is None:
             raise AuditIntegrityError(f"Ready blob '{blob_id}' has no canonical content hash.")
-        creation_modality = CreationModality(blob["creation_modality"])
-        if is_llm_authored_creation_modality(creation_modality):
-            # Fail-closed v1 boundary (recorded design deviation): the
-            # singular set_source_from_blob path owns the LLM-authored
-            # review custody (it stamps source_authoring metadata and a
-            # pending review over the decoded content). The plural path
-            # serves the authenticated upload/paste flow, whose blobs are
-            # always user-verbatim; admitting LLM-authored blobs here
-            # without an equivalent review shape would bypass human review.
-            return _saved_graph_rejection_result(
-                state,
-                f"Blob '{blob_id}' is LLM-authored; use a supported set_source_from_blob flow to stage its interpretation review. "
-                "If its content is not representable there, preserve the intended artifact and report the limitation.",
-                error_code="source_blob_review_required",
-                rejected_component=_source_component_id(source_name),
-            )
         if content_hash_value in seen_hashes:
             return _saved_graph_rejection_result(
                 state,
@@ -1828,15 +1860,46 @@ def _resolve_source_blobs(
             }
         )
         payloads.append(_source_blob_payload(blob))
+        if blob["created_by"] == "assistant":
+            fresh, data = _locked_read_ready_blob(
+                session_engine,
+                session_id,
+                blob_id,
+                data_dir=context.data_dir,
+                session_operation_context=context.session_operation_context,
+                session_operation_authority=context.session_operation_authority,
+            )
+            if fresh is None or data is None or fresh["content_hash"] != content_hash_value:
+                return _saved_graph_rejection_result(
+                    state,
+                    f"Reconnect file '{blob_id}' to review its current contents.",
+                    error_code="source_blob_review_required",
+                    rejected_component=_source_component_id(source_name),
+                )
+            content = decode_review_file(blob_id, data)
+            if isinstance(content, SourceEncodingError):
+                return _saved_graph_rejection_result(
+                    state, content.message, error_code="source_blob_encoding_invalid", rejected_component=_source_component_id(source_name)
+                )
+            written.append(WrittenFile(blob["filename"], blob["mime_type"], content))
 
     merged_options: dict[str, Any] = {**caller_options, _SOURCE_BLOBS_OPTION_KEY: entries}
+    if written:
+        draft = _written_files_draft(written)
+        merged_options = dict(
+            _options_with_source_blob_review(
+                {**merged_options, **_written_files_authoring(draft)},
+                mime_type="text/plain",
+                content=draft,
+                existing_options=state.sources[source_name].options if source_name in state.sources else None,
+            )
+        )
     # A source guarantees what it knows: blob_rows fabricates EVERY row as a
     # literal dict of exactly the plugin's five fixed custody fields
     # (blob_rows.py load(), the row construction at :226-232 over _ROW_FIELDS)
     # — the guarantee is PLUGIN-CONTRACT truth, complete by construction, not
     # a sample-header inference, so it sits outside John's uploaded-source
-    # exclusion (adjudicated 2026-08-27; the sample rule governs content
-    # evidence, and no blob content is read here). The declaration lives at
+    # exclusion (adjudicated 2026-08-27). The declaration lives at
     # this bind seam rather than inside the plugin file to avoid
     # source_file_hash/corpus churn — possible future cleanup.
     stamped = _schema_options_with_guarantees(merged_options, _BLOB_ROWS_ROW_FIELDS)
@@ -1914,10 +1977,6 @@ def _execute_set_source_from_blobs(
         source=True,
         existing_options=stored_source_options,
     )
-    # The plural path serves the authenticated upload/paste flow only
-    # (LLM-authored blobs are rejected below), so a caller-declared
-    # guarantee stamp is never the author's own hash-bound claim; the
-    # server derives the plugin-contract blob_rows guarantee itself.
     guarantee_stamp_error = _planner_guarantee_stamp_error(
         caller_options,
         stored_options=stored_source_options,
@@ -1987,7 +2046,6 @@ _REBIND_OPTIONS_NOTE: Final[str] = (
     "Check what was kept. The binding and reviews follow the new file. Supplied options replace all settings."
     " Set on_validation_failure outside options. A drawn output edge follows on_success or disappears for a processing connection."
 )
-# Only the single binding reads the file, so only it can check what it keeps.
 _REBIND_FIT_NOTE: Final[str] = (
     "Inspect first. If refused, check the named setting and send options for the new file. "
     "Stored delimiters and formats stay. Column guarantees can drop. Check unverified settings yourself."
@@ -2005,7 +2063,7 @@ _SET_SOURCE_FROM_BLOBS_DECLARATION = ToolDeclaration(
         "Use this for pasted/uploaded binary documents (jpeg/png/pdf) feeding "
         "aws_textract_inline_analysis (directly, or via pdf_rasterize for multipage PDFs); "
         "route each format to its configured consumer. "
-        "LLM-authored files are refused. Try set_source_from_blob if supported. "
+        "Files you saved share one review card per source, including at YAML import. User uploads need no file review. "
         f"{_REBIND_OPTIONS_NOTE}"
     ),
     json_schema={

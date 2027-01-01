@@ -429,7 +429,7 @@ _SOURCE_CUSTODY_RULES: Final[tuple[str, ...]] = (
     "'invent sample complaints') is planner-authored, not discovered: bind "
     "it via inline_blob and narrate it in FIRST PERSON — 'I generated this content as you "
     "asked' — never as something 'the system' produced or you found. "
-    "The server stages the invented_source review from the bound bytes; "
+    "The server stages the invented_source review for rows you saved, even copies; "
     "never author that row. "
     "Reading a blob you authored this turn back through get_blob_content or read_attachment "
     "does not make its content external.",
@@ -840,7 +840,7 @@ _REVIEW_REGISTRY_RULES: Final[tuple[str, ...]] = (
     "required LLM reviews auto-stage on every llm node. The planner-owned "
     "kinds are vague_term (wired via prompt_template_parts) and registered "
     "pipeline_decision. Never author invented_source: the server stages "
-    "it when it binds source rows you generated.",
+    "it when it binds rows you saved.",
     "At TURN END, ordinary no-tool finalization handles llm_prompt_template review "
     "against the final pipeline. Review may be automatic or deferred. "
     "A mid-turn valid=True preview is not a completion signal. "

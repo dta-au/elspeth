@@ -701,6 +701,8 @@ _STATE_MATERIALIZATION_DISPOSITIONS = {
     # Reads only which sources of the published head still need a contract decision.
     "src/elspeth/web/sessions/dead_site_supersession.py:supersede_dead_site_pending_interpretation_events.state_from_committed_record": "interpretation_internal",
     "src/elspeth/web/sessions/proposal_authority.py:_verify_committed_pipeline_authority.state_from_committed_record": "proposal_internal",
+    # Source counts for an authenticated card list use the same admitted head as GET state.
+    "src/elspeth/web/sessions/routes/interpretation.py:register_interpretation_routes.list_interpretations._state_from_record": "authenticated_state_response",
     "src/elspeth/web/sessions/routes/_helpers.py:_open_decision_matters._state_from_record": "authenticated_state_response",
     "src/elspeth/web/sessions/routes/composer/pipeline_settlement.py:_settle_pipeline_proposal_under_compose_lock._state_from_record": "proposal_internal",
     "src/elspeth/web/sessions/routes/composer/proposals.py:accept_composition_proposal._state_from_record": "proposal_internal",

@@ -643,18 +643,30 @@ def test_plural_all_authored_modalities_require_review_from_real_persisted_prove
     assert row["creation_modality"] == modality.value and row["created_from_message_id"] == message_id
     assert row["creating_model_identifier"] == "offline/model" and row["content_hash"] == prepared.content_hash
     state, context = _saved_state("orders"), _context(session_engine=engine, session_id=session_id, data_dir=str(tmp_path))
-    _forbid_content_reads(monkeypatch)
-    result = _invoke(
-        "dispatch",
-        "set_source_from_blobs",
-        {"blob_ids": [prepared.blob_id], "source_name": "orders", "on_success": "docs", "on_validation_failure": "discard"},
-        state,
-        context,
-    )
+    args = {"blob_ids": [prepared.blob_id], "source_name": "orders", "on_success": "docs", "on_validation_failure": "discard"}
+    with fenced_operation_context(engine, session_id) as operation:
+        result = execute_tool(
+            "set_source_from_blobs",
+            args,
+            state,
+            context.catalog,
+            plugin_snapshot=context.plugin_snapshot,
+            session_id=session_id,
+            session_engine=engine,
+            data_dir=str(tmp_path),
+            session_operation_context=operation,
+            session_operation_authority=SQLiteLocalSessionOperationAuthority(engine),
+        )
+    assert result.success
+    [review] = result.updated_state.sources["orders"].options["interpretation_requirements"]
+    assert review["kind"] == "invented_source" and review["status"] != "resolved"
+    assert prepared.content_bytes.decode() in review["draft"]
+    monkeypatch.setattr(sources, "_locked_read_ready_blob", lambda *args, **kwargs: (None, None))
+    result = _invoke("dispatch", "set_source_from_blobs", args, state, context)
     _assert_refusal(
         result, state, "source_blob_review_required", "source:orders", context.catalog.validate_composition_state(state).validation
     )
-    assert "not representable" in result.validation.errors[0].message
+    assert "Reconnect file" in result.validation.errors[0].message
     assert explain_validation_code("source_blob_review_required") is not None
 
 

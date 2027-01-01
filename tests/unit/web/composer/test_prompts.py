@@ -766,7 +766,8 @@ class TestBuildSystemPrompt:
 
         assert "create, choose, draft, generate, or otherwise supply source rows" in result
         assert "bind the source blob, keep its backend-staged" in flattened
-        assert 'request_interpretation_review(kind="invented_source")' in result
+        assert "It shows the card when the turn ends or the proposal is accepted. No extra tool call is needed." in flattened
+        assert 'request_interpretation_review(kind="invented_source")' not in result
         assert 'use `affected_node_id="source"`, or `"source:<name>"` for a named source' in flattened
         assert "the source is not listed in `nodes[]`, and that is expected" in flattened
         assert "A pending source requirement lives under" in flattened

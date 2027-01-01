@@ -719,7 +719,7 @@ Wire a blob as the pipeline source. For mixed documents with `set_source_from_bl
 | `on_success` | string | **Yes** | Match `input`, a `branches` value or `sink_name` |
 | `on_validation_failure` | string | For new sources | Explicit `"discard"` or an eligible named route. Omission preserves the same existing source's choice; null/empty is invalid. |
 | `source_name` | string | No | Name of the source to bind; default `"source"` |
-| `options` | object | No | Plugin options. When rebinding an existing source of the same plugin, omission keeps its configured options and the result names them once applied. Supplied options replace them all. Stored `delimiter` and `format` values stay, including ones inferred when first bound. When a CSV, JSON or text file changes, the kept options are checked against its first 8 KiB: settings that do not fit refuse the call with `source_options_file_mismatch`, which names them and changes nothing. When that part of the file does not show whether they fit, the options stay and a note says they were not checked. When the change needs approval, the proposal's summary carries the note. For headerless files (`columns`), check the layout yourself. The result also says when a column promise given for the earlier file was dropped. The file binding and its reviews follow the new file. `set_source_from_blobs` keeps and replaces options in the same way; it reads no file content, so it checks none. |
+| `options` | object | No | Plugin options. When rebinding an existing source of the same plugin, omission keeps its configured options and the result names them once applied. Supplied options replace them all. Stored `delimiter` and `format` values stay, including ones inferred when first bound. When a CSV, JSON or text file changes, the kept options are checked against its first 8 KiB: settings that do not fit refuse the call with `source_options_file_mismatch`, which names them and changes nothing. When that part of the file does not show whether they fit, the options stay and a note says they were not checked. When the change needs approval, the proposal's summary carries the note. For headerless files (`columns`), check the layout yourself. The result also says when a column promise given for the earlier file was dropped. The file binding and its reviews follow the new file. `set_source_from_blobs` keeps and replaces options in the same way; the step that reads the files decides how to parse their contents. |
 
 For a layout or encoding refusal, retry with all source options except `blob_ref`, including `schema`, and the named correction. If the file has one column, send the original delimiter to keep it that way.
 
@@ -861,7 +861,7 @@ Wire one or more ready files as a `blob_rows` source: each file becomes one row 
 | `on_validation_failure` | string | For new sources | Explicit `"discard"` or an eligible named route. Omission preserves the same existing source's choice; null/empty is invalid. |
 | `options` | object | No | `blob_rows` options such as `schema`. Kept and replaced as for `set_source_from_blob`. |
 
-**When to use:** For uploaded images and PDF documents. LLM-authored files are refused. Use `set_source_from_blob` if supported.
+Use this for several files in one source, including uploaded images and PDFs. Composer shows one card for all the files it saved, including files copied from a message. This also applies when you bind the files at YAML import. Files you uploaded stay off the card.
 
 ---
 

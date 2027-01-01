@@ -1238,14 +1238,19 @@ def _build_set_pipeline_candidate(
                     prepared_inline_blob.creation_modality, prepared_inline_blob.content_hash, created_by="assistant"
                 ),
             }
-            legacy_src_options = _options_with_inline_blob_source_review(
-                legacy_src_options,
-                prepared_inline_blob,
-                existing_options=state.sources["source"].options if "source" in state.sources else None,
-            )
             header_conflict = _header_only_inline_csv_conflict(prepared_inline_blob, session_engine=session_engine, session_id=session_id)
             if header_conflict is not None:
                 return _failure_result(state, header_conflict.message, error_code=header_conflict.error_code, rejected_component="source")
+            try:
+                legacy_src_options = _options_with_inline_blob_source_review(
+                    legacy_src_options,
+                    prepared_inline_blob,
+                    existing_options=state.sources["source"].options if "source" in state.sources else None,
+                )
+            except ToolArgumentError as exc:
+                return _failure_result(
+                    state, exc.safe_message, error_code="interpretation_requirements_invalid", rejected_component="source"
+                )
             # An LLM-AUTHORED inline blob IS the run's data: its CSV content
             # is per-row evidence, so the bound source guarantees the fields
             # it knows (elspeth-da68332faf; same stamp as _resolve_source_blob).

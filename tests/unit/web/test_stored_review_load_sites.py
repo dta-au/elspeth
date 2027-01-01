@@ -717,6 +717,10 @@ _LOAD_SITES: dict[str, tuple[frozenset[str], Disposition]] = {
         frozenset({"_state_from_record"}),
         Refuses(),
     ),
+    "web/sessions/routes/interpretation.py:register_interpretation_routes.list_interpretations": (
+        frozenset({"_state_from_record"}),
+        ReadOnlyRender("GET counts source rows on the admitted current graph and refuses an unreadable head before display"),
+    ),
     "web/sessions/routes/interpretation.py:register_interpretation_routes.resolve_interpretation": (
         frozenset({"get_current_state"}),
         Behind((_RESOLVE,), "the resolve itself refuses the event and the head before any write"),

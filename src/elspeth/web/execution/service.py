@@ -255,6 +255,7 @@ from elspeth.web.execution.validation_memo import BlobReadLog, BlobReads, Valida
 from elspeth.web.execution_lease_cleanup import ExecutionAcquisitionObligation, ExecutionLeaseReleaseRegistry
 from elspeth.web.interpretation_state import (
     InterpretationReviewPending,
+    _pending_source_sites,
     _source_authoring_metadata,
     materialize_state_for_execution,
     pending_execution_interpretation_sites,
@@ -2496,6 +2497,8 @@ class ExecutionServiceImpl:
             review = f"Source '{name}' needs review. Ask Composer to connect its file to '{name}', then review the rows."
             review_advice = "Connect the file, then review the rows."
             if "blob_ref" not in source.options:
+                if source.plugin == "blob_rows" and source.options.get("blobs"):
+                    return None
                 if authoring is not None:
                     return stale_source_refusal(name, "is missing", "Create a new file and connect it")
                 if source_file_lacks_binding(source.options):
@@ -5285,7 +5288,8 @@ class ExecutionServiceImpl:
                     # resolve the run's owning session once and treat any blob
                     # owned by another session exactly as missing, BEFORE any
                     # status / hash / metadata comparison, linking, or read.
-                    rows_session_id = self._call_async(self._session_service.get_run(run_uuid)).session_id
+                    rows_run = self._call_async(self._session_service.get_run(run_uuid))
+                    rows_session_id = rows_run.session_id
 
                     async def _get_blob_rows_scoped(blob_id: UUID) -> BlobRecord:
                         record = await rows_blob_service.get_blob(blob_id, session_operation_context=session_operation_context)
@@ -5337,20 +5341,24 @@ class ExecutionServiceImpl:
                             raise BlobRowsSourceAdmissionError(
                                 f"{entry_path} diverged from the session blob record on: {', '.join(diverged)}"
                             )
-                        # Modality is checked at ADMISSION, not only in the
-                        # plural resolver: generic composer writers
-                        # (set_source/set_pipeline/patch_source_options) can
-                        # also author blob_rows options, and only this gate
-                        # holds for every authoring path. LLM-authored blobs
-                        # must flow through set_source_from_blob, whose
-                        # interpretation review stamps the invented-source
-                        # custody (elspeth-0c6a343921 review).
-                        if is_llm_authored_creation_modality(record.creation_modality):
-                            raise BlobRowsSourceAdmissionError(
-                                f"{entry_path} binds LLM-authored blob {entry.blob_id}; blob_rows admits only "
-                                "user-verbatim content — bind it through set_source_from_blob so its "
-                                "interpretation review is staged"
-                            )
+                        if is_llm_authored_creation_modality(record.creation_modality) and record.created_by != "assistant":
+                            raise BlobRowsSourceAdmissionError(f"{entry_path} has inconsistent LLM-authored file provenance")
+
+                    generated = {r.id for r in rows_records_by_id.values() if is_llm_authored_creation_modality(r.creation_modality)}
+                    if generated:
+                        saved = self._call_async(self._session_service.get_state_in_session(rows_run.state_id, rows_session_id))
+                        reviewed_lists = {
+                            name: deep_thaw(source.options["blobs"])
+                            for name, source in state_from_committed_record(saved).sources.items()
+                            if source.plugin == "blob_rows"
+                            and _source_authoring_metadata(source.options) is not None
+                            and not _pending_source_sites(source, component_id=source_component_id(name))
+                        }
+                        for label, raw in blob_rows_bindings:
+                            if not any(UUID(item["blob_id"]) in generated for item in raw["blobs"]):
+                                continue
+                            if reviewed_lists.get(label.removeprefix("source:")) != raw["blobs"]:
+                                raise BlobRowsSourceAdmissionError(f"{label} requires approval of its LLM-authored files")
 
                     async def _link_blob_rows_to_run() -> None:
                         await asyncio.gather(

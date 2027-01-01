@@ -210,7 +210,10 @@ ENVELOPE_MAX_PROMPT_TOKENS_TRIVIAL_PROMPT = 50_000
 # 308,415 -> 308,749), keeping the 323 B headroom: every named input has its
 # file ID, and files with the same name are told apart. The turn count is
 # unchanged.
-ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 309_072
+# Rebaselined 2027-01-02 by the measured growth of the largest turn (+310 B,
+# 308,749 -> 309,059), keeping the 323 B headroom: the server shows the card
+# for every source file that the model saved. The turn count is unchanged.
+ENVELOPE_MAX_PRODUCTION_BYTES_TRIVIAL_PROMPT = 309_382
 
 # Keep the existing two-payload allowance for catalog discovery followed by a
 # concrete clarification. The scenario has two legitimate provider transitions;

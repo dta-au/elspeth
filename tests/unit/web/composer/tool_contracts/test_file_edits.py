@@ -11,15 +11,18 @@ from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
-from unittest.mock import Mock, call
+from unittest.mock import Mock, call, patch
 from uuid import UUID
 
 import pytest
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
+from elspeth.contracts.blobs import BlobCreator
 from elspeth.contracts.composer_audit import SchemaViolation, SchemaViolationCode, ToolArgumentErrorCategory
+from elspeth.contracts.composer_effect_receipts import UserRequest
 from elspeth.contracts.composer_llm_audit import ToolContractDialect
+from elspeth.contracts.enums import CreationModality
 from elspeth.contracts.freeze import deep_thaw
 from elspeth.contracts.secrets import ResolvedSecret, SecretInventoryItem
 from elspeth.core.canonical import canonical_json, stable_hash
@@ -39,6 +42,7 @@ from elspeth.web.composer.tools import _dispatch, wire_projection
 from elspeth.web.composer.tools._common import ToolContext, _serialize_set_pipeline_node
 from elspeth.web.composer.tools._registry import _DECLARATIONS_BY_NAME
 from elspeth.web.composer.tools.blobs import WireBlobInlineRefArgumentsModel, _execute_wire_blob_inline_ref
+from elspeth.web.composer.tools.sources import _options_with_source_blob_review, _source_authoring_options
 from elspeth.web.execution import protocol, retained_inputs
 from elspeth.web.plugin_policy.models import PluginAvailabilitySnapshot
 from elspeth.web.secrets.service import ScopedSecretResolver
@@ -51,6 +55,7 @@ from tests.helpers.secret_audit import recorded_scoped_secret_accesses
 from tests.helpers.session_fences import acquire_compose_context
 from tests.helpers.tool_calls import SESSION_SCOPE, begin_dispatch, execute_tool
 from tests.unit.web.composer import test_blob_inline_tools as inline
+from tests.unit.web.composer import test_file_inject_upload_only_tool_parity as parity
 from tests.unit.web.composer import test_taught_tool_facts as facts
 from tests.unit.web.composer import test_wire_ref_review_reconciliation as reviews
 from tests.unit.web.composer._helpers import _clean_advisor_checkpoint, _make_llm_response
@@ -189,6 +194,8 @@ def expected(s: Any, n: str) -> CompositionState:
     if n in (ONE, MANY):
         if n == ONE:
             opts: Row = dict(CSV, path=str(s.folder / f"{TABLE}_incoming.csv"), blob_ref=TABLE, mode="bind_source")
+            opts.update(_source_authoring_options(CreationModality.VERBATIM, identity(TABLE)["content_hash"], created_by="assistant"))
+            opts = dict(_options_with_source_blob_review(opts, mime_type="text/csv", content=FILES[TABLE][2].decode()))
         else:
             entries = [identity(key) for key in (IMAGE, ORIGINAL)]
             for entry in entries:
@@ -564,6 +571,12 @@ def answer(s: Any, n: str, k: str) -> Row:
         description = "Source 'orders' kept its stored description; it may still describe the earlier file."
         result["post_call_hints"] = [{"text": text, "requires_tools": []} for text in ([kept, description] if n == ONE else [description])]
         result["applied_component"] = edits.echo(changed, affected)
+        if n == ONE:  # The source comes back as the model can send it again, without the server's own review fields.
+            opts = result["applied_component"]["sources"]["orders"]["options"]
+            del opts["source_authoring"]
+            opts["interpretation_requirements"] = [
+                {key: req[key] for key in ("kind", "user_term", "draft")} for req in opts["interpretation_requirements"]
+            ]
     if n in (PROMPT, SECRET):
         echo = edits.echo(changed, affected)
         opts = echo["nodes"][0]["options"]
@@ -647,7 +660,7 @@ async def send(s: Any, n: str, op: Any, patch: pytest.MonkeyPatch) -> Row:
     )
     final = await edits.picture(s)
     changed = n in AFFECTED and not s.stage
-    pending = changed and n in (PROMPT, SECRET)
+    pending = changed and n in REVIEW
     verdict = result.runtime_preflight
     assert result.repair_turns_used == 0 and result.raw_assistant_content == "Done."
     assert verdict is not None and verdict.readiness.completion_ready and verdict.readiness.authoring_valid
@@ -713,7 +726,11 @@ async def send(s: Any, n: str, op: Any, patch: pytest.MonkeyPatch) -> Row:
 
 ATTEMPTS = "quota_provider_attempts.reserved_or_settled"
 LEDGER = "token_usage_ledger.added"
-REVIEW = {PROMPT: {"interpretation_events": 2, "prompt_review_snapshots": 1}, SECRET: {"interpretation_events": 1}}
+REVIEW = {
+    ONE: {"interpretation_events": 1},
+    PROMPT: {"interpretation_events": 2, "prompt_review_snapshots": 1},
+    SECRET: {"interpretation_events": 1},
+}
 GRAPH = {"composition_states": 1, "approvals": 0, "sessions.current_state_id": 0}
 
 
@@ -837,11 +854,15 @@ async def consume(s: Any, n: str) -> None:
         with s.engine.connect() as c:
             pending = c.execute(select(events).where(events.c.choice == "pending").order_by(events.c.kind)).all()
         assert len(pending) == REVIEW[n]["interpretation_events"]
-        shield = pending[-1]
-        assert (shield.kind, shield.affected_node_id) == ("pipeline_decision", "classify")
-        assert shield.user_term == "prompt_injection_shield_recommendation"
-        assert shield.llm_draft == drafts.shield_review("classify", available=True)["draft"]
-        assert shield.composition_state_id == str((await s.sessions.get_current_state(s.sid)).id)
+        card = pending[-1]
+        assert card.composition_state_id == str((await s.sessions.get_current_state(s.sid)).id)
+        if n == ONE:
+            assert (card.kind, card.affected_node_id, card.user_term) == ("invented_source", "source:orders", "inline_source_data")
+            assert card.llm_draft == FILES[TABLE][2].decode()
+        else:
+            assert (card.kind, card.affected_node_id) == ("pipeline_decision", "classify")
+            assert card.user_term == "prompt_injection_shield_recommendation"
+            assert card.llm_draft == drafts.shield_review("classify", available=True)["draft"]
     if n not in (ONE, PROMPT):
         return
     key = NOTE if n == PROMPT else TABLE
@@ -855,7 +876,7 @@ async def consume(s: Any, n: str) -> None:
         run, inputs = retained_inputs.retain_execution_inputs(frozen, root=s.root / "retained", source_blobs={str(path): record})
         opts = deep_thaw(run.executable_config)["sources"]["orders"]["options"]
         assert opts["path"] == inputs[1].retained_path and retained_inputs.read_retained_input(inputs[1]) == FILES[TABLE][2]
-        del opts["blob_ref"], opts["mode"]
+        del opts["blob_ref"], opts["mode"], opts["source_authoring"], opts["interpretation_requirements"]
         csv = CSVSource(dict(opts, on_validation_failure="returns"))
         assert [r.row for r in csv.load(make_source_context())] == [{"order": "72", "total": "34.80"}]
         return
@@ -1160,13 +1181,45 @@ def test_rebind_table(blob_env: Any, setting: str, derived: bool, second: bytes,
     assert notice not in hints and notice not in result.approval_notes
 
 
+async def _store_csv(env: Any, filename: str, data: bytes, *, creator: BlobCreator = "user") -> str:
+    service = BlobServiceImpl(env["engine"], Path(env["data_dir"]))
+    with patch("elspeth.web.blobs.service.run_sync_in_worker", parity._run_on_this_thread):
+        record = await service.create_blob(
+            UUID(env["session_id"]),
+            filename,
+            data,
+            "text/csv",
+            created_by=creator,
+            session_operation_context=env["operation"],
+            origin=UserRequest(),
+        )
+    assert record.created_by == creator and record.status == "ready"
+    return str(record.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("data", ["name\nZoë\n".encode("utf-16"), b"name\nAmy\n\xff\nSam\n"])
+async def test_model_file_requires_utf8_on_both_bindings(blob_env: Any, data: bytes) -> None:
+    blob = await _store_csv(blob_env, "saved.csv", data, creator="assistant")
+    state = inline._empty_state()
+    errors = []
+    for tool, binding in ((ONE, {"blob_id": blob}), (MANY, {"blob_ids": [blob]})):
+        result = _execute(tool, {**binding, "on_success": "rows", "on_validation_failure": "discard"}, state, blob_env)
+        assert not result.success and result.updated_state is state
+        error, *standing = result.validation.errors
+        assert standing == list(state.validate().errors)
+        assert error.error_code == "source_blob_encoding_invalid"
+        errors.append(error.message)
+    assert errors[0] == errors[1]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(("codec", "advice"), [("utf-8", "'utf-8'"), ("utf-16", "'utf-16'"), ("latin-1", "the file's encoding")])
-def test_rebind_unreadable_encoding(blob_env: Any, codec: str, advice: str) -> None:
-    with blob_env["engine"].begin() as c:
-        for key, data in ((ORIGINAL, b"name\nAmy\n"), (TABLE, "name\nZoë\n".encode(codec))):
-            upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], key, f"{key}.csv", "text/csv", data)
-    bound = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=edits.OBSERVED | {"encoding": "ascii"})
-    result = _execute(ONE, {"blob_id": TABLE, "on_success": "rows"}, bound.updated_state, blob_env)
+async def test_rebind_unreadable_encoding(blob_env: Any, codec: str, advice: str) -> None:
+    original = await _store_csv(blob_env, "original.csv", b"name\nAmy\n")
+    table = await _store_csv(blob_env, "incoming.csv", "name\nZoë\n".encode(codec))
+    bound = facts._bind(blob_env, ONE, original, inline._empty_state(), options=edits.OBSERVED | {"encoding": "ascii"})
+    result = _execute(ONE, {"blob_id": table, "on_success": "rows"}, bound.updated_state, blob_env)
     assert not result.success and result.updated_state is bound.updated_state
     uncertainty = " The sample cannot identify the file's encoding." if codec == "latin-1" else ""
     assert result.validation.errors[0].message == (
@@ -1174,21 +1227,21 @@ def test_rebind_unreadable_encoding(blob_env: Any, codec: str, advice: str) -> N
         f"Retry with all source options except blob_ref, including schema, and set encoding to {advice}.{uncertainty}"
         " If the encoding is right and the file is damaged, send the same encoding."
     )
-    retry = facts._bind(blob_env, ONE, TABLE, bound.updated_state, options=edits.OBSERVED | {"encoding": codec})
+    retry = facts._bind(blob_env, ONE, table, bound.updated_state, options=edits.OBSERVED | {"encoding": codec})
     assert facts._options(retry)["encoding"] == codec
 
 
-def test_explicit_encoding_can_confirm_damaged_data(blob_env: Any) -> None:
-    with blob_env["engine"].begin() as c:
-        for key, data in ((ORIGINAL, b"name\nAmy\n"), (TABLE, b"name\nAmy\n\xff\nSam\n")):
-            upload(c, Path(blob_env["data_dir"]), blob_env["session_id"], key, f"{key}.csv", "text/csv", data)
+@pytest.mark.asyncio
+async def test_explicit_encoding_can_confirm_damaged_data(blob_env: Any) -> None:
+    original = await _store_csv(blob_env, "original.csv", b"name\nAmy\n")
+    table = await _store_csv(blob_env, "incoming.csv", b"name\nAmy\n\xff\nSam\n")
     options = edits.OBSERVED | {"encoding": "utf-8"}
-    state = facts._bind(blob_env, ONE, ORIGINAL, inline._empty_state(), options=options).updated_state
-    refused = _execute(ONE, {"blob_id": TABLE, "on_success": "rows"}, state, blob_env)
+    state = facts._bind(blob_env, ONE, original, inline._empty_state(), options=options).updated_state
+    refused = _execute(ONE, {"blob_id": table, "on_success": "rows"}, state, blob_env)
     assert not refused.success and refused.updated_state is state
     assert refused.validation.errors[0].message.endswith("If the encoding is right and the file is damaged, send the same encoding.")
-    retry = facts._bind(blob_env, ONE, TABLE, state, options=options)
-    assert facts._options(retry)["encoding"] == "utf-8" and facts._options(retry)["blob_ref"] == TABLE
+    retry = facts._bind(blob_env, ONE, table, state, options=options)
+    assert facts._options(retry)["encoding"] == "utf-8" and facts._options(retry)["blob_ref"] == table
 
 
 @pytest.mark.parametrize("content", [b"id,qty\n2,30\n", b"id,qty\n2,3\n"])

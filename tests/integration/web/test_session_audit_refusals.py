@@ -221,9 +221,24 @@ async def test_header_only_turn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
             )
         print("turn", edit, turn.final.json()["status"], turn.final.json()["error"])
         turn.result()
+        proposals = (await client.get(f"{url}/proposals", params={"status": "pending"})).json()
+        if edit:
+            assert proposals == []
+        else:
+            # A first pipeline over a file the model saved waits for the person, also with auto-save on.
+            assert await service.get_current_state(ws.session_id) is None
+            (proposal,) = proposals
+            accepted = await client.post(
+                f"{url}/proposals/{proposal['id']}/accept", json={"draft_hash": proposal["pipeline_metadata"]["draft_hash"]}
+            )
+            assert accepted.status_code == 200, accepted.text
+            assert accepted.json()["status"] == "committed"
         saved = await service.get_current_state(ws.session_id)
         assert saved is not None
         ref = saved.sources["source"]["options"]["blob_ref"]
+        assert ref != upload.json()["id"]
+        (card,) = (await client.get(f"{url}/interpretations", params={"status": "pending"})).json()["events"]
+        assert card["kind"] == "invented_source" and "name,email" in card["llm_draft"]
         content = await client.get(f"{url}/blobs/{ref}/content")
         assert content.status_code == 200 and content.text == "name,email\n"
 

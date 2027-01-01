@@ -164,7 +164,7 @@ def test_rebind_texts_state_the_options_rule() -> None:
     assert "refuses detected header mismatches by name" in skill
 
 
-def test_a_file_the_composer_wrote_needs_the_single_binding(blob_env: dict[str, Any]) -> None:
+def test_a_file_the_composer_wrote_needs_review_on_every_binding(blob_env: dict[str, Any]) -> None:
     def rewrite(blob_id: str) -> ToolResult:
         return blob_tools.execute_tool(
             "update_blob",
@@ -198,12 +198,32 @@ def test_a_file_the_composer_wrote_needs_the_single_binding(blob_env: dict[str, 
     assert updated.success is True
     assert (updated.data["filename"], updated.data["mime_type"]) == ("a.csv", "text/csv")
     arguments = {"blob_ids": [copy_id], "on_success": "rows", "on_validation_failure": "discard"}
-    refused = _execute(_PLURAL, arguments, _empty_state(), blob_env)
-    assert refused.validation.errors[0].error_code == "source_blob_review_required"
+    plural = _execute(_PLURAL, arguments, _empty_state(), blob_env)
+    assert plural.success
+    [review] = _options(plural)[INTERPRETATION_REQUIREMENTS_KEY]
+    assert review["kind"] == "invented_source" and "order_id\n7\n" in review["draft"]
     bound = _bind(blob_env, _SINGLE, copy_id, _empty_state(), options={"schema": {"mode": "observed"}})
     assert [row["kind"] for row in _options(bound)[INTERPRETATION_REQUIREMENTS_KEY]] == ["invented_source"]
+    inputs = {
+        name: {
+            "plugin": "csv",
+            "blob_id": blob,
+            "on_success": "rows",
+            "on_validation_failure": "discard",
+            "options": {"schema": {"mode": "observed"}},
+        }
+        for name, blob in (("mine", copy_id), ("uploaded", original))
+    }
+    output: dict[str, Any] = {"sink_name": "rows", "plugin": "json", "on_write_failure": "discard"}
+    output["options"] = {"path": "outputs/rows.json", "schema": {"mode": "observed"}, "collision_policy": "auto_increment", "mode": "write"}
+    named = _execute("set_pipeline", {"sources": inputs, "nodes": [], "edges": [], "outputs": [output]}, _empty_state(), blob_env)
+    assert named.success, named.validation.errors
+    reviews = {name: source.options.get(INTERPRETATION_REQUIREMENTS_KEY, ()) for name, source in named.updated_state.sources.items()}
+    [mine] = reviews["mine"]
+    assert mine["kind"] == "invented_source" and "order_id\n7\n" in mine["draft"]
+    assert reviews["uploaded"] == ()
 
-    assert "LLM-authored files are refused. Try set_source_from_blob if supported." in _description(_PLURAL)
+    assert "Files you saved share one review card per source" in _description(_PLURAL)
     assert "makes the file yours, not the user's" in _description("update_blob")
 
 

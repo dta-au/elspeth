@@ -661,9 +661,10 @@ async def test_control_inline_worst_case_a_turn_carrying_a_32_query_500_kb_llm_s
         budget = call.context_budget
         assert budget is not None
         assert budget.request_wire_bytes == _wire_bytes(request)
-        # The guidance on several uploaded files and on the waiting proposal
-        # adds 484 bytes to the previous limit of 804,949; the peak is 805,172.
-        assert 760_000 <= budget.request_wire_bytes <= 805_433
+        # The guidance on several uploaded files, on the waiting proposal and on
+        # saved source files adds 786 bytes to the limit of 804,949 of the landing
+        # before them; the peak is 805,474.
+        assert 760_000 <= budget.request_wire_bytes <= 805_735
         assert budget.request_wire_bytes <= service._context_budget_policy.max_request_bytes
         assert budget.max_prompt_tokens == _SETTING
         assert budget.estimated_tokens_after > _SETTING

@@ -1117,6 +1117,12 @@ EXPECTED_SITES: dict[str, tuple[Site, ...]] = {
         ("_existing_identity", "route", "_verify_bound_files(root / SHARE_NAMESPACE, shares.identity, pending=False, read_only=True)"),
         ("component_digest", "filesystem", "path.open('rb')"),
     ),
+    # The reader gets a UTF-8 copy under a fresh private directory. Cleanup removes only that directory and its copy.
+    "web/composer/csv_source_sample.py": (
+        ("", "import", "tempfile.TemporaryDirectory"),
+        ("count_file_rows", "filesystem", "TemporaryDirectory()"),
+        ("count_file_rows", "filesystem", "copy.write_bytes(draft.encode('utf-8'))"),
+    ),
     "web/composer/tutorial_service.py": (("_read_audited_artifact_bytes", "filesystem", "resolved.open('rb')"),),
     # A new SQLite file is allocated exclusively; an existing one is never opened here.
     "core/sqlite_files.py": (("create_private_sqlite_file", "filesystem", "os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 384)"),),

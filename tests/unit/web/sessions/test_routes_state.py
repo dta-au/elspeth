@@ -2005,11 +2005,8 @@ sinks:
         blob_path.parent.mkdir(parents=True)
         blob_path.write_text("id\n1\n")
         app.state.blob_service = MagicMock(spec=BlobServiceProtocol)
-        app.state.blob_service.get_blob.return_value = SimpleNamespace(
-            id=blob_id,
-            session_id=session.id,
-            storage_path=str(blob_path),
-            status="ready",
+        app.state.blob_service.get_blob.return_value = _ready_blob_record(
+            blob_id=blob_id, session_id=session.id, storage_path=str(blob_path)
         )
         yaml_text = """
 sources:
@@ -2192,11 +2189,8 @@ sinks:
         blob_path.parent.mkdir(parents=True)
         blob_path.write_text("colour,extra\nred,1\n", encoding="utf-8")
         app.state.blob_service = MagicMock(spec=BlobServiceProtocol)
-        app.state.blob_service.get_blob.return_value = SimpleNamespace(
-            id=blob_id,
-            session_id=session.id,
-            storage_path=str(blob_path),
-            status="ready",
+        app.state.blob_service.get_blob.return_value = _ready_blob_record(
+            blob_id=blob_id, session_id=session.id, storage_path=str(blob_path)
         )
         yaml_text = """
 sources:
@@ -2291,11 +2285,8 @@ sinks:
         blob_path.parent.mkdir(parents=True)
         blob_path.write_text("colour,extra\nred,1\n", encoding="utf-8")
         app.state.blob_service = MagicMock(spec=BlobServiceProtocol)
-        app.state.blob_service.get_blob.return_value = SimpleNamespace(
-            id=blob_id,
-            session_id=session.id,
-            storage_path=str(blob_path),
-            status="ready",
+        app.state.blob_service.get_blob.return_value = _ready_blob_record(
+            blob_id=blob_id, session_id=session.id, storage_path=str(blob_path)
         )
         yaml_text = """
 sources:
@@ -2909,11 +2900,8 @@ sinks:
         blob_path.parent.mkdir(parents=True)
         blob_path.write_text("id\n1\n")
         app.state.blob_service = MagicMock(spec=BlobServiceProtocol)
-        app.state.blob_service.get_blob.return_value = SimpleNamespace(
-            id=blob_id,
-            session_id=session.id,
-            storage_path=str(blob_path),
-            status="ready",
+        app.state.blob_service.get_blob.return_value = _ready_blob_record(
+            blob_id=blob_id, session_id=session.id, storage_path=str(blob_path)
         )
         old_blob_path = tmp_path / "blobs" / "old-session" / "old.csv"
         yaml_text = f"""
@@ -5017,8 +5005,8 @@ class TestImportRebindsSharedFiles:
         assert await service.get_current_state(session.id) is None
 
     @pytest.mark.asyncio
-    async def test_import_blob_rows_binding_refuses_llm_authored_blob(self, tmp_path: Path) -> None:
-        """Parity with the canonical set_source_from_blobs writer: an LLM-authored file needs its review flow."""
+    async def test_import_blob_rows_binding_refuses_inconsistent_file_origin(self, tmp_path: Path) -> None:
+        """A user upload must have consistent file provenance."""
         from dataclasses import replace as dataclass_replace
 
         from elspeth.contracts.enums import CreationModality

@@ -2305,6 +2305,10 @@ class TestComposerSingleToolCall:
         _assert_checkpoint_reply(result, "Pipeline configured.", count=1, changed=True)
         assert len(primary_requests) == 3 and len(reviews) == 1
         assert mock_llm.call_count == 4
+        assert result.repair_turns_used == 0
+        (card,) = await service._require_sessions_service().list_interpretation_events(UUID(session_id), status="pending")
+        assert card.kind is not None
+        assert (card.kind.value, card.affected_node_id, card.llm_draft) == ("invented_source", "source", "hello")
         assert reviews[0]["current_graph_hash"] == authored_state_hash(result.state)
         tool_names = [inv.tool_name for inv in result.tool_invocations]
         assert tool_names == ["set_pipeline", "preview_pipeline"]

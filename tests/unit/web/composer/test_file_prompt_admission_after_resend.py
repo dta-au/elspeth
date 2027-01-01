@@ -128,9 +128,9 @@ async def _approve_every_pending_card(service: SessionServiceImpl, env: dict[str
 
 
 def _placed_state(env: dict[str, Any], tmp_path: Path) -> CompositionState:
-    """The field-declaring fixture with a session-uploaded CSV source and a session-owned sink.
+    """The field-declaring fixture with a model-saved CSV source and a session-owned sink.
 
-    The source is bound to an uploaded blob with ``set_source_from_blob`` (a
+    The source is bound to a saved blob with ``set_source_from_blob`` (a
     path source must live under ``blobs/<session>``, and such a path cannot
     round-trip through ``set_pipeline`` without its blob identity), so the
     whole pipeline can be exported and re-sent, and execution validation reads
@@ -202,13 +202,18 @@ async def _open_card(service: SessionServiceImpl, env: dict[str, Any], state: Co
     saved = await _save(service, env, state)
     current = await service.get_current_state(session_id)
     assert current is not None
-    row = _row(saved, kind.value)
+    source_review = kind is InterpretationKind.INVENTED_SOURCE
+    if source_review:
+        (row,) = saved.sources["source"].options["interpretation_requirements"]
+        assert row["kind"] == kind.value
+    else:
+        row = _row(saved, kind.value)
     assert row["status"] == "pending", row
     return (
         await service.create_pending_interpretation_event(
             session_id=session_id,
             composition_state_id=current.id,
-            affected_node_id="classify",
+            affected_node_id="source" if source_review else "classify",
             tool_call_id="file-prompt-admission-test",
             user_term=row["user_term"],
             kind=kind,
@@ -241,7 +246,8 @@ async def _bound_file_prompt(service: SessionServiceImpl, env: dict[str, Any], t
         authored.updated_state,
     )
     assert wired.success, wired.to_dict()
-    return wired.updated_state, blob.data["blob_id"]
+    approved = await _approve(service, env, wired.updated_state, InterpretationKind.INVENTED_SOURCE)
+    return approved, blob.data["blob_id"]
 
 
 async def _approved_file_prompt(service: SessionServiceImpl, env: dict[str, Any], tmp_path: Path) -> tuple[CompositionState, str]:

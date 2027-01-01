@@ -1012,7 +1012,7 @@ class TestGateRoutingExemplar:
         assert "Supply fork_to with all branch names exactly when a route targets fork" in rendered
 
     @pytest.mark.parametrize("generated", [True, False])
-    def test_an_authored_invented_source_row_is_replaced_only_on_generated_rows(self, tmp_path: Path, generated: bool) -> None:
+    def test_the_server_stages_the_saved_source_on_both_binds(self, tmp_path: Path, generated: bool) -> None:
         """The skill's claim about an authored invented_source row, exercised on both binds."""
         (tmp_path / "outputs").mkdir(exist_ok=True)
         view, snapshot = _trained_view()
@@ -1042,12 +1042,11 @@ class TestGateRoutingExemplar:
         (row,) = candidate.result.updated_state.sources["source"].options["interpretation_requirements"]
         assert row["kind"] == "invented_source"
         assert row["status"] == "pending"
-        if generated:
-            assert row["user_term"] == "inline_source_data"
-            assert row["draft"] == content
-        else:
-            assert row["user_term"] == "my_rows"
-            assert row["draft"] == "I made these"
+        assert row["user_term"] == "inline_source_data"
+        assert row["draft"] == content
+        aids = build_planner_authoring_aids(view)
+        for section in ("source_custody", "review_registry"):
+            assert "rows you saved" in " ".join(aids[section]["rules"])
 
     def test_authoring_aids_publish_gate_routing_rules_and_exemplar(self) -> None:
         view, _snapshot = _trained_view()

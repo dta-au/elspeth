@@ -85,19 +85,26 @@ class _SampleContext(PluginContext):
 
 
 def source_card_summary(source: SourceSpec, draft: str) -> str:
+    filename = Path(source.options["path"]).name.removeprefix(f"{source.options['blob_ref']}_")
+    count = count_file_rows(source, filename, draft)
+    if count is None:
+        return f"{filename}: rows couldn't be counted"
+    return f"{filename}: {count} {'row' if count == 1 else 'rows'}"
+
+
+def count_file_rows(source: SourceSpec, filename: str, draft: str) -> int | None:
+    """Return how many rows the source reads from this text, or nothing when it can't read it to the end."""
     from elspeth.web.composer.tools._common import _source_options_for_prevalidation
 
-    filename = Path(source.options["path"]).name.removeprefix(f"{source.options['blob_ref']}_")
     config = deep_thaw(_source_options_for_prevalidation(source.options))
     try:
         with TemporaryDirectory() as directory:
-            copy = Path(directory) / f"review_{filename}"
+            copy = Path(directory) / f"review{Path(filename).suffix}"
             copy.write_bytes(draft.encode("utf-8"))
             with closing(FILE_READERS[source.plugin]({**config, "path": str(copy), "on_validation_failure": "count"})) as reader:
-                count = sum(1 for _ in reader.load(_SampleContext(run_id="preview", config={}, node_id="source")))
+                return sum(1 for _ in reader.load(_SampleContext(run_id="preview", config={}, node_id="source")))
     except (PluginConfigError, SourceNotReadToEndError, ValueError, OSError):
-        return f"{filename}: rows couldn't be counted"
-    return f"{filename}: {count} {'row' if count == 1 else 'rows'}"
+        return None
 
 
 def sample_csv_source(source: SourceSpec, *, content: bytes, total_size_bytes: int, max_rows: int = 100) -> CSVSourceSample:

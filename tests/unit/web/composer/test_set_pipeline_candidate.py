@@ -2821,6 +2821,16 @@ async def test_current_executor_inline_blob_effects_are_single_settlement(tmp_pa
         "originated_in": "this_tool_call",
     }
     assert deep_thaw(result.data) == {"inline_blob": expected_inline_payload}
+    staged = candidate.result.updated_state.sources["source"].options
+    (review,) = staged[INTERPRETATION_REQUIREMENTS_KEY]
+    assert (review["kind"], review["status"], review["user_term"], review["draft"]) == (
+        "invented_source",
+        "pending",
+        "inline_source_data",
+        content,
+    )
+    assert staged[SOURCE_AUTHORING_KEY]["modality"] == CreationModality.DISAMBIGUATED.value
+    assert staged[SOURCE_AUTHORING_KEY]["content_hash"] == rows[0]["content_hash"]
     assert result.updated_state.to_dict()["sources"]["source"] == {
         "plugin": "csv",
         "on_success": "rows",
@@ -2831,6 +2841,8 @@ async def test_current_executor_inline_blob_effects_are_single_settlement(tmp_pa
             "schema": {"mode": "observed"},
             "path": rows[0]["storage_path"],
             "blob_ref": rows[0]["id"],
+            SOURCE_AUTHORING_KEY: deep_thaw(staged[SOURCE_AUTHORING_KEY]),
+            INTERPRETATION_REQUIREMENTS_KEY: deep_thaw(staged[INTERPRETATION_REQUIREMENTS_KEY]),
         },
         "on_validation_failure": "discard",
     }
