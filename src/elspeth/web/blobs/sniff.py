@@ -48,13 +48,16 @@ _MIN_CSV_FIELDS = 3
 # 4 bytes per ASCII codepoint).
 _SAMPLE_BYTES = 8192
 
-# Ordered longest-BOM-first.  The UTF-32 LE BOM (``\xff\xfe\x00\x00``)
+# Ordered longest-mark-first.  The UTF-32 LE BOM (``\xff\xfe\x00\x00``)
 # shares its first two bytes with the UTF-16 LE BOM (``\xff\xfe``), so
 # the 4-byte markers must be checked before the 2-byte ones or UTF-32
 # content would be misdecoded as UTF-16 and produce garbage text.
-_BOM_CODECS: tuple[tuple[bytes, str], ...] = (
+MarkedTextEncoding = Literal["utf-8-sig", "utf-16-be", "utf-16-le", "utf-32-be", "utf-32-le", "utf-7"]
+_ENCODING_MARKS: tuple[tuple[bytes, MarkedTextEncoding], ...] = (
     (b"\x00\x00\xfe\xff", "utf-32-be"),
     (b"\xff\xfe\x00\x00", "utf-32-le"),
+    (b"+/v8-", "utf-7"),
+    (b"\xef\xbb\xbf", "utf-8-sig"),
     (b"\xfe\xff", "utf-16-be"),
     (b"\xff\xfe", "utf-16-le"),
 )
@@ -65,6 +68,11 @@ JsonLayout = Literal["document", "lines"]
 _JSON_SHAPE: Final = json.JSONDecoder(strict=False, parse_int=str, parse_float=str)
 _LINE_END: Final = re.compile(r"\r\n|\r|\n")
 _JSON_LINES_COMPARED: Final = 100
+
+
+def encoding_mark(content: bytes) -> tuple[bytes, MarkedTextEncoding] | None:
+    """Return the exact leading encoding mark and its closed codec tag."""
+    return next(((mark, codec) for mark, codec in _ENCODING_MARKS if content.startswith(mark)), None)
 
 
 def _why_no_object_at_start(line: str) -> str | None:
@@ -157,7 +165,9 @@ def detect_mime_type(content: bytes) -> str | None:
     # route layer's ALLOWED_MIME_TYPES check rejects it, rather than
     # falling back to the browser-declared type that this same request
     # cannot be trusted on.
-    for bom, codec in _BOM_CODECS:
+    marked = encoding_mark(sample)
+    if marked is not None and marked[1] not in ("utf-8-sig", "utf-7"):
+        bom, codec = marked
         if sample.startswith(bom):
             try:
                 text = _sample_text(sample[len(bom) :], codec, truncated=truncated)
@@ -166,8 +176,8 @@ def detect_mime_type(content: bytes) -> str | None:
             return _detect_from_text(text, truncated=truncated, whole=partial(_whole_text, content, len(bom), codec))
 
     # UTF-8 BOM: strip and fall through to the standard UTF-8 path.
-    if sample.startswith(b"\xef\xbb\xbf"):
-        sample = sample[3:]
+    if marked is not None and marked[1] == "utf-8-sig":
+        sample = sample[len(marked[0]) :]
 
     # Outside the BOM'd encodings above, NUL bytes reliably indicate
     # binary content (images, archives, executables).  Keep the hard

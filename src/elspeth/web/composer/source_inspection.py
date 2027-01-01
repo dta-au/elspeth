@@ -42,7 +42,7 @@ from elspeth.plugins.infrastructure.config_base import validate_text_encoding
 from elspeth.plugins.infrastructure.text_decoding import decoding_codec
 from elspeth.plugins.sources.field_normalization import ExternalHeaderError, resolve_field_names
 from elspeth.plugins.sources.json_source import JSONSource, JSONSourceConfig
-from elspeth.web.blobs.sniff import json_layout
+from elspeth.web.blobs.sniff import encoding_mark, json_layout
 from elspeth.web.composer.csv_source_sample import _SampleContext, can_read_csv_prefix
 from elspeth.web.composer.invariants import InvariantError
 from elspeth.web.composer.response_contracts import SelectedResponseContract
@@ -147,6 +147,10 @@ def inspect_blob_content(
         blob_id=blob_id,
         content_hash=content_hash,
     )
+
+    if encoding_mark(inspected) == (b"+/v8-", "utf-7"):
+        warning = "Marked UTF-7 text is not supported; save it as UTF-8, UTF-16, or UTF-32 and upload it again."
+        return SourceInspectionFacts("unknown", redacted_identity, byte_range, 0, None, None, (), (warning,))
 
     kind = _detect_kind(filename, mime_type, inspected, truncated=truncated)
 
@@ -517,28 +521,12 @@ def _detect_kind(filename: str, mime_type: str, sample: bytes, *, truncated: boo
     return "unknown"
 
 
-# Ordered longest-BOM-first, mirroring ``elspeth.web.blobs.sniff._BOM_CODECS``
-# (the upload sniffer that decides whether a blob is accepted as text/csv).
-# The 4-byte UTF-32 markers must precede the 2-byte UTF-16 ones because
-# ``\xff\xfe\x00\x00`` (UTF-32 LE) shares its first two bytes with
-# ``\xff\xfe`` (UTF-16 LE). A table of its own, because it also names the
-# UTF-8 mark, which the sniffer strips; for the other codecs
-# sniff._BOM_CODECS is the source of truth — keep the two in sync.
-_BOM_CODECS: Final[tuple[tuple[bytes, str], ...]] = (
-    (b"\x00\x00\xfe\xff", "utf-32-be"),
-    (b"\xff\xfe\x00\x00", "utf-32-le"),
-    (b"\xef\xbb\xbf", "utf-8-sig"),
-    (b"\xfe\xff", "utf-16-be"),
-    (b"\xff\xfe", "utf-16-le"),
-)
-
-
 def _decode_sample(sample: bytes, *, truncated: bool) -> tuple[str, str | None]:
     """Report malformed bytes but leave an unfinished character pending until EOF."""
-    for bom, codec in _BOM_CODECS:
-        if sample.startswith(bom):
-            # The decoder consumes this mark; a second U+FEFF is data.
-            return decode_leading_text(sample, codec, complete=not truncated, errors="replace"), codec
+    marked = encoding_mark(sample)
+    if marked is not None and marked[1] != "utf-7":
+        # The decoder consumes this mark; a second U+FEFF is data.
+        return decode_leading_text(sample, marked[1], complete=not truncated, errors="replace"), marked[1]
     return decode_leading_text(sample, "utf-8", complete=not truncated, errors="replace"), None
 
 
